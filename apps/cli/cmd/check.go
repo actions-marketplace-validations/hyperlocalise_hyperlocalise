@@ -9,26 +9,44 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/signal"
 	"path/filepath"
-	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 
+	"charm.land/lipgloss/v2"
+	"github.com/hyperlocalise/hyperlocalise/apps/cli/internal/cliotel"
 	"github.com/hyperlocalise/hyperlocalise/apps/cli/internal/i18n/pathresolver"
+	"github.com/hyperlocalise/hyperlocalise/apps/cli/internal/i18n/runsvc"
+	"github.com/hyperlocalise/hyperlocalise/apps/cli/internal/progressui"
+	"github.com/hyperlocalise/hyperlocalise/internal/i18n/htmltagparity"
 	"github.com/hyperlocalise/hyperlocalise/internal/i18n/icuparser"
 	"github.com/hyperlocalise/hyperlocalise/internal/i18n/storage"
 	"github.com/hyperlocalise/hyperlocalise/internal/i18n/translationfileparser"
 	config "github.com/hyperlocalise/hyperlocalise/pkg/i18nconfig"
+	"github.com/mattn/go-isatty"
 	"github.com/spf13/cobra"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var runCheckFixSvc = runsvc.Run
+
+// checkFixProgressMode controls progress UI during check --fix (tests may set to ModeOn to assert wiring).
+var checkFixProgressMode = progressui.ModeAuto
 
 const (
 	checkNotLocalized      = "not_localized"
+	checkSameAsSource      = "same_as_source"
 	checkOrphanedKey       = "orphaned_key"
 	checkMissingTargetFile = "missing_target_file"
 	checkPlaceholder       = "placeholder_mismatch"
 	checkHTMLTag           = "html_tag_mismatch"
 	checkICUShape          = "icu_shape_mismatch"
+	checkMarkdownAST       = "markdown_ast_mismatch"
 	checkWhitespaceOnly    = "whitespace_only"
 	checkSeverityError     = "error"
 	checkSeverityWarning   = "warning"
@@ -38,26 +56,38 @@ var (
 	errCheckFindings = errors.New("check found issues")
 	allCheckTypes    = []string{
 		checkNotLocalized,
+		checkSameAsSource,
 		checkOrphanedKey,
 		checkMissingTargetFile,
 		checkPlaceholder,
 		checkHTMLTag,
 		checkICUShape,
+		checkMarkdownAST,
 		checkWhitespaceOnly,
 	}
-	htmlTagPattern = regexp.MustCompile(`</?[A-Za-z][^>]*?>`)
 )
 
 type checkOptions struct {
-	configPath    string
-	locales       []string
-	group         string
-	bucket        string
-	checks        []string
-	excludeChecks []string
-	format        string
-	outputFile    string
-	noFail        bool
+	configPath        string
+	locales           []string
+	group             string
+	bucket            string
+	file              string
+	key               string
+	prefixID          bool
+	ignoreDuplicateID bool
+	diffStdin         bool
+	diffContent       []byte
+	checks            []string
+	excludeChecks     []string
+	format            string
+	outputFile        string
+	jsonReport        string
+	noFail            bool
+	fix               bool
+	fixDryRun         bool
+	workers           int
+	quiet             bool
 }
 
 type checkFinding struct {
@@ -89,38 +119,173 @@ type checkReport struct {
 	Checks   []string       `json:"checks"`
 	Findings []checkFinding `json:"findings"`
 	Summary  checkSummary   `json:"summary"`
+
+	// sourceEntryKeysByPacked maps source file path -> packed key -> original source key.
+	// Populated when --prefix-id is active so --fix can look up entries in prefixed source files.
+	sourceEntryKeysByPacked map[string]map[string]string
+}
+
+type checkTargetDescriptor struct {
+	locale     string
+	targetPath string
+}
+
+type checkSourceDescriptor struct {
+	bucketName string
+	sourcePath string
+	targets    []checkTargetDescriptor
+}
+
+type checkConfigIndex struct {
+	sources        []checkSourceDescriptor
+	sourceByPath   map[string]checkSourceDescriptor
+	targetToSource map[string]checkTargetLookup
+}
+
+type checkTargetLookup struct {
+	sourcePath string
+	locale     string
+}
+
+type checkSourceScope struct {
+	keys         map[string]struct{}
+	locales      map[string]struct{}
+	sourceInDiff bool
+}
+
+type checkSelection struct {
+	bySource   map[string]checkSourceScope
+	globalKeys map[string]struct{}
+	diffMode   bool
+}
+
+type diffChangedFile struct {
+	path string
+	keys map[string]struct{}
 }
 
 func defaultCheckOptions() checkOptions {
-	return checkOptions{format: "text"}
+	return checkOptions{format: "stylish"}
 }
 
 func newCheckCmd() *cobra.Command {
+	return newCheckLikeCmd("check", "check localized files for integrity issues", false)
+}
+
+func newFixCmd() *cobra.Command {
+	return newCheckLikeCmd("fix", "fix localized file integrity issues", true)
+}
+
+func newCheckLikeCmd(use, short string, fixDefault bool) *cobra.Command {
 	o := defaultCheckOptions()
+	o.fix = fixDefault
 
 	cmd := &cobra.Command{
-		Use:          "check",
-		Short:        "check localized files for integrity issues",
+		Use:          use,
+		Short:        short,
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			report, err := runCheck(context.Background(), o)
+			baseCtx := cmd.Context()
+			if baseCtx == nil {
+				baseCtx = context.Background()
+			}
+			tr := otel.Tracer(cliotel.InstrumentationName)
+			ctx, span := tr.Start(baseCtx, cliotel.CommandSpanName(cmd))
+			defer span.End()
+
+			formatLower := strings.ToLower(o.format)
+			span.SetAttributes(
+				attribute.Bool("cli.check.fix", o.fix),
+				attribute.Bool("cli.check.fix_dry_run", o.fixDryRun),
+				attribute.Bool("cli.check.no_fail", o.noFail),
+				attribute.Bool("cli.check.quiet", o.quiet),
+				attribute.String("cli.check.format", checkFormatTelemetryValue(formatLower)),
+			)
+			if o.fix {
+				span.SetAttributes(attribute.Int("cli.workers", o.workers))
+			}
+			if o.diffStdin {
+				diffContent, err := io.ReadAll(cmd.InOrStdin())
+				if err != nil {
+					span.SetStatus(codes.Error, "read_diff_stdin")
+					return fmt.Errorf("read diff from stdin: %w", err)
+				}
+				o.diffContent = diffContent
+				span.SetAttributes(attribute.Bool("cli.check.diff_stdin", true))
+			}
+
+			report, err := runCheck(ctx, o)
 			if err != nil {
+				span.SetStatus(codes.Error, "check_run")
 				return err
 			}
 
-			payload, err := renderCheckReport(report, strings.ToLower(o.format))
-			if err != nil {
-				return err
-			}
-			if _, err := cmd.OutOrStdout().Write(payload); err != nil {
-				return fmt.Errorf("write check output: %w", err)
-			}
-			if o.outputFile != "" {
-				if err := os.WriteFile(o.outputFile, payload, 0o600); err != nil {
+			display := applyCheckQuiet(report, o.quiet)
+
+			format := formatLower
+			stdout := cmd.OutOrStdout()
+			switch {
+			case o.outputFile == "":
+				if err := writeCheckReport(stdout, display, format); err != nil {
+					span.SetStatus(codes.Error, "write_check_output")
+					return fmt.Errorf("write check output: %w", err)
+				}
+			case format == "stylish":
+				// Stylish uses *os.File for TTY color detection; MultiWriter would strip stdout color.
+				if err := writeCheckReport(stdout, display, format); err != nil {
+					span.SetStatus(codes.Error, "write_check_output")
+					return fmt.Errorf("write check output: %w", err)
+				}
+				var buf bytes.Buffer
+				if err := writeCheckReport(&buf, display, format); err != nil {
+					span.SetStatus(codes.Error, "write_check_output")
+					return err
+				}
+				if err := os.WriteFile(o.outputFile, buf.Bytes(), 0o600); err != nil {
+					span.SetStatus(codes.Error, "write_output_file")
+					return fmt.Errorf("write output file %q: %w", o.outputFile, err)
+				}
+			default:
+				var buf bytes.Buffer
+				if err := writeCheckReport(io.MultiWriter(stdout, &buf), display, format); err != nil {
+					span.SetStatus(codes.Error, "write_check_output")
+					return fmt.Errorf("write check output: %w", err)
+				}
+				if err := os.WriteFile(o.outputFile, buf.Bytes(), 0o600); err != nil {
+					span.SetStatus(codes.Error, "write_output_file")
 					return fmt.Errorf("write output file %q: %w", o.outputFile, err)
 				}
 			}
-			if report.Summary.Total > 0 && !o.noFail {
+			if o.jsonReport != "" {
+				if err := writeCheckJSONReportFile(o.jsonReport, display); err != nil {
+					span.SetStatus(codes.Error, "write_json_report")
+					return err
+				}
+			}
+			if !o.fix {
+				applyCheckSpanSummary(span, display.Summary)
+				if display.Summary.Total > 0 && !o.noFail {
+					span.SetStatus(codes.Error, "check_findings")
+					return errCheckFindings
+				}
+				return nil
+			}
+
+			after, err := executeCheckFix(cmd, ctx, o, report)
+			if err != nil {
+				span.SetStatus(codes.Error, "check_fix")
+				return err
+			}
+			exitReport := display
+			if after != nil {
+				exitReport = applyCheckQuiet(*after, o.quiet)
+			}
+			applyCheckSpanSummary(span, exitReport.Summary)
+			if o.fix && after != nil {
+				span.SetAttributes(attribute.Bool("check.fix_second_pass", true))
+			}
+			if exitReport.Summary.Total > 0 && !o.noFail {
+				span.SetStatus(codes.Error, "check_findings")
 				return errCheckFindings
 			}
 			return nil
@@ -131,41 +296,557 @@ func newCheckCmd() *cobra.Command {
 	cmd.Flags().StringSliceVar(&o.locales, "locale", nil, "target locale(s) to check")
 	cmd.Flags().StringVar(&o.group, "group", "", "filter by group name")
 	cmd.Flags().StringVar(&o.bucket, "bucket", "", "filter by bucket name")
+	cmd.Flags().StringVar(&o.file, "file", "", "filter by source file path")
+	cmd.Flags().StringVar(&o.key, "key", "", "filter by translation key")
+	cmd.Flags().BoolVar(&o.prefixID, "prefix-id", false, "strip extract --prefix-id filename prefixes from source keys before comparing with targets (same rules as pack --prefix-id)")
+	cmd.Flags().BoolVar(&o.ignoreDuplicateID, "ignore-duplicate-id", false, "ignore duplicate packed ids and keep the first value (same rules as pack --ignore-duplicate-id)")
+	cmd.Flags().BoolVar(&o.diffStdin, "diff-stdin", false, "read a unified diff from stdin and validate changed keys only for supported key-value files")
 	cmd.Flags().StringSliceVar(&o.checks, "check", nil, "check(s) to run")
 	cmd.Flags().StringSliceVar(&o.excludeChecks, "exclude-check", nil, "default check(s) to skip")
-	cmd.Flags().StringVar(&o.format, "format", o.format, "output format: text or json")
-	cmd.Flags().StringVar(&o.outputFile, "output-file", "", "optional report file path")
+	cmd.Flags().StringVar(&o.format, "format", o.format, "output format: stylish (default), text, or json")
+	cmd.Flags().StringVar(&o.outputFile, "output-file", "", "optional report file path (same format as stdout)")
+	cmd.Flags().StringVar(&o.jsonReport, "json-report", "", "write machine-readable JSON report to this path (independent of --format)")
 	cmd.Flags().BoolVar(&o.noFail, "no-fail", false, "report findings without exiting non-zero")
+	if !fixDefault {
+		cmd.Flags().BoolVar(&o.fix, "fix", false, "retranslate fixable findings using the same AI pipeline as run (requires API credentials)")
+	}
+	cmd.Flags().BoolVar(&o.fixDryRun, "fix-dry-run", false, "with --fix, plan translation tasks without writing targets or calling the API")
+	cmd.Flags().IntVar(&o.workers, "workers", 0, "with --fix, number of parallel translation workers (default: number of CPU cores)")
+	cmd.Flags().BoolVar(&o.quiet, "quiet", false, "omit warning-severity findings from output and JSON report; exit 0 when only warnings exist (errors and --fix still use the full result)")
 
 	return cmd
 }
 
-func runCheck(_ context.Context, o checkOptions) (checkReport, error) {
+func checkFormatTelemetryValue(f string) string {
+	switch strings.TrimSpace(strings.ToLower(f)) {
+	case "stylish", "text", "json":
+		return strings.TrimSpace(strings.ToLower(f))
+	default:
+		return "other"
+	}
+}
+
+func applyCheckSpanSummary(span trace.Span, s checkSummary) {
+	if !span.IsRecording() {
+		return
+	}
+	attrs := []attribute.KeyValue{
+		attribute.Int("check.findings_total", s.Total),
+		attribute.Int("check.severity_error", summarySeverityCount(s, checkSeverityError)),
+		attribute.Int("check.severity_warning", summarySeverityCount(s, checkSeverityWarning)),
+	}
+	for _, typ := range allCheckTypes {
+		if n := s.ByCheck[typ]; n > 0 {
+			attrs = append(attrs, attribute.Int("check.type."+typ, n))
+		}
+	}
+	span.SetAttributes(attrs...)
+}
+
+func summarySeverityCount(s checkSummary, sev string) int {
+	if s.BySeverity == nil {
+		return 0
+	}
+	return s.BySeverity[sev]
+}
+
+func runCheck(ctx context.Context, o checkOptions) (checkReport, error) {
+	tr := otel.Tracer(cliotel.InstrumentationName)
+	if o.diffStdin && strings.TrimSpace(o.file) != "" {
+		return checkReport{}, fmt.Errorf("--diff-stdin cannot be combined with --file")
+	}
+
+	_, resolveSpan := tr.Start(ctx, "check.resolve")
 	cfg, err := config.Load(o.configPath)
 	if err != nil {
+		resolveSpan.SetStatus(codes.Error, "load_config")
+		resolveSpan.End()
 		return checkReport{}, fmt.Errorf("load config: %w", err)
 	}
 	locales, err := resolveStatusLocales(cfg, o.locales, o.group)
 	if err != nil {
+		resolveSpan.SetStatus(codes.Error, "resolve_locales")
+		resolveSpan.End()
 		return checkReport{}, err
 	}
 	if len(locales) == 0 {
-		return checkReport{}, fmt.Errorf("no locales selected")
+		err = fmt.Errorf("no locales selected")
+		resolveSpan.SetStatus(codes.Error, "no_locales")
+		resolveSpan.End()
+		return checkReport{}, err
 	}
 	buckets, err := selectedStatusBuckets(cfg, o.group, o.bucket)
 	if err != nil {
+		resolveSpan.SetStatus(codes.Error, "resolve_buckets")
+		resolveSpan.End()
 		return checkReport{}, err
 	}
 	enabledChecks, err := resolveEnabledChecks(o.checks, o.excludeChecks)
 	if err != nil {
+		resolveSpan.SetStatus(codes.Error, "resolve_checks")
+		resolveSpan.End()
 		return checkReport{}, err
 	}
-	findings, err := collectCheckFindings(cfg, buckets, locales, enabledChecks)
+	resolveSpan.SetAttributes(
+		attribute.Int("check.locale_count", len(locales)),
+		attribute.Int("check.bucket_count", len(buckets)),
+	)
+	resolveSpan.End()
+
+	index, err := buildCheckConfigIndex(cfg, buckets, locales)
 	if err != nil {
 		return checkReport{}, err
 	}
-	sortCheckFindings(findings)
-	return checkReport{Checks: enabledChecks, Findings: findings, Summary: summarizeCheckFindings(findings)}, nil
+
+	var prefixIndex packPrefixIndex
+	if o.prefixID {
+		prefixIndex = collectPackPrefixIndex()
+	}
+
+	selection, err := buildCheckSelection(index, o.file, o.key, o.prefixID, prefixIndex)
+	if err != nil {
+		return checkReport{}, err
+	}
+	if o.diffStdin {
+		selection, err = buildCheckSelectionFromDiff(index, o.diffContent, o.key, o.prefixID, o.ignoreDuplicateID, prefixIndex)
+		if err != nil {
+			return checkReport{}, err
+		}
+		enabledChecks = restrictChecksForDiffMode(enabledChecks)
+	}
+
+	_, collectSpan := tr.Start(ctx, "check.collect_findings")
+	collected, err := collectCheckFindings(index, enabledChecks, selection, o.prefixID, o.ignoreDuplicateID, prefixIndex)
+	if err != nil {
+		collectSpan.SetStatus(codes.Error, "collect_findings")
+		collectSpan.End()
+		return checkReport{}, err
+	}
+	collectSpan.End()
+
+	sortCheckFindings(collected.Findings)
+	return checkReport{
+		Checks:                  enabledChecks,
+		Findings:                collected.Findings,
+		Summary:                 summarizeCheckFindings(collected.Findings),
+		sourceEntryKeysByPacked: collected.sourceEntryKeysByPacked,
+	}, nil
+}
+
+func buildCheckConfigIndex(cfg *config.I18NConfig, buckets, locales []string) (*checkConfigIndex, error) {
+	index := &checkConfigIndex{
+		sourceByPath:   make(map[string]checkSourceDescriptor),
+		targetToSource: make(map[string]checkTargetLookup),
+	}
+
+	for _, bucketName := range buckets {
+		bucket := cfg.Buckets[bucketName]
+		for _, file := range bucket.Files {
+			sourcePattern := pathresolver.ResolveSourcePath(file.From, cfg.Locales.Source)
+			sourcePaths, err := resolveSourcePathsForStatus(sourcePattern)
+			if err != nil {
+				return nil, fmt.Errorf("resolve source paths for %q: %w", sourcePattern, err)
+			}
+			for _, sourcePath := range sourcePaths {
+				if shouldIgnoreSourcePathForStatus(sourcePath, cfg.Locales.Targets) {
+					continue
+				}
+
+				desc := checkSourceDescriptor{
+					bucketName: bucketName,
+					sourcePath: sourcePath,
+					targets:    make([]checkTargetDescriptor, 0, len(locales)),
+				}
+				for _, locale := range locales {
+					targetPattern := pathresolver.ResolveTargetPath(file.To, cfg.Locales.Source, locale)
+					targetPath, err := resolveTargetPathForStatus(sourcePattern, targetPattern, sourcePath)
+					if err != nil {
+						return nil, fmt.Errorf("resolve target path for source %q: %w", sourcePath, err)
+					}
+					desc.targets = append(desc.targets, checkTargetDescriptor{
+						locale:     locale,
+						targetPath: targetPath,
+					})
+					index.targetToSource[filepath.Clean(targetPath)] = checkTargetLookup{
+						sourcePath: sourcePath,
+						locale:     locale,
+					}
+				}
+				index.sources = append(index.sources, desc)
+				index.sourceByPath[filepath.Clean(sourcePath)] = desc
+			}
+		}
+	}
+
+	return index, nil
+}
+
+func buildCheckSelection(index *checkConfigIndex, sourceFileFilter, keyFilter string, prefixID bool, prefixIndex packPrefixIndex) (checkSelection, error) {
+	selection := checkSelection{}
+
+	trimmedKey := strings.TrimSpace(keyFilter)
+	if trimmedKey != "" {
+		if prefixID {
+			trimmedKey = stripCheckPrefixID(trimmedKey, prefixIndex)
+		}
+		selection.globalKeys = map[string]struct{}{trimmedKey: {}}
+	}
+
+	trimmedFile := strings.TrimSpace(sourceFileFilter)
+	if trimmedFile == "" {
+		return selection, nil
+	}
+	fileFilter, err := filepath.Abs(trimmedFile)
+	if err != nil {
+		return checkSelection{}, fmt.Errorf("resolve --file path %q: %w", trimmedFile, err)
+	}
+	fileFilter = filepath.Clean(fileFilter)
+	if _, ok := index.sourceByPath[fileFilter]; !ok {
+		selection.bySource = map[string]checkSourceScope{}
+		return selection, nil
+	}
+	selection.bySource = map[string]checkSourceScope{
+		fileFilter: {},
+	}
+	return selection, nil
+}
+
+func buildCheckSelectionFromDiff(index *checkConfigIndex, diffContent []byte, keyFilter string, prefixID, ignoreDuplicateID bool, prefixIndex packPrefixIndex) (checkSelection, error) {
+	changedFiles, err := parseUnifiedDiffChangedFiles(diffContent)
+	if err != nil {
+		return checkSelection{}, err
+	}
+
+	selection := checkSelection{
+		bySource: make(map[string]checkSourceScope),
+		diffMode: true,
+	}
+	filterKey := strings.TrimSpace(keyFilter)
+	if prefixID && filterKey != "" {
+		filterKey = stripCheckPrefixID(filterKey, prefixIndex)
+	}
+
+	for _, changed := range changedFiles {
+		changedPath := filepath.Clean(changed.path)
+		changedKeys := changed.keys
+		if prefixID {
+			if _, isSource := index.sourceByPath[changedPath]; isSource {
+				var err error
+				changedKeys, err = normalizeCheckChangedKeys(changed.keys, prefixIndex, ignoreDuplicateID)
+				if err != nil {
+					return checkSelection{}, err
+				}
+			}
+		}
+		if sourceDesc, ok := index.sourceByPath[changedPath]; ok {
+			scope := selection.bySource[filepath.Clean(sourceDesc.sourcePath)]
+			scope.keys = intersectChangedKeys(scope.keys, changedKeys, filterKey)
+			scope.sourceInDiff = true
+			scope.locales = nil
+			selection.bySource[filepath.Clean(sourceDesc.sourcePath)] = scope
+			continue
+		}
+		targetLookup, ok := index.targetToSource[changedPath]
+		if !ok {
+			continue
+		}
+		scope := selection.bySource[filepath.Clean(targetLookup.sourcePath)]
+		scope.keys = intersectChangedKeys(scope.keys, changedKeys, filterKey)
+		if !scope.sourceInDiff {
+			if scope.locales == nil {
+				scope.locales = make(map[string]struct{})
+			}
+			scope.locales[targetLookup.locale] = struct{}{}
+		}
+		selection.bySource[filepath.Clean(targetLookup.sourcePath)] = scope
+	}
+
+	for sourcePath, scope := range selection.bySource {
+		if len(scope.keys) == 0 {
+			delete(selection.bySource, sourcePath)
+		}
+	}
+
+	return selection, nil
+}
+
+func intersectChangedKeys(existing, changed map[string]struct{}, filterKey string) map[string]struct{} {
+	if len(changed) == 0 {
+		return existing
+	}
+	if existing == nil {
+		existing = make(map[string]struct{}, len(changed))
+	}
+	for key := range changed {
+		if filterKey != "" && key != filterKey {
+			continue
+		}
+		existing[key] = struct{}{}
+	}
+	return existing
+}
+
+func restrictChecksForDiffMode(enabledChecks []string) []string {
+	allowed := map[string]struct{}{
+		checkNotLocalized:   {},
+		checkSameAsSource:   {},
+		checkWhitespaceOnly: {},
+		checkPlaceholder:    {},
+		checkHTMLTag:        {},
+		checkICUShape:       {},
+	}
+	out := make([]string, 0, len(enabledChecks))
+	for _, check := range enabledChecks {
+		if _, ok := allowed[check]; ok {
+			out = append(out, check)
+		}
+	}
+	return out
+}
+
+func applyCheckQuiet(r checkReport, quiet bool) checkReport {
+	if !quiet {
+		return r
+	}
+	return filterCheckReportErrorsOnly(r)
+}
+
+func filterCheckReportErrorsOnly(r checkReport) checkReport {
+	out := make([]checkFinding, 0, len(r.Findings))
+	for _, f := range r.Findings {
+		if f.Severity == checkSeverityError {
+			out = append(out, f)
+		}
+	}
+	sortCheckFindings(out)
+	return checkReport{
+		Checks:   r.Checks,
+		Findings: out,
+		Summary:  summarizeCheckFindings(out),
+	}
+}
+
+func executeCheckFix(cmd *cobra.Command, parentCtx context.Context, o checkOptions, initial checkReport) (*checkReport, error) {
+	targets := buildFixTargetsFromFindings(initial.Findings, initial.sourceEntryKeysByPacked)
+	mdScopes := buildFixMarkdownScopesFromFindings(initial.Findings)
+	if len(targets) == 0 && len(mdScopes) == 0 {
+		_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "check fix: no fixable findings (skipped)")
+		return nil, nil
+	}
+	workers := o.workers
+	if workers < 0 {
+		return nil, fmt.Errorf("invalid --workers value %d: must be >= 0", workers)
+	}
+	if workers == 0 {
+		workers = runtime.NumCPU()
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	sourcePaths := uniqueSortedSourcePathsFromFixInputs(targets, mdScopes)
+
+	tr := otel.Tracer(cliotel.InstrumentationName)
+	fixCtx, fixSpan := tr.Start(parentCtx, "check.fix.run")
+	defer fixSpan.End()
+	fixSpan.SetAttributes(
+		attribute.Int("check.fix_targets", len(targets)),
+		attribute.Int("check.fix_markdown_scopes", len(mdScopes)),
+	)
+
+	output := cmd.OutOrStdout()
+	runCtx, stop := signal.NotifyContext(fixCtx, os.Interrupt)
+	defer stop()
+
+	var renderer *progressui.Renderer
+	if progressui.IsEnabled(checkFixProgressMode, output, nil) {
+		renderer = progressui.New(output, checkFixProgressMode, progressui.Options{
+			Label:       "Fixing translations",
+			OnInterrupt: stop,
+		})
+	}
+	if renderer != nil {
+		defer renderer.Close()
+	}
+
+	runIn := runsvc.Input{
+		ConfigPath:        o.configPath,
+		Bucket:            o.bucket,
+		Group:             o.group,
+		SourcePaths:       sourcePaths,
+		FixTargets:        targets,
+		FixMarkdownScopes: mdScopes,
+		Force:             true,
+		Prune:             false,
+		DryRun:            o.fixDryRun,
+		Workers:           workers,
+	}
+	if renderer != nil {
+		runIn.OnEvent = func(event runsvc.Event) {
+			applyRunProgressEvent(renderer, event)
+		}
+	}
+
+	rpt, err := runCheckFixSvc(runCtx, runIn)
+	if renderer != nil {
+		if err == nil {
+			usage := runsvc.NormalizeTokenUsage(rpt.TokenUsage)
+			renderer.TokenUsage(usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens)
+			renderer.Complete()
+		}
+	}
+	if err != nil {
+		fixSpan.SetStatus(codes.Error, "fix_run_service")
+		return nil, err
+	}
+	for _, w := range rpt.Warnings {
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "warning: %s\n", w)
+	}
+	if o.fixDryRun {
+		return nil, nil
+	}
+	if rpt.Failed > 0 {
+		fixSpan.SetStatus(codes.Error, "fix_run_failures")
+		return nil, fmt.Errorf("check fix: run completed with %d failed task(s)", rpt.Failed)
+	}
+
+	_, verifySpan := tr.Start(parentCtx, "check.fix.verify")
+	after, err := runCheck(parentCtx, o)
+	if err != nil {
+		verifySpan.SetStatus(codes.Error, "verify_rerun")
+		verifySpan.End()
+		return nil, err
+	}
+	verifySpan.End()
+	if _, err := fmt.Fprintln(cmd.OutOrStdout(), ""); err != nil {
+		return nil, err
+	}
+	if _, err := fmt.Fprintln(cmd.OutOrStdout(), "After fix:"); err != nil {
+		return nil, err
+	}
+	format := strings.ToLower(o.format)
+	afterOut := applyCheckQuiet(after, o.quiet)
+	if err := writeCheckReport(cmd.OutOrStdout(), afterOut, format); err != nil {
+		return nil, fmt.Errorf("write check output after fix: %w", err)
+	}
+	if o.outputFile != "" {
+		var buf bytes.Buffer
+		if err := writeCheckReport(&buf, afterOut, format); err != nil {
+			return nil, fmt.Errorf("write check output file after fix: %w", err)
+		}
+		if err := os.WriteFile(o.outputFile, buf.Bytes(), 0o600); err != nil {
+			return nil, fmt.Errorf("write output file %q: %w", o.outputFile, err)
+		}
+	}
+	if o.jsonReport != "" {
+		if err := writeCheckJSONReportFile(o.jsonReport, afterOut); err != nil {
+			return nil, err
+		}
+	}
+	return &after, nil
+}
+
+func buildFixTargetsFromFindings(findings []checkFinding, sourceEntryKeysByPacked map[string]map[string]string) []runsvc.FixTarget {
+	seen := make(map[string]struct{})
+	var out []runsvc.FixTarget
+	for _, f := range findings {
+		if !isFixableFindingType(f.Type) || strings.TrimSpace(f.Key) == "" {
+			continue
+		}
+		entryKey := f.Key
+		if packedToSource := sourceEntryKeysByPacked[filepath.Clean(f.SourceFile)]; packedToSource != nil {
+			if sourceKey, ok := packedToSource[f.Key]; ok {
+				entryKey = sourceKey
+			}
+		}
+		k := fixTargetDedupeKey(f.SourceFile, f.TargetFile, f.Locale, entryKey)
+		if _, ok := seen[k]; ok {
+			continue
+		}
+		seen[k] = struct{}{}
+		out = append(out, runsvc.FixTarget{
+			SourcePath:   f.SourceFile,
+			TargetPath:   f.TargetFile,
+			TargetLocale: f.Locale,
+			EntryKey:     entryKey,
+		})
+	}
+	return out
+}
+
+func buildFixMarkdownScopesFromFindings(findings []checkFinding) []runsvc.FixMarkdownScope {
+	seen := make(map[string]struct{})
+	var out []runsvc.FixMarkdownScope
+	for _, f := range findings {
+		if f.Type != checkMarkdownAST {
+			continue
+		}
+		if strings.TrimSpace(f.SourceFile) == "" || strings.TrimSpace(f.TargetFile) == "" || strings.TrimSpace(f.Locale) == "" {
+			continue
+		}
+		if !isMarkdownPath(f.TargetFile) {
+			continue
+		}
+		k := fixMarkdownScopeDedupeKey(f.SourceFile, f.TargetFile, f.Locale)
+		if _, ok := seen[k]; ok {
+			continue
+		}
+		seen[k] = struct{}{}
+		out = append(out, runsvc.FixMarkdownScope{
+			SourcePath:   f.SourceFile,
+			TargetPath:   f.TargetFile,
+			TargetLocale: f.Locale,
+		})
+	}
+	return out
+}
+
+func fixMarkdownScopeDedupeKey(sourcePath, targetPath, locale string) string {
+	return strings.Join([]string{
+		filepath.Clean(sourcePath),
+		filepath.Clean(targetPath),
+		locale,
+	}, "\x00")
+}
+
+func fixTargetDedupeKey(sourcePath, targetPath, locale, key string) string {
+	return strings.Join([]string{
+		filepath.Clean(sourcePath),
+		filepath.Clean(targetPath),
+		locale,
+		key,
+	}, "\x00")
+}
+
+func isFixableFindingType(t string) bool {
+	switch t {
+	case checkNotLocalized, checkWhitespaceOnly, checkPlaceholder, checkHTMLTag, checkICUShape:
+		return true
+	default:
+		return false
+	}
+}
+
+func uniqueSortedSourcePathsFromFixInputs(targets []runsvc.FixTarget, mdScopes []runsvc.FixMarkdownScope) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	for _, t := range targets {
+		p := filepath.Clean(t.SourcePath)
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		out = append(out, t.SourcePath)
+	}
+	for _, ms := range mdScopes {
+		p := filepath.Clean(ms.SourcePath)
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		out = append(out, ms.SourcePath)
+	}
+	slices.Sort(out)
+	return out
 }
 
 func resolveEnabledChecks(includes, excludes []string) ([]string, error) {
@@ -210,7 +891,65 @@ func resolveEnabledChecks(includes, excludes []string) ([]string, error) {
 	return enabled, nil
 }
 
-func collectCheckFindings(cfg *config.I18NConfig, buckets, locales, enabledChecks []string) ([]checkFinding, error) {
+func stripCheckPrefixID(id string, prefixIndex packPrefixIndex) string {
+	return stripPackPrefixID(id, prefixIndex)
+}
+
+func normalizeCheckSourceEntries(entries map[string]string, prefixIndex packPrefixIndex, ignoreDuplicateID bool) (map[string]string, map[string]string, error) {
+	if len(entries) == 0 {
+		return entries, nil, nil
+	}
+
+	out := make(map[string]string, len(entries))
+	packedToSource := make(map[string]string, len(entries))
+	ids := make([]string, 0, len(entries))
+	for id := range entries {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+
+	for _, id := range ids {
+		packedID := stripCheckPrefixID(id, prefixIndex)
+		if existingSourceID, ok := packedToSource[packedID]; ok {
+			if ignoreDuplicateID {
+				continue
+			}
+			return nil, nil, packPrefixIDCollisionError(existingSourceID, id, packedID)
+		}
+		packedToSource[packedID] = id
+		out[packedID] = entries[id]
+	}
+
+	return out, packedToSource, nil
+}
+
+func normalizeCheckChangedKeys(changed map[string]struct{}, prefixIndex packPrefixIndex, ignoreDuplicateID bool) (map[string]struct{}, error) {
+	if len(changed) == 0 {
+		return changed, nil
+	}
+	out := make(map[string]struct{}, len(changed))
+	sourceByPackedID := make(map[string]string, len(changed))
+	keys := make([]string, 0, len(changed))
+	for key := range changed {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+
+	for _, key := range keys {
+		packedID := stripCheckPrefixID(key, prefixIndex)
+		if existingSourceID, ok := sourceByPackedID[packedID]; ok {
+			if ignoreDuplicateID {
+				continue
+			}
+			return nil, packPrefixIDCollisionError(existingSourceID, key, packedID)
+		}
+		sourceByPackedID[packedID] = key
+		out[packedID] = struct{}{}
+	}
+	return out, nil
+}
+
+func collectCheckFindings(index *checkConfigIndex, enabledChecks []string, selection checkSelection, prefixID, ignoreDuplicateID bool, prefixIndex packPrefixIndex) (checkReport, error) {
 	parser := translationfileparser.NewDefaultStrategy()
 	resolver := checkLocationResolver{content: make(map[string][]byte)}
 	checkSet := make(map[string]struct{}, len(enabledChecks))
@@ -219,64 +958,68 @@ func collectCheckFindings(cfg *config.I18NConfig, buckets, locales, enabledCheck
 	}
 
 	var findings []checkFinding
-	for _, bucketName := range buckets {
-		bucket := cfg.Buckets[bucketName]
-		for _, file := range bucket.Files {
-			sourcePattern := pathresolver.ResolveSourcePath(file.From, cfg.Locales.Source)
-			sourcePaths, err := resolveSourcePathsForStatus(sourcePattern)
+	sourceEntryKeysByPacked := make(map[string]map[string]string)
+	for _, sourceDesc := range index.sources {
+		if !selection.allowsSource(sourceDesc.sourcePath) {
+			continue
+		}
+		sourceEntries, err := readEntriesForStatus(parser, sourceDesc.sourcePath)
+		if err != nil {
+			return checkReport{}, err
+		}
+		if prefixID {
+			var packedToSource map[string]string
+			sourceEntries, packedToSource, err = normalizeCheckSourceEntries(sourceEntries, prefixIndex, ignoreDuplicateID)
 			if err != nil {
-				return nil, fmt.Errorf("resolve source paths for %q: %w", sourcePattern, err)
+				return checkReport{}, err
 			}
-			for _, sourcePath := range sourcePaths {
-				if shouldIgnoreSourcePathForStatus(sourcePath, cfg.Locales.Targets) {
-					continue
-				}
-				sourceEntries, err := readEntriesForStatus(parser, sourcePath)
-				if err != nil {
-					return nil, err
-				}
-				for _, locale := range locales {
-					targetPattern := pathresolver.ResolveTargetPath(file.To, cfg.Locales.Source, locale)
-					targetPath, err := resolveTargetPathForStatus(sourcePattern, targetPattern, sourcePath)
-					if err != nil {
-						return nil, fmt.Errorf("resolve target path for source %q: %w", sourcePath, err)
-					}
+			if len(packedToSource) > 0 {
+				sourceEntryKeysByPacked[filepath.Clean(sourceDesc.sourcePath)] = packedToSource
+			}
+		}
+		for _, target := range sourceDesc.targets {
+			if !selection.allowsLocale(sourceDesc.sourcePath, target.locale) {
+				continue
+			}
 
-					targetEntries, sourceContent, targetContent, targetExists, err := readCheckTargetEntries(parser, sourcePath, targetPath)
-					if err != nil {
-						return nil, err
-					}
-					if !targetExists {
-						if _, ok := checkSet[checkMissingTargetFile]; ok {
-							annotationFile, annotationLine := resolver.resolve(sourcePath, targetPath, "", "", "", true)
-							findings = append(findings, checkFinding{
-								Type:           checkMissingTargetFile,
-								Severity:       severityForCheck(checkMissingTargetFile),
-								Bucket:         bucketName,
-								Locale:         locale,
-								SourceFile:     sourcePath,
-								TargetFile:     targetPath,
-								Message:        "target file does not exist",
-								AnnotationFile: annotationFile,
-								AnnotationLine: annotationLine,
-							})
-						}
-						continue
-					}
-
-					findings = append(findings, collectEntryCheckFindings(&resolver, bucketName, locale, sourcePath, targetPath, sourceEntries, targetEntries, checkSet)...)
-					if hasCheck(checkSet, checkICUShape) && isMarkdownPath(targetPath) {
-						findings = append(findings, collectMarkdownASTParityFindings(&resolver, bucketName, locale, sourcePath, targetPath, sourceContent, targetContent)...)
+			targetEntries, sourceContent, targetContent, targetExists, err := readCheckTargetEntries(parser, sourceDesc.sourcePath, target.targetPath, target.locale)
+			if err != nil {
+				return checkReport{}, err
+			}
+			if !targetExists {
+				if selection.shouldRunFileScopedChecks() {
+					if _, ok := checkSet[checkMissingTargetFile]; ok {
+						annotationFile, annotationLine := resolver.resolve(sourceDesc.sourcePath, target.targetPath, "", "", "", true)
+						findings = append(findings, checkFinding{
+							Type:           checkMissingTargetFile,
+							Severity:       severityForCheck(checkMissingTargetFile),
+							Bucket:         sourceDesc.bucketName,
+							Locale:         target.locale,
+							SourceFile:     sourceDesc.sourcePath,
+							TargetFile:     target.targetPath,
+							Message:        "target file does not exist",
+							AnnotationFile: annotationFile,
+							AnnotationLine: annotationLine,
+						})
 					}
 				}
+				continue
+			}
+
+			findings = append(findings, collectEntryCheckFindings(&resolver, sourceDesc.bucketName, target.locale, sourceDesc.sourcePath, target.targetPath, sourceEntries, targetEntries, checkSet, selection)...)
+			if selection.shouldRunFileScopedChecks() && hasCheck(checkSet, checkMarkdownAST) && isMarkdownPath(target.targetPath) {
+				findings = append(findings, collectMarkdownASTParityFindings(&resolver, sourceDesc.bucketName, target.locale, sourceDesc.sourcePath, target.targetPath, sourceContent, targetContent)...)
 			}
 		}
 	}
 
-	return findings, nil
+	return checkReport{
+		Findings:                findings,
+		sourceEntryKeysByPacked: sourceEntryKeysByPacked,
+	}, nil
 }
 
-func readCheckTargetEntries(parser *translationfileparser.Strategy, sourcePath, targetPath string) (map[string]string, []byte, []byte, bool, error) {
+func readCheckTargetEntries(parser *translationfileparser.Strategy, sourcePath, targetPath, locale string) (map[string]string, []byte, []byte, bool, error) {
 	ext := strings.ToLower(filepath.Ext(targetPath))
 	if ext == ".md" || ext == ".mdx" {
 		sourceContent, err := os.ReadFile(sourcePath)
@@ -294,7 +1037,7 @@ func readCheckTargetEntries(parser *translationfileparser.Strategy, sourcePath, 
 		return targetEntries, sourceContent, targetContent, true, nil
 	}
 
-	targetEntries, err := readTargetEntriesForStatus(parser, sourcePath, targetPath)
+	targetEntries, err := readTargetEntriesForStatus(parser, sourcePath, targetPath, locale)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, nil, nil, false, nil
@@ -304,7 +1047,7 @@ func readCheckTargetEntries(parser *translationfileparser.Strategy, sourcePath, 
 	return targetEntries, nil, nil, true, nil
 }
 
-func collectEntryCheckFindings(resolver *checkLocationResolver, bucketName, locale, sourcePath, targetPath string, sourceEntries, targetEntries map[string]string, checkSet map[string]struct{}) []checkFinding {
+func collectEntryCheckFindings(resolver *checkLocationResolver, bucketName, locale, sourcePath, targetPath string, sourceEntries, targetEntries map[string]string, checkSet map[string]struct{}, selection checkSelection) []checkFinding {
 	keys := make([]string, 0, len(sourceEntries))
 	for key := range sourceEntries {
 		keys = append(keys, key)
@@ -313,13 +1056,16 @@ func collectEntryCheckFindings(resolver *checkLocationResolver, bucketName, loca
 
 	findings := make([]checkFinding, 0)
 	for _, key := range keys {
+		if !selection.allowsKey(sourcePath, key) {
+			continue
+		}
 		sourceValue := sourceEntries[key]
 		targetValue, hasTargetKey := targetEntries[key]
 		isWhitespaceOnlyTarget := hasTargetKey && targetValue != "" && strings.TrimSpace(targetValue) == ""
-		notLocalized := false
+		reportedMissingOrEmpty := false
 
-		if _, ok := checkSet[checkNotLocalized]; ok && isNotLocalized(sourceValue, targetValue, hasTargetKey) {
-			notLocalized = true
+		if _, ok := checkSet[checkNotLocalized]; ok && isMissingOrEmptyTarget(sourceValue, targetValue, hasTargetKey) {
+			reportedMissingOrEmpty = true
 			annotationFile, annotationLine := resolver.resolve(sourcePath, targetPath, key, sourceValue, targetValue, !hasTargetKey)
 			findings = append(findings, checkFinding{
 				Type:           checkNotLocalized,
@@ -334,10 +1080,25 @@ func collectEntryCheckFindings(resolver *checkLocationResolver, bucketName, loca
 				AnnotationLine: annotationLine,
 			})
 		}
+		if _, ok := checkSet[checkSameAsSource]; ok && isSameAsSourceText(sourceValue, targetValue, hasTargetKey) {
+			annotationFile, annotationLine := resolver.resolve(sourcePath, targetPath, key, sourceValue, targetValue, false)
+			findings = append(findings, checkFinding{
+				Type:           checkSameAsSource,
+				Severity:       severityForCheck(checkSameAsSource),
+				Bucket:         bucketName,
+				Locale:         locale,
+				SourceFile:     sourcePath,
+				TargetFile:     targetPath,
+				Key:            key,
+				Message:        describeSameAsSource(),
+				AnnotationFile: annotationFile,
+				AnnotationLine: annotationLine,
+			})
+		}
 		if !hasTargetKey {
 			continue
 		}
-		if notLocalized && isWhitespaceOnlyTarget {
+		if reportedMissingOrEmpty && isWhitespaceOnlyTarget {
 			continue
 		}
 		if _, ok := checkSet[checkWhitespaceOnly]; ok && isWhitespaceOnlyTarget {
@@ -355,7 +1116,7 @@ func collectEntryCheckFindings(resolver *checkLocationResolver, bucketName, loca
 				AnnotationLine: annotationLine,
 			})
 		}
-		if _, ok := checkSet[checkHTMLTag]; ok && hasHTMLTagMismatch(sourceValue, targetValue) {
+		if _, ok := checkSet[checkHTMLTag]; ok && htmltagparity.Mismatch(sourceValue, targetValue) {
 			annotationFile, annotationLine := resolver.resolve(sourcePath, targetPath, key, sourceValue, targetValue, false)
 			findings = append(findings, checkFinding{
 				Type:           checkHTMLTag,
@@ -423,6 +1184,9 @@ func collectEntryCheckFindings(resolver *checkLocationResolver, bucketName, loca
 		}
 		slices.Sort(orphanedKeys)
 		for _, key := range orphanedKeys {
+			if !selection.allowsKey(sourcePath, key) {
+				continue
+			}
 			annotationFile, annotationLine := resolver.resolve(sourcePath, targetPath, key, "", targetEntries[key], false)
 			findings = append(findings, checkFinding{
 				Type:           checkOrphanedKey,
@@ -472,8 +1236,8 @@ func collectMarkdownASTParityFindings(resolver *checkLocationResolver, bucketNam
 	missingAnnotationFile, missingAnnotationLine := resolver.resolve(sourcePath, targetPath, "", "", "", true)
 	for _, path := range missingPaths {
 		findings = append(findings, checkFinding{
-			Type:           checkICUShape,
-			Severity:       severityForCheck(checkICUShape),
+			Type:           checkMarkdownAST,
+			Severity:       severityForCheck(checkMarkdownAST),
 			Bucket:         bucketName,
 			Locale:         locale,
 			SourceFile:     sourcePath,
@@ -495,8 +1259,8 @@ func collectMarkdownASTParityFindings(resolver *checkLocationResolver, bucketNam
 	extraAnnotationFile, extraAnnotationLine := resolver.resolve(sourcePath, targetPath, "", "", "", false)
 	for _, path := range extraPaths {
 		findings = append(findings, checkFinding{
-			Type:           checkICUShape,
-			Severity:       severityForCheck(checkICUShape),
+			Type:           checkMarkdownAST,
+			Severity:       severityForCheck(checkMarkdownAST),
 			Bucket:         bucketName,
 			Locale:         locale,
 			SourceFile:     sourcePath,
@@ -509,6 +1273,254 @@ func collectMarkdownASTParityFindings(resolver *checkLocationResolver, bucketNam
 	}
 
 	return findings
+}
+
+func (s checkSelection) allowsSource(sourcePath string) bool {
+	if len(s.bySource) == 0 {
+		return !s.diffMode
+	}
+	_, ok := s.bySource[filepath.Clean(sourcePath)]
+	return ok
+}
+
+func (s checkSelection) allowsLocale(sourcePath, locale string) bool {
+	if len(s.bySource) == 0 {
+		return true
+	}
+	scope, ok := s.bySource[filepath.Clean(sourcePath)]
+	if !ok {
+		return false
+	}
+	if len(scope.locales) == 0 {
+		return true
+	}
+	_, ok = scope.locales[locale]
+	return ok
+}
+
+func (s checkSelection) allowsKey(sourcePath, key string) bool {
+	if len(s.bySource) > 0 {
+		scope, ok := s.bySource[filepath.Clean(sourcePath)]
+		if !ok {
+			return false
+		}
+		if len(scope.keys) > 0 {
+			if _, ok := scope.keys[key]; !ok {
+				return false
+			}
+		} else if s.diffMode {
+			return false
+		}
+	}
+	if len(s.globalKeys) == 0 {
+		return true
+	}
+	_, ok := s.globalKeys[key]
+	return ok
+}
+
+func (s checkSelection) shouldRunFileScopedChecks() bool {
+	return !s.diffMode && len(s.globalKeys) == 0
+}
+
+func parseUnifiedDiffChangedFiles(content []byte) ([]diffChangedFile, error) {
+	diffText := strings.ReplaceAll(string(content), "\r\n", "\n")
+	if strings.TrimSpace(diffText) == "" {
+		return nil, fmt.Errorf("read diff from stdin: input is empty")
+	}
+
+	lines := strings.Split(diffText, "\n")
+	files := make(map[string]map[string]struct{})
+	var currentPath string
+	sawPatch := false
+	inHunk := false
+	var stack []string
+
+	for _, rawLine := range lines {
+		line := strings.TrimRight(rawLine, "\r")
+		switch {
+		case strings.HasPrefix(line, "diff --git "):
+			sawPatch = true
+			currentPath = ""
+			inHunk = false
+			stack = nil
+		case strings.HasPrefix(line, "+++ "):
+			sawPatch = true
+			path := parseDiffPath(strings.TrimSpace(strings.TrimPrefix(line, "+++ ")))
+			if path == "" {
+				currentPath = ""
+				inHunk = false
+				stack = nil
+				continue
+			}
+			currentPath = path
+			inHunk = false
+			stack = nil
+			if _, ok := files[currentPath]; !ok {
+				files[currentPath] = make(map[string]struct{})
+			}
+		case strings.HasPrefix(line, "@@ "):
+			if currentPath == "" {
+				continue
+			}
+			inHunk = true
+			stack = nil
+		default:
+			if !inHunk || currentPath == "" || line == "" {
+				continue
+			}
+			if line[0] != ' ' && line[0] != '+' && line[0] != '-' {
+				continue
+			}
+			if line[0] == ' ' {
+				stack = advanceDiffKeyStack(strings.TrimSpace(line[1:]), stack)
+				if _, nextStack, ok := parseDiffTranslationKeyLine(line, stack); ok {
+					stack = nextStack
+				}
+				continue
+			}
+			if key, nextStack, ok := parseDiffTranslationKeyLine(line, stack); ok {
+				stack = nextStack
+				if key != "" {
+					files[currentPath][key] = struct{}{}
+				}
+				continue
+			}
+			stack = advanceDiffKeyStack(strings.TrimSpace(line[1:]), stack)
+		}
+	}
+
+	if !sawPatch {
+		return nil, fmt.Errorf("read diff from stdin: malformed unified diff")
+	}
+
+	changedFiles := make([]diffChangedFile, 0, len(files))
+	for path, keys := range files {
+		if !isDiffKeyValueSupportedPath(path) {
+			continue
+		}
+		changedFiles = append(changedFiles, diffChangedFile{path: path, keys: keys})
+	}
+	slices.SortFunc(changedFiles, func(a, b diffChangedFile) int {
+		return strings.Compare(a.path, b.path)
+	})
+	return changedFiles, nil
+}
+
+func parseDiffPath(raw string) string {
+	if raw == "" || raw == "/dev/null" {
+		return ""
+	}
+	if idx := strings.IndexByte(raw, '\t'); idx >= 0 {
+		raw = raw[:idx]
+	}
+	raw = strings.TrimSpace(strings.Trim(raw, `"`))
+	switch {
+	case strings.HasPrefix(raw, "a/"), strings.HasPrefix(raw, "b/"):
+		return raw[2:]
+	default:
+		return raw
+	}
+}
+
+func isDiffKeyValueSupportedPath(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".json", ".jsonc", ".arb":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseDiffTranslationKeyLine(line string, stack []string) (string, []string, bool) {
+	content := strings.TrimSpace(line[1:])
+	if content == "" || strings.HasPrefix(content, "//") || strings.HasPrefix(content, "/*") {
+		return "", stack, false
+	}
+	for len(content) > 0 && content[0] == '}' {
+		if len(stack) > 0 {
+			stack = stack[:len(stack)-1]
+		}
+		content = strings.TrimSpace(content[1:])
+	}
+	if !strings.HasPrefix(content, `"`) {
+		return "", stack, false
+	}
+	key, remainder, ok := parseJSONObjectKey(content)
+	if !ok {
+		return "", stack, false
+	}
+	if strings.HasPrefix(key, "@") {
+		if strings.HasPrefix(remainder, "{") {
+			nextStack := append(append([]string(nil), stack...), key)
+			return "", nextStack, true
+		}
+		return "", stack, false
+	}
+	for _, segment := range stack {
+		if strings.HasPrefix(segment, "@") {
+			if strings.HasPrefix(remainder, "{") {
+				nextStack := append(append([]string(nil), stack...), key)
+				return "", nextStack, true
+			}
+			return "", stack, false
+		}
+	}
+
+	fullKey := key
+	if len(stack) > 0 {
+		fullKey = strings.Join(append(append([]string(nil), stack...), key), ".")
+	}
+
+	if strings.HasPrefix(remainder, "{") {
+		nextStack := append(append([]string(nil), stack...), key)
+		return normalizeChangedDiffKey(fullKey), nextStack, true
+	}
+	return normalizeChangedDiffKey(fullKey), stack, true
+}
+
+func parseJSONObjectKey(content string) (string, string, bool) {
+	if !strings.HasPrefix(content, `"`) {
+		return "", "", false
+	}
+	escaped := false
+	for i := 1; i < len(content); i++ {
+		switch {
+		case escaped:
+			escaped = false
+		case content[i] == '\\':
+			escaped = true
+		case content[i] == '"':
+			rawKey := content[1:i]
+			var key string
+			if err := json.Unmarshal([]byte(`"`+rawKey+`"`), &key); err != nil {
+				return "", "", false
+			}
+			remainder := strings.TrimSpace(content[i+1:])
+			if !strings.HasPrefix(remainder, ":") {
+				return "", "", false
+			}
+			return key, strings.TrimSpace(remainder[1:]), true
+		}
+	}
+	return "", "", false
+}
+
+func advanceDiffKeyStack(content string, stack []string) []string {
+	for len(content) > 0 && content[0] == '}' {
+		if len(stack) > 0 {
+			stack = stack[:len(stack)-1]
+		}
+		content = strings.TrimSpace(content[1:])
+	}
+	return stack
+}
+
+func normalizeChangedDiffKey(key string) string {
+	if strings.HasSuffix(key, ".defaultMessage") {
+		return strings.TrimSuffix(key, ".defaultMessage")
+	}
+	return key
 }
 
 func hasCheck(checkSet map[string]struct{}, name string) bool {
@@ -544,49 +1556,36 @@ func validateCheckInvariant(candidate, baseline storage.Entry) []string {
 	return diags
 }
 
-func isNotLocalized(sourceValue, targetValue string, hasTargetKey bool) bool {
+// isMissingOrEmptyTarget reports missing target keys or empty target strings (after trim).
+func isMissingOrEmptyTarget(sourceValue, targetValue string, hasTargetKey bool) bool {
 	if !hasTargetKey {
 		return true
 	}
-	if strings.TrimSpace(targetValue) == "" {
-		return true
-	}
-	return strings.TrimSpace(sourceValue) != "" && strings.TrimSpace(sourceValue) == strings.TrimSpace(targetValue)
+	return strings.TrimSpace(targetValue) == ""
 }
 
-func describeNotLocalized(sourceValue, targetValue string, hasTargetKey bool) string {
+// isSameAsSourceText reports when the target is present, non-empty, and equals the source (trimmed).
+// Legitimate translations may match the source (brands, codes); use check severity or --exclude-check same_as_source to tune CI.
+func isSameAsSourceText(sourceValue, targetValue string, hasTargetKey bool) bool {
+	if !hasTargetKey {
+		return false
+	}
+	if strings.TrimSpace(targetValue) == "" {
+		return false
+	}
+	s, t := strings.TrimSpace(sourceValue), strings.TrimSpace(targetValue)
+	return s != "" && s == t
+}
+
+func describeNotLocalized(_ string, _ string, hasTargetKey bool) string {
 	if !hasTargetKey {
 		return "target key is missing"
 	}
-	if strings.TrimSpace(targetValue) == "" {
-		return "target value is empty"
-	}
-	if strings.TrimSpace(sourceValue) == strings.TrimSpace(targetValue) {
-		return "target value matches source"
-	}
-	return "target is not localized"
+	return "target value is empty"
 }
 
-func hasHTMLTagMismatch(sourceValue, targetValue string) bool {
-	sourceTags := normalizeHTMLTags(htmlTagPattern.FindAllString(sourceValue, -1))
-	targetTags := normalizeHTMLTags(htmlTagPattern.FindAllString(targetValue, -1))
-	return !slices.Equal(sourceTags, targetTags)
-}
-
-func normalizeHTMLTags(tags []string) []string {
-	out := make([]string, 0, len(tags))
-	for _, tag := range tags {
-		normalized := strings.ToLower(strings.TrimSpace(tag))
-		normalized = strings.TrimSuffix(normalized, "/>")
-		normalized = strings.TrimSuffix(normalized, ">")
-		normalized = strings.TrimPrefix(normalized, "<")
-		parts := strings.Fields(normalized)
-		if len(parts) == 0 {
-			continue
-		}
-		out = append(out, parts[0])
-	}
-	return out
+func describeSameAsSource() string {
+	return "target value matches source"
 }
 
 func sortCheckFindings(findings []checkFinding) {
@@ -636,22 +1635,246 @@ func summarizeCheckFindings(findings []checkFinding) checkSummary {
 }
 
 func renderCheckReport(report checkReport, format string) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := writeCheckReport(&buf, report, format); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func writeCheckReport(w io.Writer, report checkReport, format string) error {
 	switch format {
 	case "text":
-		var buf bytes.Buffer
-		if err := writeCheckText(&buf, report); err != nil {
-			return nil, err
-		}
-		return buf.Bytes(), nil
+		return writeCheckText(w, report)
 	case "json":
 		payload, err := json.MarshalIndent(report, "", "  ")
 		if err != nil {
-			return nil, fmt.Errorf("marshal json: %w", err)
+			return fmt.Errorf("marshal json: %w", err)
 		}
-		return append(payload, '\n'), nil
+		if _, err := w.Write(append(payload, '\n')); err != nil {
+			return fmt.Errorf("write json report: %w", err)
+		}
+		return nil
+	case "stylish":
+		return writeCheckStylish(w, report)
 	default:
-		return nil, fmt.Errorf("unsupported output format %q", format)
+		return fmt.Errorf("unsupported output format %q", format)
 	}
+}
+
+func writeCheckJSONReportFile(path string, report checkReport) error {
+	payload, err := json.MarshalIndent(report, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal json: %w", err)
+	}
+	payload = append(payload, '\n')
+	if err := os.WriteFile(path, payload, 0o600); err != nil {
+		return fmt.Errorf("write json report %q: %w", path, err)
+	}
+	return nil
+}
+
+type checkStylishStyles struct {
+	file     lipgloss.Style
+	lineNo   lipgloss.Style
+	errSev   lipgloss.Style
+	warnSev  lipgloss.Style
+	rule     lipgloss.Style
+	meta     lipgloss.Style
+	okLine   lipgloss.Style
+	probLine lipgloss.Style
+	colors   bool
+}
+
+func newCheckStylishStyles(w io.Writer) checkStylishStyles {
+	s := checkStylishStyles{}
+	f, ok := w.(*os.File)
+	if !ok {
+		return s
+	}
+	if !isatty.IsTerminal(f.Fd()) && !isatty.IsCygwinTerminal(f.Fd()) {
+		return s
+	}
+	s.colors = true
+	s.file = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("252"))
+	s.lineNo = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
+	s.errSev = lipgloss.NewStyle().Foreground(lipgloss.Color("203")).Bold(true)
+	s.warnSev = lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Bold(true)
+	s.rule = lipgloss.NewStyle().Foreground(lipgloss.Color("81"))
+	s.meta = lipgloss.NewStyle().Foreground(lipgloss.Color("246"))
+	s.okLine = lipgloss.NewStyle().Foreground(lipgloss.Color("78")).Bold(true)
+	s.probLine = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("252"))
+	return s
+}
+
+func (s checkStylishStyles) renderFile(path string) string {
+	if !s.colors {
+		return path
+	}
+	return s.file.Render(path)
+}
+
+func (s checkStylishStyles) renderLineNo(line int) string {
+	text := fmt.Sprintf("%d:1", line)
+	if !s.colors {
+		return text
+	}
+	return s.lineNo.Render(text)
+}
+
+func (s checkStylishStyles) renderSeverity(sev string) string {
+	text := fmt.Sprintf("%-7s", sev)
+	if !s.colors {
+		return text
+	}
+	switch sev {
+	case checkSeverityError:
+		return s.errSev.Render(text)
+	case checkSeverityWarning:
+		return s.warnSev.Render(text)
+	default:
+		return text
+	}
+}
+
+func (s checkStylishStyles) renderRule(name string) string {
+	if !s.colors {
+		return name
+	}
+	return s.rule.Render(name)
+}
+
+func stylishPrimaryPath(f checkFinding) string {
+	if f.AnnotationFile != "" {
+		return f.AnnotationFile
+	}
+	return f.SourceFile
+}
+
+func stylishLine(f checkFinding) int {
+	if f.AnnotationLine > 0 {
+		return f.AnnotationLine
+	}
+	return 1
+}
+
+func stylishMetaSuffix(f checkFinding) string {
+	path := stylishPrimaryPath(f)
+	var parts []string
+	if f.Bucket != "" {
+		parts = append(parts, "bucket="+f.Bucket)
+	}
+	if f.Locale != "" {
+		parts = append(parts, "locale="+f.Locale)
+	}
+	if f.Key != "" {
+		parts = append(parts, "key="+f.Key)
+	}
+	if f.TargetFile != "" && f.TargetFile != path {
+		parts = append(parts, "target="+f.TargetFile)
+	}
+	return strings.Join(parts, " ")
+}
+
+func writeCheckStylish(w io.Writer, report checkReport) error {
+	styles := newCheckStylishStyles(w)
+	if report.Summary.Total == 0 {
+		line := "✔ No problems."
+		if styles.colors {
+			line = styles.okLine.Render(line)
+		}
+		if _, err := fmt.Fprintln(w, line); err != nil {
+			return fmt.Errorf("write stylish report: %w", err)
+		}
+		return nil
+	}
+
+	byFile := make(map[string][]checkFinding)
+	for _, f := range report.Findings {
+		p := stylishPrimaryPath(f)
+		byFile[p] = append(byFile[p], f)
+	}
+	files := make([]string, 0, len(byFile))
+	for p := range byFile {
+		files = append(files, p)
+	}
+	slices.Sort(files)
+
+	for _, file := range files {
+		list := byFile[file]
+		slices.SortFunc(list, func(a, b checkFinding) int {
+			if la, lb := stylishLine(a), stylishLine(b); la != lb {
+				return la - lb
+			}
+			if c := strings.Compare(a.Type, b.Type); c != 0 {
+				return c
+			}
+			if c := strings.Compare(a.Locale, b.Locale); c != 0 {
+				return c
+			}
+			if c := strings.Compare(a.Key, b.Key); c != 0 {
+				return c
+			}
+			return strings.Compare(a.Message, b.Message)
+		})
+
+		if _, err := fmt.Fprintln(w, styles.renderFile(file)); err != nil {
+			return fmt.Errorf("write stylish report: %w", err)
+		}
+		for _, f := range list {
+			msg := f.Message
+			if msg == "" {
+				msg = "(no message)"
+			}
+			line := fmt.Sprintf(
+				"  %s  %s  %s  %s",
+				styles.renderLineNo(stylishLine(f)),
+				styles.renderSeverity(f.Severity),
+				styles.renderRule(f.Type),
+				msg,
+			)
+			if meta := stylishMetaSuffix(f); meta != "" {
+				if styles.colors {
+					line += "  " + styles.meta.Render(meta)
+				} else {
+					line += "  " + meta
+				}
+			}
+			if _, err := fmt.Fprintln(w, line); err != nil {
+				return fmt.Errorf("write stylish report: %w", err)
+			}
+		}
+		if _, err := fmt.Fprintln(w); err != nil {
+			return fmt.Errorf("write stylish report: %w", err)
+		}
+	}
+
+	return writeCheckStylishFooter(w, report.Summary, styles)
+}
+
+func writeCheckStylishFooter(w io.Writer, summary checkSummary, styles checkStylishStyles) error {
+	errN := summary.BySeverity[checkSeverityError]
+	warnN := summary.BySeverity[checkSeverityWarning]
+	probWord := "problems"
+	if summary.Total == 1 {
+		probWord = "problem"
+	}
+	errWord := "errors"
+	if errN == 1 {
+		errWord = "error"
+	}
+	warnWord := "warnings"
+	if warnN == 1 {
+		warnWord = "warning"
+	}
+	line := fmt.Sprintf("✖ %d %s (%d %s, %d %s)", summary.Total, probWord, errN, errWord, warnN, warnWord)
+	if styles.colors {
+		line = styles.probLine.Render(line)
+	}
+	if _, err := fmt.Fprintln(w, line); err != nil {
+		return fmt.Errorf("write stylish report: %w", err)
+	}
+	return nil
 }
 
 func writeCheckText(w io.Writer, report checkReport) error {
@@ -704,7 +1927,7 @@ func writeCheckText(w io.Writer, report checkReport) error {
 
 func severityForCheck(name string) string {
 	switch name {
-	case checkOrphanedKey, checkWhitespaceOnly:
+	case checkOrphanedKey, checkWhitespaceOnly, checkSameAsSource:
 		return checkSeverityWarning
 	default:
 		return checkSeverityError
@@ -747,6 +1970,12 @@ func (r *checkLocationResolver) resolveInFile(filePath, key, value string) (stri
 		}
 		content = data
 		r.content[filePath] = data
+	}
+	ext := strings.ToLower(filepath.Ext(filePath))
+	if (ext == ".md" || ext == ".mdx") && strings.HasPrefix(key, "md.") {
+		if line := translationfileparser.LineForMarkdownKey(content, ext == ".mdx", key); line > 0 {
+			return filePath, line
+		}
 	}
 	if line := lineForKey(content, key); line > 0 {
 		return filePath, line

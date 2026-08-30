@@ -1,0 +1,13 @@
+{
+  "tags": [
+    "cobra",
+    "github-actions",
+    "go",
+    "grpc"
+  ],
+  "sentinels": [
+    "go.mod"
+  ],
+  "detectedAt": "2026-06-02T00:20:12.560Z",
+  "rootPath": "/Users/minhcung/work/hyperlocalise"
+}

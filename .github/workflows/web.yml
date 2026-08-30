@@ -2,12 +2,7 @@ name: Web CI
 
 on:
   pull_request:
-    paths:
-      - apps/hyperlocalise-web/**
-      - .github/workflows/web.yml
-  push:
-    branches:
-      - main
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - apps/hyperlocalise-web/**
       - .github/workflows/web.yml
@@ -19,9 +14,54 @@ concurrency:
   group: web-ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CI: "true"
+  NODE_OPTIONS: --max-old-space-size=8192
+
 jobs:
-  hyperlocalise-web-build:
-    name: Hyperlocalise Web Build
+  web-check:
+    name: Hyperlocalise Web Check
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    # drizzle-kit generate reads DATABASE_URL from config; no live DB needed.
+    env:
+      DATABASE_URL: postgres://hyperlocalise:hyperlocalise@127.0.0.1:5432/hyperlocalise?sslmode=disable
+    defaults:
+      run:
+        working-directory: apps/hyperlocalise-web
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Setup Vite+
+        uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1
+        with:
+          cache: true
+
+      - name: Install hyperlocalise-web dependencies
+        run: vp install --frozen-lockfile
+
+      - name: Check for Drizzle migration collisions
+        run: vp run db:check-migrations
+
+      - name: Check for Drizzle migration drift
+        run: |
+          set -euo pipefail
+          vp run db:generate
+          if [ -n "$(git status --porcelain drizzle)" ]; then
+            echo "::error::Drizzle schema and migrations are out of sync."
+            echo "Run 'vp run db:generate' locally and commit the generated files."
+            git status --porcelain drizzle
+            git --no-pager diff -- drizzle
+            exit 1
+          fi
+
+      - name: Check hyperlocalise-web
+        run: vp check
+
+  web-test-build:
+    name: Hyperlocalise Web Test/Build
+    if: github.event.pull_request.draft == false
     runs-on: blacksmith-4vcpu-ubuntu-2404
     services:
       postgres:
@@ -38,20 +78,32 @@ jobs:
           --health-timeout 5s
           --health-retries 12
     env:
-      CI: "true"
       DATABASE_URL: postgres://hyperlocalise:hyperlocalise@127.0.0.1:5432/hyperlocalise?sslmode=disable
-      INNGEST_EVENT_KEY: fake-inngest-event-key
-      INNGEST_SIGNING_KEY: fake-inngest-signing-key
+      OPENAI_API_KEY: test-openai-api-key
+      NEXT_PUBLIC_WAITLIST_URL: https://example.com/waitlist
+      NEXT_PUBLIC_WORKOS_REDIRECT_URI: http://localhost:3000/auth/callback
+      GITHUB_APP_WEBHOOK_SECRET: your-github-app-webhook-secret
+      WORKOS_API_KEY: your-workos-api-key
+      WORKOS_CLIENT_ID: client_your_workos_client_id
+      WORKOS_REDIRECT_URI: http://localhost:3000/auth/callback
+      WORKOS_COOKIE_PASSWORD: replace-with-a-random-32-character-secret
+      WORKOS_WEBHOOK_SECRET: your-workos-webhook-secret
+      MCP_AUTH_ENABLED: "true"
+      MCP_TOKEN_LIFETIME_MINUTES: "60"
+      MCP_REFRESH_TOKEN_LIFETIME_DAYS: "30"
+      MCP_ENCRYPTION_KEY: base64-encoded-32-byte-key
+      SLACK_BOT_TOKEN: xoxb-your-slack-bot-token
+      SLACK_SIGNING_SECRET: your-slack-signing-secret
     defaults:
       run:
         working-directory: apps/hyperlocalise-web
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup Vite+
-        uses: voidzero-dev/setup-vp@v1
+        uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1
         with:
           cache: true
 
@@ -61,11 +113,29 @@ jobs:
       - name: Migrate hyperlocalise-web database
         run: vp run db:migrate
 
-      - name: Check hyperlocalise-web
-        run: vp check
+      - name: Cache Vitest
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            apps/hyperlocalise-web/.cache/vitest
+            apps/hyperlocalise-web/.cache/vite
+          key: ${{ runner.os }}-vitest-${{ hashFiles('apps/hyperlocalise-web/pnpm-lock.yaml', 'apps/hyperlocalise-web/vite.config.ts') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-vitest-${{ hashFiles('apps/hyperlocalise-web/pnpm-lock.yaml', 'apps/hyperlocalise-web/vite.config.ts') }}-
+            ${{ runner.os }}-vitest-
 
       - name: Test hyperlocalise-web
         run: vp test
+
+      - name: Cache Next.js build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            apps/hyperlocalise-web/.next/cache
+            !apps/hyperlocalise-web/.next/cache/.tsbuildinfo
+          key: ${{ runner.os }}-nextjs-${{ hashFiles('apps/hyperlocalise-web/pnpm-lock.yaml', 'apps/hyperlocalise-web/package.json') }}-${{ hashFiles('apps/hyperlocalise-web/src/**/*.ts', 'apps/hyperlocalise-web/src/**/*.tsx', 'apps/hyperlocalise-web/src/**/*.js', 'apps/hyperlocalise-web/src/**/*.jsx', 'apps/hyperlocalise-web/next.config.*', 'apps/hyperlocalise-web/postcss.config.*') }}
+          restore-keys: |
+            ${{ runner.os }}-nextjs-${{ hashFiles('apps/hyperlocalise-web/pnpm-lock.yaml', 'apps/hyperlocalise-web/package.json') }}-
 
       - name: Build hyperlocalise-web
         run: vp run build

@@ -146,6 +146,24 @@ func TestLoad(t *testing.T) {
 			}`,
 		},
 		{
+			name: "valid llm provider openrouter",
+			content: `{
+			  "locales": {"source": "en-US", "targets": ["es-ES"]},
+			  "buckets": {"ui": {"files": [{"from": "a", "to": "b"}]}},
+			  "groups": {"g": {"targets": ["es-ES"], "buckets": ["ui"]}},
+			  "llm": {"profiles": {"default": {"provider": "openrouter", "model": "x", "prompt": "p"}}}
+			}`,
+		},
+		{
+			name: "valid llm provider ai_gateway",
+			content: `{
+			  "locales": {"source": "en-US", "targets": ["es-ES"]},
+			  "buckets": {"ui": {"files": [{"from": "a", "to": "b"}]}},
+			  "groups": {"g": {"targets": ["es-ES"], "buckets": ["ui"]}},
+			  "llm": {"profiles": {"default": {"provider": "ai_gateway", "model": "x", "prompt": "p"}}}
+			}`,
+		},
+		{
 			name: "valid llm provider ollama",
 			content: `{
 			  "locales": {"source": "en-US", "targets": ["es-ES"]},
@@ -299,6 +317,15 @@ func TestLoad(t *testing.T) {
 			content: `{
 			  "locales": {"source": "en-US", "targets": ["es-ES"]},
 			  "buckets": {"ui": {"files": [{"from": "lang/en.json", "to": "lang/es.json"}]}},
+			  "groups": {"g": {"targets": ["es-ES"], "buckets": ["ui"]}},
+			  "llm": {"profiles": {"default": {"provider": "openai", "model": "x", "prompt": "p"}}}
+			}`,
+		},
+		{
+			name: "valid bucket file mapping image suffix conversion",
+			content: `{
+			  "locales": {"source": "en-US", "targets": ["es-ES"]},
+			  "buckets": {"ui": {"files": [{"from": "assets/banner.png", "to": "assets/banner.es.webp"}]}},
 			  "groups": {"g": {"targets": ["es-ES"], "buckets": ["ui"]}},
 			  "llm": {"profiles": {"default": {"provider": "openai", "model": "x", "prompt": "p"}}}
 			}`,
@@ -728,6 +755,12 @@ func TestLoadIgnoresHiddenJSONCPathWhenDefaultMissing(t *testing.T) {
 	if !strings.Contains(err.Error(), "open i18n config") {
 		t.Fatalf("unexpected error: got %q", err.Error())
 	}
+	if !strings.Contains(err.Error(), "i18n.yml") {
+		t.Fatalf("expected missing-config error to mention i18n.yml, got %q", err.Error())
+	}
+	if strings.Contains(err.Error(), "i18n.jsonc") {
+		t.Fatalf("expected missing-config error not to mention i18n.jsonc, got %q", err.Error())
+	}
 }
 
 func TestLoadParsesJSONCFile(t *testing.T) {
@@ -825,6 +858,59 @@ func TestLoadAllowsOptionalStorageConfig(t *testing.T) {
 	}
 }
 
+func TestLoadAllowsOptionalHyperlocaliseConfig(t *testing.T) {
+	path := writeConfigFile(t, `{
+	  "locales": {
+	    "source": "en-US",
+	    "targets": ["fr-FR"]
+	  },
+	  "buckets": {
+	    "json": {
+	      "files": [
+	        {"from": "lang/{{source}}.json", "to": "lang/{{target}}.json"}
+	      ]
+	    }
+	  },
+	  "groups": {
+	    "default": {
+	      "targets": ["fr-FR"],
+	      "buckets": ["json"]
+	    }
+	  },
+	  "llm": {
+	    "profiles": {
+	      "default": {
+	        "provider": "openai",
+	        "model": "gpt-4.1-mini",
+	        "prompt": "Translate from {source} to {target}."
+	      }
+	    }
+	  },
+	  "hyperlocalise": {
+	    "project_id": "project_123",
+	    "api_base_url": "https://api.hyperlocalise.com/api"
+	  },
+	  "storage": {
+	    "adapter": "poeditor",
+	    "config": {"projectID":"123"}
+	  }
+	}`)
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("load config with hyperlocalise: %v", err)
+	}
+	if cfg.Hyperlocalise == nil {
+		t.Fatalf("expected hyperlocalise config")
+	}
+	if cfg.Hyperlocalise.APIKeyEnv != "HYPERLOCALISE_API_KEY" {
+		t.Fatalf("unexpected api key env: %q", cfg.Hyperlocalise.APIKeyEnv)
+	}
+	if cfg.Storage == nil || cfg.Storage.Adapter != "poeditor" {
+		t.Fatalf("expected storage config to remain available: %+v", cfg.Storage)
+	}
+}
+
 func TestLoadRejectsEmptyStorageAdapter(t *testing.T) {
 	path := writeConfigFile(t, `{
 	  "locales": {
@@ -903,30 +989,18 @@ func TestLoadAppliesCacheDefaultsWhenOmitted(t *testing.T) {
 	if cfg.Cache.Enabled {
 		t.Fatal("cache should be disabled by default")
 	}
-	if cfg.Cache.DBPath != DefaultCacheDBPath {
-		t.Fatalf("unexpected cache.db_path default: %q", cfg.Cache.DBPath)
+	if cfg.Cache.Endpoint != "" {
+		t.Fatalf("unexpected cache.endpoint default: %q", cfg.Cache.Endpoint)
 	}
-	if cfg.Cache.SQLite.MaxOpenConns != DefaultCacheMaxOpen {
-		t.Fatalf("unexpected cache.sqlite.max_open_conns default: %d", cfg.Cache.SQLite.MaxOpenConns)
+	if cfg.Cache.ProjectKeyEnv != "" {
+		t.Fatalf("unexpected cache.project_key_env default: %q", cfg.Cache.ProjectKeyEnv)
 	}
-	if cfg.Cache.SQLite.MaxIdleConns != DefaultCacheMaxIdle {
-		t.Fatalf("unexpected cache.sqlite.max_idle_conns default: %d", cfg.Cache.SQLite.MaxIdleConns)
-	}
-	if cfg.Cache.SQLite.ConnMaxLifetime != DefaultCacheMaxLifeSec {
-		t.Fatalf("unexpected cache.sqlite.conn_max_lifetime_seconds default: %d", cfg.Cache.SQLite.ConnMaxLifetime)
-	}
-	if cfg.Cache.L1.MaxItems != DefaultCacheL1MaxItems {
-		t.Fatalf("unexpected cache.l1.max_items default: %d", cfg.Cache.L1.MaxItems)
-	}
-	if cfg.Cache.L2.AutoAcceptThreshold != DefaultCacheL2AutoAcceptThreshold {
-		t.Fatalf("unexpected cache.l2.auto_accept_threshold default: %f", cfg.Cache.L2.AutoAcceptThreshold)
-	}
-	if cfg.Cache.RAG.TopK != DefaultCacheRAGTopK {
-		t.Fatalf("unexpected cache.rag.top_k default: %d", cfg.Cache.RAG.TopK)
+	if cfg.Cache.TimeoutSeconds != 0 {
+		t.Fatalf("unexpected cache.timeout_seconds default: %d", cfg.Cache.TimeoutSeconds)
 	}
 }
 
-func TestLoadRejectsInvalidCacheConfig(t *testing.T) {
+func TestLoadRejectsEnabledCacheWithoutEndpoint(t *testing.T) {
 	path := writeConfigFile(t, `{
 	  "locales": {
 	    "source": "en-US",
@@ -956,19 +1030,17 @@ func TestLoadRejectsInvalidCacheConfig(t *testing.T) {
 	  },
 	  "cache": {
 	    "enabled": true,
-	    "sqlite": {
-	      "max_open_conns": -1
-	    }
+	    "project_key_env": "HYPERLOCALISE_CACHE_PROJECT_KEY"
 	  }
 	}`)
 
 	_, err := Load(path)
-	if err == nil || !strings.Contains(err.Error(), "cache.sqlite.max_open_conns") {
-		t.Fatalf("expected cache sqlite validation error, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "cache.endpoint") {
+		t.Fatalf("expected cache endpoint validation error, got %v", err)
 	}
 }
 
-func TestLoadRejectsInvalidCacheL2AutoAcceptThreshold(t *testing.T) {
+func TestLoadRejectsEnabledCacheWithoutProjectKeyEnv(t *testing.T) {
 	path := writeConfigFile(t, `{
 	  "locales": {
 	    "source": "en-US",
@@ -998,20 +1070,17 @@ func TestLoadRejectsInvalidCacheL2AutoAcceptThreshold(t *testing.T) {
 	  },
 	  "cache": {
 	    "enabled": true,
-	    "l2": {
-	      "enabled": true,
-	      "auto_accept_threshold": 1.5
-	    }
+	    "endpoint": "dns:///cache.internal:443"
 	  }
 	}`)
 
 	_, err := Load(path)
-	if err == nil || !strings.Contains(err.Error(), "cache.l2.auto_accept_threshold") {
-		t.Fatalf("expected cache l2 threshold validation error, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "cache.project_key_env") {
+		t.Fatalf("expected cache project_key_env validation error, got %v", err)
 	}
 }
 
-func TestLoadPreservesExplicitZeroCacheL2AutoAcceptThreshold(t *testing.T) {
+func TestLoadRejectsNegativeCacheTimeout(t *testing.T) {
 	path := writeConfigFile(t, `{
 	  "locales": {
 	    "source": "en-US",
@@ -1041,19 +1110,15 @@ func TestLoadPreservesExplicitZeroCacheL2AutoAcceptThreshold(t *testing.T) {
 	  },
 	  "cache": {
 	    "enabled": true,
-	    "l2": {
-	      "enabled": true,
-	      "auto_accept_threshold": 0
-	    }
+	    "endpoint": "dns:///cache.internal:443",
+	    "project_key_env": "HYPERLOCALISE_CACHE_PROJECT_KEY",
+	    "timeout_seconds": -1
 	  }
 	}`)
 
-	cfg, err := Load(path)
-	if err != nil {
-		t.Fatalf("load config: %v", err)
-	}
-	if cfg.Cache.L2.AutoAcceptThreshold != 0 {
-		t.Fatalf("cache.l2.auto_accept_threshold=%f, want 0", cfg.Cache.L2.AutoAcceptThreshold)
+	_, err := Load(path)
+	if err == nil || !strings.Contains(err.Error(), "cache.timeout_seconds") {
+		t.Fatalf("expected cache timeout validation error, got %v", err)
 	}
 }
 
@@ -1082,7 +1147,8 @@ llm:
       system_prompt: You are a localization expert.
 cache:
   enabled: true
-  db_path: .cache/test.sqlite
+  endpoint: dns:///cache.internal:443
+  project_key_env: HYPERLOCALISE_CACHE_PROJECT_KEY
 `)
 
 	cfg, err := Load(path)
@@ -1096,8 +1162,11 @@ cache:
 	if got := cfg.LLM.Profiles["default"].SystemPrompt; got != "You are a localization expert." {
 		t.Fatalf("system prompt=%q", got)
 	}
-	if got := cfg.Cache.DBPath; got != ".cache/test.sqlite" {
-		t.Fatalf("cache db path=%q", got)
+	if got := cfg.Cache.Endpoint; got != "dns:///cache.internal:443" {
+		t.Fatalf("cache endpoint=%q", got)
+	}
+	if got := cfg.Cache.ProjectKeyEnv; got != "HYPERLOCALISE_CACHE_PROJECT_KEY" {
+		t.Fatalf("cache project key env=%q", got)
 	}
 }
 
@@ -1194,6 +1263,30 @@ func TestLoadAppliesImplicitDefaultGroupAcrossAllBucketsAndTargets(t *testing.T)
 	}
 	if got, want := strings.Join(group.Buckets, ","), "docs,ui"; got != want {
 		t.Fatalf("implicit group buckets=%q, want %q", got, want)
+	}
+}
+
+func TestLoadRejectsBucketPathTraversal(t *testing.T) {
+	path := writeConfigFile(t, `{
+	  "locales": {"source": "en-US", "targets": ["fr-FR"]},
+	  "buckets": {"ui": {"files": [{"from": "../secrets/en.json", "to": "lang/{{target}}.json"}]}},
+	  "llm": {"profiles": {"default": {"provider": "openai", "model": "gpt-5.2"}}}
+	}`)
+
+	if _, err := Load(path); err == nil {
+		t.Fatalf("expected bucket path traversal to be rejected")
+	}
+}
+
+func TestLoadRejectsUnsafeLocaleForPathTemplates(t *testing.T) {
+	path := writeConfigFile(t, `{
+	  "locales": {"source": "en-US", "targets": ["../../package"]},
+	  "buckets": {"ui": {"files": [{"from": "lang/{{source}}.json", "to": "lang/{{target}}.json"}]}},
+	  "llm": {"profiles": {"default": {"provider": "openai", "model": "gpt-5.2"}}}
+	}`)
+
+	if _, err := Load(path); err == nil {
+		t.Fatalf("expected unsafe locale to be rejected")
 	}
 }
 

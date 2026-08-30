@@ -41,7 +41,7 @@ func TestPlanTasksReusesParsedSourceAcrossGroups(t *testing.T) {
 		}
 	}
 
-	tasks, err := svc.planTasks(&cfg, "", "", nil, nil)
+	tasks, _, err := svc.planTasks(&cfg, "", "", nil, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("planTasks: %v", err)
 	}
@@ -50,35 +50,6 @@ func TestPlanTasksReusesParsedSourceAcrossGroups(t *testing.T) {
 	}
 	if sourceReads != 1 {
 		t.Fatalf("expected shared source to be parsed once, got %d reads", sourceReads)
-	}
-}
-
-func TestPrecomputedExactCacheKeyMatchesColdComputation(t *testing.T) {
-	task := baseCacheTask()
-	cold := exactCacheKey(task)
-
-	precomputeStableTaskCacheFields(&task)
-	precomputeExecutionTaskCacheFields(&task)
-	got := exactCacheKey(task)
-
-	if got != cold {
-		t.Fatalf("precomputed exact cache key mismatch: got %q want %q", got, cold)
-	}
-}
-
-func TestPrecomputedExactCacheKeyTracksContextMemoryChanges(t *testing.T) {
-	base := baseCacheTask()
-	precomputeStableTaskCacheFields(&base)
-	precomputeExecutionTaskCacheFields(&base)
-	baseKey := exactCacheKey(base)
-
-	changed := base
-	changed.ContextMemory = "memory-B"
-	precomputeExecutionTaskCacheFields(&changed)
-	changedKey := exactCacheKey(changed)
-
-	if baseKey == changedKey {
-		t.Fatal("expected context-memory change to update precomputed exact cache key")
 	}
 }
 
@@ -101,32 +72,44 @@ func BenchmarkPlanTasksSharedSourceMappings(b *testing.B) {
 	b.ReportAllocs()
 
 	for b.Loop() {
-		if _, err := svc.planTasks(&cfg, "", "", nil, nil); err != nil {
+		if _, _, err := svc.planTasks(&cfg, "", "", nil, nil, nil, nil); err != nil {
 			b.Fatalf("planTasks: %v", err)
 		}
 	}
 }
 
-func BenchmarkExactCacheKey(b *testing.B) {
-	b.Run("cold", func(b *testing.B) {
-		task := baseCacheTask()
-		b.ReportAllocs()
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
-			benchmarkCacheKeySink = exactCacheKey(task)
-		}
-	})
+// BenchmarkPlanTasksLarge stresses planning with many keys (memory/alloc signal for large catalogs).
+func BenchmarkPlanTasksLarge(b *testing.B) {
+	svc := newTestService()
+	sourcePath := "/tmp/shared.json"
+	targetPath := "/tmp/out/{{target}}.json"
+	cfg := benchmarkPlanningConfig(sourcePath, targetPath, 1)
+	const entryCount = 10000
+	sourceContent := benchmarkJSONEntries(entryCount)
 
-	b.Run("precomputed", func(b *testing.B) {
-		task := baseCacheTask()
-		precomputeStableTaskCacheFields(&task)
-		precomputeExecutionTaskCacheFields(&task)
-		b.ReportAllocs()
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
-			benchmarkCacheKeySink = exactCacheKey(task)
+	svc.readFile = func(path string) ([]byte, error) {
+		switch path {
+		case sourcePath:
+			return []byte(sourceContent), nil
+		default:
+			return nil, filepath.ErrBadPattern
 		}
-	})
+	}
+
+	b.ReportAllocs()
+	var totalTasks int
+
+	for b.Loop() {
+		tasks, _, err := svc.planTasks(&cfg, "", "", nil, nil, nil, nil)
+		if err != nil {
+			b.Fatalf("planTasks: %v", err)
+		}
+		totalTasks = len(tasks)
+	}
+	if totalTasks != entryCount {
+		b.Fatalf("expected %d tasks, got %d", entryCount, totalTasks)
+	}
+	b.ReportMetric(float64(entryCount), "keys/op")
 }
 
 func BenchmarkRunLargeBatch(b *testing.B) {
@@ -165,8 +148,6 @@ func BenchmarkBuildSelectionCatalog(b *testing.B) {
 		_ = buildSelectionCatalogFromTasks("/tmp/i18n.jsonc", planned)
 	}
 }
-
-var benchmarkCacheKeySink string
 
 func benchmarkPlanningConfig(sourcePath, targetPath string, groups int) config.I18NConfig {
 	cfg := testConfig(sourcePath, targetPath)

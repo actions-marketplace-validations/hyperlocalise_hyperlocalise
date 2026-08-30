@@ -43,6 +43,50 @@ func TestStrategyParsesJSONC(t *testing.T) {
 	}
 }
 
+func TestStrategyParsesJSTSLocaleModules(t *testing.T) {
+	s := NewDefaultStrategy()
+
+	for _, ext := range JSTSLocaleModuleExts {
+		t.Run(ext, func(t *testing.T) {
+			got, err := s.Parse("locales/en"+ext, []byte(`export default { hello: "Hello", nested: { cta: "Start now" } };`))
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			if got["hello"] != "Hello" || got["nested.cta"] != "Start now" {
+				t.Fatalf("unexpected entries for %s: %#v", ext, got)
+			}
+		})
+	}
+}
+
+func TestStrategyParsesYAML(t *testing.T) {
+	s := NewDefaultStrategy()
+
+	got, err := s.Parse("fr.yaml", []byte("hello: bonjour\nhome:\n  title: Accueil\n"))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+
+	if got["hello"] != "bonjour" {
+		t.Fatalf("unexpected hello translation: %q", got["hello"])
+	}
+	if got["home.title"] != "Accueil" {
+		t.Fatalf("unexpected home.title translation: %q", got["home.title"])
+	}
+}
+
+func TestStrategyParsesYML(t *testing.T) {
+	s := NewDefaultStrategy()
+
+	got, err := s.Parse("fr.yml", []byte("hello: bonjour\n"))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if got["hello"] != "bonjour" {
+		t.Fatalf("unexpected hello translation: %q", got["hello"])
+	}
+}
+
 func TestStrategyParsesARB(t *testing.T) {
 	s := NewDefaultStrategy()
 
@@ -218,6 +262,69 @@ func TestStrategyParsesAppleStringsdict(t *testing.T) {
 	}
 }
 
+func TestStrategyParsesXCStrings(t *testing.T) {
+	s := NewDefaultStrategy()
+
+	content := []byte(`{
+  "sourceLanguage": "en",
+  "strings": {
+    "hello": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hello"
+          }
+        }
+      }
+    }
+  },
+  "version": "1.0"
+}`)
+
+	got, err := s.Parse("Localizable.xcstrings", content)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if got["hello"] != "Hello" {
+		t.Fatalf("unexpected hello translation: %q", got["hello"])
+	}
+}
+
+func TestStrategyParseWithLocaleReadsXCStringsTargetLocale(t *testing.T) {
+	s := NewDefaultStrategy()
+
+	content := []byte(`{
+  "sourceLanguage": "en",
+  "strings": {
+    "hello": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hello"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bonjour"
+          }
+        }
+      }
+    }
+  }
+}`)
+
+	got, err := s.ParseWithLocale("Localizable.xcstrings", content, "fr")
+	if err != nil {
+		t.Fatalf("parse with locale: %v", err)
+	}
+	if got["hello"] != "Bonjour" {
+		t.Fatalf("unexpected hello translation: %q", got["hello"])
+	}
+}
+
 func TestStrategyParsesCSV(t *testing.T) {
 	s := NewDefaultStrategy()
 
@@ -229,6 +336,116 @@ hello,bonjour
 	}
 	if got["hello"] != "bonjour" {
 		t.Fatalf("unexpected hello translation: %q", got["hello"])
+	}
+}
+
+func TestStrategyParsesFluent(t *testing.T) {
+	s := NewDefaultStrategy()
+
+	got, err := s.Parse("fr.ftl", []byte("hello = Bonjour { $name }\n"))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if got["hello"] != "Bonjour { $name }" {
+		t.Fatalf("unexpected hello translation: %q", got["hello"])
+	}
+}
+
+func TestStrategyParsesGenericXML(t *testing.T) {
+	s := NewDefaultStrategy()
+
+	got, err := s.Parse("fr.xml", []byte(`<locale><group id="home"><string name="title">Bonjour</string></group></locale>`))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if got["home.title"] != "Bonjour" {
+		t.Fatalf("unexpected home.title: %q", got["home.title"])
+	}
+}
+
+func TestStrategyParsesAndroidXMLResourcePath(t *testing.T) {
+	s := NewDefaultStrategy()
+
+	got, err := s.Parse("app/src/main/res/values/strings.xml", []byte(`<resources><string name="app_name">Hyperlocalise</string></resources>`))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if got["app_name"] != "Hyperlocalise" {
+		t.Fatalf("unexpected app_name: %q", got["app_name"])
+	}
+}
+
+func TestStrategyParsesJavaProperties(t *testing.T) {
+	s := NewDefaultStrategy()
+
+	got, err := s.Parse("messages_fr.properties", []byte(`# Checkout
+welcome.message = Bonjour {0}
+escaped\ key: Ligne un\nLigne deux
+`))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if got["welcome.message"] != "Bonjour {0}" {
+		t.Fatalf("unexpected welcome.message translation: %q", got["welcome.message"])
+	}
+	if got["escaped key"] != "Ligne un\nLigne deux" {
+		t.Fatalf("unexpected escaped key translation: %q", got["escaped key"])
+	}
+}
+
+func TestStrategyParsesSRT(t *testing.T) {
+	s := NewDefaultStrategy()
+
+	got, err := s.Parse("en.srt", []byte("1\n00:00:00,000 --> 00:00:01,000\nHello\n"))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if got["srt.0001"] != "Hello" {
+		t.Fatalf("unexpected srt translation: %#v", got)
+	}
+}
+
+func TestStrategyParsesVTT(t *testing.T) {
+	s := NewDefaultStrategy()
+
+	got, err := s.Parse("en.vtt", []byte("WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHello\n"))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if got["vtt.0001"] != "Hello" {
+		t.Fatalf("unexpected vtt translation: %#v", got)
+	}
+}
+
+func TestStrategyRegistersLiquidParser(t *testing.T) {
+	s := NewDefaultStrategy()
+
+	parser, ok := s.parsersByExt[".liquid"]
+	if !ok {
+		t.Fatal("expected .liquid parser registration")
+	}
+	if _, ok := parser.(LiquidParser); !ok {
+		t.Fatalf("unexpected parser type %T", parser)
+	}
+}
+
+func TestStrategyParsesLiquid(t *testing.T) {
+	s := NewDefaultStrategy()
+
+	got, err := s.Parse("sections/header.liquid", []byte(`<p>Hello {{ customer.first_name }}.</p>`))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("expected one extracted entry, got %d", len(got))
+	}
+	for key, value := range got {
+		if !strings.HasPrefix(key, "liquid.") {
+			t.Fatalf("expected liquid key, got %q", key)
+		}
+		if !strings.Contains(value, "Hello") || !strings.Contains(value, "HLLQPH_") {
+			t.Fatalf("unexpected extracted value: %q", value)
+		}
 	}
 }
 
@@ -275,10 +492,44 @@ func TestStrategyParseWithContextIncludesJSONCKeyComments(t *testing.T) {
 	}
 }
 
+func TestStrategyParsesMarkdownExtensions(t *testing.T) {
+	s := NewDefaultStrategy()
+
+	extensions := []string{".md", ".markdown", ".mdown", ".mkdn", ".mdwn", ".mkd"}
+	for _, ext := range extensions {
+		t.Run(ext, func(t *testing.T) {
+			got, err := s.Parse("file"+ext, []byte("# Hello"))
+			if err != nil {
+				t.Fatalf("parse %s: %v", ext, err)
+			}
+			if len(got) == 0 {
+				t.Fatalf("expected extracted entries for %s", ext)
+			}
+		})
+	}
+}
+
+func TestStrategyParsesHTMLExtensions(t *testing.T) {
+	s := NewDefaultStrategy()
+
+	extensions := []string{".html", ".htm"}
+	for _, ext := range extensions {
+		t.Run(ext, func(t *testing.T) {
+			got, err := s.Parse("file"+ext, []byte("<p>Hello</p>"))
+			if err != nil {
+				t.Fatalf("parse %s: %v", ext, err)
+			}
+			if len(got) == 0 {
+				t.Fatalf("expected extracted entries for %s", ext)
+			}
+		})
+	}
+}
+
 func TestStrategyUnsupportedExtension(t *testing.T) {
 	s := NewDefaultStrategy()
 
-	_, err := s.Parse("fr.yaml", []byte(""))
+	_, err := s.Parse("fr.toml", []byte(""))
 	if err == nil {
 		t.Fatalf("expected unsupported extension error")
 	}
@@ -340,6 +591,65 @@ msgstr "bonjour"
 	}
 	if !strings.Contains(err.Error(), "parse msgid") {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestStrategyParseWithContextMarkdown(t *testing.T) {
+	s := NewDefaultStrategy()
+	md := []byte("# Hello\n\nThis is a [link](https://example.com).\n")
+	messages, ctx, err := s.ParseWithContext("en/page.md", md)
+	if err != nil {
+		t.Fatalf("parse with context: %v", err)
+	}
+	if len(messages) == 0 {
+		t.Fatal("expected markdown segments")
+	}
+	if len(ctx) != len(messages) {
+		t.Fatalf("context keys = %d, messages = %d", len(ctx), len(messages))
+	}
+	for k, v := range ctx {
+		if v == "" {
+			t.Fatalf("empty context for key %q", k)
+		}
+		if !strings.Contains(v, "Markdown translatable segment") {
+			t.Fatalf("expected markdown segment header in context for %q", k)
+		}
+		if !strings.Contains(v, "HLMDPH") {
+			t.Fatalf("expected placeholder preservation hint for %q", k)
+		}
+	}
+}
+
+func TestStrategyParseWithContextMDX(t *testing.T) {
+	s := NewDefaultStrategy()
+	content := []byte("---\ntitle: X\n---\n\nHello from MDX.\n")
+	_, ctx, err := s.ParseWithContext("en/page.mdx", content)
+	if err != nil {
+		t.Fatalf("parse with context: %v", err)
+	}
+	for _, v := range ctx {
+		if !strings.Contains(v, "MDX translatable segment") {
+			t.Fatalf("expected MDX header, got %q", v)
+		}
+	}
+}
+
+func TestStrategyParseWithContextMarkdownIncludesAdjacentHints(t *testing.T) {
+	s := NewDefaultStrategy()
+	content := []byte("---\ntitle: X\n---\n\nIntro line.\n\n## Section\n\nMiddle segment.\n\nFooter line.\n")
+	_, ctx, err := s.ParseWithContext("en/guide.md", content)
+	if err != nil {
+		t.Fatalf("parse with context: %v", err)
+	}
+	found := false
+	for _, v := range ctx {
+		if strings.Contains(v, "Adjacent source before") || strings.Contains(v, "Adjacent source after") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected adjacent literal hints in at least one segment context, got %#v", ctx)
 	}
 }
 

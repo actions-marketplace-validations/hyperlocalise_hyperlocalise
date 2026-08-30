@@ -8,10 +8,10 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/hyperlocalise/hyperlocalise/apps/cli/internal/i18n/cache"
 	"github.com/hyperlocalise/hyperlocalise/apps/cli/internal/i18n/lockfile"
 	"github.com/hyperlocalise/hyperlocalise/internal/i18n/translationfileparser"
 	"github.com/hyperlocalise/hyperlocalise/internal/i18n/translator"
@@ -111,6 +111,25 @@ func TestRunDefaultsWorkersToNumCPUWhenUnset(t *testing.T) {
 	}
 	if maxActive != 1 {
 		t.Fatalf("expected single worker from numCPU default, max active=%d", maxActive)
+	}
+}
+
+func TestRunRejectsEnabledRemoteCache(t *testing.T) {
+	svc := newTestService()
+	svc.loadConfig = func(_ string) (*config.I18NConfig, error) {
+		cfg := testConfig("/tmp/source.json", "/tmp/out.json")
+		cfg.Cache.Enabled = true
+		cfg.Cache.Endpoint = "dns:///cache.internal:443"
+		cfg.Cache.ProjectKeyEnv = "HYPERLOCALISE_CACHE_PROJECT_KEY"
+		return &cfg, nil
+	}
+
+	_, err := svc.Run(context.Background(), Input{})
+	if err == nil {
+		t.Fatal("expected error for enabled remote cache")
+	}
+	if got := err.Error(); got != "remote cache client not yet implemented" {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }
 
@@ -392,11 +411,11 @@ func TestRunFailsWhenSourceFileMissing(t *testing.T) {
 func TestRunFailsOnUnsupportedSourceFormat(t *testing.T) {
 	svc := newTestService()
 	svc.loadConfig = func(_ string) (*config.I18NConfig, error) {
-		cfg := testConfig("/tmp/source.yaml", "/tmp/out.json")
+		cfg := testConfig("/tmp/source.toml", "/tmp/out.json")
 		return &cfg, nil
 	}
 	svc.readFile = func(_ string) ([]byte, error) {
-		return []byte("hello: world"), nil
+		return []byte(`hello = "world"`), nil
 	}
 
 	_, err := svc.Run(context.Background(), Input{})
@@ -463,6 +482,175 @@ func TestRunAppliesLockFilterByTargetAndEntry(t *testing.T) {
 	}
 }
 
+func TestApplyMaxTranslationsLimit(t *testing.T) {
+	tasks := []Task{
+		{EntryKey: "a"},
+		{EntryKey: "b"},
+		{EntryKey: "c"},
+	}
+	limited, deferred := applyMaxTranslationsLimit(tasks, 2)
+	if deferred != 1 || len(limited) != 2 || limited[0].EntryKey != "a" || limited[1].EntryKey != "b" {
+		t.Fatalf("unexpected limit result: limited=%+v deferred=%d", limited, deferred)
+	}
+	unlimited, deferred := applyMaxTranslationsLimit(tasks, 0)
+	if deferred != 0 || len(unlimited) != 3 {
+		t.Fatalf("expected unlimited when max=0, got limited=%d deferred=%d", len(unlimited), deferred)
+	}
+}
+
+func TestRunMaxTranslationsDefersRemainingAndContinuesWithoutForce(t *testing.T) {
+	svc := newTestService()
+	sourcePath := "/tmp/source.json"
+	targetPath := "/tmp/out.json"
+	files := map[string][]byte{
+		sourcePath: []byte(`{"a":"A","b":"B","c":"C"}`),
+		targetPath: []byte(`{}`),
+	}
+	var lockState lockfile.File
+	svc.loadConfig = func(_ string) (*config.I18NConfig, error) {
+		cfg := testConfig(sourcePath, targetPath)
+		return &cfg, nil
+	}
+	svc.readFile = func(path string) ([]byte, error) {
+		content, ok := files[path]
+		if !ok {
+			return nil, os.ErrNotExist
+		}
+		return content, nil
+	}
+	svc.writeFile = func(path string, content []byte) error {
+		files[path] = append([]byte(nil), content...)
+		return nil
+	}
+	svc.loadLock = func(_ string) (*lockfile.File, error) {
+		cloned := lockState
+		if cloned.RunCompleted == nil {
+			cloned.RunCompleted = map[string]lockfile.RunCompletion{}
+		}
+		if cloned.RunCheckpoint == nil {
+			cloned.RunCheckpoint = map[string]lockfile.RunCheckpoint{}
+		}
+		return &cloned, nil
+	}
+	svc.saveLock = func(_ string, f lockfile.File) error {
+		lockState = f
+		return nil
+	}
+	svc.translate = func(_ context.Context, req translator.Request) (string, error) {
+		return strings.ToUpper(req.Source), nil
+	}
+
+	first, err := svc.Run(context.Background(), Input{MaxTranslations: 2})
+	if err != nil {
+		t.Fatalf("first page: %v", err)
+	}
+	if first.ExecutableTotal != 2 || first.DeferredByLimit != 1 || first.Succeeded != 2 {
+		t.Fatalf("unexpected first page report: %+v", first)
+	}
+	if len(first.Executable) != 2 {
+		t.Fatalf("expected 2 executable tasks on first page, got %d", len(first.Executable))
+	}
+
+	second, err := svc.Run(context.Background(), Input{MaxTranslations: 2})
+	if err != nil {
+		t.Fatalf("second page: %v", err)
+	}
+	if second.SkippedByLock != 2 || second.ExecutableTotal != 1 || second.DeferredByLimit != 0 || second.Succeeded != 1 {
+		t.Fatalf("unexpected second page report: %+v", second)
+	}
+	if len(second.Executable) != 1 || second.Executable[0].EntryKey != "c" {
+		t.Fatalf("unexpected second page executable: %+v", second.Executable)
+	}
+
+	var payload map[string]string
+	if err := json.Unmarshal(files[targetPath], &payload); err != nil {
+		t.Fatalf("decode target: %v", err)
+	}
+	if payload["a"] != "A" || payload["b"] != "B" || payload["c"] != "C" {
+		t.Fatalf("unexpected merged target after pagination: %+v", payload)
+	}
+}
+
+func TestRunMaxTranslationsWithForceRedoesHeadOfQueue(t *testing.T) {
+	svc := newTestService()
+	sourcePath := "/tmp/source.json"
+	targetPath := "/tmp/out.json"
+	files := map[string][]byte{
+		sourcePath: []byte(`{"a":"A","b":"B","c":"C"}`),
+		targetPath: []byte(`{}`),
+	}
+	var lockState lockfile.File
+	svc.loadConfig = func(_ string) (*config.I18NConfig, error) {
+		cfg := testConfig(sourcePath, targetPath)
+		return &cfg, nil
+	}
+	svc.readFile = func(path string) ([]byte, error) {
+		content, ok := files[path]
+		if !ok {
+			return nil, os.ErrNotExist
+		}
+		return content, nil
+	}
+	svc.writeFile = func(path string, content []byte) error {
+		files[path] = append([]byte(nil), content...)
+		return nil
+	}
+	svc.loadLock = func(_ string) (*lockfile.File, error) {
+		cloned := lockState
+		if cloned.RunCompleted == nil {
+			cloned.RunCompleted = map[string]lockfile.RunCompletion{}
+		}
+		if cloned.RunCheckpoint == nil {
+			cloned.RunCheckpoint = map[string]lockfile.RunCheckpoint{}
+		}
+		return &cloned, nil
+	}
+	svc.saveLock = func(_ string, f lockfile.File) error {
+		lockState = f
+		return nil
+	}
+	translated := map[string]int{}
+	svc.translate = func(_ context.Context, req translator.Request) (string, error) {
+		translated[req.Source]++
+		return strings.ToUpper(req.Source), nil
+	}
+
+	if _, err := svc.Run(context.Background(), Input{MaxTranslations: 2}); err != nil {
+		t.Fatalf("first page: %v", err)
+	}
+	second, err := svc.Run(context.Background(), Input{Force: true, MaxTranslations: 2})
+	if err != nil {
+		t.Fatalf("forced second page: %v", err)
+	}
+	if second.ExecutableTotal != 2 || second.DeferredByLimit != 1 {
+		t.Fatalf("unexpected forced page report: %+v", second)
+	}
+	if translated["A"] != 2 || translated["B"] != 2 || translated["C"] != 0 {
+		t.Fatalf("expected force+limit to redo head keys only, got %+v", translated)
+	}
+}
+
+func TestRunRejectsNegativeMaxTranslations(t *testing.T) {
+	svc := newTestService()
+	sourcePath := "/tmp/source.json"
+	targetPath := "/tmp/out.json"
+	svc.loadConfig = func(_ string) (*config.I18NConfig, error) {
+		cfg := testConfig(sourcePath, targetPath)
+		return &cfg, nil
+	}
+	svc.readFile = func(path string) ([]byte, error) {
+		if path == sourcePath {
+			return []byte(`{"a":"A"}`), nil
+		}
+		return nil, os.ErrNotExist
+	}
+
+	_, err := svc.Run(context.Background(), Input{MaxTranslations: -1})
+	if err == nil || !strings.Contains(err.Error(), "invalid max translations") {
+		t.Fatalf("expected invalid max translations error, got %v", err)
+	}
+}
+
 func TestRunDoesNotSkipWhenSourceTextChanges(t *testing.T) {
 	svc := newTestService()
 	sourcePath := "/tmp/source.json"
@@ -490,6 +678,69 @@ func TestRunDoesNotSkipWhenSourceTextChanges(t *testing.T) {
 
 	if report.SkippedByLock != 0 || report.ExecutableTotal != 1 {
 		t.Fatalf("expected changed source to be executable, got %+v", report)
+	}
+}
+
+func TestRunTranslatesOnlyModifiedKeyForJSONWithLockState(t *testing.T) {
+	svc := newTestService()
+	sourcePath := "/tmp/source.json"
+	targetPath := "/tmp/out.json"
+	svc.loadConfig = func(_ string) (*config.I18NConfig, error) {
+		cfg := testConfig(sourcePath, targetPath)
+		return &cfg, nil
+	}
+	svc.readFile = func(path string) ([]byte, error) {
+		switch path {
+		case sourcePath:
+			return []byte(`{"title":"Title","cta":"New CTA"}`), nil
+		case targetPath:
+			return []byte(`{"title":"Titre","cta":"Ancien CTA"}`), nil
+		default:
+			return nil, os.ErrNotExist
+		}
+	}
+	svc.loadLock = func(_ string) (*lockfile.File, error) {
+		return &lockfile.File{RunCompleted: map[string]lockfile.RunCompletion{
+			taskIdentity(targetPath, "title"): {SourceHash: hashSourceText("Title")},
+			taskIdentity(targetPath, "cta"):   {SourceHash: hashSourceText("Old CTA")},
+		}}, nil
+	}
+
+	var translated []string
+	svc.translate = func(_ context.Context, req translator.Request) (string, error) {
+		translated = append(translated, req.Source)
+		return "Nouvel CTA", nil
+	}
+
+	var written []byte
+	svc.writeFile = func(path string, content []byte) error {
+		if path != targetPath {
+			t.Fatalf("unexpected write path %q", path)
+		}
+		written = append([]byte(nil), content...)
+		return nil
+	}
+
+	report, err := svc.Run(context.Background(), Input{})
+	if err != nil {
+		t.Fatalf("run execution: %v", err)
+	}
+	if report.SkippedByLock != 1 || report.ExecutableTotal != 1 {
+		t.Fatalf("expected one lock skip and one executable task, got %+v", report)
+	}
+	if len(translated) != 1 || translated[0] != "New CTA" {
+		t.Fatalf("expected only modified key translation call, got %v", translated)
+	}
+
+	var payload map[string]string
+	if err := json.Unmarshal(written, &payload); err != nil {
+		t.Fatalf("decode written json: %v", err)
+	}
+	if payload["title"] != "Titre" {
+		t.Fatalf("expected unchanged key preserved, got %q", payload["title"])
+	}
+	if payload["cta"] != "Nouvel CTA" {
+		t.Fatalf("expected modified key translated, got %q", payload["cta"])
 	}
 }
 
@@ -1488,6 +1739,61 @@ func TestRunWritesMarkdownUsingSourceTemplateWhenTargetMissing(t *testing.T) {
 	}
 }
 
+func TestRunMarkdownParityScopeRetryFixesFlush(t *testing.T) {
+	svc := newTestService()
+	sourcePath := "/tmp/source.md"
+	targetPath := "/tmp/out.md"
+	source := "Para line one\nline two\n"
+
+	keys, err := translationfileparser.MarkdownParser{}.Parse([]byte(source))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	nKeys := len(keys)
+	if nKeys < 1 {
+		t.Fatalf("expected at least one markdown key, got %d", nKeys)
+	}
+
+	svc.loadConfig = func(_ string) (*config.I18NConfig, error) {
+		cfg := testConfig(sourcePath, targetPath)
+		return &cfg, nil
+	}
+	svc.readFile = func(path string) ([]byte, error) {
+		switch path {
+		case sourcePath:
+			return []byte(source), nil
+		default:
+			return nil, os.ErrNotExist
+		}
+	}
+	var calls atomic.Int32
+	svc.translate = func(_ context.Context, req translator.Request) (string, error) {
+		if int(calls.Add(1)) <= nKeys {
+			return req.Source + "\n\n# Injected\n", nil
+		}
+		return "FIXED_SEGMENT", nil
+	}
+	var written []byte
+	svc.writeFile = func(path string, content []byte) error {
+		if path != targetPath {
+			t.Fatalf("unexpected write path %q", path)
+		}
+		written = append([]byte(nil), content...)
+		return nil
+	}
+
+	_, err = svc.Run(context.Background(), Input{Workers: 1})
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if !strings.Contains(string(written), "FIXED_SEGMENT") {
+		t.Fatalf("expected retried translation in output, got %q", string(written))
+	}
+	if strings.Contains(string(written), "# Injected") {
+		t.Fatalf("did not expect injected heading after retry, got %q", string(written))
+	}
+}
+
 func TestRunReportsMarkdownPlaceholderFallbackWarningsFromEarlyTargetFlush(t *testing.T) {
 	svc := newTestService()
 	sourcePath := "/tmp/source.md"
@@ -1526,14 +1832,20 @@ func TestRunReportsMarkdownPlaceholderFallbackWarningsFromEarlyTargetFlush(t *te
 		t.Fatalf("run execution: %v", err)
 	}
 
-	if string(written) != source {
-		t.Fatalf("expected source markdown fallback content after unrecoverable placeholder corruption, got %q", string(written))
+	// Corrupted HLMDPH tokens fail segment validation (retries + correction rounds) before flush,
+	// so the bad translation never reaches marshal fallback.
+	if report.Failed != 1 {
+		t.Fatalf("expected 1 failed task from markdown placeholder corruption, got failed=%d report=%+v", report.Failed, report)
 	}
-	if len(report.Warnings) == 0 {
-		t.Fatalf("expected markdown placeholder fallback warning in report")
+	if len(written) != 0 {
+		t.Fatalf("expected no write when translation tasks fail validation, got %q", string(written))
 	}
-	if !strings.Contains(strings.Join(report.Warnings, "\n"), "fell back to source") {
-		t.Fatalf("expected fallback warning text, got %+v", report.Warnings)
+	if len(report.Failures) != 1 {
+		t.Fatalf("expected 1 failure detail, got %+v", report.Failures)
+	}
+	reason := strings.ToLower(report.Failures[0].Reason)
+	if !strings.Contains(reason, "placeholder") && !strings.Contains(reason, "validation") {
+		t.Fatalf("expected failure reason about validation or placeholder, got %q", report.Failures[0].Reason)
 	}
 }
 
@@ -1583,6 +1895,605 @@ func TestRunWritesMDXUsingSourceTemplateWhenTargetMissing(t *testing.T) {
 	if !strings.Contains(out, "FR(Run command.)") {
 		t.Fatalf("expected prose translated, got %q", out)
 	}
+}
+
+func TestRunWritesLiquidUsingSourceTemplateWhenTargetMissing(t *testing.T) {
+	svc := newTestService()
+	sourcePath := "/tmp/source.liquid"
+	targetPath := "/tmp/out.liquid"
+	source := `<section>
+  <h1>Welcome back</h1>
+  <p>Hello {{ customer.first_name }}.</p>
+  {{ 'header.navigation.home' | t }}
+</section>
+`
+
+	svc.loadConfig = func(_ string) (*config.I18NConfig, error) {
+		cfg := testConfig(sourcePath, targetPath)
+		return &cfg, nil
+	}
+	svc.readFile = func(path string) ([]byte, error) {
+		switch path {
+		case sourcePath:
+			return []byte(source), nil
+		default:
+			return nil, os.ErrNotExist
+		}
+	}
+	svc.translate = func(_ context.Context, req translator.Request) (string, error) {
+		return "FR(" + req.Source + ")", nil
+	}
+
+	var written []byte
+	svc.writeFile = func(path string, content []byte) error {
+		if path != targetPath {
+			t.Fatalf("unexpected write path %q", path)
+		}
+		written = append([]byte(nil), content...)
+		return nil
+	}
+
+	_, err := svc.Run(context.Background(), Input{})
+	if err != nil {
+		t.Fatalf("run execution: %v", err)
+	}
+
+	out := string(written)
+	if !strings.Contains(out, "<h1>FR(Welcome back)</h1>") {
+		t.Fatalf("expected heading translated, got %q", out)
+	}
+	if !strings.Contains(out, "{{ customer.first_name }}") {
+		t.Fatalf("expected Liquid variable preserved, got %q", out)
+	}
+	if !strings.Contains(out, "{{ 'header.navigation.home' | t }}") {
+		t.Fatalf("expected Shopify translation call preserved, got %q", out)
+	}
+	if strings.Contains(out, "FR({{ 'header.navigation.home' | t }})") {
+		t.Fatalf("did not expect Shopify translation key call translated, got %q", out)
+	}
+}
+
+func TestRunWritesJSTSLocaleModuleUsingSourceTemplateWhenTargetMissing(t *testing.T) {
+	svc := newTestService()
+	sourcePath := "/tmp/source.ts"
+	targetPath := "/tmp/out.ts"
+	source := `import type { Messages } from "./types";
+
+// Landing page copy.
+export const messages: Messages = {
+  home: {
+    title: "Welcome {name}",
+    cta: 'Start now',
+  },
+  legal: ` + "`Terms & conditions`" + `,
+} as const;
+`
+
+	svc.loadConfig = func(_ string) (*config.I18NConfig, error) {
+		cfg := testConfig(sourcePath, targetPath)
+		return &cfg, nil
+	}
+	svc.readFile = func(path string) ([]byte, error) {
+		switch path {
+		case sourcePath:
+			return []byte(source), nil
+		default:
+			return nil, os.ErrNotExist
+		}
+	}
+	svc.translate = func(_ context.Context, req translator.Request) (string, error) {
+		return "FR(" + req.Source + ")", nil
+	}
+
+	var written []byte
+	svc.writeFile = func(path string, content []byte) error {
+		if path != targetPath {
+			t.Fatalf("unexpected write path %q", path)
+		}
+		written = append([]byte(nil), content...)
+		return nil
+	}
+
+	report, err := svc.Run(context.Background(), Input{Workers: 1})
+	if err != nil {
+		t.Fatalf("run js/ts execution: %v", err)
+	}
+	if report.Failed != 0 || report.ExecutableTotal != 3 || report.Succeeded != 3 {
+		t.Fatalf("unexpected js/ts run report: %+v", report)
+	}
+
+	out := string(written)
+	for _, want := range []string{
+		`import type { Messages } from "./types";`,
+		`// Landing page copy.`,
+		`export const messages: Messages = {`,
+		`title: "FR(Welcome {name})"`,
+		`cta: 'FR(Start now)'`,
+		"`FR(Terms & conditions)`",
+		"} as const;",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected JS/TS output to contain %q, got %q", want, out)
+		}
+	}
+}
+
+func TestRunDryRunPlansJSTSLocaleModuleKeys(t *testing.T) {
+	svc := newTestService()
+	sourcePath := "/tmp/source.ts"
+	targetPath := "/tmp/out.ts"
+	source := `export default {
+  home: {
+    title: "Welcome {name}",
+    cta: "Start now",
+  },
+};`
+
+	svc.loadConfig = func(_ string) (*config.I18NConfig, error) {
+		cfg := testConfig(sourcePath, targetPath)
+		return &cfg, nil
+	}
+	svc.readFile = func(path string) ([]byte, error) {
+		switch path {
+		case sourcePath:
+			return []byte(source), nil
+		default:
+			return nil, os.ErrNotExist
+		}
+	}
+
+	report, err := svc.Run(context.Background(), Input{DryRun: true})
+	if err != nil {
+		t.Fatalf("run dry-run: %v", err)
+	}
+	if report.ExecutableTotal != 2 || len(report.Executable) != 2 {
+		t.Fatalf("expected two JS/TS tasks, got %+v", report)
+	}
+	got := map[string]string{}
+	for _, task := range report.Executable {
+		got[task.EntryKey] = task.SourceText
+	}
+	if got["home.title"] != "Welcome {name}" || got["home.cta"] != "Start now" {
+		t.Fatalf("unexpected JS/TS dry-run tasks: %#v", got)
+	}
+}
+
+func TestRunJSTSValidationRejectsMissingPlaceholder(t *testing.T) {
+	svc := newTestService()
+	sourcePath := "/tmp/source.ts"
+	targetPath := "/tmp/out.ts"
+	source := `export default { title: "Welcome {name}" };`
+
+	svc.loadConfig = func(_ string) (*config.I18NConfig, error) {
+		cfg := testConfig(sourcePath, targetPath)
+		return &cfg, nil
+	}
+	svc.readFile = func(path string) ([]byte, error) {
+		switch path {
+		case sourcePath:
+			return []byte(source), nil
+		default:
+			return nil, os.ErrNotExist
+		}
+	}
+	svc.translate = func(_ context.Context, _ translator.Request) (string, error) {
+		return "Bienvenue", nil
+	}
+	svc.writeFile = func(_ string, _ []byte) error {
+		t.Fatal("write should not be called when JS/TS placeholder validation fails")
+		return nil
+	}
+
+	report, err := svc.Run(context.Background(), Input{Workers: 1})
+	if err != nil {
+		t.Fatalf("run execution: %v", err)
+	}
+	if report.Failed != 1 || report.Succeeded != 0 {
+		t.Fatalf("expected failed task from JS/TS placeholder validation, got %+v", report)
+	}
+	if len(report.Failures) != 1 || !strings.Contains(strings.ToLower(report.Failures[0].Reason), "placeholder") {
+		t.Fatalf("expected placeholder failure, got %+v", report.Failures)
+	}
+}
+
+func TestRunWritesRealisticLiquidTemplateForMultipleLocales(t *testing.T) {
+	svc := newTestService()
+	sourcePath := "/tmp/source.liquid"
+	targetPattern := "/tmp/out/{{target}}/section.liquid"
+	source := realisticLiquidRunFixture()
+
+	svc.loadConfig = func(_ string) (*config.I18NConfig, error) {
+		cfg := testConfig(sourcePath, targetPattern)
+		cfg.Locales.Targets = []string{"fr", "es"}
+		cfg.Groups["default"] = config.GroupConfig{
+			Targets: []string{"fr", "es"},
+			Buckets: []string{"ui"},
+		}
+		return &cfg, nil
+	}
+	svc.readFile = func(path string) ([]byte, error) {
+		switch filepath.ToSlash(path) {
+		case sourcePath:
+			return []byte(source), nil
+		default:
+			return nil, os.ErrNotExist
+		}
+	}
+	svc.translate = func(_ context.Context, req translator.Request) (string, error) {
+		trimmed := strings.TrimSpace(req.Source)
+		if trimmed == "" {
+			return req.Source, nil
+		}
+		core := strings.ToUpper(req.TargetLanguage) + "(" + strings.Join(strings.Fields(trimmed), " ") + ")"
+		start := strings.Index(req.Source, trimmed)
+		end := start + len(trimmed)
+		return req.Source[:start] + core + req.Source[end:], nil
+	}
+
+	written := map[string]string{}
+	svc.writeFile = func(path string, content []byte) error {
+		written[filepath.ToSlash(path)] = string(content)
+		return nil
+	}
+
+	report, err := svc.Run(context.Background(), Input{Workers: 1})
+	if err != nil {
+		t.Fatalf("run liquid e2e: %v", err)
+	}
+	expectedSucceeded := 4 * 2
+	if report.Failed != 0 || report.ExecutableTotal != expectedSucceeded || report.Succeeded != expectedSucceeded {
+		t.Fatalf("unexpected liquid run report: %+v", report)
+	}
+	if len(written) != 2 {
+		t.Fatalf("expected two target writes, got %d: %v", len(written), written)
+	}
+
+	for _, tc := range []struct {
+		locale string
+		prefix string
+	}{
+		{locale: "fr", prefix: "FR"},
+		{locale: "es", prefix: "ES"},
+	} {
+		out := written["/tmp/out/"+tc.locale+"/section.liquid"]
+		if out == "" {
+			t.Fatalf("missing written output for %s: %v", tc.locale, written)
+		}
+		if !strings.Contains(out, tc.prefix+"(Welcome back, {{ customer.first_name }}!)") {
+			t.Fatalf("expected translated greeting with Liquid output preserved for %s, got %q", tc.locale, out)
+		}
+		if !strings.Contains(out, tc.prefix+"(Welcome to the shop)") {
+			t.Fatalf("expected translated else branch for %s, got %q", tc.locale, out)
+		}
+		if !strings.Contains(out, tc.prefix+"(Checkout now)") {
+			t.Fatalf("expected capture body translated for %s, got %q", tc.locale, out)
+		}
+		if !strings.Contains(out, tc.prefix+"(Add {{ product.title }} to cart)") {
+			t.Fatalf("expected product button text translated for %s, got %q", tc.locale, out)
+		}
+		assertLiquidRunOutputPreserved(t, out)
+	}
+}
+
+func TestRunDryRunPlansLiquidSourceCopyNotTranslationKeys(t *testing.T) {
+	svc := newTestService()
+	sourcePath := "/tmp/source.liquid"
+	targetPath := "/tmp/out.liquid"
+	source := `<p>Hello {{ customer.first_name }}.</p>
+{{ 'header.navigation.home' | t }}
+`
+
+	svc.loadConfig = func(_ string) (*config.I18NConfig, error) {
+		cfg := testConfig(sourcePath, targetPath)
+		return &cfg, nil
+	}
+	svc.readFile = func(path string) ([]byte, error) {
+		switch path {
+		case sourcePath:
+			return []byte(source), nil
+		default:
+			return nil, os.ErrNotExist
+		}
+	}
+
+	report, err := svc.Run(context.Background(), Input{DryRun: true})
+	if err != nil {
+		t.Fatalf("run dry-run: %v", err)
+	}
+	if report.ExecutableTotal != 1 || len(report.Executable) != 1 {
+		t.Fatalf("expected one Liquid task, got %+v", report)
+	}
+	task := report.Executable[0]
+	if !strings.HasPrefix(task.EntryKey, "liquid.") {
+		t.Fatalf("expected liquid entry key, got %q", task.EntryKey)
+	}
+	if !strings.Contains(task.SourceText, "Hello") || !strings.Contains(task.SourceText, "HLLQPH_") {
+		t.Fatalf("expected visible source copy with protected Liquid placeholder, got %q", task.SourceText)
+	}
+	if strings.Contains(task.SourceText, "header.navigation.home") {
+		t.Fatalf("did not expect Shopify locale key call to become source text, got %q", task.SourceText)
+	}
+}
+
+func TestRunLiquidValidationRejectsMissingPlaceholder(t *testing.T) {
+	svc := newTestService()
+	sourcePath := "/tmp/source.liquid"
+	targetPath := "/tmp/out.liquid"
+	source := `<p>Hello {{ customer.first_name }}.</p>`
+
+	svc.loadConfig = func(_ string) (*config.I18NConfig, error) {
+		cfg := testConfig(sourcePath, targetPath)
+		return &cfg, nil
+	}
+	svc.readFile = func(path string) ([]byte, error) {
+		switch path {
+		case sourcePath:
+			return []byte(source), nil
+		default:
+			return nil, os.ErrNotExist
+		}
+	}
+	svc.translate = func(_ context.Context, _ translator.Request) (string, error) {
+		return "Bonjour.", nil
+	}
+	svc.writeFile = func(_ string, _ []byte) error {
+		t.Fatal("write should not be called when Liquid placeholder validation fails")
+		return nil
+	}
+
+	report, err := svc.Run(context.Background(), Input{Workers: 1})
+	if err != nil {
+		t.Fatalf("run execution: %v", err)
+	}
+	if report.Failed != 1 {
+		t.Fatalf("expected failed task from Liquid placeholder validation, got failed=%d report=%+v", report.Failed, report)
+	}
+	if len(report.Failures) != 1 || !strings.Contains(strings.ToLower(report.Failures[0].Reason), "liquid internal placeholder") {
+		t.Fatalf("expected Liquid placeholder failure, got %+v", report.Failures)
+	}
+}
+
+func TestRunLiquidExistingTargetFallbackPreservesOldSegmentsAndTranslatesNewOnes(t *testing.T) {
+	svc := newTestService()
+	sourcePath := "/tmp/source.liquid"
+	targetPath := "/tmp/out.liquid"
+	source := []byte(`<section>
+  <h1>Welcome back</h1>
+  <p>Hello {{ customer.first_name }}.</p>
+  <p>New arrivals are ready.</p>
+</section>
+`)
+	target := []byte(`<section>
+  <h1>Bienvenue</h1>
+  <p>Bonjour {{ customer.first_name }}.</p>
+</section>
+`)
+
+	entries, err := translationfileparser.LiquidParser{}.Parse(source)
+	if err != nil {
+		t.Fatalf("parse liquid source: %v", err)
+	}
+	newKey := liquidKeyForSourceText(t, entries, "New arrivals are ready.")
+
+	svc.loadConfig = func(_ string) (*config.I18NConfig, error) {
+		cfg := testConfig(sourcePath, targetPath)
+		return &cfg, nil
+	}
+	svc.readFile = func(path string) ([]byte, error) {
+		switch path {
+		case sourcePath:
+			return source, nil
+		case targetPath:
+			return target, nil
+		default:
+			return nil, os.ErrNotExist
+		}
+	}
+	svc.translate = func(_ context.Context, req translator.Request) (string, error) {
+		return "FR(" + req.Source + ")", nil
+	}
+
+	var written []byte
+	svc.writeFile = func(path string, content []byte) error {
+		if path != targetPath {
+			t.Fatalf("unexpected write path %q", path)
+		}
+		written = append([]byte(nil), content...)
+		return nil
+	}
+
+	report, err := svc.Run(context.Background(), Input{
+		Workers: 1,
+		FixTargets: []FixTarget{{
+			SourcePath:   sourcePath,
+			TargetPath:   targetPath,
+			TargetLocale: "fr",
+			EntryKey:     newKey,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("run liquid target fallback: %v", err)
+	}
+	if report.Failed != 0 || report.Succeeded != 1 {
+		t.Fatalf("unexpected target fallback report: %+v", report)
+	}
+
+	out := string(written)
+	if !strings.Contains(out, "<h1>Bienvenue</h1>") {
+		t.Fatalf("expected existing target heading preserved, got %q", out)
+	}
+	if !strings.Contains(out, "<p>Bonjour {{ customer.first_name }}.</p>") {
+		t.Fatalf("expected existing target paragraph preserved, got %q", out)
+	}
+	if !strings.Contains(out, "<p>FR(New arrivals are ready.)</p>") {
+		t.Fatalf("expected new source segment translated, got %q", out)
+	}
+	if strings.Contains(out, "FR(Welcome back)") || strings.Contains(out, "FR(Hello") {
+		t.Fatalf("expected old target segments preserved without retranslation, got %q", out)
+	}
+}
+
+func TestRunLiquidSkipsCompletedEntriesAndFlushesCheckpointedTemplate(t *testing.T) {
+	svc := newTestService()
+	sourcePath := "/tmp/source.liquid"
+	targetPath := "/tmp/out.liquid"
+	source := []byte(`<section>
+  <h1>Welcome back</h1>
+  <p>Checkout now</p>
+</section>
+`)
+	entries, err := translationfileparser.LiquidParser{}.Parse(source)
+	if err != nil {
+		t.Fatalf("parse liquid source: %v", err)
+	}
+
+	now := time.Unix(1700000000, 0).UTC()
+	completed := make(map[string]lockfile.RunCompletion, len(entries))
+	checkpoint := make(map[string]lockfile.RunCheckpoint, len(entries))
+	for key, value := range entries {
+		id := taskIdentity(targetPath, key)
+		translated := "FR(" + value + ")"
+		completed[id] = lockfile.RunCompletion{SourceHash: hashSourceText(value)}
+		checkpoint[id] = lockfile.RunCheckpoint{
+			RunID:        "run_1",
+			TargetPath:   targetPath,
+			SourcePath:   sourcePath,
+			TargetLocale: "fr",
+			EntryKey:     key,
+			Value:        translated,
+			SourceHash:   hashSourceText(value),
+			UpdatedAt:    now,
+		}
+	}
+
+	svc.loadConfig = func(_ string) (*config.I18NConfig, error) {
+		cfg := testConfig(sourcePath, targetPath)
+		return &cfg, nil
+	}
+	svc.loadLock = func(_ string) (*lockfile.File, error) {
+		return &lockfile.File{
+			LocaleStates:  map[string]lockfile.LocaleCheckpoint{},
+			ActiveRunID:   "run_1",
+			RunCompleted:  completed,
+			RunCheckpoint: checkpoint,
+		}, nil
+	}
+	svc.readFile = func(path string) ([]byte, error) {
+		switch path {
+		case sourcePath:
+			return source, nil
+		default:
+			return nil, os.ErrNotExist
+		}
+	}
+	svc.translate = func(_ context.Context, _ translator.Request) (string, error) {
+		return "", errors.New("translate should not be called for completed liquid entries")
+	}
+
+	var written []byte
+	svc.writeFile = func(path string, content []byte) error {
+		if path != targetPath {
+			t.Fatalf("unexpected write path %q", path)
+		}
+		written = append([]byte(nil), content...)
+		return nil
+	}
+
+	report, err := svc.Run(context.Background(), Input{Workers: 1})
+	if err != nil {
+		t.Fatalf("run liquid from checkpoint: %v", err)
+	}
+	if report.ExecutableTotal != 0 || report.SkippedByLock != len(entries) {
+		t.Fatalf("expected all liquid entries skipped by lock, got %+v", report)
+	}
+
+	out := string(written)
+	if !strings.Contains(out, "<h1>FR(Welcome back)</h1>") || !strings.Contains(out, "<p>FR(Checkout now)</p>") {
+		t.Fatalf("expected checkpointed liquid translations flushed, got %q", out)
+	}
+}
+
+func realisticLiquidRunFixture() string {
+	return `<section class="account-summary">
+  {% if customer %}
+    <h1>Welcome back, {{ customer.first_name }}!</h1>
+  {% else %}
+    <h1>Welcome to the shop</h1>
+  {% endif %}
+
+  {% capture cta_text %}
+    Checkout now
+  {% endcapture %}
+
+  <a href="{{ routes.cart_url }}" class="button" {% if cart.item_count == 0 %} aria-disabled="true"{% endif %}>
+    {{ cta_text }}
+  </a>
+
+  <ul>
+    {% for product in collections.frontpage.products %}
+      <li>
+        <span>{{ product.title }}</span>
+        <button type="button" data-product-id="{{ product.id }}">
+          Add {{ product.title }} to cart
+        </button>
+      </li>
+    {% endfor %}
+  </ul>
+
+  {{ 'general.accessibility.skip_to_content' | t }}
+
+  {% comment %}
+    <p>Do not translate this comment</p>
+  {% endcomment %}
+  {% raw %}
+    <p>Do not translate raw {{ token }}</p>
+  {% endraw %}
+  {% schema %}
+  {"name": "Account summary", "settings": [{"type": "text", "id": "heading", "label": "Heading"}]}
+  {% endschema %}
+  {% javascript %}
+    console.log("Do not translate js");
+  {% endjavascript %}
+  {% stylesheet %}
+    .account-summary::before { content: "Do not translate css"; }
+  {% endstylesheet %}
+</section>
+`
+}
+
+func assertLiquidRunOutputPreserved(t *testing.T, out string) {
+	t.Helper()
+	for _, want := range []string{
+		"{% if customer %}",
+		"{% endif %}",
+		"{% if cart.item_count == 0 %} aria-disabled=\"true\"{% endif %}",
+		"{% for product in collections.frontpage.products %}",
+		"{% endfor %}",
+		"{{ 'general.accessibility.skip_to_content' | t }}",
+		"<p>Do not translate this comment</p>",
+		"<p>Do not translate raw {{ token }}</p>",
+		`{"name": "Account summary", "settings": [{"type": "text", "id": "heading", "label": "Heading"}]}`,
+		`console.log("Do not translate js");`,
+		`.account-summary::before { content: "Do not translate css"; }`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected output to preserve %q, got %q", want, out)
+		}
+	}
+	if strings.Contains(out, "FR(Do not translate") || strings.Contains(out, "ES(Do not translate") || strings.Contains(out, "FR(Account summary") || strings.Contains(out, "ES(Account summary") {
+		t.Fatalf("expected skipped Liquid regions to remain untranslated, got %q", out)
+	}
+}
+
+func liquidKeyForSourceText(t *testing.T, entries map[string]string, sourceText string) string {
+	t.Helper()
+	for key, value := range entries {
+		if value == sourceText {
+			return key
+		}
+	}
+	t.Fatalf("expected source text %q in liquid entries %#v", sourceText, entries)
+	return ""
 }
 
 func TestRunWritesXLIFFWithInsertedUnitWhenExistingTargetPresent(t *testing.T) {
@@ -1818,6 +2729,121 @@ func TestRunWritesMarkdownWithInsertedSectionWhenExistingTargetPresent(t *testin
 	}
 }
 
+func TestRunMarkdownInsertionSkipsFollowingLegacyTaskHashEntries(t *testing.T) {
+	sourcePath := "/tmp/source.md"
+	targetPath := "/tmp/out.md"
+	sourceBefore := "# Guide\n\nExisting intro.\n\nExisting outro.\n"
+	sourceAfter := "# Guide\n\nExisting intro.\n\nNew section added.\n\nExisting outro.\n"
+	targetBefore := "# Guide\n\nIntro existant.\n\nConclusion existante.\n"
+	cfg := testConfig(sourcePath, targetPath)
+
+	planner := newTestService()
+	planner.readFile = func(path string) ([]byte, error) {
+		if path == sourcePath {
+			return []byte(sourceBefore), nil
+		}
+		return nil, os.ErrNotExist
+	}
+	beforeTasks, _, err := planner.planTasks(&cfg, "", "", nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("plan before tasks: %v", err)
+	}
+	if len(beforeTasks) == 0 {
+		t.Fatalf("expected markdown tasks before insertion")
+	}
+
+	completed := map[string]lockfile.RunCompletion{}
+	for _, task := range beforeTasks {
+		completed[taskIdentity(task.TargetPath, task.EntryKey)] = lockfile.RunCompletion{
+			SourceHash: taskLockSourceHash(task),
+			TaskHash:   legacyContextSensitiveLockTaskHash(task),
+		}
+	}
+	lockState := &lockfile.File{RunCompleted: completed}
+
+	svc := newTestService()
+	svc.loadConfig = func(_ string) (*config.I18NConfig, error) {
+		return &cfg, nil
+	}
+	svc.loadLock = func(_ string) (*lockfile.File, error) { return lockState, nil }
+	svc.saveLock = func(_ string, f lockfile.File) error {
+		*lockState = f
+		return nil
+	}
+	svc.readFile = func(path string) ([]byte, error) {
+		switch path {
+		case sourcePath:
+			return []byte(sourceAfter), nil
+		case targetPath:
+			return []byte(targetBefore), nil
+		default:
+			return nil, os.ErrNotExist
+		}
+	}
+
+	var translated []string
+	svc.translate = func(_ context.Context, req translator.Request) (string, error) {
+		translated = append(translated, req.Source)
+		if req.Source != "New section added." {
+			t.Fatalf("unexpected translation request for unchanged markdown entry: %q", req.Source)
+		}
+		return "Nouvelle section ajoutee.", nil
+	}
+
+	var written []byte
+	svc.writeFile = func(path string, content []byte) error {
+		if path != targetPath {
+			t.Fatalf("unexpected write path %q", path)
+		}
+		written = append([]byte(nil), content...)
+		return nil
+	}
+
+	report, err := svc.Run(context.Background(), Input{Workers: 1})
+	if err != nil {
+		t.Fatalf("run execution: %v", err)
+	}
+	if report.SkippedByLock != len(beforeTasks) || report.ExecutableTotal != 1 || report.Succeeded != 1 {
+		t.Fatalf("expected only inserted markdown section to execute, got %+v", report)
+	}
+	if len(translated) != 1 || translated[0] != "New section added." {
+		t.Fatalf("expected one translation call for inserted section, got %v", translated)
+	}
+
+	out := string(written)
+	for _, want := range []string{"Intro existant.", "Nouvelle section ajoutee.", "Conclusion existante."} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected output to contain %q, got %q", want, out)
+		}
+	}
+
+	afterPlanner := newTestService()
+	afterPlanner.readFile = func(path string) ([]byte, error) {
+		if path == sourcePath {
+			return []byte(sourceAfter), nil
+		}
+		return nil, os.ErrNotExist
+	}
+	afterTasks, _, err := afterPlanner.planTasks(&cfg, "", "", nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("plan after tasks: %v", err)
+	}
+	var outroTask Task
+	for _, task := range afterTasks {
+		if task.SourceText == "Existing outro." {
+			outroTask = task
+			break
+		}
+	}
+	if outroTask.EntryKey == "" {
+		t.Fatalf("expected task for unchanged trailing markdown section")
+	}
+	completion := lockState.RunCompleted[taskIdentity(targetPath, outroTask.EntryKey)]
+	if got, want := completion.TaskHash, lockTaskHash(outroTask); got != want {
+		t.Fatalf("expected trailing section lock hash migrated to %q, got %q", want, got)
+	}
+}
+
 func TestRunWritesAppleStringsUsingSourceTemplateWhenTargetMissing(t *testing.T) {
 	svc := newTestService()
 	sourcePath := "/tmp/source.strings"
@@ -1869,6 +2895,77 @@ func TestRunWritesAppleStringsUsingSourceTemplateWhenTargetMissing(t *testing.T)
 	}
 	if !strings.Contains(out, `"multiline" = "Premier\nDeuxieme";`) {
 		t.Fatalf("expected multiline translation escaped, got %q", out)
+	}
+}
+
+func TestRunWritesPHPArrayLocaleUsingSourceTemplateWhenTargetMissing(t *testing.T) {
+	svc := newTestService()
+	sourcePath := "/tmp/source.php"
+	targetPath := "/tmp/out.php"
+	source := `<?php
+
+return [
+    // Authentication copy.
+    'auth' => [
+        'failed' => 'These credentials do not match our records.',
+    ],
+    'items' => [
+        'one' => ':count item',
+        'other' => ':count items',
+    ],
+];
+`
+
+	svc.loadConfig = func(_ string) (*config.I18NConfig, error) {
+		cfg := testConfig(sourcePath, targetPath)
+		return &cfg, nil
+	}
+	svc.readFile = func(path string) ([]byte, error) {
+		switch path {
+		case sourcePath:
+			return []byte(source), nil
+		default:
+			return nil, os.ErrNotExist
+		}
+	}
+	svc.translate = func(_ context.Context, req translator.Request) (string, error) {
+		switch req.Source {
+		case "These credentials do not match our records.":
+			return "Ces identifiants ne correspondent pas a nos dossiers.", nil
+		case ":count item":
+			return ":count element", nil
+		case ":count items":
+			return ":count elements", nil
+		default:
+			t.Fatalf("unexpected translation request: %q", req.Source)
+			return "", nil
+		}
+	}
+
+	var written []byte
+	svc.writeFile = func(path string, content []byte) error {
+		if path != targetPath {
+			t.Fatalf("unexpected write path %q", path)
+		}
+		written = append([]byte(nil), content...)
+		return nil
+	}
+
+	_, err := svc.Run(context.Background(), Input{})
+	if err != nil {
+		t.Fatalf("run execution: %v", err)
+	}
+
+	out := string(written)
+	for _, needle := range []string{
+		"// Authentication copy.",
+		"'failed' => 'Ces identifiants ne correspondent pas a nos dossiers.'",
+		"'one' => ':count element'",
+		"'other' => ':count elements'",
+	} {
+		if !strings.Contains(out, needle) {
+			t.Fatalf("expected PHP output to contain %q, got:\n%s", needle, out)
+		}
 	}
 }
 
@@ -2075,6 +3172,79 @@ func TestRunWritesAppleStringsdictWithInsertedKeyWhenExistingTargetPresent(t *te
 	}
 	if !strings.Contains(out, "<key>new</key>\n  <string>Nouveau texte</string>") {
 		t.Fatalf("expected inserted key translated, got %q", out)
+	}
+}
+
+func TestRunWritesAndroidXMLResourcesUsingSourceTemplate(t *testing.T) {
+	svc := newTestService()
+	sourcePath := "/tmp/app/src/main/res/values/strings.xml"
+	targetPath := "/tmp/app/src/main/res/values-fr/strings.xml"
+	source := `<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:xliff="urn:oasis:names:tc:xliff:document:1.2">
+  <!-- keep comment -->
+  <string name="welcome" formatted="true">Hello <xliff:g id="user">%1$s</xliff:g></string>
+  <string name="debug_only" translatable="false">Debug only</string>
+  <plurals name="item_count">
+    <item quantity="one">%d item</item>
+    <item quantity="other">%d items</item>
+  </plurals>
+</resources>
+`
+
+	svc.loadConfig = func(_ string) (*config.I18NConfig, error) {
+		cfg := testConfig(sourcePath, targetPath)
+		return &cfg, nil
+	}
+	svc.readFile = func(path string) ([]byte, error) {
+		switch path {
+		case sourcePath:
+			return []byte(source), nil
+		default:
+			return nil, os.ErrNotExist
+		}
+	}
+	svc.translate = func(_ context.Context, req translator.Request) (string, error) {
+		switch req.Source {
+		case `Hello <xliff:g id="user">%1$s</xliff:g>`:
+			return `Bonjour <xliff:g id="user">%1$s</xliff:g>`, nil
+		case "%d item":
+			return "%d article", nil
+		case "%d items":
+			return "%d articles", nil
+		case "Debug only":
+			t.Fatalf("translatable=false Android string must not be translated")
+			return "", nil
+		default:
+			return req.Source, nil
+		}
+	}
+
+	var written []byte
+	svc.writeFile = func(path string, content []byte) error {
+		if path != targetPath {
+			t.Fatalf("unexpected write path %q", path)
+		}
+		written = append([]byte(nil), content...)
+		return nil
+	}
+
+	_, err := svc.Run(context.Background(), Input{})
+	if err != nil {
+		t.Fatalf("run execution: %v", err)
+	}
+
+	out := string(written)
+	for _, want := range []string{
+		"<!-- keep comment -->",
+		`formatted="true"`,
+		`<string name="debug_only" translatable="false">Debug only</string>`,
+		`Bonjour <xliff:g id="user">%1$s</xliff:g>`,
+		`<item quantity="one">%d article</item>`,
+		`<item quantity="other">%d articles</item>`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected Android XML output to contain %q, got %q", want, out)
+		}
 	}
 }
 
@@ -2427,6 +3597,154 @@ func TestRunPruneRemovesStaleKeysForJSONAndNestedKeys(t *testing.T) {
 	}
 }
 
+func TestRunPruneRemovesStaleLockEntries(t *testing.T) {
+	svc := newTestService()
+	sourcePath := "/tmp/source.json"
+	targetPath := "/tmp/out.json"
+	lockState := &lockfile.File{
+		RunCompleted: map[string]lockfile.RunCompletion{
+			taskIdentity(targetPath, "hello"):        {SourceHash: hashSourceText("Hello")},
+			taskIdentity(targetPath, "nested.title"): {SourceHash: hashSourceText("Title")},
+			taskIdentity(targetPath, "legacy"):       {SourceHash: hashSourceText("Legacy")},
+			taskIdentity(targetPath, "nested.old"):   {SourceHash: hashSourceText("Old")},
+		},
+	}
+	svc.loadConfig = func(_ string) (*config.I18NConfig, error) {
+		cfg := testConfig(sourcePath, targetPath)
+		return &cfg, nil
+	}
+	svc.loadLock = func(_ string) (*lockfile.File, error) { return lockState, nil }
+	svc.saveLock = func(_ string, f lockfile.File) error {
+		*lockState = f
+		return nil
+	}
+	svc.readFile = func(path string) ([]byte, error) {
+		switch path {
+		case sourcePath:
+			return []byte(`{"hello":"Hello","nested.title":"Title"}`), nil
+		case targetPath:
+			return []byte(`{"hello":"Bonjour","nested":{"title":"Titre","old":"Ancien"},"legacy":"Legacy"}`), nil
+		default:
+			return nil, filepath.ErrBadPattern
+		}
+	}
+	svc.translate = func(_ context.Context, req translator.Request) (string, error) {
+		if req.Source == "Hello" {
+			return "Salut", nil
+		}
+		return "Titre mis à jour", nil
+	}
+	svc.writeFile = func(_ string, _ []byte) error { return nil }
+
+	_, err := svc.Run(context.Background(), Input{Prune: true})
+	if err != nil {
+		t.Fatalf("run prune: %v", err)
+	}
+	if _, ok := lockState.RunCompleted[taskIdentity(targetPath, "legacy")]; ok {
+		t.Fatalf("expected legacy lock entry to be pruned, got %+v", lockState.RunCompleted)
+	}
+	if _, ok := lockState.RunCompleted[taskIdentity(targetPath, "nested.old")]; ok {
+		t.Fatalf("expected nested.old lock entry to be pruned, got %+v", lockState.RunCompleted)
+	}
+	if _, ok := lockState.RunCompleted[taskIdentity(targetPath, "hello")]; !ok {
+		t.Fatalf("expected hello lock entry to remain")
+	}
+}
+
+func TestRunUnscopedPrunesStaleLockWithoutPruneFlag(t *testing.T) {
+	svc := newTestService()
+	sourcePath := "/tmp/source.json"
+	targetPath := "/tmp/out.json"
+	lockState := &lockfile.File{
+		RunCompleted: map[string]lockfile.RunCompletion{
+			taskIdentity(targetPath, "hello"):  {SourceHash: hashSourceText("Hello")},
+			taskIdentity(targetPath, "legacy"): {SourceHash: hashSourceText("Legacy")},
+		},
+	}
+	svc.loadConfig = func(_ string) (*config.I18NConfig, error) {
+		cfg := testConfig(sourcePath, targetPath)
+		return &cfg, nil
+	}
+	svc.loadLock = func(_ string) (*lockfile.File, error) { return lockState, nil }
+	svc.saveLock = func(_ string, f lockfile.File) error {
+		*lockState = f
+		return nil
+	}
+	svc.readFile = func(path string) ([]byte, error) {
+		switch path {
+		case sourcePath:
+			return []byte(`{"hello":"Hello"}`), nil
+		case targetPath:
+			return []byte(`{"hello":"Bonjour","legacy":"Legacy"}`), nil
+		default:
+			return nil, filepath.ErrBadPattern
+		}
+	}
+	svc.translate = func(_ context.Context, _ translator.Request) (string, error) {
+		t.Fatal("did not expect translation when all tasks are lock-skipped")
+		return "", nil
+	}
+	svc.writeFile = func(_ string, _ []byte) error {
+		t.Fatal("did not expect writes without --prune")
+		return nil
+	}
+
+	_, err := svc.Run(context.Background(), Input{})
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if _, ok := lockState.RunCompleted[taskIdentity(targetPath, "legacy")]; ok {
+		t.Fatalf("expected stale legacy lock entry to be pruned, got %+v", lockState.RunCompleted)
+	}
+	if _, ok := lockState.RunCompleted[taskIdentity(targetPath, "hello")]; !ok {
+		t.Fatalf("expected hello lock entry to remain")
+	}
+}
+
+func TestRunScopedDoesNotPruneLockOutsideScope(t *testing.T) {
+	svc := newTestService()
+	sourcePath := "/tmp/source.json"
+	targetPath := "/tmp/out.json"
+	legacyID := taskIdentity(targetPath, "legacy")
+	lockState := &lockfile.File{
+		RunCompleted: map[string]lockfile.RunCompletion{
+			taskIdentity(targetPath, "hello"): {SourceHash: hashSourceText("Hello")},
+			legacyID:                          {SourceHash: hashSourceText("Legacy")},
+		},
+	}
+	svc.loadConfig = func(_ string) (*config.I18NConfig, error) {
+		cfg := testConfig(sourcePath, targetPath)
+		return &cfg, nil
+	}
+	svc.loadLock = func(_ string) (*lockfile.File, error) { return lockState, nil }
+	svc.saveLock = func(_ string, f lockfile.File) error {
+		*lockState = f
+		return nil
+	}
+	svc.readFile = func(path string) ([]byte, error) {
+		switch path {
+		case sourcePath:
+			return []byte(`{"hello":"Hello"}`), nil
+		case targetPath:
+			return []byte(`{"hello":"Bonjour","legacy":"Legacy"}`), nil
+		default:
+			return nil, filepath.ErrBadPattern
+		}
+	}
+	svc.translate = func(_ context.Context, _ translator.Request) (string, error) {
+		t.Fatal("did not expect translation when all tasks are lock-skipped")
+		return "", nil
+	}
+
+	_, err := svc.Run(context.Background(), Input{Bucket: "ui"})
+	if err != nil {
+		t.Fatalf("run scoped: %v", err)
+	}
+	if _, ok := lockState.RunCompleted[legacyID]; !ok {
+		t.Fatalf("expected stale lock entry to remain for scoped run, got %+v", lockState.RunCompleted)
+	}
+}
+
 func TestRunWarnsWhenJSONTargetIsMalformedAndFallsBack(t *testing.T) {
 	svc := newTestService()
 	sourcePath := "/tmp/source.json"
@@ -2621,31 +3939,65 @@ func TestRunAggregatesTokenUsageByLocaleAndBatch(t *testing.T) {
 	}
 	svc.translate = func(ctx context.Context, req translator.Request) (string, error) {
 		if req.TargetLanguage == "fr" {
-			translator.SetUsage(ctx, translator.Usage{PromptTokens: 10, CompletionTokens: 4, TotalTokens: 14})
+			translator.SetUsage(ctx, translator.Usage{
+				InputTokens:       10,
+				OutputTokens:      4,
+				TotalTokens:       14,
+				CachedInputTokens: 2,
+				ReasoningTokens:   1,
+				TextInputTokens:   10,
+				TextOutputTokens:  4,
+			})
 			return "Bonjour", nil
 		}
-		translator.SetUsage(ctx, translator.Usage{PromptTokens: 6, CompletionTokens: 3, TotalTokens: 9})
+		translator.SetUsage(ctx, translator.Usage{
+			PromptTokens:             6,
+			CompletionTokens:         3,
+			TotalTokens:              9,
+			CachedInputTokens:        1,
+			ImageInputTokens:         6,
+			AcceptedPredictionTokens: 2,
+		})
 		return "Hola", nil
 	}
 
-	report, err := svc.Run(context.Background(), Input{})
+	var completed Event
+	report, err := svc.Run(context.Background(), Input{OnEvent: func(e Event) {
+		if e.Kind == EventCompleted {
+			completed = e
+		}
+	}})
 	if err != nil {
 		t.Fatalf("run execution: %v", err)
 	}
 	if report.PromptTokens != 16 || report.CompletionTokens != 7 || report.TotalTokens != 23 {
 		t.Fatalf("unexpected token totals: %+v", report.TokenUsage)
 	}
+	if report.InputTokens != 16 || report.OutputTokens != 7 || report.CachedInputTokens != 3 || report.ReasoningTokens != 1 {
+		t.Fatalf("unexpected rich token totals: %+v", report.TokenUsage)
+	}
+	if completed.InputTokens != 16 || completed.OutputTokens != 7 || completed.CachedInputTokens != 3 || completed.ReasoningTokens != 1 || completed.AcceptedPredictionTokens != 2 {
+		t.Fatalf("unexpected rich token totals on completed event: %+v", completed)
+	}
 	if len(report.LocaleUsage) != 2 {
 		t.Fatalf("expected 2 locale usage entries, got %+v", report.LocaleUsage)
 	}
-	if got := report.LocaleUsage["fr"]; got.PromptTokens != 10 || got.CompletionTokens != 4 || got.TotalTokens != 14 {
+	if got := report.LocaleUsage["fr"]; got.PromptTokens != 10 || got.CompletionTokens != 4 || got.TotalTokens != 14 || got.CachedInputTokens != 2 || got.ReasoningTokens != 1 {
 		t.Fatalf("unexpected fr token usage: %+v", got)
 	}
-	if got := report.LocaleUsage["es"]; got.PromptTokens != 6 || got.CompletionTokens != 3 || got.TotalTokens != 9 {
+	if got := report.LocaleUsage["es"]; got.PromptTokens != 6 || got.CompletionTokens != 3 || got.TotalTokens != 9 || got.CachedInputTokens != 1 || got.AcceptedPredictionTokens != 2 {
 		t.Fatalf("unexpected es token usage: %+v", got)
 	}
 	if len(report.Batches) != 2 {
 		t.Fatalf("expected 2 batch usage entries, got %+v", report.Batches)
+	}
+	for _, batch := range report.Batches {
+		if batch.TargetLocale == "fr" && (batch.CachedInputTokens != 2 || batch.ReasoningTokens != 1) {
+			t.Fatalf("unexpected fr batch token usage: %+v", batch.TokenUsage)
+		}
+		if batch.TargetLocale == "es" && (batch.CachedInputTokens != 1 || batch.AcceptedPredictionTokens != 2) {
+			t.Fatalf("unexpected es batch token usage: %+v", batch.TokenUsage)
+		}
 	}
 }
 
@@ -2675,6 +4027,9 @@ func newTestService() *Service {
 		writeFile: func(_ string, _ []byte) error { return nil },
 		translate: func(_ context.Context, req translator.Request) (string, error) {
 			return strings.ToUpper(req.Source), nil
+		},
+		editImage: func(_ context.Context, _ translator.ImageEditRequest) ([]byte, error) {
+			return []byte("localized-image"), nil
 		},
 		newParser: translationfileparser.NewDefaultStrategy,
 		now:       func() time.Time { return now },
@@ -2773,7 +4128,7 @@ llm:
 	svc := newTestService()
 	svc.readFile = os.ReadFile
 
-	tasks, err := svc.planTasks(cfg, "", "", nil, nil)
+	tasks, _, err := svc.planTasks(cfg, "", "", nil, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("plan tasks: %v", err)
 	}
@@ -2789,6 +4144,147 @@ llm:
 		if _, ok := targets[target]; !ok {
 			t.Fatalf("expected planned target %q, got %+v", target, tasks)
 		}
+	}
+}
+
+func TestPlanTasksFixTargetsFiltersTasks(t *testing.T) {
+	dir := t.TempDir()
+	sourcePath := filepath.Join(dir, "en.json")
+	if err := os.WriteFile(sourcePath, []byte(`{"a":"one","b":"two"}`), 0o644); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+	targetPath := filepath.Join(dir, "fr.json")
+	configPath := filepath.Join(dir, "i18n.yml")
+	configContent := `
+locales:
+  source: en
+  targets:
+    - fr
+buckets:
+  ui:
+    files:
+      - from: ` + sourcePath + `
+        to: ` + targetPath + `
+groups:
+  default:
+    targets: [fr]
+    buckets: [ui]
+llm:
+  profiles:
+    default:
+      provider: openai
+      model: gpt-4.1-mini
+`
+	if err := os.WriteFile(configPath, []byte(configContent), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	svc := newTestService()
+	svc.readFile = os.ReadFile
+
+	all, _, err := svc.planTasks(cfg, "", "", nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("planTasks: %v", err)
+	}
+	if len(all) != 2 {
+		t.Fatalf("expected 2 tasks without filter, got %d", len(all))
+	}
+
+	filtered, warns, err := svc.planTasks(cfg, "", "", nil, nil, []FixTarget{
+		{SourcePath: sourcePath, TargetPath: targetPath, TargetLocale: "fr", EntryKey: "a"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("planTasks with FixTargets: %v", err)
+	}
+	if len(warns) != 0 {
+		t.Fatalf("unexpected warnings: %v", warns)
+	}
+	if len(filtered) != 1 || filtered[0].EntryKey != "a" {
+		t.Fatalf("expected one task for key a, got %+v", filtered)
+	}
+
+	_, warns, err = svc.planTasks(cfg, "", "", nil, nil, []FixTarget{
+		{SourcePath: sourcePath, TargetPath: targetPath, TargetLocale: "fr", EntryKey: "missing"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("planTasks: %v", err)
+	}
+	if len(warns) != 1 || !strings.Contains(warns[0], "fix target matched no planned task") {
+		t.Fatalf("expected unmatched fix target warning, got %v", warns)
+	}
+}
+
+func TestPlanTasksFixMarkdownScopesIncludesAllKeys(t *testing.T) {
+	dir := t.TempDir()
+	sourcePath := filepath.Join(dir, "en.mdx")
+	if err := os.WriteFile(sourcePath, []byte(`# Hi
+
+Hello
+`), 0o644); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+	targetPath := filepath.Join(dir, "fr.mdx")
+	configPath := filepath.Join(dir, "i18n.yml")
+	configContent := `
+locales:
+  source: en
+  targets:
+    - fr
+buckets:
+  ui:
+    files:
+      - from: ` + sourcePath + `
+        to: ` + targetPath + `
+groups:
+  default:
+    targets: [fr]
+    buckets: [ui]
+llm:
+  profiles:
+    default:
+      provider: openai
+      model: gpt-4.1-mini
+`
+	if err := os.WriteFile(configPath, []byte(configContent), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	svc := newTestService()
+	svc.readFile = os.ReadFile
+
+	scope := []FixMarkdownScope{
+		{SourcePath: sourcePath, TargetPath: targetPath, TargetLocale: "fr"},
+	}
+	all, _, err := svc.planTasks(cfg, "", "", nil, nil, nil, scope)
+	if err != nil {
+		t.Fatalf("planTasks: %v", err)
+	}
+	if len(all) < 2 {
+		t.Fatalf("expected at least 2 tasks for full MDX file, got %d", len(all))
+	}
+	keys := make(map[string]struct{}, len(all))
+	for _, task := range all {
+		keys[task.EntryKey] = struct{}{}
+	}
+	if len(keys) < 2 {
+		t.Fatalf("expected multiple entry keys, got %v", keys)
+	}
+
+	warnsScope := []FixMarkdownScope{
+		{SourcePath: sourcePath, TargetPath: filepath.Join(dir, "missing.mdx"), TargetLocale: "fr"},
+	}
+	_, warns, err := svc.planTasks(cfg, "", "", nil, nil, nil, warnsScope)
+	if err != nil {
+		t.Fatalf("planTasks: %v", err)
+	}
+	if len(warns) != 1 || !strings.Contains(warns[0], "fix markdown scope matched no planned task") {
+		t.Fatalf("expected unmatched markdown scope warning, got %v", warns)
 	}
 }
 
@@ -2926,9 +4422,18 @@ func TestMarshalTargetFileDispatchParity(t *testing.T) {
 		"/tmp/source.mdx":         []byte("# Hello\n"),
 		"/tmp/source.strings":     []byte("\"hello\" = \"Hello\";\n"),
 		"/tmp/source.stringsdict": []byte("<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>hello</key><string>Hello</string></dict></plist>"),
+		"/tmp/source.xcstrings":   []byte(`{"sourceLanguage":"en","strings":{"hello":{"localizations":{"en":{"stringUnit":{"state":"translated","value":"Hello"}}}}},"version":"1.0"}`),
 		"/tmp/source.csv":         []byte("key,source,target\nhello,Hello,Hello\n"),
 		"/tmp/source.json":        []byte(`{"hello":"Hello"}`),
 		"/tmp/source.arb":         []byte(`{"@@locale":"en","hello":"Hello","@hello":{"description":"Greeting"}}`),
+		"/tmp/source.ftl":         []byte("hello = Hello\n"),
+		"/tmp/source.liquid":      []byte("<p>Hello</p>\n"),
+		"/tmp/source.ts":          []byte(`export default { hello: "Hello" };`),
+		"/tmp/source.xml":         []byte(`<locale><message key="hello">Hello</message></locale>`),
+		"/tmp/source.resx":        []byte(`<root><data name="hello"><value>Hello</value></data></root>`),
+		"/tmp/source.properties":  []byte("hello=Hello\n"),
+		"/tmp/source.srt":         []byte("1\n00:00:00,000 --> 00:00:01,000\nHello\n"),
+		"/tmp/source.vtt":         []byte("WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHello\n"),
 	}
 	svc.readFile = func(path string) ([]byte, error) {
 		if b, ok := sourceTemplate[path]; ok {
@@ -2949,13 +4454,35 @@ func TestMarshalTargetFileDispatchParity(t *testing.T) {
 		{target: "/tmp/out.mdx", source: "/tmp/source.mdx"},
 		{target: "/tmp/out.strings", source: "/tmp/source.strings"},
 		{target: "/tmp/out.stringsdict", source: "/tmp/source.stringsdict"},
+		{target: "/tmp/out.xcstrings", source: "/tmp/source.xcstrings"},
 		{target: "/tmp/out.csv", source: "/tmp/source.csv"},
 		{target: "/tmp/out.json", source: "/tmp/source.json"},
 		{target: "/tmp/out.arb", source: "/tmp/source.arb"},
+		{target: "/tmp/out.ftl", source: "/tmp/source.ftl"},
+		{target: "/tmp/out.liquid", source: "/tmp/source.liquid"},
+		{target: "/tmp/out.ts", source: "/tmp/source.ts"},
+		{target: "/tmp/out.js", source: "/tmp/source.ts"},
+		{target: "/tmp/out.xml", source: "/tmp/source.xml"},
+		{target: "/tmp/out.resx", source: "/tmp/source.resx"},
+		{target: "/tmp/out.properties", source: "/tmp/source.properties"},
+		{target: "/tmp/out.srt", source: "/tmp/source.srt"},
+		{target: "/tmp/out.vtt", source: "/tmp/source.vtt"},
 	}
 
 	for _, tc := range cases {
-		content, warnings, err := svc.marshalTargetFile(tc.target, tc.source, "en", "fr", map[string]string{"hello": "Bonjour"}, map[string]string{"hello": "Bonjour"}, nil)
+		values := map[string]string{"hello": "Bonjour"}
+		ext := strings.ToLower(filepath.Ext(tc.target))
+		if ext == ".liquid" || ext == ".srt" || ext == ".vtt" || ext == ".md" || ext == ".mdx" {
+			entries, err := svc.newParser().Parse(tc.source, sourceTemplate[tc.source])
+			if err != nil {
+				t.Fatalf("parse %s source: %v", tc.target, err)
+			}
+			values = map[string]string{}
+			for key := range entries {
+				values[key] = "Bonjour"
+			}
+		}
+		content, warnings, err := svc.marshalTargetFile(tc.target, tc.source, "en", "fr", values, values, nil)
 		if err != nil {
 			t.Fatalf("marshal %s: %v", tc.target, err)
 		}
@@ -2965,6 +4492,183 @@ func TestMarshalTargetFileDispatchParity(t *testing.T) {
 		if len(warnings) != 0 {
 			t.Fatalf("marshal %s returned unexpected warnings: %+v", tc.target, warnings)
 		}
+	}
+}
+
+func TestMarshalGenericXMLTargetPreservesExistingTargetByKey(t *testing.T) {
+	svc := newTestService()
+	sourcePath := "/tmp/source.xml"
+	targetPath := "/tmp/out.xml"
+	source := []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<locale code="en-US">
+  <section id="home">
+    <string name="title">Welcome back</string>
+    <body>Browse the catalog</body>
+  </section>
+</locale>`)
+	target := []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<locale code="fr-FR">
+  <!-- keep target metadata -->
+  <section id="home">
+    <string name="title">Bon retour</string>
+    <body>Ancien catalogue</body>
+  </section>
+</locale>`)
+	svc.readFile = func(path string) ([]byte, error) {
+		switch path {
+		case sourcePath:
+			return source, nil
+		case targetPath:
+			return target, nil
+		default:
+			return nil, os.ErrNotExist
+		}
+	}
+
+	values := map[string]string{
+		"home.title": "Bon retour",
+		"home.body":  "Parcourir le catalogue",
+	}
+	content, warnings, err := svc.marshalTargetFile(targetPath, sourcePath, "en", "fr", values, map[string]string{"home.body": "Parcourir le catalogue"}, nil)
+	if err != nil {
+		t.Fatalf("marshal xml target: %v", err)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warnings: %+v", warnings)
+	}
+	out := string(content)
+	if !strings.Contains(out, `<locale code="fr-FR">`) || !strings.Contains(out, `<!-- keep target metadata -->`) {
+		t.Fatalf("expected existing target structure preserved, got %q", out)
+	}
+	if !strings.Contains(out, `<string name="title">Bon retour</string>`) {
+		t.Fatalf("expected existing target title preserved, got %q", out)
+	}
+	if !strings.Contains(out, `<body>Parcourir le catalogue</body>`) {
+		t.Fatalf("expected staged XML body translation, got %q", out)
+	}
+}
+
+func TestMarshalGenericXMLTargetRewritesSourceLocaleAttributeOnFirstRun(t *testing.T) {
+	svc := newTestService()
+	sourcePath := "/tmp/source.xml"
+	targetPath := "/tmp/out.xml"
+	source := []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<locale locale="en-US" xml:lang="en">
+  <message key="hello">Hello</message>
+</locale>`)
+	svc.readFile = func(path string) ([]byte, error) {
+		if path == sourcePath {
+			return source, nil
+		}
+		return nil, os.ErrNotExist
+	}
+
+	content, warnings, err := svc.marshalTargetFile(targetPath, sourcePath, "en-US", "fr-FR", map[string]string{"hello": "Bonjour"}, map[string]string{"hello": "Bonjour"}, nil)
+	if err != nil {
+		t.Fatalf("marshal xml target: %v", err)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warnings: %+v", warnings)
+	}
+	out := string(content)
+	for _, want := range []string{
+		`locale="fr-FR"`,
+		`xml:lang="fr"`,
+		`<message key="hello">Bonjour</message>`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in XML output, got %q", want, out)
+		}
+	}
+}
+
+func TestMarshalLiquidTargetPreservesExistingTargetByPosition(t *testing.T) {
+	svc := newTestService()
+	sourcePath := "/tmp/source.liquid"
+	targetPath := "/tmp/out.liquid"
+	source := []byte("<h1>Welcome</h1>\n<p>Checkout now.</p>\n")
+	target := []byte("<h1>Bienvenue</h1>\n<p>Ancien paiement.</p>\n")
+	svc.readFile = func(path string) ([]byte, error) {
+		switch path {
+		case sourcePath:
+			return source, nil
+		case targetPath:
+			return target, nil
+		default:
+			return nil, os.ErrNotExist
+		}
+	}
+
+	entries, err := translationfileparser.LiquidParser{}.Parse(source)
+	if err != nil {
+		t.Fatalf("parse liquid source: %v", err)
+	}
+	var checkoutKey string
+	for key, value := range entries {
+		if value == "Checkout now." {
+			checkoutKey = key
+		}
+	}
+	if checkoutKey == "" {
+		t.Fatalf("expected checkout key in %#v", entries)
+	}
+
+	content, warnings, err := svc.marshalTargetFile(targetPath, sourcePath, "en", "fr", map[string]string{checkoutKey: "Paiement maintenant."}, map[string]string{checkoutKey: "Paiement maintenant."}, nil)
+	if err != nil {
+		t.Fatalf("marshal liquid target: %v", err)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warnings: %+v", warnings)
+	}
+
+	out := string(content)
+	if !strings.Contains(out, "<h1>Bienvenue</h1>") {
+		t.Fatalf("expected existing target heading preserved, got %q", out)
+	}
+	if !strings.Contains(out, "<p>Paiement maintenant.</p>") {
+		t.Fatalf("expected staged paragraph translation, got %q", out)
+	}
+}
+
+func TestMarshalSourceTemplateTargetPrefersTargetTemplateForJSTSWhenAllKeysPresent(t *testing.T) {
+	svc := newTestService()
+	sourcePath := "/tmp/source.ts"
+	targetPath := "/tmp/out.ts"
+	source := []byte(`export default {
+  title: "Welcome",
+  cta: "Checkout",
+};
+`)
+	target := []byte(`// Existing translator note.
+export default {
+  title: "Bienvenue",
+  cta: "Acheter",
+};
+`)
+	svc.readFile = func(path string) ([]byte, error) {
+		switch path {
+		case sourcePath:
+			return source, nil
+		case targetPath:
+			return target, nil
+		default:
+			return nil, os.ErrNotExist
+		}
+	}
+
+	content, err := svc.marshalSourceTemplateTarget(".ts", targetPath, sourcePath, "en", "fr", map[string]string{
+		"title": "Salut",
+		"cta":   "Acheter",
+	})
+	if err != nil {
+		t.Fatalf("marshal js/ts target: %v", err)
+	}
+	out := string(content)
+	if !strings.Contains(out, "// Existing translator note.") {
+		t.Fatalf("expected target template comment preserved, got %q", out)
+	}
+	if !strings.Contains(out, `title: "Salut"`) || !strings.Contains(out, `cta: "Acheter"`) {
+		t.Fatalf("expected values written into target template, got %q", out)
 	}
 }
 
@@ -3404,6 +5108,36 @@ func TestMarshalSourceTemplateTargetPrefersTargetTemplateForStringsWhenAllKeysPr
 	out := string(content)
 	if !strings.Contains(out, "target-comment") || strings.Contains(out, "source-comment") {
 		t.Fatalf("expected target template comment preserved, got %q", out)
+	}
+}
+
+func TestMarshalSourceTemplateTargetPrefersTargetTemplateForFluentWhenAllKeysPresent(t *testing.T) {
+	svc := newTestService()
+	sourcePath := "/tmp/source.ftl"
+	targetPath := "/tmp/out.ftl"
+	source := []byte("# source-comment\nhello = Hello\n")
+	target := []byte("# target-comment\nhello = Bonjour\n")
+	svc.readFile = func(path string) ([]byte, error) {
+		switch path {
+		case sourcePath:
+			return source, nil
+		case targetPath:
+			return target, nil
+		default:
+			return nil, os.ErrNotExist
+		}
+	}
+
+	content, err := svc.marshalSourceTemplateTarget(".ftl", targetPath, sourcePath, "en", "fr", map[string]string{"hello": "Salut"})
+	if err != nil {
+		t.Fatalf("marshal source-template target: %v", err)
+	}
+	out := string(content)
+	if !strings.Contains(out, "target-comment") || strings.Contains(out, "source-comment") {
+		t.Fatalf("expected target template comment preserved, got %q", out)
+	}
+	if !strings.Contains(out, "hello = Salut") {
+		t.Fatalf("expected fluent value replacement, got %q", out)
 	}
 }
 
@@ -4814,432 +6548,67 @@ func TestRunExperimentalContextMemoryIsSharedAcrossLocales(t *testing.T) {
 	}
 }
 
-type memoryExactCache struct {
-	mu     sync.Mutex
-	values map[string]string
-}
+func TestRunSmokeMarkdownAndHTMLInOneGroup(t *testing.T) {
+	dir := t.TempDir()
+	enDir := filepath.Join(dir, "en")
+	if err := os.MkdirAll(enDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	htmlSrc := filepath.Join(enDir, "page.html")
+	mdSrc := filepath.Join(enDir, "doc.md")
+	htmlTgt := filepath.Join(dir, "out", "fr", "page.html")
+	mdTgt := filepath.Join(dir, "out", "fr", "doc.md")
+	if err := os.WriteFile(htmlSrc, []byte("<!DOCTYPE html><html><body><p>Hi</p></body></html>"), 0o644); err != nil {
+		t.Fatalf("write html: %v", err)
+	}
+	if err := os.WriteFile(mdSrc, []byte("# Title\n\nHello.\n"), 0o644); err != nil {
+		t.Fatalf("write md: %v", err)
+	}
 
-func (c *memoryExactCache) Get(_ context.Context, key string) (string, bool, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	value, ok := c.values[key]
-	return value, ok, nil
-}
+	cfg := testConfig(htmlSrc, htmlTgt)
+	cfg.Buckets["ui"] = config.BucketConfig{Files: []config.BucketFileMapping{
+		{From: htmlSrc, To: htmlTgt},
+		{From: mdSrc, To: mdTgt},
+	}}
 
-func (c *memoryExactCache) Put(_ context.Context, entry cache.ExactCacheWrite) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.values[entry.Key] = entry.Value
-	return nil
-}
-
-type failingWriteExactCache struct {
-	values map[string]string
-}
-
-func (c *failingWriteExactCache) Get(_ context.Context, key string) (string, bool, error) {
-	value, ok := c.values[key]
-	return value, ok, nil
-}
-
-func (c *failingWriteExactCache) Put(_ context.Context, _ cache.ExactCacheWrite) error {
-	return errors.New("write failed")
-}
-
-type failingReadExactCache struct {
-	mu     sync.Mutex
-	values map[string]string
-}
-
-func (c *failingReadExactCache) Get(_ context.Context, _ string) (string, bool, error) {
-	return "", false, errors.New("read failed")
-}
-
-func (c *failingReadExactCache) Put(_ context.Context, entry cache.ExactCacheWrite) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.values[entry.Key] = entry.Value
-	return nil
-}
-
-func TestRunL1ExactCacheSkipsProviderForSameDimensions(t *testing.T) {
 	svc := newTestService()
-	sourcePath := "tests/json/en-US.json"
-	targetPath := "/tmp/out.json"
-	model := "gpt-4.1-mini"
 	svc.loadConfig = func(_ string) (*config.I18NConfig, error) {
-		cfg := testConfig(sourcePath, targetPath)
-		profile := cfg.LLM.Profiles["default"]
-		profile.Model = model
-		cfg.LLM.Profiles["default"] = profile
-		cfg.Cache = config.CacheConfig{Enabled: true, L1: config.CacheTierConfig{Enabled: true}}
 		return &cfg, nil
 	}
 	svc.readFile = func(path string) ([]byte, error) {
 		switch path {
-		case sourcePath:
-			return []byte(`{"hello":"Hello"}`), nil
-		case targetPath:
-			return []byte(`{}`), nil
+		case htmlSrc:
+			return os.ReadFile(htmlSrc)
+		case mdSrc:
+			return os.ReadFile(mdSrc)
+		case htmlTgt, mdTgt:
+			return nil, os.ErrNotExist
 		default:
 			return nil, filepath.ErrBadPattern
 		}
 	}
-
-	l1 := &memoryExactCache{values: map[string]string{}}
-	svc.newCache = func(_ config.CacheConfig) (*cache.Service, error) {
-		return &cache.Service{Enabled: true, L1: l1}, nil
-	}
-
-	translateCalls := 0
-	svc.translate = func(_ context.Context, req translator.Request) (string, error) {
-		translateCalls++
-		return "FR(" + req.Source + ")", nil
-	}
-
-	if _, err := svc.Run(context.Background(), Input{Force: true}); err != nil {
-		t.Fatalf("first run: %v", err)
-	}
-	if _, err := svc.Run(context.Background(), Input{Force: true}); err != nil {
-		t.Fatalf("second run: %v", err)
-	}
-	if translateCalls != 1 {
-		t.Fatalf("expected second run to hit L1 and skip provider; calls=%d", translateCalls)
-	}
-}
-
-func TestRunL1ExactCacheKeyChangesWhenModelChanges(t *testing.T) {
-	svc := newTestService()
-	sourcePath := "tests/json/en-US.json"
-	targetPath := "/tmp/out.json"
-	model := "gpt-4.1-mini"
-	svc.loadConfig = func(_ string) (*config.I18NConfig, error) {
-		cfg := testConfig(sourcePath, targetPath)
-		profile := cfg.LLM.Profiles["default"]
-		profile.Model = model
-		cfg.LLM.Profiles["default"] = profile
-		cfg.Cache = config.CacheConfig{Enabled: true, L1: config.CacheTierConfig{Enabled: true}}
-		return &cfg, nil
-	}
-	svc.readFile = func(path string) ([]byte, error) {
-		switch path {
-		case sourcePath:
-			return []byte(`{"hello":"Hello"}`), nil
-		case targetPath:
-			return []byte(`{}`), nil
-		default:
-			return nil, filepath.ErrBadPattern
-		}
-	}
-
-	l1 := &memoryExactCache{values: map[string]string{}}
-	svc.newCache = func(_ config.CacheConfig) (*cache.Service, error) {
-		return &cache.Service{Enabled: true, L1: l1}, nil
-	}
-
-	translateCalls := 0
-	svc.translate = func(_ context.Context, req translator.Request) (string, error) {
-		translateCalls++
-		return "FR(" + req.Source + ")", nil
-	}
-
-	if _, err := svc.Run(context.Background(), Input{Force: true}); err != nil {
-		t.Fatalf("first run: %v", err)
-	}
-	model = "gpt-4.1"
-	if _, err := svc.Run(context.Background(), Input{Force: true}); err != nil {
-		t.Fatalf("second run: %v", err)
-	}
-	if translateCalls != 2 {
-		t.Fatalf("expected model change to miss L1 and call provider again; calls=%d", translateCalls)
-	}
-}
-
-func TestRunL1ExactCacheKeyChangesWhenSourceLocaleChanges(t *testing.T) {
-	svc := newTestService()
-	sourcePath := "tests/json/source.json"
-	targetPath := "/tmp/out.json"
-	sourceLocale := "en-US"
-	svc.loadConfig = func(_ string) (*config.I18NConfig, error) {
-		cfg := testConfig(sourcePath, targetPath)
-		cfg.Locales.Source = sourceLocale
-		cfg.Cache = config.CacheConfig{Enabled: true, L1: config.CacheTierConfig{Enabled: true}}
-		return &cfg, nil
-	}
-	svc.readFile = func(path string) ([]byte, error) {
-		switch path {
-		case sourcePath:
-			return []byte(`{"hello":"Hello"}`), nil
-		case targetPath:
-			return []byte(`{}`), nil
-		default:
-			return nil, filepath.ErrBadPattern
-		}
-	}
-	l1 := &memoryExactCache{values: map[string]string{}}
-	svc.newCache = func(_ config.CacheConfig) (*cache.Service, error) {
-		return &cache.Service{Enabled: true, L1: l1}, nil
-	}
-	translateCalls := 0
-	svc.translate = func(_ context.Context, req translator.Request) (string, error) {
-		translateCalls++
-		return "FR(" + req.Source + ")", nil
-	}
-
-	if _, err := svc.Run(context.Background(), Input{Force: true}); err != nil {
-		t.Fatalf("first run: %v", err)
-	}
-	sourceLocale = "en-GB"
-	if _, err := svc.Run(context.Background(), Input{Force: true}); err != nil {
-		t.Fatalf("second run: %v", err)
-	}
-	if translateCalls != 2 {
-		t.Fatalf("expected source-locale change to miss L1 and call provider again; calls=%d", translateCalls)
-	}
-}
-
-func TestRunL1ExactCacheNormalizationIgnoresEquivalentSourceWhitespace(t *testing.T) {
-	svc := newTestService()
-	sourcePath := "tests/json/en-US.json"
-	targetPath := "/tmp/out.json"
-	first := true
-	svc.loadConfig = func(_ string) (*config.I18NConfig, error) {
-		cfg := testConfig(sourcePath, targetPath)
-		cfg.Cache = config.CacheConfig{Enabled: true, L1: config.CacheTierConfig{Enabled: true}}
-		return &cfg, nil
-	}
-	svc.readFile = func(path string) ([]byte, error) {
-		switch path {
-		case sourcePath:
-			if first {
-				return []byte("{\"hello\":\"Hello\"}"), nil
-			}
-			return []byte("{\"hello\":\"  Hello\\r\\n\"}"), nil
-		case targetPath:
-			return []byte(`{}`), nil
-		default:
-			return nil, filepath.ErrBadPattern
-		}
-	}
-	l1 := &memoryExactCache{values: map[string]string{}}
-	svc.newCache = func(_ config.CacheConfig) (*cache.Service, error) {
-		return &cache.Service{Enabled: true, L1: l1}, nil
-	}
-	translateCalls := 0
-	svc.translate = func(_ context.Context, req translator.Request) (string, error) {
-		translateCalls++
-		return "FR(" + req.Source + ")", nil
-	}
-
-	if _, err := svc.Run(context.Background(), Input{Force: true}); err != nil {
-		t.Fatalf("first run: %v", err)
-	}
-	first = false
-	if _, err := svc.Run(context.Background(), Input{Force: true}); err != nil {
-		t.Fatalf("second run: %v", err)
-	}
-	if translateCalls != 1 {
-		t.Fatalf("expected equivalent normalized source to hit L1; calls=%d", translateCalls)
-	}
-}
-
-func TestRunL1ExactCacheKeyChangesWhenPromptTemplateChanges(t *testing.T) {
-	svc := newTestService()
-	sourcePath := "tests/json/en-US.json"
-	targetPath := "/tmp/out.json"
-	promptTemplate := "Translate {{source}} to {{target}}: {{input}}"
-	svc.loadConfig = func(_ string) (*config.I18NConfig, error) {
-		cfg := testConfig(sourcePath, targetPath)
-		profile := cfg.LLM.Profiles["default"]
-		profile.Prompt = promptTemplate
-		cfg.LLM.Profiles["default"] = profile
-		cfg.Cache = config.CacheConfig{Enabled: true, L1: config.CacheTierConfig{Enabled: true}}
-		return &cfg, nil
-	}
-	svc.readFile = func(path string) ([]byte, error) {
-		switch path {
-		case sourcePath:
-			return []byte(`{"hello":"Hello"}`), nil
-		case targetPath:
-			return []byte(`{}`), nil
-		default:
-			return nil, filepath.ErrBadPattern
-		}
-	}
-	l1 := &memoryExactCache{values: map[string]string{}}
-	svc.newCache = func(_ config.CacheConfig) (*cache.Service, error) {
-		return &cache.Service{Enabled: true, L1: l1}, nil
-	}
-	translateCalls := 0
-	svc.translate = func(_ context.Context, req translator.Request) (string, error) {
-		translateCalls++
-		return "FR(" + req.Source + ")", nil
-	}
-
-	if _, err := svc.Run(context.Background(), Input{Force: true}); err != nil {
-		t.Fatalf("first run: %v", err)
-	}
-	promptTemplate = "Translate carefully {{source}} to {{target}}: {{input}}"
-	if _, err := svc.Run(context.Background(), Input{Force: true}); err != nil {
-		t.Fatalf("second run: %v", err)
-	}
-	if translateCalls != 2 {
-		t.Fatalf("expected prompt-template change to miss L1; calls=%d", translateCalls)
-	}
-}
-
-func TestRunL1ExactCacheFormatJSModeDetectedByContent(t *testing.T) {
-	svc := newTestService()
-	sourcePath := "tests/misc/en-US.json"
-	targetPath := "/tmp/out.json"
-	svc.loadConfig = func(_ string) (*config.I18NConfig, error) {
-		cfg := testConfig(sourcePath, targetPath)
-		cfg.Cache = config.CacheConfig{Enabled: true, L1: config.CacheTierConfig{Enabled: true}}
-		return &cfg, nil
-	}
-	svc.readFile = func(path string) ([]byte, error) {
-		switch path {
-		case sourcePath:
-			return []byte(`{"hello":{"defaultMessage":"Hello"}}`), nil
-		case targetPath:
-			return []byte(`{}`), nil
-		default:
-			return nil, filepath.ErrBadPattern
-		}
-	}
-	l1 := &memoryExactCache{values: map[string]string{}}
-	svc.newCache = func(_ config.CacheConfig) (*cache.Service, error) {
-		return &cache.Service{Enabled: true, L1: l1}, nil
-	}
-	translateCalls := 0
-	svc.translate = func(_ context.Context, req translator.Request) (string, error) {
-		translateCalls++
-		return "FR(" + req.Source + ")", nil
-	}
-
-	if _, err := svc.Run(context.Background(), Input{Force: true}); err != nil {
-		t.Fatalf("first run: %v", err)
-	}
-	if _, err := svc.Run(context.Background(), Input{Force: true}); err != nil {
-		t.Fatalf("second run: %v", err)
-	}
-	if translateCalls != 1 {
-		t.Fatalf("expected strict formatjs JSON to be consistently detected and hit L1; calls=%d", translateCalls)
-	}
-}
-
-func TestRunL1ExactCacheKeyChangesWhenContextMemoryChanges(t *testing.T) {
-	keyA := exactCacheKey(Task{
-		SourceLocale:    "en",
-		TargetLocale:    "fr",
-		SourceText:      "Hello",
-		ProfileName:     "default",
-		Provider:        "openai",
-		Model:           "gpt",
-		PromptVersion:   "p",
-		GlossaryVersion: "g",
-		ParserMode:      "json",
-		RAGSnapshot:     "r",
-		ContextKey:      "file:1",
-		ContextMemory:   "memory-a",
-	})
-	keyB := exactCacheKey(Task{
-		SourceLocale:    "en",
-		TargetLocale:    "fr",
-		SourceText:      "Hello",
-		ProfileName:     "default",
-		Provider:        "openai",
-		Model:           "gpt",
-		PromptVersion:   "p",
-		GlossaryVersion: "g",
-		ParserMode:      "json",
-		RAGSnapshot:     "r",
-		ContextKey:      "file:1",
-		ContextMemory:   "memory-b",
-	})
-	if keyA == keyB {
-		t.Fatal("expected context-memory fingerprint to affect exact cache key")
-	}
-}
-
-func TestRunCacheWriteFailureDoesNotFailTask(t *testing.T) {
-	svc := newTestService()
-	sourcePath := "tests/json/en-US.json"
-	targetPath := "/tmp/out.json"
-	svc.loadConfig = func(_ string) (*config.I18NConfig, error) {
-		cfg := testConfig(sourcePath, targetPath)
-		cfg.Cache = config.CacheConfig{Enabled: true, L1: config.CacheTierConfig{Enabled: true}}
-		return &cfg, nil
-	}
-	svc.readFile = func(path string) ([]byte, error) {
-		switch path {
-		case sourcePath:
-			return []byte(`{"hello":"Hello"}`), nil
-		case targetPath:
-			return []byte(`{}`), nil
-		default:
-			return nil, filepath.ErrBadPattern
-		}
-	}
-	svc.newCache = func(_ config.CacheConfig) (*cache.Service, error) {
-		return &cache.Service{Enabled: true, L1: &failingWriteExactCache{values: map[string]string{}}}, nil
+	var written []string
+	svc.writeFile = func(path string, _ []byte) error {
+		written = append(written, path)
+		return nil
 	}
 	svc.translate = func(_ context.Context, req translator.Request) (string, error) {
 		return "FR(" + req.Source + ")", nil
 	}
+	svc.numCPU = func() int { return 1 }
 
-	report, err := svc.Run(context.Background(), Input{Force: true})
+	report, err := svc.Run(context.Background(), Input{Workers: 1})
 	if err != nil {
-		t.Fatalf("run execution: %v", err)
+		t.Fatalf("run: %v", err)
 	}
-	if report.Succeeded != 1 || report.Failed != 0 {
-		t.Fatalf("expected cache write failure to keep task successful, report=%+v", report)
+	if report.Failed != 0 {
+		t.Fatalf("unexpected failures: %+v", report.Failures)
 	}
-	if !strings.Contains(strings.Join(report.Warnings, "\n"), "cache_l1_put_failed") {
-		t.Fatalf("expected warning for cache write failure, got %+v", report.Warnings)
+	if report.Succeeded < 1 {
+		t.Fatalf("expected succeeded tasks, got report=%+v", report)
 	}
-}
-
-func TestRunCacheReadFailureFallsBackToProvider(t *testing.T) {
-	svc := newTestService()
-	sourcePath := "tests/json/en-US.json"
-	targetPath := "/tmp/out.json"
-	svc.loadConfig = func(_ string) (*config.I18NConfig, error) {
-		cfg := testConfig(sourcePath, targetPath)
-		cfg.Cache = config.CacheConfig{Enabled: true, L1: config.CacheTierConfig{Enabled: true}}
-		return &cfg, nil
-	}
-	svc.readFile = func(path string) ([]byte, error) {
-		switch path {
-		case sourcePath:
-			return []byte(`{"hello":"Hello"}`), nil
-		case targetPath:
-			return []byte(`{}`), nil
-		default:
-			return nil, filepath.ErrBadPattern
-		}
-	}
-	svc.newCache = func(_ config.CacheConfig) (*cache.Service, error) {
-		return &cache.Service{Enabled: true, L1: &failingReadExactCache{values: map[string]string{}}}, nil
-	}
-	translateCalls := 0
-	svc.translate = func(_ context.Context, req translator.Request) (string, error) {
-		translateCalls++
-		return "FR(" + req.Source + ")", nil
-	}
-
-	report, err := svc.Run(context.Background(), Input{Force: true})
-	if err != nil {
-		t.Fatalf("run execution: %v", err)
-	}
-	if report.Succeeded != 1 || report.Failed != 0 {
-		t.Fatalf("expected cache read failure to fallback to provider and succeed, report=%+v", report)
-	}
-	if translateCalls != 1 {
-		t.Fatalf("expected provider to be called once, got %d", translateCalls)
-	}
-	if !strings.Contains(strings.Join(report.Warnings, "\n"), "cache_l1_get_failed") {
-		t.Fatalf("expected warning for cache read failure, got %+v", report.Warnings)
+	if len(written) != 2 {
+		t.Fatalf("expected 2 target writes (html+md), got %d: %v", len(written), written)
 	}
 }
 

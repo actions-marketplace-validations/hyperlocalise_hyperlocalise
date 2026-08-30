@@ -1,31 +1,931 @@
+/*
+ * Copyright (c) 2026 Hyperlocalise Pty Ltd
+ *
+ * Use of this software is governed by the Business Source License 1.1
+ * included in this application's LICENSE file.
+ *
+ * Change Date: Four years after publication of the applicable version.
+ *
+ * On the Change Date, in accordance with the Business Source License, use
+ * of this software will be governed by the GNU General Public License
+ * Version 2.0 or later.
+ */
 import { z } from "zod";
 
+import { successEnvelopeSchema } from "@/api/response.schema";
+import { projectIssueIdentifierSchema } from "@/lib/projects/issue-identifier/project-issue-identifier";
+import { optionalProjectIdSchema, projectIdSchema } from "@/lib/projects/identity/project-id";
+import {
+  localeInputSchema,
+  maxProjectTargetLocales,
+  projectTargetLocalesSchema,
+} from "@/lib/i18n/locales";
+
 export const projectIdParamsSchema = z.object({
-  projectId: z.string().trim().min(1),
+  projectId: projectIdSchema,
 });
 
-export const createProjectBodySchema = z.object({
-  name: z.string().trim().min(1).max(200),
-  description: z.string().max(10_000).optional(),
-  translationContext: z.string().max(20_000).optional(),
+export const updateProjectContentEditorBehaviorBodySchema = z.object({
+  automaticallyGroupIdenticalStrings: z.boolean(),
 });
+
+export const projectContentEditorBehaviorSchema = z.object({
+  automaticallyGroupIdenticalStrings: z.boolean(),
+  groupingRevision: z.number().int().nonnegative(),
+  canManage: z.boolean(),
+});
+
+export const projectContentEditorBehaviorPreviewSchema = z.object({
+  affectedOccurrences: z.number().int().nonnegative(),
+  groups: z.number().int().nonnegative(),
+});
+
+export const projectFileCatCommentIdParamsSchema = projectIdParamsSchema.extend({
+  commentId: z.string().trim().min(1).max(128),
+});
+
+export const externalTmsContentSyncBodySchema = z.object({
+  externalJobId: z.string().trim().min(1).max(128),
+});
+
+export const externalTmsTranslationPushBodySchema = z.object({
+  externalJobId: z.string().trim().min(1).max(128),
+  translations: z
+    .array(
+      z
+        .object({
+          externalStringId: z.string().trim().min(1).max(128).optional(),
+          key: z.string().trim().min(1).max(512).optional(),
+          locale: z.string().trim().min(1).max(32),
+          text: z.string().max(100_000),
+          fileId: z.string().trim().min(1).max(128).optional(),
+          fileName: z.string().trim().min(1).max(256).optional(),
+          format: z.string().trim().min(1).max(64).optional(),
+        })
+        .refine((data) => data.key != null || data.externalStringId != null, {
+          message: "Either key or externalStringId must be provided",
+          path: ["key"],
+        }),
+    )
+    .min(1)
+    .max(1000),
+});
+
+export const createProjectBodySchema = z
+  .object({
+    name: z.string().trim().min(1).max(200),
+    description: z.string().max(10_000).optional(),
+    translationContext: z.string().max(20_000).optional(),
+    teamId: z.string().uuid().optional(),
+    sourceLocale: localeInputSchema,
+    targetLocales: projectTargetLocalesSchema,
+  })
+  .superRefine((value, ctx) => {
+    const sourceKey = value.sourceLocale.toLowerCase();
+    if (value.targetLocales.some((locale) => locale.toLowerCase() === sourceKey)) {
+      ctx.addIssue({
+        code: "custom",
+        message: "source locale cannot appear in target locales",
+        path: ["targetLocales"],
+      });
+    }
+  });
 
 export const updateProjectBodySchema = z
   .object({
     name: z.string().trim().min(1).max(200).optional(),
     description: z.string().max(10_000).optional(),
     translationContext: z.string().max(20_000).optional(),
+    teamId: z.string().uuid().optional(),
+    sourceLocale: localeInputSchema.optional(),
+    targetLocales: projectTargetLocalesSchema.optional(),
+    identifier: projectIssueIdentifierSchema.optional(),
   })
   .refine(
     (value) =>
       value.name !== undefined ||
       value.description !== undefined ||
-      value.translationContext !== undefined,
+      value.translationContext !== undefined ||
+      value.teamId !== undefined ||
+      value.sourceLocale !== undefined ||
+      value.targetLocales !== undefined ||
+      value.identifier !== undefined,
     {
       message: "at least one field must be provided",
     },
-  );
+  )
+  .superRefine((value, ctx) => {
+    if (value.sourceLocale === undefined || value.targetLocales === undefined) {
+      return;
+    }
+
+    if (
+      value.targetLocales.some(
+        (locale) => locale.toLowerCase() === value.sourceLocale!.toLowerCase(),
+      )
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        message: "source locale cannot appear in target locales",
+        path: ["targetLocales"],
+      });
+    }
+  });
+
+export { maxProjectTargetLocales };
+
+export const projectRecordSchema = z.object({
+  id: z.string(),
+  organizationId: z.string(),
+  teamId: z.string().uuid().nullable(),
+  createdByUserId: z.string().nullable(),
+  name: z.string(),
+  identifier: z.string(),
+  description: z.string(),
+  translationContext: z.string(),
+  source: z.enum(["native", "external_tms"]),
+  externalProviderKind: z.enum(["crowdin", "smartling", "phrase", "lokalise"]).nullable(),
+  externalProjectId: z.string().nullable(),
+  sourceLocale: z.string().nullable(),
+  targetLocales: z.array(z.string()),
+  externalProjectUrl: z.string().nullable(),
+  isActive: z.boolean(),
+  lastSyncedAt: z.string().nullable(),
+  lastSyncErrorAt: z.string().nullable(),
+  lastSyncErrorMessage: z.string().nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  openJobCount: z.number().int(),
+});
+
+export const projectResponseSchema = z.object({
+  project: projectRecordSchema,
+});
+
+export const projectOpenJobCountResponseSchema = z.object({
+  openJobCount: z.number().int(),
+});
+
+export const projectsResponseSchema = z.object({
+  projects: z.array(projectRecordSchema),
+});
+
+export const projectFileRecordSchema = z.object({
+  origin: z.enum(["repository", "provider", "combined"]).default("repository"),
+  sourcePath: z.string(),
+  sourceHash: z.string().nullable(),
+  commitSha: z.string().nullable(),
+  workflowRunId: z.string().nullable(),
+  uploadedAt: z.string(),
+  storedFileId: z.string().nullable(),
+  metadata: z.record(z.string(), z.unknown()),
+  filename: z.string(),
+  byteSize: z.number().nullable(),
+  provider: z
+    .object({
+      kind: z.string(),
+      resourceType: z.enum(["file", "key"]),
+      externalProjectId: z.string(),
+      externalResourceId: z.string(),
+      externalUrl: z.string().nullable(),
+      syncState: z.string(),
+      sourceLocale: z.string().nullable(),
+      targetLocales: z.array(z.string()),
+      localeReadiness: z.record(z.string(), z.unknown()),
+      revision: z.string().nullable(),
+      format: z.string().nullable(),
+      lastSyncedAt: z.string().nullable(),
+    })
+    .nullable()
+    .default(null),
+  latestJob: z
+    .object({
+      id: z.string(),
+      status: z.enum([
+        "queued",
+        "running",
+        "succeeded",
+        "failed",
+        "waiting_for_review",
+        "cancelled",
+      ]),
+      createdAt: z.string(),
+      type: z.enum(["string", "file"]),
+    })
+    .nullable(),
+  localeReadiness: z.record(z.string(), z.unknown()).optional(),
+});
+
+export const projectFileTranslationDownloadQuerySchema = z.object({
+  sourcePath: z.string().trim().min(1).max(2048),
+  locale: z.string().trim().min(1).max(32),
+});
+
+export const projectFilesResponseSchema = z.object({
+  files: z.array(projectFileRecordSchema),
+});
+
+const projectFilesFilterOriginSchema = z.enum(["all", "repository", "provider"]).default("all");
+const projectFilesFilterResourceTypeSchema = z.enum(["all", "file", "key"]).default("all");
+const projectFilesFilterProviderKindSchema = z
+  .enum(["all", "crowdin", "smartling", "phrase", "lokalise"])
+  .default("all");
+
+export const projectFilesQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(1_000).optional().default(500),
+  offset: z.coerce.number().int().min(0).optional(),
+  search: z.string().trim().max(256).optional(),
+  origin: projectFilesFilterOriginSchema.optional(),
+  resourceType: projectFilesFilterResourceTypeSchema.optional(),
+  providerKind: projectFilesFilterProviderKindSchema.optional(),
+  locale: z.string().trim().max(32).optional(),
+  syncState: z.string().trim().max(64).optional(),
+  branch: z.string().trim().min(1).max(256).optional(),
+  projectId: optionalProjectIdSchema,
+});
+
+export const projectProviderBranchesResponseSchema = z.object({
+  branches: z.array(
+    z.object({
+      name: z.string(),
+      title: z.string().nullable().optional(),
+    }),
+  ),
+});
+
+export const workspaceFileRecordSchema = projectFileRecordSchema.extend({
+  projectId: z.string(),
+  projectName: z.string(),
+});
+
+export const workspaceFilesResponseSchema = z.object({
+  files: z.array(workspaceFileRecordSchema),
+});
+
+export const projectFileDetailQuerySchema = z.object({
+  sourcePath: z.string().trim().min(1).max(2048),
+  externalResourceId: z.string().trim().min(1).max(128).optional(),
+});
+
+export const projectFileCatQueueFilterSchema = z.enum([
+  "all",
+  "untranslated",
+  "needs_review",
+  "reviewed",
+  "has_issues",
+  "hidden",
+  "qa_issues",
+  "machine_translated",
+  "with_comments",
+]);
+
+export const projectFileCatQueueSortSchema = z.enum(["file_order", "untranslated_first"]);
+
+export const projectFileCatQuerySchema = z.object({
+  /** Use `"*"` to load strings across every file in scope. */
+  sourcePath: z.string().trim().min(1).max(2048),
+  targetLocale: z.string().trim().min(1).max(32),
+  externalResourceId: z.string().trim().min(1).max(128).optional(),
+  resourceType: z.enum(["file", "key"]).optional(),
+  repositoryFullName: z.string().trim().min(1).max(256).optional(),
+  /**
+   * Optional comma-separated source paths that narrow all-files (`sourcePath=*`)
+   * requests — used by job CAT to scope to the job's files.
+   */
+  sourcePaths: z.string().trim().max(32_768).optional(),
+  search: z.string().trim().max(256).optional(),
+  queueFilter: projectFileCatQueueFilterSchema.optional(),
+  queueSort: projectFileCatQueueSortSchema.optional(),
+  offset: z.coerce.number().int().min(0).optional(),
+  limit: z.coerce.number().int().min(1).max(100).optional(),
+  phraseScanPage: z.coerce.number().int().min(1).optional(),
+  phraseScanSkip: z.coerce.number().int().min(0).optional(),
+  sortBucket: z.coerce.number().int().min(0).max(2).optional(),
+  sortBucketOffset: z.coerce.number().int().min(0).optional(),
+});
+
+export const projectFileCatExportFormatSchema = z.enum(["csv", "tmx", "xlf", "xliff"]);
+
+export const projectFileCatExportQuerySchema = projectFileCatQuerySchema
+  .omit({
+    offset: true,
+    limit: true,
+    phraseScanPage: true,
+    phraseScanSkip: true,
+    sortBucket: true,
+    sortBucketOffset: true,
+  })
+  .extend({
+    format: projectFileCatExportFormatSchema,
+    sourceLocale: z.string().trim().min(1).max(32).optional(),
+  });
+
+export const projectFileCatPaginationSchema = z.object({
+  offset: z.number().int().min(0),
+  limit: z.number().int().min(1),
+  returnedCount: z.number().int().min(0),
+  totalCount: z.number().int().min(0),
+  hasMore: z.boolean(),
+  nextPhraseScanPage: z.number().int().min(1).optional(),
+  nextPhraseScanSkip: z.number().int().min(0).optional(),
+  nextSortBucket: z.number().int().min(0).max(2).optional(),
+  nextSortBucketOffset: z.number().int().min(0).optional(),
+});
+
+export const defaultProjectFileContentEditorPageLimit = 50;
+export const maxProjectFileContentEditorPageLimit = 100;
+export const maxCrowdinSourceStringCountCeiling = 5_000;
+export const legacyNativeContentEditorSegmentLimit = 500;
+export const legacyProviderContentEditorSegmentLimit = 1_000;
+
+export const projectFileCatTranslationBodySchema = z.object({
+  sourcePath: z.string().trim().min(1).max(2048),
+  targetLocale: z.string().trim().min(1).max(32),
+  externalStringId: z.string().trim().min(1).max(128),
+  externalResourceId: z.string().trim().min(1).max(128).optional(),
+  text: z.string().max(100_000),
+  approve: z.boolean().optional(),
+});
+
+export const projectFileCatStatusBodySchema = z.object({
+  sourcePath: z.string().trim().min(1).max(2048),
+  targetLocale: z.string().trim().min(1).max(32),
+  externalStringId: z.string().trim().min(1).max(128),
+  status: z.enum(["needs_review", "approved", "rejected"]),
+});
+
+export const maxNativeContentEditorHiddenStringBatch = 200;
+export const maxCatHiddenStringBatch = maxNativeContentEditorHiddenStringBatch;
+export const maxCatLockedStringBatch = maxNativeContentEditorHiddenStringBatch;
+
+export const projectFileCatHiddenStringsBodySchema = z.object({
+  sourcePath: z.string().trim().min(1).max(2048),
+  externalStringIds: z
+    .array(z.string().trim().min(1).max(128))
+    .min(1)
+    .max(maxNativeContentEditorHiddenStringBatch),
+  isHidden: z.boolean(),
+});
+
+export const projectFileCatHiddenStringsResponseSchema = z.object({
+  updatedCount: z.number().int().min(0),
+  isHidden: z.boolean(),
+});
+
+export const projectFileCatLockedStringsBodySchema = z.object({
+  sourcePath: z.string().trim().min(1).max(2048),
+  targetLocale: z.string().trim().min(1).max(32),
+  externalStringIds: z.array(z.string().trim().min(1).max(128)).min(1).max(maxCatLockedStringBatch),
+  isLocked: z.boolean(),
+});
+
+export const projectFileCatLockedStringsResultSchema = z.object({
+  updatedCount: z.number().int().min(0),
+  isLocked: z.boolean(),
+});
+
+export const projectFileCatLockedStringsResponseSchema = successEnvelopeSchema(
+  "contentEditorSegmentLock",
+  projectFileCatLockedStringsResultSchema,
+);
+
+export const projectFileCatMaxLengthBodySchema = z.object({
+  sourcePath: z.string().trim().min(1).max(2048),
+  externalStringId: z.string().trim().min(1).max(128),
+  maxLength: z.union([z.number().int().positive().max(100_000), z.null()]),
+});
+
+export const projectFileCatMaxLengthResponseSchema = z.object({
+  segment: z.object({
+    externalStringId: z.string(),
+    maxLength: z.number().int().positive().optional(),
+  }),
+});
+
+export const projectFileCatImageRegenerateBodySchema = z.object({
+  sourcePath: z.string().trim().min(1).max(2048),
+  targetLocale: z.string().trim().min(1).max(32),
+  externalStringId: z.string().trim().min(1).max(128).optional(),
+  instructions: z.string().trim().max(16_384).optional(),
+  force: z.boolean().optional(),
+});
+
+export const projectFileCatImageStatusBodySchema = z.object({
+  sourcePath: z.string().trim().min(1).max(2048),
+  targetLocale: z.string().trim().min(1).max(32),
+  status: z.enum(["draft", "needs_review", "approved", "rejected"]),
+});
+
+export const projectFileCatTreatAsImageBodySchema = z.object({
+  sourcePath: z.string().trim().min(1).max(2048),
+  targetLocale: z.string().trim().min(1).max(32),
+  externalStringId: z.string().trim().min(1).max(128),
+  externalResourceId: z.string().trim().min(1).max(128).optional(),
+  treatAsImage: z.boolean(),
+});
+
+export const projectFileCatTreatAsVideoBodySchema = z.object({
+  sourcePath: z.string().trim().min(1).max(2048),
+  targetLocale: z.string().trim().min(1).max(32),
+  externalStringId: z.string().trim().min(1).max(128),
+  treatAsVideo: z.boolean(),
+});
+
+export const maxProjectFileUploadBytes = 25 * 1024 * 1024;
+
+export const projectFileUploadBodySchema = z.object({
+  sourcePath: z.string().trim().min(1).max(2048),
+  sourceHash: z.string().trim().min(1).max(256).optional(),
+  commitSha: z.string().trim().min(1).max(256).optional(),
+  workflowRunId: z.string().trim().min(1).max(256).optional(),
+});
+
+export const projectFileTranslationImportBodySchema = z.object({
+  sourcePath: z.string().trim().min(1).max(2048),
+  locale: z.string().trim().min(1).max(32),
+});
+
+export const projectSourceStringEntrySchema = z.object({
+  key: z.string(),
+  text: z.string(),
+  context: z.string().nullable(),
+  type: z.string().optional(),
+  maxLength: z.number().int().positive().max(100_000).optional(),
+  id: z.number().optional(),
+});
+
+export const projectSourceStringsPreviewSchema = z.object({
+  truncated: z.boolean(),
+  note: z.string().optional(),
+  entries: z.array(projectSourceStringEntrySchema),
+});
+
+export const projectFileContentSchema = z.object({
+  text: z.string().optional(),
+  sourceStrings: projectSourceStringsPreviewSchema.optional(),
+});
+
+export const projectFileStringContextBodySchema = z.object({
+  repositoryFullName: z.string().trim().min(1).max(256).optional(),
+  sourcePath: z.string().trim().min(1).max(2048),
+  key: z.string().trim().min(1).max(2048),
+  text: z.string().trim().max(16_384),
+  context: z.string().trim().max(16_384).nullable().optional(),
+  cachedOnly: z.boolean().optional(),
+  forceRefresh: z.boolean().optional(),
+});
+
+export const projectFileStringContextResponseSchema = z.object({
+  stringContext: z.object({
+    summary: z.string().nullable(),
+    cached: z.boolean(),
+  }),
+});
+
+export const projectFileVersionRecordSchema = z.object({
+  id: z.string(),
+  origin: z.enum(["repository", "provider"]).default("repository"),
+  sourcePath: z.string(),
+  sourceHash: z.string().nullable(),
+  revision: z.string().nullable(),
+  commitSha: z.string().nullable(),
+  workflowRunId: z.string().nullable(),
+  uploadedAt: z.string(),
+  storedFileId: z.string().nullable(),
+  filename: z.string(),
+  contentType: z.string().nullable(),
+  byteSize: z.number().nullable(),
+  sha256: z.string().nullable(),
+  metadata: z.record(z.string(), z.unknown()),
+  content: projectFileContentSchema.nullable(),
+});
+
+export const projectFileOutputRecordSchema = z.object({
+  fileId: z.string(),
+  locale: z.string(),
+  filename: z.string(),
+  byteSize: z.number().nullable(),
+  sha256: z.string().nullable(),
+  contentType: z.string().nullable(),
+  downloadPath: z.string(),
+  content: projectFileContentSchema.nullable(),
+});
+
+export const projectFileJobRecordSchema = z.object({
+  id: z.string(),
+  sourceFileVersionId: z.string(),
+  status: z.enum(["queued", "running", "succeeded", "failed", "waiting_for_review", "cancelled"]),
+  createdAt: z.string(),
+  completedAt: z.string().nullable(),
+  workflowRunId: z.string().nullable(),
+  sourceLocale: z.string().nullable(),
+  targetLocales: z.array(z.string()),
+  outputs: z.array(projectFileOutputRecordSchema),
+});
+
+export const projectFileProviderJobRecordSchema = z.object({
+  id: z.string(),
+  externalJobId: z.string(),
+  externalTaskId: z.string().nullable(),
+  providerKind: z.string(),
+  title: z.string(),
+  externalStatus: z.string(),
+  syncState: z.string(),
+  targetLocales: z.array(z.string()),
+  externalUrl: z.string().nullable(),
+  linkedJobId: z.string().nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+export const projectFileDetailResponseSchema = z.object({
+  file: z.object({
+    sourcePath: z.string(),
+    filename: z.string(),
+    provider: projectFileRecordSchema.shape.provider,
+    versions: z.array(projectFileVersionRecordSchema),
+    jobsByLocale: z.array(
+      z.object({
+        locale: z.string(),
+        jobs: z.array(projectFileJobRecordSchema),
+      }),
+    ),
+    providerJobsByLocale: z.array(
+      z.object({
+        locale: z.string(),
+        jobs: z.array(projectFileProviderJobRecordSchema),
+      }),
+    ),
+  }),
+});
+
+export const projectFileCatRecommendationBodySchema = z.object({
+  sourcePath: z.string().trim().min(1).max(2048),
+  targetLocale: z.string().trim().min(1).max(32),
+  sourceLocale: z.string().trim().min(1).max(32),
+  /** Reviewer UI/display locale for AI reasoning text (not the translation target). */
+  displayLocale: z.string().trim().min(1).max(32).optional(),
+  key: z.string().trim().min(1).max(2048),
+  sourceText: z.string().min(1).max(100_000),
+  targetText: z.string().max(100_000).optional(),
+  context: z.string().trim().max(16_384).nullable().optional(),
+  agentContext: z.string().trim().max(16_384).nullable().optional(),
+  maxLength: z.number().int().positive().optional(),
+  glossaryTerms: z
+    .array(
+      z.object({
+        sourceTerm: z.string(),
+        targetTerm: z.string(),
+        targetLocale: z.string(),
+        forbidden: z.boolean().nullable().optional(),
+        description: z.string().nullable().optional(),
+      }),
+    )
+    .optional(),
+  translationMemoryMatches: z
+    .array(
+      z.object({
+        sourceText: z.string(),
+        targetText: z.string(),
+        targetLocale: z.string(),
+      }),
+    )
+    .optional(),
+});
+
+export const projectFileCatConcordanceBodySchema = z.object({
+  sourceLocale: z.string().trim().min(1).max(32),
+  targetLocale: z.string().trim().min(1).max(32),
+  sourceText: z.string().min(1).max(100_000),
+});
+
+export const projectFileCatConcordanceGlossaryTermSchema = z.object({
+  id: z.string(),
+  source: z.string(),
+  target: z.string(),
+  approved: z.boolean(),
+  forbidden: z.boolean(),
+});
+
+export const projectFileCatConcordanceTranslationMemoryMatchSchema = z.object({
+  id: z.string(),
+  sourceText: z.string(),
+  targetText: z.string(),
+  matchPercent: z.number(),
+  contextLabel: z.string().optional(),
+});
+
+export const projectFileCatConcordanceResponseSchema = z.object({
+  concordance: z.object({
+    glossaryTerms: z.array(projectFileCatConcordanceGlossaryTermSchema),
+    translationMemoryMatches: z.array(projectFileCatConcordanceTranslationMemoryMatchSchema),
+  }),
+});
+
+export const projectFileCatVisualContextMarkerSchema = z.object({
+  left: z.number(),
+  top: z.number(),
+  width: z.number(),
+  height: z.number(),
+});
+
+export const projectFileCatVisualContextScreenshotSchema = z.object({
+  id: z.string(),
+  name: z.string().nullable(),
+  imageUrl: z.string().min(1),
+  width: z.number().nullable(),
+  height: z.number().nullable(),
+  markers: z.array(projectFileCatVisualContextMarkerSchema),
+});
+
+export const projectFileCatVisualContextBodySchema = z.object({
+  sourcePath: z.string().trim().min(1).max(2048),
+  externalStringId: z.string().trim().min(1).max(128),
+});
+
+export const projectFileCatVisualContextResponseSchema = z.object({
+  visualContext: z.object({
+    screenshots: z.array(projectFileCatVisualContextScreenshotSchema),
+  }),
+});
+
+export const projectFileCatRecommendationResponseSchema = z.object({
+  recommendation: z.object({
+    aiSuggestion: z.string(),
+    aiReasoning: z.string(),
+  }),
+});
+
+export const projectFileCatCommentSchema = z.object({
+  externalCommentId: z.string(),
+  type: z.enum(["comment", "issue"]),
+  status: z.string().nullable(),
+  text: z.string(),
+  createdAt: z.string().nullable(),
+  locale: z.string().nullable(),
+  author: z.string().nullable().optional(),
+});
+
+export const crowdinIssueTypes = [
+  "general_question",
+  "translation_mistake",
+  "context_request",
+  "source_mistake",
+] as const;
+
+export const contentEditorIssueTypes = [
+  ...crowdinIssueTypes,
+  "glossary_violation",
+  "qa_failure",
+] as const;
+
+export const projectFileCatCommentBodySchema = z.object({
+  sourcePath: z.string().trim().min(1).max(2048),
+  targetLocale: z.string().trim().min(1).max(32),
+  externalStringId: z.string().trim().min(1).max(128),
+  externalResourceId: z.string().trim().min(1).max(128).optional(),
+  text: z.string().trim().min(1).max(16_384),
+  type: z.enum(["comment", "issue"]).optional(),
+  issueType: z.enum(contentEditorIssueTypes).optional(),
+});
+
+export const projectFileCatCommentResponseSchema = z.object({
+  comment: projectFileCatCommentSchema,
+});
+
+export const projectFileCatCommentResolveBodySchema = z.object({
+  sourcePath: z.string().trim().min(1).max(2048),
+  externalResourceId: z.string().trim().min(1).max(128).optional(),
+});
+
+export const projectFileCatCommentResolveResponseSchema = z.object({
+  comment: projectFileCatCommentSchema,
+});
+
+export const projectFileCatContentKindSchema = z.enum([
+  "text",
+  "image_file",
+  "image_url",
+  "video_file",
+  "video_url",
+  "office_file",
+  "document",
+]);
+
+export const projectFileCatTranslationSchema = z.object({
+  text: z.string(),
+  externalTranslationId: z.string().nullable(),
+  isApproved: z.boolean(),
+  contentKind: projectFileCatContentKindSchema.optional(),
+  targetAssetUrl: z.string().nullable().optional(),
+  imageVariantId: z.string().nullable().optional(),
+  status: z.enum(["draft", "needs_review", "approved", "rejected"]).optional(),
+});
+
+export const projectFileCatSegmentSchema = z.object({
+  externalStringId: z.string(),
+  key: z.string(),
+  sourceText: z.string(),
+  context: z.string().nullable(),
+  type: z.string().nullable(),
+  maxLength: z.number().int().positive().optional(),
+  /** Hidden source string. Native TMS and Crowdin-style providers keep it visible to managers. */
+  isHidden: z.boolean().optional(),
+  /** Explicit CAT lock. Not derived from approved or hidden. */
+  isLocked: z.boolean().optional(),
+  contentKind: projectFileCatContentKindSchema.optional(),
+  sourceAssetUrl: z.string().nullable().optional(),
+  targetAssetUrl: z.string().nullable().optional(),
+  imageVariantId: z.string().nullable().optional(),
+  looksLikeImageUrl: z.boolean().optional(),
+  looksLikeVideoUrl: z.boolean().optional(),
+  /** Present when the queue spans multiple files (`sourcePath=*`). */
+  sourcePath: z.string().optional(),
+  /** Provider file format for this segment's file (All Files mode). */
+  format: z.string().nullable().optional(),
+  externalResourceId: z.string().optional(),
+  resourceType: z.enum(["file", "key"]).optional(),
+});
+
+export const projectFileCatSegmentParamsSchema = z.object({
+  organizationSlug: z.string().trim().min(1).max(128),
+  projectId: z.string().trim().min(1).max(128),
+  externalStringId: z.string().trim().min(1).max(128),
+});
+
+export const projectFileCatSegmentQuerySchema = z.object({
+  sourcePath: z.string().trim().min(1).max(2048),
+  targetLocale: z.string().trim().min(1).max(32),
+  externalResourceId: z.string().trim().min(1).max(128).optional(),
+  resourceType: z.enum(["file", "key"]).optional(),
+  repositoryFullName: z.string().trim().min(1).max(256).optional(),
+});
+
+export const projectFileCatSegmentCommentsResponseSchema = z.object({
+  comments: z.array(projectFileCatCommentSchema),
+});
+
+export const projectFileCatSegmentTargetResponseSchema = z.object({
+  target: projectFileCatTranslationSchema.nullable(),
+});
+
+export const projectFileCatResponseSchema = z.object({
+  contentEditorFile: z.object({
+    sourcePath: z.string(),
+    filename: z.string(),
+    provider: projectFileRecordSchema.shape.provider,
+    targetLocale: z.string(),
+    canEditTranslations: z.boolean(),
+    truncated: z.boolean(),
+    teamGlossaries: z
+      .array(
+        z.object({
+          id: z.string(),
+          name: z.string(),
+          teamId: z.string(),
+        }),
+      )
+      .optional(),
+    contributorTeams: z
+      .array(
+        z.object({
+          id: z.string(),
+          name: z.string(),
+          slug: z.string(),
+        }),
+      )
+      .optional(),
+    projectTeamId: z.string().optional(),
+    canContributeTeamGlossary: z.boolean().optional(),
+    teamName: z.string().optional(),
+    projectTeamSlug: z.string().optional(),
+    segments: z.array(projectFileCatSegmentSchema),
+    pagination: projectFileCatPaginationSchema.optional(),
+  }),
+});
+
+export const projectFileCatQueueFileSchema =
+  projectFileCatResponseSchema.shape.contentEditorFile.extend({
+    segments: z.array(projectFileCatSegmentSchema),
+  });
+
+export const projectFileCatQueueResponseSchema = z.object({
+  contentEditorQueue: projectFileCatQueueFileSchema,
+});
+
+export const projectFileCatTranslationResponseSchema = z.object({
+  translation: projectFileCatTranslationSchema,
+});
 
 export type ProjectIdParams = z.infer<typeof projectIdParamsSchema>;
 export type CreateProjectBody = z.infer<typeof createProjectBodySchema>;
 export type UpdateProjectBody = z.infer<typeof updateProjectBodySchema>;
+export type ProjectRecord = z.infer<typeof projectRecordSchema>;
+export type ProjectResponse = z.infer<typeof projectResponseSchema>;
+export type ProjectsResponse = z.infer<typeof projectsResponseSchema>;
+export type ProjectFileRecord = z.infer<typeof projectFileRecordSchema>;
+export type ProjectFilesResponse = z.infer<typeof projectFilesResponseSchema>;
+export type ProjectFilesQuery = z.infer<typeof projectFilesQuerySchema>;
+export type ProjectProviderBranchesResponse = z.infer<typeof projectProviderBranchesResponseSchema>;
+export type ProjectFileDetailQuery = z.infer<typeof projectFileDetailQuerySchema>;
+export type ProjectFileContentEditorQuery = z.infer<typeof projectFileCatQuerySchema>;
+export type ProjectFileContentEditorExportQuery = z.infer<typeof projectFileCatExportQuerySchema>;
+export type ProjectFileContentEditorQueueFilter = z.infer<typeof projectFileCatQueueFilterSchema>;
+export type ProjectFileContentEditorQueueSort = z.infer<typeof projectFileCatQueueSortSchema>;
+export type ProjectFileContentEditorTranslationBody = z.infer<
+  typeof projectFileCatTranslationBodySchema
+>;
+export type ProjectFileContentEditorHiddenStringsBody = z.infer<
+  typeof projectFileCatHiddenStringsBodySchema
+>;
+export type ProjectFileContentEditorHiddenStringsResponse = z.infer<
+  typeof projectFileCatHiddenStringsResponseSchema
+>;
+export type ProjectFileContentEditorLockedStringsBody = z.infer<
+  typeof projectFileCatLockedStringsBodySchema
+>;
+export type ProjectFileContentEditorLockedStringsResponse = z.infer<
+  typeof projectFileCatLockedStringsResponseSchema
+>;
+export type ProjectFileContentEditorMaxLengthBody = z.infer<
+  typeof projectFileCatMaxLengthBodySchema
+>;
+export type ProjectFileContentEditorMaxLengthResponse = z.infer<
+  typeof projectFileCatMaxLengthResponseSchema
+>;
+export type ProjectFileContentEditorImageRegenerateBody = z.infer<
+  typeof projectFileCatImageRegenerateBodySchema
+>;
+export type ProjectFileContentEditorImageStatusBody = z.infer<
+  typeof projectFileCatImageStatusBodySchema
+>;
+export type ProjectFileContentEditorTreatAsImageBody = z.infer<
+  typeof projectFileCatTreatAsImageBodySchema
+>;
+export type ProjectFileContentEditorTreatAsVideoBody = z.infer<
+  typeof projectFileCatTreatAsVideoBodySchema
+>;
+export type ProjectFileContentEditorRecommendationBody = z.infer<
+  typeof projectFileCatRecommendationBodySchema
+>;
+export type ProjectFileContentEditorConcordanceBody = z.infer<
+  typeof projectFileCatConcordanceBodySchema
+>;
+export type ProjectFileContentEditorConcordanceResponse = z.infer<
+  typeof projectFileCatConcordanceResponseSchema
+>;
+export type ProjectFileContentEditorVisualContextBody = z.infer<
+  typeof projectFileCatVisualContextBodySchema
+>;
+export type ProjectFileContentEditorVisualContextResponse = z.infer<
+  typeof projectFileCatVisualContextResponseSchema
+>;
+export type ProjectSourceStringEntry = z.infer<typeof projectSourceStringEntrySchema>;
+export type ProjectSourceStringsPreview = z.infer<typeof projectSourceStringsPreviewSchema>;
+export type ProjectFileContent = z.infer<typeof projectFileContentSchema>;
+export type ProjectFileStringContextBody = z.infer<typeof projectFileStringContextBodySchema>;
+export type ProjectFileStringContextResponse = z.infer<
+  typeof projectFileStringContextResponseSchema
+>;
+export type ProjectFileVersionRecord = z.infer<typeof projectFileVersionRecordSchema>;
+export type ProjectFileOutputRecord = z.infer<typeof projectFileOutputRecordSchema>;
+export type ProjectFileJobRecord = z.infer<typeof projectFileJobRecordSchema>;
+export type ProjectFileProviderJobRecord = z.infer<typeof projectFileProviderJobRecordSchema>;
+export type ProjectFileDetailResponse = z.infer<typeof projectFileDetailResponseSchema>;
+export type ProjectFileContentEditorComment = z.infer<typeof projectFileCatCommentSchema>;
+export type ProjectFileContentEditorCommentBody = z.infer<typeof projectFileCatCommentBodySchema>;
+export type ProjectFileContentEditorCommentResponse = z.infer<
+  typeof projectFileCatCommentResponseSchema
+>;
+export type ProjectFileContentEditorCommentResolveBody = z.infer<
+  typeof projectFileCatCommentResolveBodySchema
+>;
+export type ProjectFileContentEditorCommentResolveResponse = z.infer<
+  typeof projectFileCatCommentResolveResponseSchema
+>;
+export type ProjectFileContentEditorTranslation = z.infer<typeof projectFileCatTranslationSchema>;
+export type ProjectFileContentEditorSegment = z.infer<typeof projectFileCatSegmentSchema>;
+export type ProjectFileContentEditorQueueSegment = ProjectFileContentEditorSegment;
+export type ProjectFileContentEditorSegmentParams = z.infer<
+  typeof projectFileCatSegmentParamsSchema
+>;
+export type ProjectFileContentEditorSegmentQuery = z.infer<typeof projectFileCatSegmentQuerySchema>;
+export type ProjectFileContentEditorSegmentCommentsResponse = z.infer<
+  typeof projectFileCatSegmentCommentsResponseSchema
+>;
+export type ProjectFileContentEditorSegmentTargetResponse = z.infer<
+  typeof projectFileCatSegmentTargetResponseSchema
+>;
+export type ProjectFileContentEditorQueueResponse = z.infer<
+  typeof projectFileCatQueueResponseSchema
+>;
+export type ProjectFileContentEditorQueueFile = z.infer<typeof projectFileCatQueueFileSchema>;
+export type ProjectFileContentEditorResponse = z.infer<typeof projectFileCatResponseSchema>;
+export type ProjectFileContentEditorTranslationResponse = z.infer<
+  typeof projectFileCatTranslationResponseSchema
+>;
+export type ProjectFileContentEditorRecommendationResponse = z.infer<
+  typeof projectFileCatRecommendationResponseSchema
+>;
+export type WorkspaceFileRecord = z.infer<typeof workspaceFileRecordSchema>;
+export type WorkspaceFilesResponse = z.infer<typeof workspaceFilesResponseSchema>;

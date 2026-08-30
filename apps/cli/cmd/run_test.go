@@ -68,6 +68,504 @@ func TestRunDryRunDoesNotWriteTargets(t *testing.T) {
 	}
 }
 
+func TestRunDryRunRecognizesFluentFiles(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "i18n.jsonc")
+	sourcePath := filepath.Join(dir, "content", "en.ftl")
+	targetPath := filepath.Join(dir, "dist", "fr.ftl")
+
+	if err := os.MkdirAll(filepath.Dir(sourcePath), 0o755); err != nil {
+		t.Fatalf("create source dir: %v", err)
+	}
+	if err := os.WriteFile(sourcePath, []byte("hello = Hello { $name }\n"), 0o600); err != nil {
+		t.Fatalf("write source file: %v", err)
+	}
+
+	content := `{
+	  "locales": {"source":"en","targets":["fr"]},
+	  "buckets": {"ui":{"files":[{"from":"` + filepath.ToSlash(sourcePath) + `","to":"` + filepath.ToSlash(targetPath) + `"}]}},
+	  "groups": {"default":{"targets":["fr"],"buckets":["ui"]}},
+	  "llm": {"profiles":{"default":{"provider":"openai","model":"gpt-4.1-mini","prompt":"Translate {{input}}"}}}
+	}`
+	if err := os.WriteFile(configPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cmd := newRootCmd("")
+	out := bytes.NewBuffer(nil)
+	cmd.SetOut(out)
+	cmd.SetErr(out)
+	cmd.SetArgs([]string{"run", "--config", configPath, "--dry-run"})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("run command fluent dry-run: %v", err)
+	}
+	if !strings.Contains(out.String(), "dry_run=true") {
+		t.Fatalf("expected dry-run output, got %q", out.String())
+	}
+	if _, err := os.Stat(targetPath); !os.IsNotExist(err) {
+		t.Fatalf("expected no target file written in dry-run, stat err=%v", err)
+	}
+}
+
+func TestRunDryRunRecognizesSubtitleFiles(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "i18n.jsonc")
+	sourcePath := filepath.Join(dir, "content", "en.srt")
+	targetPath := filepath.Join(dir, "dist", "fr.srt")
+
+	if err := os.MkdirAll(filepath.Dir(sourcePath), 0o755); err != nil {
+		t.Fatalf("create source dir: %v", err)
+	}
+	if err := os.WriteFile(sourcePath, []byte("1\n00:00:00,000 --> 00:00:01,000\nHello\n"), 0o600); err != nil {
+		t.Fatalf("write source srt: %v", err)
+	}
+
+	content := `{
+	  "locales": {"source":"en","targets":["fr"]},
+	  "buckets": {"ui":{"files":[{"from":"` + filepath.ToSlash(sourcePath) + `","to":"` + filepath.ToSlash(targetPath) + `"}]}},
+	  "groups": {"default":{"targets":["fr"],"buckets":["ui"]}},
+	  "llm": {"profiles":{"default":{"provider":"openai","model":"gpt-4.1-mini","prompt":"Translate {{input}}"}}}
+	}`
+	if err := os.WriteFile(configPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cmd := newRootCmd("")
+	out := bytes.NewBuffer(nil)
+	cmd.SetOut(out)
+	cmd.SetErr(out)
+	cmd.SetArgs([]string{"run", "--config", configPath, "--dry-run"})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("run command srt dry-run: %v", err)
+	}
+	if !strings.Contains(out.String(), "planned_total=1") || !strings.Contains(out.String(), filepath.ToSlash(targetPath)) {
+		t.Fatalf("expected .srt dry-run task, got %q", out.String())
+	}
+	if _, err := os.Stat(targetPath); !os.IsNotExist(err) {
+		t.Fatalf("expected no target file written in dry-run, stat err=%v", err)
+	}
+}
+
+func TestRunDryRunPropertiesFileRecognized(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "i18n.jsonc")
+	sourcePath := filepath.Join(dir, "content", "en", "messages.properties")
+	targetPath := filepath.Join(dir, "dist", "fr", "messages.properties")
+
+	if err := os.MkdirAll(filepath.Dir(sourcePath), 0o755); err != nil {
+		t.Fatalf("create source dir: %v", err)
+	}
+	if err := os.WriteFile(sourcePath, []byte("# Checkout\nwelcome.message=Hello {0}\n"), 0o600); err != nil {
+		t.Fatalf("write source properties: %v", err)
+	}
+
+	content := `{
+	  "locales": {"source":"en","targets":["fr"]},
+	  "buckets": {"ui":{"files":[{"from":"` + filepath.ToSlash(sourcePath) + `","to":"` + filepath.ToSlash(targetPath) + `"}]}},
+	  "groups": {"default":{"targets":["fr"],"buckets":["ui"]}},
+	  "llm": {"profiles":{"default":{"provider":"openai","model":"gpt-4.1-mini","prompt":"Translate {{input}}"}}}
+	}`
+	if err := os.WriteFile(configPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cmd := newRootCmd("")
+	out := bytes.NewBuffer(nil)
+	cmd.SetOut(out)
+	cmd.SetErr(out)
+	cmd.SetArgs([]string{"run", "--config", configPath, "--dry-run"})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("run command properties dry-run: %v", err)
+	}
+	if !strings.Contains(out.String(), "planned_total=1") || !strings.Contains(out.String(), filepath.ToSlash(targetPath)) {
+		t.Fatalf("expected .properties dry-run task, got %q", out.String())
+	}
+	if _, err := os.Stat(targetPath); !os.IsNotExist(err) {
+		t.Fatalf("expected no target file written in dry-run, stat err=%v", err)
+	}
+}
+
+func TestRunDryRunSupportsYAMLFiles(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "i18n.jsonc")
+	sourcePath := filepath.Join(dir, "content", "en", "strings.yaml")
+	targetPath := filepath.Join(dir, "dist", "fr", "strings.yaml")
+
+	if err := os.MkdirAll(filepath.Dir(sourcePath), 0o755); err != nil {
+		t.Fatalf("create source dir: %v", err)
+	}
+	if err := os.WriteFile(sourcePath, []byte("hello: Hello\nhome:\n  title: Welcome\n"), 0o600); err != nil {
+		t.Fatalf("write source file: %v", err)
+	}
+
+	content := `{
+	  "locales": {"source":"en","targets":["fr"]},
+	  "buckets": {"ui":{"files":[{"from":"` + filepath.ToSlash(sourcePath) + `","to":"` + filepath.ToSlash(filepath.Join(dir, "dist", "[locale]", "strings.yaml")) + `"}]}},
+	  "groups": {"default":{"targets":["fr"],"buckets":["ui"]}},
+	  "llm": {"profiles":{"default":{"provider":"openai","model":"gpt-4.1-mini","prompt":"Translate {{input}}"}}}
+	}`
+	if err := os.WriteFile(configPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cmd := newRootCmd("")
+	out := bytes.NewBuffer(nil)
+	cmd.SetOut(out)
+	cmd.SetErr(out)
+	cmd.SetArgs([]string{"run", "--config", configPath, "--dry-run"})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("run command yaml dry-run: %v", err)
+	}
+	if !strings.Contains(out.String(), "dry_run=true") || !strings.Contains(out.String(), "home.title") {
+		t.Fatalf("expected yaml dry-run output, got %q", out.String())
+	}
+	if _, err := os.Stat(targetPath); !os.IsNotExist(err) {
+		t.Fatalf("expected no target file written in dry-run, stat err=%v", err)
+	}
+}
+
+func TestRunDryRunLiquidReportUsesGeneratedLiquidKeys(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "i18n.jsonc")
+	reportPath := filepath.Join(dir, "report.json")
+	sourcePath := filepath.Join(dir, "sections", "header.liquid")
+	targetPath := filepath.Join(dir, "dist", "fr", "sections", "header.liquid")
+
+	if err := os.MkdirAll(filepath.Dir(sourcePath), 0o755); err != nil {
+		t.Fatalf("create source dir: %v", err)
+	}
+	source := `{% if customer %}
+  <p>Hello {{ customer.first_name }}.</p>
+{% endif %}
+{{ 'header.navigation.home' | t }}
+`
+	if err := os.WriteFile(sourcePath, []byte(source), 0o600); err != nil {
+		t.Fatalf("write source file: %v", err)
+	}
+
+	content := `{
+	  "locales": {"source":"en","targets":["fr"]},
+	  "buckets": {"ui":{"files":[{"from":"` + filepath.ToSlash(sourcePath) + `","to":"` + filepath.ToSlash(targetPath) + `"}]}},
+	  "groups": {"default":{"targets":["fr"],"buckets":["ui"]}},
+	  "llm": {"profiles":{"default":{"provider":"openai","model":"gpt-4.1-mini","prompt":"Translate {{input}}"}}}
+	}`
+	if err := os.WriteFile(configPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cmd := newRootCmd("")
+	out := bytes.NewBuffer(nil)
+	cmd.SetOut(out)
+	cmd.SetErr(out)
+	cmd.SetArgs([]string{"run", "--config", configPath, "--dry-run", "--output", reportPath, "--output-detail", "full"})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("run command liquid dry-run: %v", err)
+	}
+	if !strings.Contains(out.String(), "dry_run=true") {
+		t.Fatalf("expected dry-run output, got %q", out.String())
+	}
+	if _, err := os.Stat(targetPath); !os.IsNotExist(err) {
+		t.Fatalf("expected no target file written in dry-run, stat err=%v", err)
+	}
+
+	reportContent, err := os.ReadFile(reportPath)
+	if err != nil {
+		t.Fatalf("read run report: %v", err)
+	}
+	var report runsvc.Report
+	if err := json.Unmarshal(reportContent, &report); err != nil {
+		t.Fatalf("decode run report: %v\n%s", err, reportContent)
+	}
+	if report.ExecutableTotal != 1 || len(report.Executable) != 1 {
+		t.Fatalf("expected one liquid task, got %+v", report)
+	}
+	task := report.Executable[0]
+	if !strings.HasPrefix(task.EntryKey, "liquid.") {
+		t.Fatalf("expected generated liquid key, got %q", task.EntryKey)
+	}
+	if !strings.Contains(task.SourceText, "Hello") || !strings.Contains(task.SourceText, "HLLQPH_") {
+		t.Fatalf("expected visible text with protected Liquid placeholder, got %q", task.SourceText)
+	}
+	if strings.Contains(task.SourceText, "header.navigation.home") || strings.Contains(task.SourceText, "{% if") || strings.Contains(task.SourceText, "{% endif") {
+		t.Fatalf("did not expect Shopify locale keys or standalone Liquid tags in source text, got %q", task.SourceText)
+	}
+}
+
+func TestRunDryRunPHPArrayReportUsesLocaleKeys(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "i18n.jsonc")
+	reportPath := filepath.Join(dir, "report.json")
+	sourcePath := filepath.Join(dir, "resources", "lang", "en", "messages.php")
+	targetPath := filepath.Join(dir, "resources", "lang", "fr", "messages.php")
+
+	if err := os.MkdirAll(filepath.Dir(sourcePath), 0o755); err != nil {
+		t.Fatalf("create source dir: %v", err)
+	}
+	source := `<?php
+
+return [
+    'auth' => [
+        'failed' => 'These credentials do not match our records.',
+    ],
+    'items' => [
+        'one' => ':count item',
+        'other' => ':count items',
+    ],
+];
+`
+	if err := os.WriteFile(sourcePath, []byte(source), 0o600); err != nil {
+		t.Fatalf("write source file: %v", err)
+	}
+
+	content := `{
+	  "locales": {"source":"en","targets":["fr"]},
+	  "buckets": {"ui":{"files":[{"from":"` + filepath.ToSlash(sourcePath) + `","to":"` + filepath.ToSlash(targetPath) + `"}]}},
+	  "groups": {"default":{"targets":["fr"],"buckets":["ui"]}},
+	  "llm": {"profiles":{"default":{"provider":"openai","model":"gpt-4.1-mini","prompt":"Translate {{input}}"}}}
+	}`
+	if err := os.WriteFile(configPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cmd := newRootCmd("")
+	out := bytes.NewBuffer(nil)
+	cmd.SetOut(out)
+	cmd.SetErr(out)
+	cmd.SetArgs([]string{"run", "--config", configPath, "--dry-run", "--output", reportPath, "--output-detail", "full"})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("run command php dry-run: %v", err)
+	}
+	if !strings.Contains(out.String(), "dry_run=true") {
+		t.Fatalf("expected dry-run output, got %q", out.String())
+	}
+	if _, err := os.Stat(targetPath); !os.IsNotExist(err) {
+		t.Fatalf("expected no target file written in dry-run, stat err=%v", err)
+	}
+
+	reportContent, err := os.ReadFile(reportPath)
+	if err != nil {
+		t.Fatalf("read run report: %v", err)
+	}
+	var report runsvc.Report
+	if err := json.Unmarshal(reportContent, &report); err != nil {
+		t.Fatalf("decode run report: %v\n%s", err, reportContent)
+	}
+	if report.ExecutableTotal != 3 || len(report.Executable) != 3 {
+		t.Fatalf("expected three PHP tasks, got %+v", report)
+	}
+	keys := map[string]struct{}{}
+	for _, task := range report.Executable {
+		keys[task.EntryKey] = struct{}{}
+	}
+	for _, key := range []string{"auth.failed", "items.one", "items.other"} {
+		if _, ok := keys[key]; !ok {
+			t.Fatalf("expected PHP key %q in report, got %+v", key, report.Executable)
+		}
+	}
+}
+
+func TestRunDryRunJSTSReportUsesLocaleModuleKeys(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "i18n.jsonc")
+	reportPath := filepath.Join(dir, "report.json")
+	sourcePath := filepath.Join(dir, "locales", "en.ts")
+	targetPath := filepath.Join(dir, "locales", "fr.ts")
+
+	if err := os.MkdirAll(filepath.Dir(sourcePath), 0o755); err != nil {
+		t.Fatalf("create source dir: %v", err)
+	}
+	source := `export default {
+  home: {
+    title: "Welcome {name}",
+    cta: "Start now",
+  },
+};`
+	if err := os.WriteFile(sourcePath, []byte(source), 0o600); err != nil {
+		t.Fatalf("write source file: %v", err)
+	}
+
+	content := `{
+	  "locales": {"source":"en","targets":["fr"]},
+	  "buckets": {"ui":{"files":[{"from":"` + filepath.ToSlash(sourcePath) + `","to":"` + filepath.ToSlash(targetPath) + `"}]}},
+	  "groups": {"default":{"targets":["fr"],"buckets":["ui"]}},
+	  "llm": {"profiles":{"default":{"provider":"openai","model":"gpt-4.1-mini","prompt":"Translate {{input}}"}}}
+	}`
+	if err := os.WriteFile(configPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cmd := newRootCmd("")
+	out := bytes.NewBuffer(nil)
+	cmd.SetOut(out)
+	cmd.SetErr(out)
+	cmd.SetArgs([]string{"run", "--config", configPath, "--dry-run", "--output", reportPath, "--output-detail", "full"})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("run command js/ts dry-run: %v", err)
+	}
+	if !strings.Contains(out.String(), "dry_run=true") {
+		t.Fatalf("expected dry-run output, got %q", out.String())
+	}
+	if _, err := os.Stat(targetPath); !os.IsNotExist(err) {
+		t.Fatalf("expected no target file written in dry-run, stat err=%v", err)
+	}
+
+	reportContent, err := os.ReadFile(reportPath)
+	if err != nil {
+		t.Fatalf("read run report: %v", err)
+	}
+	var report runsvc.Report
+	if err := json.Unmarshal(reportContent, &report); err != nil {
+		t.Fatalf("decode run report: %v\n%s", err, reportContent)
+	}
+	if report.ExecutableTotal != 2 || len(report.Executable) != 2 {
+		t.Fatalf("expected two js/ts tasks, got %+v", report)
+	}
+	got := map[string]string{}
+	for _, task := range report.Executable {
+		got[task.EntryKey] = task.SourceText
+	}
+	if got["home.title"] != "Welcome {name}" || got["home.cta"] != "Start now" {
+		t.Fatalf("unexpected js/ts tasks: %#v", got)
+	}
+}
+
+func TestRunDryRunAndroidXMLReportUsesResourceKeys(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "i18n.jsonc")
+	reportPath := filepath.Join(dir, "report.json")
+	sourcePath := filepath.Join(dir, "app", "src", "main", "res", "values", "strings.xml")
+	targetPath := filepath.Join(dir, "app", "src", "main", "res", "values-fr", "strings.xml")
+
+	if err := os.MkdirAll(filepath.Dir(sourcePath), 0o755); err != nil {
+		t.Fatalf("create source dir: %v", err)
+	}
+	source := `<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <string name="welcome">Hello %1$s</string>
+  <plurals name="item_count">
+    <item quantity="one">%d item</item>
+    <item quantity="other">%d items</item>
+  </plurals>
+</resources>
+`
+	if err := os.WriteFile(sourcePath, []byte(source), 0o600); err != nil {
+		t.Fatalf("write source file: %v", err)
+	}
+
+	content := `{
+	  "locales": {"source":"en","targets":["fr"]},
+	  "buckets": {"android":{"files":[{"from":"` + filepath.ToSlash(sourcePath) + `","to":"` + filepath.ToSlash(targetPath) + `"}]}},
+	  "groups": {"default":{"targets":["fr"],"buckets":["android"]}},
+	  "llm": {"profiles":{"default":{"provider":"openai","model":"gpt-4.1-mini","prompt":"Translate {{input}}"}}}
+	}`
+	if err := os.WriteFile(configPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cmd := newRootCmd("")
+	out := bytes.NewBuffer(nil)
+	cmd.SetOut(out)
+	cmd.SetErr(out)
+	cmd.SetArgs([]string{"run", "--config", configPath, "--dry-run", "--output", reportPath, "--output-detail", "full"})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("run command android dry-run: %v", err)
+	}
+	if _, err := os.Stat(targetPath); !os.IsNotExist(err) {
+		t.Fatalf("expected no target file written in dry-run, stat err=%v", err)
+	}
+
+	reportContent, err := os.ReadFile(reportPath)
+	if err != nil {
+		t.Fatalf("read run report: %v", err)
+	}
+	var report runsvc.Report
+	if err := json.Unmarshal(reportContent, &report); err != nil {
+		t.Fatalf("decode run report: %v\n%s", err, reportContent)
+	}
+	if report.ExecutableTotal != 3 || len(report.Executable) != 3 {
+		t.Fatalf("expected three Android XML tasks, got %+v", report)
+	}
+	seen := map[string]string{}
+	for _, task := range report.Executable {
+		seen[task.EntryKey] = task.SourceText
+	}
+	if seen["welcome"] != "Hello %1$s" || seen["item_count.one"] != "%d item" || seen["item_count.other"] != "%d items" {
+		t.Fatalf("unexpected Android XML task entries: %#v", seen)
+	}
+}
+
+func TestRunDryRunGenericXMLReportsConfiguredEntries(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "i18n.jsonc")
+	reportPath := filepath.Join(dir, "report.json")
+	sourcePath := filepath.Join(dir, "locales", "en-US.xml")
+	targetPath := filepath.Join(dir, "locales", "fr-FR.xml")
+
+	if err := os.MkdirAll(filepath.Dir(sourcePath), 0o755); err != nil {
+		t.Fatalf("create source dir: %v", err)
+	}
+	source := `<?xml version="1.0" encoding="UTF-8"?>
+<locale locale="en-US">
+  <section id="home">
+    <string name="title">Welcome back, {name}</string>
+  </section>
+  <message key="checkout.cta">Checkout now</message>
+</locale>`
+	if err := os.WriteFile(sourcePath, []byte(source), 0o600); err != nil {
+		t.Fatalf("write source file: %v", err)
+	}
+
+	content := `{
+	  "locales": {"source":"en-US","targets":["fr-FR"]},
+	  "buckets": {"ui":{"files":[{"from":"` + filepath.ToSlash(sourcePath) + `","to":"` + filepath.ToSlash(targetPath) + `"}]}},
+	  "groups": {"default":{"targets":["fr-FR"],"buckets":["ui"]}},
+	  "llm": {"profiles":{"default":{"provider":"openai","model":"gpt-4.1-mini","prompt":"Translate {{input}}"}}}
+	}`
+	if err := os.WriteFile(configPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cmd := newRootCmd("")
+	out := bytes.NewBuffer(nil)
+	cmd.SetOut(out)
+	cmd.SetErr(out)
+	cmd.SetArgs([]string{"run", "--config", configPath, "--dry-run", "--output", reportPath, "--output-detail", "full"})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("run command xml dry-run: %v", err)
+	}
+	if _, err := os.Stat(targetPath); !os.IsNotExist(err) {
+		t.Fatalf("expected no target file written in dry-run, stat err=%v", err)
+	}
+
+	reportContent, err := os.ReadFile(reportPath)
+	if err != nil {
+		t.Fatalf("read run report: %v", err)
+	}
+	var report runsvc.Report
+	if err := json.Unmarshal(reportContent, &report); err != nil {
+		t.Fatalf("decode run report: %v\n%s", err, reportContent)
+	}
+	if report.ExecutableTotal != 2 || len(report.Executable) != 2 {
+		t.Fatalf("expected two xml tasks, got %+v", report)
+	}
+	keys := map[string]string{}
+	for _, task := range report.Executable {
+		keys[task.EntryKey] = task.SourceText
+	}
+	if keys["home.title"] != "Welcome back, {name}" || keys["checkout.cta"] != "Checkout now" {
+		t.Fatalf("unexpected xml tasks: %#v", keys)
+	}
+}
+
 func TestRunDryRunWarnsWhenLegacyPromptIsConfigured(t *testing.T) {
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "i18n.jsonc")
@@ -355,6 +853,172 @@ func TestRunDryRunFiltersByGroup(t *testing.T) {
 	}
 }
 
+type runFileFilterFixture struct {
+	configPath          string
+	uiSourcePath        string
+	marketingSourcePath string
+	uiTargetPath        string
+	marketingTargetPath string
+}
+
+func setupRunFileFilterFixture(t *testing.T) runFileFilterFixture {
+	t.Helper()
+	dir := t.TempDir()
+	fixture := runFileFilterFixture{
+		configPath:          filepath.Join(dir, "i18n.jsonc"),
+		uiSourcePath:        filepath.Join(dir, "content", "en", "ui.json"),
+		marketingSourcePath: filepath.Join(dir, "content", "en", "marketing.json"),
+		uiTargetPath:        filepath.Join(dir, "dist", "fr", "ui.json"),
+		marketingTargetPath: filepath.Join(dir, "dist", "fr", "marketing.json"),
+	}
+
+	if err := os.MkdirAll(filepath.Dir(fixture.uiSourcePath), 0o755); err != nil {
+		t.Fatalf("create source dir: %v", err)
+	}
+	if err := os.WriteFile(fixture.uiSourcePath, []byte(`{"hello":"Hello"}`), 0o600); err != nil {
+		t.Fatalf("write ui source file: %v", err)
+	}
+	if err := os.WriteFile(fixture.marketingSourcePath, []byte(`{"sale":"Sale"}`), 0o600); err != nil {
+		t.Fatalf("write marketing source file: %v", err)
+	}
+
+	content := `{
+	  "locales": {"source":"en","targets":["fr"]},
+	  "buckets": {"ui":{"files":[{"from":"` + filepath.ToSlash(filepath.Join(dir, "content", "en", "*.json")) + `","to":"` + filepath.ToSlash(filepath.Join(dir, "dist", "{{target}}", "*.json")) + `"}]}},
+	  "groups": {"default":{"targets":["fr"],"buckets":["ui"]}},
+	  "llm": {"profiles":{"default":{"provider":"openai","model":"gpt-4.1-mini","prompt":"Translate {{input}}"}}}
+	}`
+	if err := os.WriteFile(fixture.configPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	return fixture
+}
+
+func TestRunDryRunFiltersByFile(t *testing.T) {
+	fixture := setupRunFileFilterFixture(t)
+
+	cmd := newRootCmd("")
+	out := bytes.NewBuffer(nil)
+	cmd.SetOut(out)
+	cmd.SetErr(out)
+	cmd.SetArgs([]string{"run", "--config", fixture.configPath, "--dry-run", "--file", fixture.marketingSourcePath})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("run command dry-run filtered file: %v", err)
+	}
+	if !strings.Contains(out.String(), "planned_total=1") {
+		t.Fatalf("expected only one planned task, got %q", out.String())
+	}
+	if strings.Contains(out.String(), filepath.ToSlash(fixture.uiTargetPath)) {
+		t.Fatalf("expected ui source file to be filtered out, got %q", out.String())
+	}
+	if !strings.Contains(out.String(), filepath.ToSlash(fixture.marketingTargetPath)) {
+		t.Fatalf("expected marketing source file task, got %q", out.String())
+	}
+}
+
+func TestRunDryRunRecognizesXCStrings(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "i18n.jsonc")
+	sourcePath := filepath.Join(dir, "content", "en", "Localizable.xcstrings")
+	targetPath := filepath.Join(dir, "dist", "fr", "Localizable.xcstrings")
+
+	if err := os.MkdirAll(filepath.Dir(sourcePath), 0o755); err != nil {
+		t.Fatalf("create source dir: %v", err)
+	}
+	source := `{
+  "sourceLanguage": "en",
+  "strings": {
+    "hello": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hello %@"
+          }
+        }
+      }
+    }
+  },
+  "version": "1.0"
+}`
+	if err := os.WriteFile(sourcePath, []byte(source), 0o600); err != nil {
+		t.Fatalf("write source xcstrings: %v", err)
+	}
+
+	content := `{
+	  "locales": {"source":"en","targets":["fr"]},
+	  "buckets": {"ios":{"files":[{"from":"` + filepath.ToSlash(sourcePath) + `","to":"` + filepath.ToSlash(filepath.Join(dir, "dist", "{{target}}", "Localizable.xcstrings")) + `"}]}},
+	  "groups": {"default":{"targets":["fr"],"buckets":["ios"]}},
+	  "llm": {"profiles":{"default":{"provider":"openai","model":"gpt-4.1-mini","prompt":"Translate {{input}}"}}}
+	}`
+	if err := os.WriteFile(configPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cmd := newRootCmd("")
+	out := bytes.NewBuffer(nil)
+	cmd.SetOut(out)
+	cmd.SetErr(out)
+	cmd.SetArgs([]string{"run", "--config", configPath, "--dry-run"})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("run command dry-run xcstrings: %v", err)
+	}
+	if got := out.String(); !strings.Contains(got, "planned_total=1") ||
+		!strings.Contains(got, filepath.ToSlash(targetPath)) ||
+		!strings.Contains(got, "key=hello") {
+		t.Fatalf("expected xcstrings dry-run task, got %q", got)
+	}
+}
+
+func TestRunDryRunFiltersByRepeatedFileFlag(t *testing.T) {
+	fixture := setupRunFileFilterFixture(t)
+
+	cmd := newRootCmd("")
+	out := bytes.NewBuffer(nil)
+	cmd.SetOut(out)
+	cmd.SetErr(out)
+	cmd.SetArgs([]string{"run", "--config", fixture.configPath, "--dry-run", "--file", fixture.uiSourcePath, "--file", fixture.marketingSourcePath})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("run command dry-run repeated file filter: %v", err)
+	}
+	if !strings.Contains(out.String(), "planned_total=2") {
+		t.Fatalf("expected two planned tasks, got %q", out.String())
+	}
+	if !strings.Contains(out.String(), filepath.ToSlash(fixture.uiTargetPath)) {
+		t.Fatalf("expected ui source file task, got %q", out.String())
+	}
+	if !strings.Contains(out.String(), filepath.ToSlash(fixture.marketingTargetPath)) {
+		t.Fatalf("expected marketing source file task, got %q", out.String())
+	}
+}
+
+func TestRunDryRunFiltersByCommaSeparatedFileFlag(t *testing.T) {
+	fixture := setupRunFileFilterFixture(t)
+
+	cmd := newRootCmd("")
+	out := bytes.NewBuffer(nil)
+	cmd.SetOut(out)
+	cmd.SetErr(out)
+	cmd.SetArgs([]string{"run", "--config", fixture.configPath, "--dry-run", "--file", fixture.uiSourcePath + "," + fixture.marketingSourcePath})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("run command dry-run comma-separated file filter: %v", err)
+	}
+	if !strings.Contains(out.String(), "planned_total=2") {
+		t.Fatalf("expected two planned tasks, got %q", out.String())
+	}
+	if !strings.Contains(out.String(), filepath.ToSlash(fixture.uiTargetPath)) {
+		t.Fatalf("expected ui source file task, got %q", out.String())
+	}
+	if !strings.Contains(out.String(), filepath.ToSlash(fixture.marketingTargetPath)) {
+		t.Fatalf("expected marketing source file task, got %q", out.String())
+	}
+}
+
 func TestRunDryRunFiltersByTargetLocale(t *testing.T) {
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "i18n.jsonc")
@@ -383,7 +1047,7 @@ func TestRunDryRunFiltersByTargetLocale(t *testing.T) {
 	out := bytes.NewBuffer(nil)
 	cmd.SetOut(out)
 	cmd.SetErr(out)
-	cmd.SetArgs([]string{"run", "--config", configPath, "--dry-run", "--target-locale", "de"})
+	cmd.SetArgs([]string{"run", "--config", configPath, "--dry-run", "--locale", "de"})
 
 	if err := cmd.Execute(); err != nil {
 		t.Fatalf("run command dry-run filtered target locale: %v", err)
@@ -396,6 +1060,90 @@ func TestRunDryRunFiltersByTargetLocale(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), filepath.ToSlash(deTargetPath)) {
 		t.Fatalf("expected de locale task, got %q", out.String())
+	}
+}
+
+func TestRunDryRunMergesLocaleAndTargetLocaleFlags(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "i18n.jsonc")
+	sourcePath := filepath.Join(dir, "content", "en", "strings.json")
+	frTargetPath := filepath.Join(dir, "dist", "fr", "strings.json")
+	deTargetPath := filepath.Join(dir, "dist", "de", "strings.json")
+
+	if err := os.MkdirAll(filepath.Dir(sourcePath), 0o755); err != nil {
+		t.Fatalf("create source dir: %v", err)
+	}
+	if err := os.WriteFile(sourcePath, []byte(`{"hello":"Hello"}`), 0o600); err != nil {
+		t.Fatalf("write source file: %v", err)
+	}
+
+	content := `{
+	  "locales": {"source":"en","targets":["fr","de"]},
+	  "buckets": {"ui":{"files":[{"from":"` + filepath.ToSlash(sourcePath) + `","to":"` + filepath.ToSlash(filepath.Join(dir, "dist", "{{target}}", "strings.json")) + `"}]}},
+	  "groups": {"default":{"targets":["fr","de"],"buckets":["ui"]}},
+	  "llm": {"profiles":{"default":{"provider":"openai","model":"gpt-4.1-mini","prompt":"Translate {{input}}"}}}
+	}`
+	if err := os.WriteFile(configPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cmd := newRootCmd("")
+	out := bytes.NewBuffer(nil)
+	cmd.SetOut(out)
+	cmd.SetErr(out)
+	cmd.SetArgs([]string{"run", "--config", configPath, "--dry-run", "--locale", "fr", "--target-locale", "de"})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("run command dry-run merged locale flags: %v", err)
+	}
+	if !strings.Contains(out.String(), "planned_total=2") {
+		t.Fatalf("expected two planned tasks, got %q", out.String())
+	}
+	if !strings.Contains(out.String(), filepath.ToSlash(frTargetPath)) {
+		t.Fatalf("expected fr locale task, got %q", out.String())
+	}
+	if !strings.Contains(out.String(), filepath.ToSlash(deTargetPath)) {
+		t.Fatalf("expected de locale task, got %q", out.String())
+	}
+}
+
+func TestRunDryRunDeduplicatesMergedLocaleFlags(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "i18n.jsonc")
+	sourcePath := filepath.Join(dir, "content", "en", "strings.json")
+	deTargetPath := filepath.Join(dir, "dist", "de", "strings.json")
+
+	if err := os.MkdirAll(filepath.Dir(sourcePath), 0o755); err != nil {
+		t.Fatalf("create source dir: %v", err)
+	}
+	if err := os.WriteFile(sourcePath, []byte(`{"hello":"Hello"}`), 0o600); err != nil {
+		t.Fatalf("write source file: %v", err)
+	}
+
+	content := `{
+	  "locales": {"source":"en","targets":["de"]},
+	  "buckets": {"ui":{"files":[{"from":"` + filepath.ToSlash(sourcePath) + `","to":"` + filepath.ToSlash(filepath.Join(dir, "dist", "{{target}}", "strings.json")) + `"}]}},
+	  "groups": {"default":{"targets":["de"],"buckets":["ui"]}},
+	  "llm": {"profiles":{"default":{"provider":"openai","model":"gpt-4.1-mini","prompt":"Translate {{input}}"}}}
+	}`
+	if err := os.WriteFile(configPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cmd := newRootCmd("")
+	out := bytes.NewBuffer(nil)
+	cmd.SetOut(out)
+	cmd.SetErr(out)
+	cmd.SetArgs([]string{"run", "--config", configPath, "--dry-run", "--locale", "de", "--target-locale", "de"})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("run command dry-run deduplicated locale flags: %v", err)
+	}
+	if !strings.Contains(out.String(), "planned_total=1") {
+		t.Fatalf("expected one planned task, got %q", out.String())
+	}
+	if strings.Count(out.String(), filepath.ToSlash(deTargetPath)) != 1 {
+		t.Fatalf("expected de locale planned once, got %q", out.String())
 	}
 }
 
@@ -509,7 +1257,7 @@ func TestRunRejectsEmptyTargetLocale(t *testing.T) {
 	if err == nil {
 		t.Fatalf("expected empty target locale error")
 	}
-	if !strings.Contains(err.Error(), "invalid --target-locale value: must not be empty") {
+	if !strings.Contains(err.Error(), "invalid --locale value: must not be empty") {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
@@ -547,7 +1295,7 @@ func TestRunRejectsWhitespaceTargetLocale(t *testing.T) {
 	if err == nil {
 		t.Fatalf("expected whitespace target locale error")
 	}
-	if !strings.Contains(err.Error(), "invalid --target-locale value: must not be empty") {
+	if !strings.Contains(err.Error(), "invalid --locale value: must not be empty") {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
@@ -586,11 +1334,50 @@ func TestRunRejectsMixedEmptyTargetLocaleValue(t *testing.T) {
 	if err == nil {
 		t.Fatalf("expected mixed empty target locale error")
 	}
-	if !strings.Contains(err.Error(), "invalid --target-locale value: must not be empty") {
+	if !strings.Contains(err.Error(), "invalid --locale value: must not be empty") {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if strings.Contains(out.String(), filepath.ToSlash(frTargetPath)) || strings.Contains(out.String(), filepath.ToSlash(deTargetPath)) {
 		t.Fatalf("expected run to fail before planning tasks, got %q", out.String())
+	}
+}
+
+func TestRunRejectsEmptyFileValue(t *testing.T) {
+	for _, value := range []string{"", "   ", ",content/en/a.json"} {
+		t.Run("file="+value, func(t *testing.T) {
+			cmd := newRootCmd("")
+			out := bytes.NewBuffer(nil)
+			cmd.SetOut(out)
+			cmd.SetErr(out)
+			cmd.SetArgs([]string{"run", "--dry-run", "--file", value})
+
+			err := cmd.Execute()
+			if err == nil {
+				t.Fatalf("expected empty file value error")
+			}
+			if !strings.Contains(err.Error(), "invalid --file value: must not be empty") {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+func TestRunReturnsErrorForUnknownFile(t *testing.T) {
+	fixture := setupRunFileFilterFixture(t)
+	missingSourcePath := filepath.Join(filepath.Dir(fixture.uiSourcePath), "missing.json")
+
+	cmd := newRootCmd("")
+	out := bytes.NewBuffer(nil)
+	cmd.SetOut(out)
+	cmd.SetErr(out)
+	cmd.SetArgs([]string{"run", "--config", fixture.configPath, "--dry-run", "--file", missingSourcePath})
+
+	err := cmd.Execute()
+	if err == nil {
+		t.Fatalf("expected unknown file error")
+	}
+	if !strings.Contains(err.Error(), `planning tasks: unknown source file "`+missingSourcePath+`"`) {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }
 
@@ -622,6 +1409,20 @@ func TestSyncInteractiveScopeFlagsClearsTargetLocaleChangedForAllTargets(t *test
 	}
 	if gotInput.TargetLocales != nil {
 		t.Fatalf("expected cleared interactive target locales to remain nil, got %#v", gotInput.TargetLocales)
+	}
+}
+
+func TestSyncInteractiveScopeFlagsSetsFileChanged(t *testing.T) {
+	cmd := newRunCmd()
+
+	syncInteractiveScopeFlags(cmd, runOptions{sourcePaths: []string{"content/en/a.json"}})
+	if !cmd.Flags().Changed("file") {
+		t.Fatalf("expected file flag to be marked changed when source paths are selected")
+	}
+
+	syncInteractiveScopeFlags(cmd, runOptions{})
+	if cmd.Flags().Changed("file") {
+		t.Fatalf("expected file flag changed state to clear when source paths are cleared")
 	}
 }
 
@@ -803,6 +1604,49 @@ func TestRunForceFlagPlumbedToServiceInput(t *testing.T) {
 	}
 	if !receivedForce {
 		t.Fatalf("expected --force to set runsvc.Input.Force")
+	}
+}
+
+func TestRunMaxTranslationsFlagPlumbedToServiceInput(t *testing.T) {
+	originalRunFunc := runFunc
+	t.Cleanup(func() { runFunc = originalRunFunc })
+
+	var gotInput runsvc.Input
+	runFunc = func(_ context.Context, input runsvc.Input) (runsvc.Report, error) {
+		gotInput = input
+		return runsvc.Report{DeferredByLimit: 3}, nil
+	}
+
+	cmd := newRootCmd("")
+	out := bytes.NewBuffer(nil)
+	cmd.SetOut(out)
+	cmd.SetErr(out)
+	cmd.SetArgs([]string{"run", "--max-translations", "1000"})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("run with max-translations: %v", err)
+	}
+	if gotInput.MaxTranslations != 1000 {
+		t.Fatalf("expected MaxTranslations=1000, got %d", gotInput.MaxTranslations)
+	}
+	if !strings.Contains(out.String(), "deferred_by_limit=3") {
+		t.Fatalf("expected deferred_by_limit in report output, got %q", out.String())
+	}
+}
+
+func TestRunRejectsNegativeMaxTranslationsFlag(t *testing.T) {
+	cmd := newRootCmd("")
+	out := bytes.NewBuffer(nil)
+	cmd.SetOut(out)
+	cmd.SetErr(out)
+	cmd.SetArgs([]string{"run", "--max-translations", "-1"})
+
+	err := cmd.Execute()
+	if err == nil {
+		t.Fatalf("expected invalid max-translations error")
+	}
+	if !strings.Contains(err.Error(), "invalid --max-translations value") {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }
 
@@ -1013,11 +1857,193 @@ func TestRunWritesMachineReadableArtifact(t *testing.T) {
 	if payload["totalTokens"] != float64(168) {
 		t.Fatalf("expected totalTokens in report artifact, got %+v", payload)
 	}
+	if payload["inputTokens"] != float64(123) || payload["outputTokens"] != float64(45) || payload["promptTokens"] != float64(123) || payload["completionTokens"] != float64(45) {
+		t.Fatalf("expected canonical and compatibility token fields in report artifact, got %+v", payload)
+	}
 	localeUsage, ok := payload["localeUsage"].(map[string]any)
 	if !ok {
 		t.Fatalf("expected localeUsage object, got %+v", payload["localeUsage"])
 	}
 	if _, ok := localeUsage["fr"]; !ok {
 		t.Fatalf("expected fr locale usage in report artifact, got %+v", localeUsage)
+	}
+	if _, ok := payload["batches"]; ok {
+		t.Fatalf("default --output-detail is summary; artifact must not include batches, got %+v", payload["batches"])
+	}
+}
+
+func TestWriteRunReportIncludesRichTokenLineOnlyWhenRelevant(t *testing.T) {
+	t.Parallel()
+
+	legacyOnly := bytes.NewBuffer(nil)
+	if err := writeRunReport(legacyOnly, runsvc.Report{
+		TokenUsage: runsvc.TokenUsage{PromptTokens: 10, CompletionTokens: 4, TotalTokens: 14},
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(legacyOnly.String(), "prompt_tokens=10 completion_tokens=4 total_tokens=14") {
+		t.Fatalf("missing legacy token line: %q", legacyOnly.String())
+	}
+	if strings.Contains(legacyOnly.String(), "input_tokens=") {
+		t.Fatalf("legacy-only usage should not print rich line: %q", legacyOnly.String())
+	}
+
+	rich := bytes.NewBuffer(nil)
+	if err := writeRunReport(rich, runsvc.Report{
+		TokenUsage: runsvc.TokenUsage{
+			InputTokens:       10,
+			OutputTokens:      4,
+			TotalTokens:       14,
+			PromptTokens:      10,
+			CompletionTokens:  4,
+			CachedInputTokens: 2,
+			ReasoningTokens:   1,
+		},
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(rich.String(), "prompt_tokens=10 completion_tokens=4 total_tokens=14") {
+		t.Fatalf("missing legacy token line: %q", rich.String())
+	}
+	if !strings.Contains(rich.String(), "input_tokens=10 output_tokens=4 cached_input_tokens=2 reasoning_tokens=1") {
+		t.Fatalf("missing rich token line: %q", rich.String())
+	}
+}
+
+func TestRunWritesFullArtifactIncludesBatches(t *testing.T) {
+	originalRunFunc := runFunc
+	t.Cleanup(func() { runFunc = originalRunFunc })
+
+	dir := t.TempDir()
+	reportPath := filepath.Join(dir, "full-report.json")
+	runFunc = func(_ context.Context, _ runsvc.Input) (runsvc.Report, error) {
+		return runsvc.Report{
+			PlannedTotal:    1,
+			ExecutableTotal: 1,
+			Batches:         []runsvc.BatchUsage{{TargetLocale: "fr", TargetPath: "/t.json", EntryKey: "k", TokenUsage: runsvc.TokenUsage{PromptTokens: 1, CompletionTokens: 2, TotalTokens: 3}}},
+		}, nil
+	}
+
+	cmd := newRootCmd("")
+	cmd.SetOut(bytes.NewBuffer(nil))
+	cmd.SetErr(bytes.NewBuffer(nil))
+	cmd.SetArgs([]string{"run", "--output", reportPath, "--output-detail", "full"})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("run with full artifact: %v", err)
+	}
+	content, err := os.ReadFile(reportPath)
+	if err != nil {
+		t.Fatalf("read report artifact: %v", err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(content, &payload); err != nil {
+		t.Fatalf("decode report artifact: %v", err)
+	}
+	if _, ok := payload["batches"]; !ok {
+		t.Fatalf("full artifact should include batches")
+	}
+}
+
+func TestRunInvalidOutputDetailError(t *testing.T) {
+	cmd := newRootCmd("")
+	cmd.SetOut(bytes.NewBuffer(nil))
+	cmd.SetErr(bytes.NewBuffer(nil))
+	cmd.SetArgs([]string{"run", "--output-detail", "bogus"})
+	err := cmd.Execute()
+	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "invalid") {
+		t.Fatalf("expected invalid --output-detail error, got %v", err)
+	}
+}
+
+func TestRunWritesSummaryArtifactOmitsHeavyFields(t *testing.T) {
+	originalRunFunc := runFunc
+	t.Cleanup(func() { runFunc = originalRunFunc })
+
+	dir := t.TempDir()
+	reportPath := filepath.Join(dir, "summary-report.json")
+	runFunc = func(_ context.Context, _ runsvc.Input) (runsvc.Report, error) {
+		return runsvc.Report{
+			PlannedTotal:    1,
+			ExecutableTotal: 1,
+			Executable: []runsvc.Task{
+				{SourceLocale: "en", TargetLocale: "fr", SourcePath: "/s.json", TargetPath: "/t.json", EntryKey: "k", SourceText: "SECRET_SOURCE_BODY", ProfileName: "p"},
+			},
+			Batches:         []runsvc.BatchUsage{{TargetLocale: "fr", TargetPath: "/t.json", EntryKey: "k", TokenUsage: runsvc.TokenUsage{PromptTokens: 1, CompletionTokens: 2, TotalTokens: 3}}},
+			PruneCandidates: []runsvc.PruneCandidate{{TargetPath: "/stale.json", EntryKey: "old"}},
+		}, nil
+	}
+
+	cmd := newRootCmd("")
+	out := bytes.NewBuffer(nil)
+	cmd.SetOut(out)
+	cmd.SetErr(out)
+	cmd.SetArgs([]string{"run", "--output", reportPath})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("run with summary artifact: %v", err)
+	}
+
+	content, err := os.ReadFile(reportPath)
+	if err != nil {
+		t.Fatalf("read report artifact: %v", err)
+	}
+	if strings.Contains(string(content), "SECRET_SOURCE_BODY") {
+		t.Fatalf("summary artifact must not include source text")
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(content, &payload); err != nil {
+		t.Fatalf("decode report artifact: %v", err)
+	}
+	if _, ok := payload["batches"]; ok {
+		t.Fatalf("summary artifact must omit batches, got %+v", payload["batches"])
+	}
+	if _, ok := payload["executable"]; ok {
+		t.Fatalf("summary artifact must omit executable list, got %v", payload["executable"])
+	}
+	if _, ok := payload["skipped"]; ok {
+		t.Fatalf("summary artifact must omit skipped list, got %v", payload["skipped"])
+	}
+	if _, ok := payload["pruneCandidates"]; ok {
+		t.Fatalf("summary artifact must omit pruneCandidates, got %v", payload["pruneCandidates"])
+	}
+	if got, ok := payload["pruneCandidateCount"].(float64); !ok || got != 1 {
+		t.Fatalf("expected pruneCandidateCount=1, got %v", payload["pruneCandidateCount"])
+	}
+}
+
+func TestLoadPrefilledEntriesFlatAndLocaleKeyed(t *testing.T) {
+	dir := t.TempDir()
+
+	flatPath := filepath.Join(dir, "flat.json")
+	if err := os.WriteFile(flatPath, []byte(`{"hello":"bonjour"}`), 0o600); err != nil {
+		t.Fatalf("write flat: %v", err)
+	}
+	flat, err := loadPrefilledEntries(flatPath)
+	if err != nil {
+		t.Fatalf("load flat: %v", err)
+	}
+	if len(flat.ByLocale) != 0 || flat.Flat["hello"] != "bonjour" {
+		t.Fatalf("unexpected flat load: %+v", flat)
+	}
+
+	nestedPath := filepath.Join(dir, "nested.json")
+	if err := os.WriteFile(nestedPath, []byte(`{"fr":{"hello":"bonjour"},"de":{"hello":"hallo"}}`), 0o600); err != nil {
+		t.Fatalf("write nested: %v", err)
+	}
+	nested, err := loadPrefilledEntries(nestedPath)
+	if err != nil {
+		t.Fatalf("load nested: %v", err)
+	}
+	if len(nested.Flat) != 0 || nested.ByLocale["fr"]["hello"] != "bonjour" || nested.ByLocale["de"]["hello"] != "hallo" {
+		t.Fatalf("unexpected nested load: %+v", nested)
+	}
+
+	mixedPath := filepath.Join(dir, "mixed.json")
+	if err := os.WriteFile(mixedPath, []byte(`{"hello":"bonjour","fr":{"bye":"au revoir"}}`), 0o600); err != nil {
+		t.Fatalf("write mixed: %v", err)
+	}
+	if _, err := loadPrefilledEntries(mixedPath); err == nil || !strings.Contains(err.Error(), "mixed") {
+		t.Fatalf("expected mixed shape error, got %v", err)
 	}
 }

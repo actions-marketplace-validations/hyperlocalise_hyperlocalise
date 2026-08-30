@@ -1,0 +1,49 @@
+---
+title: "Tổng quan về các nhà cung cấp LLM"
+description: "Các trường hồ sơ được chia sẻ, biến lời nhắc và liên kết đến từng trang cấu hình riêng cho từng nhà cung cấp."
+---
+
+Sử dụng một trang nhà cung cấp bên dưới để xem thiết lập và ví dụ chính xác:
+
+- [OpenAI](/providers/openai)
+- [Azure OpenAI](/providers/azure-openai)
+- [Gemini](/providers/gemini)
+- [Anthropic](/providers/anthropic)
+- [AWS Bedrock](/providers/bedrock)
+- [LM Studio](/providers/lmstudio)
+- [Groq](/providers/groq)
+- [Mistral](/providers/mistral)
+- [Ollama](/providers/ollama)
+
+## Giá trị nhà cung cấp được hỗ trợ
+
+- `openai`
+- `azure_openai`
+- `gemini`
+- `anthropic`
+- `bedrock`
+- `lmstudio`
+- `groq`
+- `mistral`
+- `ollama`
+
+## Các trường hồ sơ bắt buộc
+
+Mỗi mục `llm.profiles.<name>` yêu cầu:
+
+- `provider`
+- `model`
+
+Các trường hồ sơ tùy chọn:
+
+- `system_prompt`
+- `user_prompt`
+- `prompt` (không dùng nữa)
+
+## Biến của lời nhắc
+
+Các phần giữ chỗ này có sẵn trong `prompt`, `system_prompt`, và `user_prompt`:
+
+- `{{source}}`
+- `{{target}}`
+- `{{input}}`

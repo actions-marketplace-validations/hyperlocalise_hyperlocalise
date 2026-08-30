@@ -1,0 +1,30 @@
+---
+title: "LM Studio"
+description: "Cấu hình LM Studio làm nhà cung cấp LLM để tạo bản dịch."
+---
+
+## Giá trị nhà cung cấp
+
+Sử dụng `lmstudio` trong `llm.profiles.<name>.provider`.
+
+## Ví dụ về hồ sơ
+
+```json
+{
+  "llm": {
+    "profiles": {
+      "default": {
+        "provider": "lmstudio",
+        "model": "qwen2.5-7b-instruct",
+        "prompt": "Translate from {{source}} to {{target}}:\n\n{{input}}"
+      }
+    }
+  }
+}
+```
+
+## Biến môi trường tùy chọn
+
+`LM_STUDIO_BASE_URL` mặc định là `http://127.0.0.1:1234/v1`.
+
+`LM_STUDIO_API_KEY` mặc định là `lm-studio`.

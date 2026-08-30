@@ -1,9 +1,33 @@
-import { and, eq } from "drizzle-orm";
+/*
+ * Copyright (c) 2026 Hyperlocalise Pty Ltd
+ *
+ * Use of this software is governed by the Business Source License 1.1
+ * included in this application's LICENSE file.
+ *
+ * Change Date: Four years after publication of the applicable version.
+ *
+ * On the Change Date, in accordance with the Business Source License, use
+ * of this software will be governed by the GNU General Public License
+ * Version 2.0 or later.
+ */
+import { and, eq, inArray, isNull, like, sql } from "drizzle-orm";
 
 import * as schema from "@/lib/database/schema";
 import type { OrganizationMembershipRole } from "@/lib/database/types";
 
-type DatabaseClient = (typeof import("@/lib/database"))["db"];
+import { db, type DatabaseClient } from "@/lib/database/client";
+import {
+  ACCESS_TOKEN_REVOKE_REASONS,
+  emitPatRevoked,
+  sessionAccessTokenActor,
+  systemAccessTokenActor,
+  type AccessTokenAuditLogger,
+} from "@/lib/security/access-token-audit";
+import {
+  INVITED_WORKOS_USER_ID_PREFIX,
+  isInvitedPlaceholderWorkosUserId,
+  REPLACING_WORKOS_MEMBERSHIP_ID,
+} from "@/lib/workos/constants";
 
 export type WorkosUserSync = {
   workosUserId: string;
@@ -134,6 +158,41 @@ export async function syncWorkosIdentity(
   });
 }
 
+export async function promoteInvitedPlaceholderUser(
+  database: DatabaseClient,
+  input: { email: string; workosUserId: string },
+): Promise<boolean> {
+  const normalizedEmail = input.email?.trim().toLowerCase();
+  if (!normalizedEmail) {
+    return false;
+  }
+
+  const [invitedUser] = await database
+    .select({ id: schema.users.id })
+    .from(schema.users)
+    .where(
+      and(
+        eq(schema.users.email, normalizedEmail),
+        like(schema.users.workosUserId, `${INVITED_WORKOS_USER_ID_PREFIX}%`),
+      ),
+    )
+    .limit(1);
+
+  if (!invitedUser) {
+    return false;
+  }
+
+  await database
+    .update(schema.users)
+    .set({
+      workosUserId: input.workosUserId,
+      updatedAt: new Date(),
+    })
+    .where(eq(schema.users.id, invitedUser.id));
+
+  return true;
+}
+
 export async function syncWorkosUser(
   database: DatabaseClient,
   user: WorkosUserSync,
@@ -199,6 +258,104 @@ export async function syncWorkosOrganization(
   return createdOrganization;
 }
 
+type RevocationTarget = {
+  organizationId: string;
+  userId: string;
+};
+
+export type RemoveWorkosMembershipResult = {
+  organizationMembershipsDeleted: number;
+  target: RevocationTarget | null;
+};
+
+export async function markPendingMembershipReplacingInvitation(
+  database: DatabaseClient,
+  membershipId: string,
+): Promise<boolean> {
+  const result = await database
+    .update(schema.organizationMemberships)
+    .set({ workosMembershipId: REPLACING_WORKOS_MEMBERSHIP_ID })
+    .where(
+      and(
+        eq(schema.organizationMemberships.id, membershipId),
+        isNull(schema.organizationMemberships.workosMembershipId),
+      ),
+    );
+
+  return Number(result.rowCount ?? 0) > 0;
+}
+
+export async function clearPendingMembershipReplacingInvitation(
+  database: DatabaseClient,
+  membershipId: string,
+): Promise<void> {
+  await database
+    .update(schema.organizationMemberships)
+    .set({ workosMembershipId: null })
+    .where(
+      and(
+        eq(schema.organizationMemberships.id, membershipId),
+        eq(schema.organizationMemberships.workosMembershipId, REPLACING_WORKOS_MEMBERSHIP_ID),
+      ),
+    );
+}
+
+export async function removePendingOrganizationMembershipForInvite(
+  database: DatabaseClient,
+  input: { workosOrganizationId: string; email: string },
+): Promise<number> {
+  const normalizedEmail = input.email.trim().toLowerCase();
+
+  const [organization] = await database
+    .select({ id: schema.organizations.id })
+    .from(schema.organizations)
+    .where(eq(schema.organizations.workosOrganizationId, input.workosOrganizationId))
+    .limit(1);
+
+  if (!organization) {
+    return 0;
+  }
+
+  const [user] = await database
+    .select({
+      id: schema.users.id,
+      workosUserId: schema.users.workosUserId,
+    })
+    .from(schema.users)
+    .where(eq(schema.users.email, normalizedEmail))
+    .limit(1);
+
+  if (!user) {
+    return 0;
+  }
+
+  const result = await database
+    .delete(schema.organizationMemberships)
+    .where(
+      and(
+        eq(schema.organizationMemberships.organizationId, organization.id),
+        eq(schema.organizationMemberships.userId, user.id),
+        isNull(schema.organizationMemberships.workosMembershipId),
+      ),
+    );
+
+  if (isInvitedPlaceholderWorkosUserId(user.workosUserId) && Number(result.rowCount ?? 0) > 0) {
+    await database.delete(schema.users).where(
+      and(
+        eq(schema.users.id, user.id),
+        like(schema.users.workosUserId, `${INVITED_WORKOS_USER_ID_PREFIX}%`),
+        sql`not exists (
+          select 1
+          from ${schema.organizationMemberships}
+          where ${schema.organizationMemberships.userId} = ${schema.users.id}
+        )`,
+      ),
+    );
+  }
+
+  return Number(result.rowCount ?? 0);
+}
+
 export async function removeWorkosMembership(
   database: DatabaseClient,
   input: {
@@ -206,17 +363,28 @@ export async function removeWorkosMembership(
     workosOrganizationId?: string;
     workosUserId?: string;
   },
-): Promise<number> {
+): Promise<RemoveWorkosMembershipResult> {
   if (input.workosMembershipId) {
-    const result = await database
+    const deleted = await database
       .delete(schema.organizationMemberships)
-      .where(eq(schema.organizationMemberships.workosMembershipId, input.workosMembershipId));
+      .where(eq(schema.organizationMemberships.workosMembershipId, input.workosMembershipId))
+      .returning({
+        organizationId: schema.organizationMemberships.organizationId,
+        userId: schema.organizationMemberships.userId,
+      });
 
-    return Number(result.rowCount ?? 0);
+    if (!deleted[0]) {
+      return { organizationMembershipsDeleted: 0, target: null };
+    }
+
+    return {
+      organizationMembershipsDeleted: deleted.length,
+      target: deleted[0],
+    };
   }
 
   if (!input.workosOrganizationId || !input.workosUserId) {
-    return 0;
+    return { organizationMembershipsDeleted: 0, target: null };
   }
 
   const [organization] = await database
@@ -232,8 +400,13 @@ export async function removeWorkosMembership(
     .limit(1);
 
   if (!organization || !user) {
-    return 0;
+    return { organizationMembershipsDeleted: 0, target: null };
   }
+
+  const target: RevocationTarget = {
+    organizationId: organization.id,
+    userId: user.id,
+  };
 
   const result = await database
     .delete(schema.organizationMemberships)
@@ -244,5 +417,213 @@ export async function removeWorkosMembership(
       ),
     );
 
-  return Number(result.rowCount ?? 0);
+  const organizationMembershipsDeleted = Number(result.rowCount ?? 0);
+  if (organizationMembershipsDeleted === 0) {
+    return { organizationMembershipsDeleted: 0, target: null };
+  }
+
+  return { organizationMembershipsDeleted, target };
+}
+
+export type RevokeOrganizationMembershipAccessResult = {
+  organizationMembershipsDeleted: number;
+  teamMembershipsDeleted: number;
+  mcpSessionsDeleted: number;
+  apiKeysRevoked: number;
+};
+
+export type MembershipRevocationActor = {
+  type: "user" | "system";
+  id: string;
+};
+
+async function resolveRevocationTarget(
+  database: DatabaseClient,
+  input: {
+    workosMembershipId?: string;
+    workosOrganizationId?: string;
+    workosUserId?: string;
+  },
+): Promise<{ organizationId: string; userId: string } | null> {
+  if (input.workosMembershipId) {
+    const [membership] = await database
+      .select({
+        organizationId: schema.organizationMemberships.organizationId,
+        userId: schema.organizationMemberships.userId,
+      })
+      .from(schema.organizationMemberships)
+      .where(eq(schema.organizationMemberships.workosMembershipId, input.workosMembershipId))
+      .limit(1);
+
+    if (membership) {
+      return membership;
+    }
+
+    return null;
+  }
+
+  if (!input.workosOrganizationId || !input.workosUserId) {
+    return null;
+  }
+
+  const [orgRow] = await database
+    .select({ id: schema.organizations.id })
+    .from(schema.organizations)
+    .where(eq(schema.organizations.workosOrganizationId, input.workosOrganizationId))
+    .limit(1);
+
+  const [userRow] = await database
+    .select({ id: schema.users.id })
+    .from(schema.users)
+    .where(eq(schema.users.workosUserId, input.workosUserId))
+    .limit(1);
+
+  const organization = orgRow;
+  const user = userRow;
+
+  if (!organization || !user) {
+    return null;
+  }
+
+  return {
+    organizationId: organization.id,
+    userId: user.id,
+  };
+}
+
+async function revokeOrganizationApiKeysForUser(
+  database: DatabaseClient,
+  target: RevocationTarget,
+  actor: MembershipRevocationActor,
+  log?: AccessTokenAuditLogger,
+): Promise<Pick<RevokeOrganizationMembershipAccessResult, "apiKeysRevoked">> {
+  const revokedKeys = await database
+    .update(schema.organizationApiKeys)
+    .set({ revokedAt: new Date() })
+    .where(
+      and(
+        eq(schema.organizationApiKeys.organizationId, target.organizationId),
+        eq(schema.organizationApiKeys.createdByUserId, target.userId),
+        isNull(schema.organizationApiKeys.revokedAt),
+      ),
+    )
+    .returning({
+      id: schema.organizationApiKeys.id,
+      keyPrefix: schema.organizationApiKeys.keyPrefix,
+      organizationId: schema.organizationApiKeys.organizationId,
+      createdByUserId: schema.organizationApiKeys.createdByUserId,
+    });
+
+  const auditActor =
+    actor.type === "user" ? sessionAccessTokenActor(actor.id) : systemAccessTokenActor(actor.id);
+
+  for (const token of revokedKeys) {
+    emitPatRevoked(log, {
+      actor: auditActor,
+      ownerUserId: token.createdByUserId,
+      organizationId: token.organizationId,
+      tokenId: token.id,
+      keyPrefix: token.keyPrefix,
+      reason: ACCESS_TOKEN_REVOKE_REASONS.membershipRemoved,
+    });
+  }
+
+  return {
+    apiKeysRevoked: revokedKeys.length,
+  };
+}
+
+async function deleteTeamMembershipsAndMcpSessions(
+  database: DatabaseClient,
+  target: RevocationTarget,
+): Promise<
+  Pick<RevokeOrganizationMembershipAccessResult, "teamMembershipsDeleted" | "mcpSessionsDeleted">
+> {
+  const teamIds = database
+    .select({ id: schema.teams.id })
+    .from(schema.teams)
+    .where(eq(schema.teams.organizationId, target.organizationId));
+
+  const teamMembershipsDeleted = await database
+    .delete(schema.teamMemberships)
+    .where(
+      and(
+        eq(schema.teamMemberships.userId, target.userId),
+        inArray(schema.teamMemberships.teamId, teamIds),
+      ),
+    );
+
+  const mcpSessionsDeleted = await database
+    .delete(schema.mcpSessions)
+    .where(
+      and(
+        eq(schema.mcpSessions.userId, target.userId),
+        eq(schema.mcpSessions.organizationId, target.organizationId),
+      ),
+    );
+
+  return {
+    teamMembershipsDeleted: Number(teamMembershipsDeleted.rowCount ?? 0),
+    mcpSessionsDeleted: Number(mcpSessionsDeleted.rowCount ?? 0),
+  };
+}
+
+async function revokeMembershipAccessForTarget(
+  database: DatabaseClient,
+  target: RevocationTarget,
+  actor: MembershipRevocationActor,
+  log?: AccessTokenAuditLogger,
+): Promise<RevokeOrganizationMembershipAccessResult> {
+  const organizationMembershipsDeleted = await database
+    .delete(schema.organizationMemberships)
+    .where(
+      and(
+        eq(schema.organizationMemberships.organizationId, target.organizationId),
+        eq(schema.organizationMemberships.userId, target.userId),
+      ),
+    );
+
+  const dependentDeletes = await deleteTeamMembershipsAndMcpSessions(database, target);
+  const apiKeyRevocation = await revokeOrganizationApiKeysForUser(database, target, actor, log);
+
+  return {
+    organizationMembershipsDeleted: Number(organizationMembershipsDeleted.rowCount ?? 0),
+    ...dependentDeletes,
+    ...apiKeyRevocation,
+  };
+}
+
+function isRootDatabaseClient(database: DatabaseClient): database is typeof db {
+  return "transaction" in database && typeof database.transaction === "function";
+}
+
+export async function revokeOrganizationMembershipAccess(
+  database: DatabaseClient,
+  input: {
+    workosMembershipId?: string;
+    workosOrganizationId?: string;
+    workosUserId?: string;
+    actor?: MembershipRevocationActor;
+    log?: AccessTokenAuditLogger;
+  },
+): Promise<RevokeOrganizationMembershipAccessResult> {
+  const target = await resolveRevocationTarget(database, input);
+  const actor = input.actor ?? { type: "system", id: "membership_reconcile" };
+
+  if (!target) {
+    return {
+      organizationMembershipsDeleted: 0,
+      teamMembershipsDeleted: 0,
+      mcpSessionsDeleted: 0,
+      apiKeysRevoked: 0,
+    };
+  }
+
+  if (isRootDatabaseClient(database)) {
+    return database.transaction((tx) =>
+      revokeMembershipAccessForTarget(tx, target, actor, input.log),
+    );
+  }
+
+  return revokeMembershipAccessForTarget(database, target, actor, input.log);
 }

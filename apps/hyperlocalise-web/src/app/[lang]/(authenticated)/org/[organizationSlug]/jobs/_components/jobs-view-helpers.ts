@@ -1,0 +1,69 @@
+/*
+ * Copyright (c) 2026 Hyperlocalise Pty Ltd
+ *
+ * Use of this software is governed by the Business Source License 1.1
+ * included in this application's LICENSE file.
+ *
+ * Change Date: Four years after publication of the applicable version.
+ *
+ * On the Change Date, in accordance with the Business Source License, use
+ * of this software will be governed by the GNU General Public License
+ * Version 2.0 or later.
+ */
+import {
+  readBrowserLocalStorageItem,
+  writeBrowserLocalStorageItem,
+} from "@/lib/primitives/browser-local-storage/browser-local-storage";
+import {
+  buildJobContentEditorHref,
+  canOpenJobContentEditor,
+  type JobContentEditorTarget,
+} from "@/lib/projects/job-content-editor-routing";
+import { resolveJobProjectId } from "@/lib/providers/jobs/tms-provider-resource-id";
+
+export type JobsViewMode = "row" | "kanban";
+
+export const JOBS_VIEW_MODE_STORAGE_KEY = "project-jobs-view-mode:v1";
+
+export const kanbanStatusColumns = [
+  "queued",
+  "running",
+  "waiting_for_review",
+  "succeeded",
+  "failed",
+  "cancelled",
+] as const;
+
+export type KanbanStatus = (typeof kanbanStatusColumns)[number];
+
+export function isKanbanStatus(status: string): status is KanbanStatus {
+  return (kanbanStatusColumns as readonly string[]).includes(status);
+}
+
+export { buildJobContentEditorHref, canOpenJobContentEditor, type JobContentEditorTarget };
+
+export function readJobsViewMode(): JobsViewMode {
+  const stored = readBrowserLocalStorageItem(JOBS_VIEW_MODE_STORAGE_KEY);
+  if (stored === "row" || stored === "kanban") {
+    return stored;
+  }
+
+  return "kanban";
+}
+
+export function writeJobsViewMode(mode: JobsViewMode) {
+  writeBrowserLocalStorageItem(JOBS_VIEW_MODE_STORAGE_KEY, mode);
+}
+
+export function buildJobDetailHref(
+  organizationSlug: string,
+  projectId: string | null | undefined,
+  jobId: string,
+) {
+  const resolvedProjectId = resolveJobProjectId(projectId, jobId);
+  if (!resolvedProjectId) {
+    return null;
+  }
+
+  return `/org/${organizationSlug}/projects/${encodeURIComponent(resolvedProjectId)}/jobs/${encodeURIComponent(jobId)}`;
+}

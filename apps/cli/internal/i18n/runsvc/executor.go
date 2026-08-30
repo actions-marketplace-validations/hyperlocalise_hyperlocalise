@@ -7,7 +7,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hyperlocalise/hyperlocalise/apps/cli/internal/i18n/cache"
 	"github.com/hyperlocalise/hyperlocalise/apps/cli/internal/i18n/lockfile"
 	"github.com/hyperlocalise/hyperlocalise/internal/i18n/translator"
 )
@@ -46,6 +45,8 @@ type stagedOutput struct {
 	sourcePath   string
 	sourceLocale string
 	targetLocale string
+	binary       []byte
+	binaryOutput bool
 }
 
 type executorState struct {
@@ -62,6 +63,10 @@ type executorState struct {
 	contextPlan          contextMemoryPlan
 	contextSlots         map[string]*contextMemorySlot
 	report               executionReport
+	omitPerEntryBatches  bool
+
+	runCtx      context.Context
+	parityRetry *markdownParityRetryInput
 
 	stageMu   sync.Mutex
 	pendingMu sync.Mutex
@@ -74,12 +79,13 @@ type contextMemorySlot struct {
 	memory string
 }
 
-func newExecutorState(tasks []Task, initialStaged map[string]stagedOutput, pruneTargets map[string]map[string]struct{}, contextPlan contextMemoryPlan) (*executorState, error) {
+func newExecutorState(tasks []Task, initialStaged map[string]stagedOutput, pruneTargets map[string]map[string]struct{}, contextPlan contextMemoryPlan, omitPerEntryBatches bool) (*executorState, error) {
 	staged := map[string]stagedOutput{}
 	for targetPath, output := range initialStaged {
 		entries := map[string]string{}
 		maps.Copy(entries, output.entries)
-		staged[targetPath] = stagedOutput{entries: entries, sourcePath: output.sourcePath, sourceLocale: output.sourceLocale, targetLocale: output.targetLocale}
+		binary := append([]byte(nil), output.binary...)
+		staged[targetPath] = stagedOutput{entries: entries, sourcePath: output.sourcePath, sourceLocale: output.sourceLocale, targetLocale: output.targetLocale, binary: binary, binaryOutput: output.binaryOutput}
 	}
 
 	state := &executorState{
@@ -96,6 +102,7 @@ func newExecutorState(tasks []Task, initialStaged map[string]stagedOutput, prune
 		contextPlan:          contextPlan,
 		contextSlots:         map[string]*contextMemorySlot{},
 		report:               executionReport{LocaleUsage: map[string]TokenUsage{}},
+		omitPerEntryBatches:  omitPerEntryBatches,
 	}
 	for _, task := range tasks {
 		state.pendingByTarget[task.TargetPath]++
@@ -119,16 +126,18 @@ func newExecutorState(tasks []Task, initialStaged map[string]stagedOutput, prune
 	return state, nil
 }
 
-func (s *Service) executePool(ctx context.Context, tasks []Task, initialStaged map[string]stagedOutput, lockPath string, lockState *lockfile.File, workers int, activeRunID string, pruneTargets map[string]map[string]struct{}, contextPlan contextMemoryPlan, l1 cache.ExactCache, emitter *eventEmitter) (map[string]stagedOutput, map[string]struct{}, executionReport, error) {
+func (s *Service) executePool(ctx context.Context, tasks []Task, initialStaged map[string]stagedOutput, lockPath string, lockState *lockfile.File, workers int, activeRunID string, pruneTargets map[string]map[string]struct{}, contextPlan contextMemoryPlan, emitter *eventEmitter, omitPerEntryBatches bool, parityRetry *markdownParityRetryInput) (map[string]stagedOutput, map[string]struct{}, executionReport, error) {
 	scheduledTasks := tasks
 	if contextPlan.Enabled {
 		scheduledTasks = interleaveTasksByContextKey(tasks)
 	}
 
-	state, err := newExecutorState(scheduledTasks, initialStaged, pruneTargets, contextPlan)
+	state, err := newExecutorState(scheduledTasks, initialStaged, pruneTargets, contextPlan, omitPerEntryBatches)
 	if err != nil {
 		return nil, nil, executionReport{}, err
 	}
+	state.runCtx = ctx
+	state.parityRetry = parityRetry
 
 	if contextPlan.Enabled {
 		if err := s.precomputeContextMemory(ctx, state, emitter, workers); err != nil {
@@ -158,7 +167,7 @@ func (s *Service) executePool(ctx context.Context, tasks []Task, initialStaged m
 	var wg sync.WaitGroup
 	for range workerCount {
 		wg.Add(1)
-		go s.runWorker(ctx, jobs, completions, targetFailures, state, l1, emitter, &wg, cancel)
+		go s.runWorker(ctx, jobs, completions, targetFailures, state, emitter, &wg, cancel)
 	}
 
 	go s.feedJobs(ctx, jobs, scheduledTasks)
@@ -385,7 +394,7 @@ func (s *Service) runLockWriter(ctx context.Context, completions <-chan taskComp
 	}
 }
 
-func (s *Service) runWorker(ctx context.Context, jobs <-chan Task, completions chan<- taskCompletion, targetFailures chan<- string, state *executorState, l1 cache.ExactCache, emitter *eventEmitter, wg *sync.WaitGroup, _ context.CancelFunc) {
+func (s *Service) runWorker(ctx context.Context, jobs <-chan Task, completions chan<- taskCompletion, targetFailures chan<- string, state *executorState, emitter *eventEmitter, wg *sync.WaitGroup, _ context.CancelFunc) {
 	defer wg.Done()
 	for {
 		select {
@@ -395,7 +404,7 @@ func (s *Service) runWorker(ctx context.Context, jobs <-chan Task, completions c
 			if !ok {
 				return
 			}
-			if s.processTask(ctx, task, completions, targetFailures, state, l1, emitter) {
+			if s.processTask(ctx, task, completions, targetFailures, state, emitter) {
 				continue
 			}
 			if err := s.flushIfTargetCompleted(task.TargetPath, task.SourcePath, state); err != nil {
@@ -420,7 +429,6 @@ func (s *Service) flushIfTargetCompleted(targetPath, sourcePath string, state *e
 	if remaining == 0 {
 		if _, done := state.flushedTargets[targetPath]; !done {
 			shouldFlush = true
-			state.flushedTargets[targetPath] = struct{}{}
 			if knownSourcePath := state.sourceByTarget[targetPath]; knownSourcePath != "" {
 				expectedSourcePath = knownSourcePath
 			}
@@ -438,9 +446,6 @@ func (s *Service) flushIfTargetCompleted(targetPath, sourcePath string, state *e
 
 	state.stageMu.Lock()
 	output, ok := state.staged[targetPath]
-	if ok {
-		delete(state.staged, targetPath)
-	}
 	state.stageMu.Unlock()
 
 	if !ok {
@@ -455,10 +460,26 @@ func (s *Service) flushIfTargetCompleted(targetPath, sourcePath string, state *e
 		output.targetLocale = expectedTargetLocale
 	}
 
-	warnings, err := s.flushOutputForTarget(targetPath, output, state.pruneTargets[targetPath])
+	ctx := state.runCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	warnings, err := s.flushOutputForTargetWithMarkdownParityRetry(ctx, state.parityRetry, targetPath, output, state.pruneTargets[targetPath])
 	if err != nil {
+		state.stageMu.Lock()
+		delete(state.staged, targetPath)
+		state.stageMu.Unlock()
 		return err
 	}
+
+	state.stageMu.Lock()
+	delete(state.staged, targetPath)
+	state.stageMu.Unlock()
+
+	state.pendingMu.Lock()
+	state.flushedTargets[targetPath] = struct{}{}
+	state.pendingMu.Unlock()
+
 	if len(warnings) > 0 {
 		state.reportMu.Lock()
 		state.report.Warnings = append(state.report.Warnings, warnings...)
@@ -467,7 +488,7 @@ func (s *Service) flushIfTargetCompleted(targetPath, sourcePath string, state *e
 	return nil
 }
 
-func (s *Service) processTask(ctx context.Context, task Task, completions chan<- taskCompletion, targetFailures chan<- string, state *executorState, l1 cache.ExactCache, emitter *eventEmitter) bool {
+func (s *Service) processTask(ctx context.Context, task Task, completions chan<- taskCompletion, targetFailures chan<- string, state *executorState, emitter *eventEmitter) bool {
 	state.reportMu.Lock()
 	startedSucceeded := state.report.Succeeded
 	startedFailed := state.report.Failed
@@ -485,104 +506,71 @@ func (s *Service) processTask(ctx context.Context, task Task, completions chan<-
 	if state.contextPlan.Enabled {
 		task.ContextMemory = s.resolveTaskContextMemory(ctx, task, state, emitter)
 	}
-	precomputeExecutionTaskCacheFields(&task)
-	cacheKey := exactCacheKey(task)
 	taskHash := lockTaskHash(task)
-	sourceHash := hashSourceText(task.SourceText)
-	if l1 != nil {
-		cachedValue, hit, err := l1.Get(ctx, cacheKey)
+	sourceHash := taskLockSourceHash(task)
+	var outputValue string
+	if isImageTask(task) {
+		sourceImage := task.sourceImage
+		if len(sourceImage) == 0 {
+			recordTaskFailure(&state.report, &state.reportMu, state.total, task, fmt.Errorf("read source image %q: empty image content", task.SourcePath), emitter)
+			markTargetFailed(task.TargetPath, &state.pendingMu, state.failedTargets, targetFailures, ctx)
+			return false
+		}
+		edited, err := s.editImage(translator.WithUsageCollector(ctx, &usage), buildImageEditRequest(task, sourceImage))
 		if err != nil {
-			state.reportMu.Lock()
-			state.report.Warnings = append(state.report.Warnings, fmt.Sprintf(`cache_l1_get_failed target=%q key=%q error=%q`, task.TargetPath, task.EntryKey, err.Error()))
-			state.reportMu.Unlock()
-		} else if hit {
-			if err := stageTaskOutput(state.staged, task.TargetPath, task.SourcePath, task.SourceLocale, task.TargetLocale, task.EntryKey, cachedValue, &state.stageMu); err != nil {
-				recordTaskFailure(&state.report, &state.reportMu, state.total, task, err, emitter)
-				markTargetFailed(task.TargetPath, &state.pendingMu, state.failedTargets, targetFailures, ctx)
-				return false
-			}
-			select {
-			case completions <- taskCompletion{identity: taskIdentity(task.TargetPath, task.EntryKey), entryKey: task.EntryKey, value: cachedValue, sourceHash: sourceHash, taskHash: taskHash, targetPath: task.TargetPath, sourcePath: task.SourcePath, targetLocale: task.TargetLocale}:
-				state.reportMu.Lock()
-				state.report.Succeeded++
-				succeeded := state.report.Succeeded
-				failed := state.report.Failed
-				tokenUsage := state.report.TokenUsage
-				state.reportMu.Unlock()
-				emitter.emit(Event{
-					Kind:             EventTaskDone,
-					TaskSucceeded:    true,
-					TargetPath:       task.TargetPath,
-					EntryKey:         task.EntryKey,
-					Succeeded:        succeeded,
-					Failed:           failed,
-					ExecutableTotal:  state.total,
-					PromptTokens:     tokenUsage.PromptTokens,
-					CompletionTokens: tokenUsage.CompletionTokens,
-					TotalTokens:      tokenUsage.TotalTokens,
-				})
-				return true
-			case <-ctx.Done():
-				return false
-			}
+			recordTaskFailure(&state.report, &state.reportMu, state.total, task, err, emitter)
+			markTargetFailed(task.TargetPath, &state.pendingMu, state.failedTargets, targetFailures, ctx)
+			return false
 		}
-	}
-	translated, err := s.translateWithRetry(translator.WithUsageCollector(ctx, &usage), task)
-	if err != nil {
-		recordTaskFailure(&state.report, &state.reportMu, state.total, task, err, emitter)
-		markTargetFailed(task.TargetPath, &state.pendingMu, state.failedTargets, targetFailures, ctx)
-		return false
-	}
-	if l1 != nil {
-		if err := l1.Put(ctx, cache.ExactCacheWrite{
-			Key:          cacheKey,
-			Value:        translated,
-			SourceLocale: task.SourceLocale,
-			TargetLocale: task.TargetLocale,
-			Provider:     task.Provider,
-			Model:        task.Model,
-			SourceHash:   sourceHash,
-		}); err != nil {
-			state.reportMu.Lock()
-			state.report.Warnings = append(state.report.Warnings, fmt.Sprintf(`cache_l1_put_failed target=%q key=%q error=%q`, task.TargetPath, task.EntryKey, err.Error()))
-			state.reportMu.Unlock()
+		if err := stageImageOutput(state.staged, task.TargetPath, task.SourcePath, task.SourceLocale, task.TargetLocale, edited, &state.stageMu); err != nil {
+			recordTaskFailure(&state.report, &state.reportMu, state.total, task, err, emitter)
+			markTargetFailed(task.TargetPath, &state.pendingMu, state.failedTargets, targetFailures, ctx)
+			return false
 		}
-	}
-	if err := stageTaskOutput(state.staged, task.TargetPath, task.SourcePath, task.SourceLocale, task.TargetLocale, task.EntryKey, translated, &state.stageMu); err != nil {
-		recordTaskFailure(&state.report, &state.reportMu, state.total, task, err, emitter)
-		markTargetFailed(task.TargetPath, &state.pendingMu, state.failedTargets, targetFailures, ctx)
-		return false
+		outputValue = encodeImageCheckpoint(edited)
+	} else {
+		translated, err := s.translateWithRetry(translator.WithUsageCollector(ctx, &usage), task)
+		if err != nil {
+			recordTaskFailure(&state.report, &state.reportMu, state.total, task, err, emitter)
+			markTargetFailed(task.TargetPath, &state.pendingMu, state.failedTargets, targetFailures, ctx)
+			return false
+		}
+		if err := stageTaskOutput(state.staged, task.TargetPath, task.SourcePath, task.SourceLocale, task.TargetLocale, task.EntryKey, translated, &state.stageMu); err != nil {
+			recordTaskFailure(&state.report, &state.reportMu, state.total, task, err, emitter)
+			markTargetFailed(task.TargetPath, &state.pendingMu, state.failedTargets, targetFailures, ctx)
+			return false
+		}
+		outputValue = translated
 	}
 
 	select {
-	case completions <- taskCompletion{identity: taskIdentity(task.TargetPath, task.EntryKey), entryKey: task.EntryKey, value: translated, sourceHash: sourceHash, taskHash: taskHash, targetPath: task.TargetPath, sourcePath: task.SourcePath, targetLocale: task.TargetLocale}:
+	case completions <- taskCompletion{identity: taskIdentity(task.TargetPath, task.EntryKey), entryKey: task.EntryKey, value: outputValue, sourceHash: sourceHash, taskHash: taskHash, targetPath: task.TargetPath, sourcePath: task.SourcePath, targetLocale: task.TargetLocale}:
 		state.reportMu.Lock()
 		state.report.Succeeded++
 		state.report.TokenUsage = addTokenUsage(state.report.TokenUsage, toRunTokenUsage(usage))
 		localeUsage := state.report.LocaleUsage[task.TargetLocale]
 		state.report.LocaleUsage[task.TargetLocale] = addTokenUsage(localeUsage, toRunTokenUsage(usage))
-		state.report.Batches = append(state.report.Batches, BatchUsage{
-			TargetLocale: task.TargetLocale,
-			TargetPath:   task.TargetPath,
-			EntryKey:     task.EntryKey,
-			TokenUsage:   toRunTokenUsage(usage),
-		})
+		if !state.omitPerEntryBatches {
+			state.report.Batches = append(state.report.Batches, BatchUsage{
+				TargetLocale: task.TargetLocale,
+				TargetPath:   task.TargetPath,
+				EntryKey:     task.EntryKey,
+				TokenUsage:   toRunTokenUsage(usage),
+			})
+		}
 		succeeded := state.report.Succeeded
 		failed := state.report.Failed
 		tokenUsage := state.report.TokenUsage
 		state.reportMu.Unlock()
-		emitter.emit(Event{
-			Kind:             EventTaskDone,
-			TaskSucceeded:    true,
-			TargetPath:       task.TargetPath,
-			EntryKey:         task.EntryKey,
-			Succeeded:        succeeded,
-			Failed:           failed,
-			ExecutableTotal:  state.total,
-			PromptTokens:     tokenUsage.PromptTokens,
-			CompletionTokens: tokenUsage.CompletionTokens,
-			TotalTokens:      tokenUsage.TotalTokens,
-		})
+		emitter.emit(eventWithTokenUsage(Event{
+			Kind:            EventTaskDone,
+			TaskSucceeded:   true,
+			TargetPath:      task.TargetPath,
+			EntryKey:        task.EntryKey,
+			Succeeded:       succeeded,
+			Failed:          failed,
+			ExecutableTotal: state.total,
+		}, tokenUsage))
 		return true
 	case <-ctx.Done():
 		return false
@@ -590,17 +578,50 @@ func (s *Service) processTask(ctx context.Context, task Task, completions chan<-
 }
 
 func toRunTokenUsage(usage translator.Usage) TokenUsage {
-	return TokenUsage{
-		PromptTokens:     usage.PromptTokens,
-		CompletionTokens: usage.CompletionTokens,
-		TotalTokens:      usage.TotalTokens,
-	}
+	usage = translator.NormalizeUsage(usage, translator.UsageTotalFallbackInputOutput)
+	return NormalizeTokenUsage(TokenUsage{
+		InputTokens:              usage.InputTokens,
+		OutputTokens:             usage.OutputTokens,
+		TotalTokens:              usage.TotalTokens,
+		PromptTokens:             usage.PromptTokens,
+		CompletionTokens:         usage.CompletionTokens,
+		CachedInputTokens:        usage.CachedInputTokens,
+		CacheWriteInputTokens:    usage.CacheWriteInputTokens,
+		ReasoningTokens:          usage.ReasoningTokens,
+		TextInputTokens:          usage.TextInputTokens,
+		ImageInputTokens:         usage.ImageInputTokens,
+		AudioInputTokens:         usage.AudioInputTokens,
+		TextOutputTokens:         usage.TextOutputTokens,
+		ImageOutputTokens:        usage.ImageOutputTokens,
+		AudioOutputTokens:        usage.AudioOutputTokens,
+		ToolInputTokens:          usage.ToolInputTokens,
+		AcceptedPredictionTokens: usage.AcceptedPredictionTokens,
+		RejectedPredictionTokens: usage.RejectedPredictionTokens,
+		RawProviderUsage:         usage.RawProviderUsage,
+	})
 }
 
 func addTokenUsage(current TokenUsage, delta TokenUsage) TokenUsage {
+	current = NormalizeTokenUsage(current)
+	delta = NormalizeTokenUsage(delta)
+	current.InputTokens += delta.InputTokens
+	current.OutputTokens += delta.OutputTokens
 	current.PromptTokens += delta.PromptTokens
 	current.CompletionTokens += delta.CompletionTokens
 	current.TotalTokens += delta.TotalTokens
+	current.CachedInputTokens += delta.CachedInputTokens
+	current.CacheWriteInputTokens += delta.CacheWriteInputTokens
+	current.ReasoningTokens += delta.ReasoningTokens
+	current.TextInputTokens += delta.TextInputTokens
+	current.ImageInputTokens += delta.ImageInputTokens
+	current.AudioInputTokens += delta.AudioInputTokens
+	current.TextOutputTokens += delta.TextOutputTokens
+	current.ImageOutputTokens += delta.ImageOutputTokens
+	current.AudioOutputTokens += delta.AudioOutputTokens
+	current.ToolInputTokens += delta.ToolInputTokens
+	current.AcceptedPredictionTokens += delta.AcceptedPredictionTokens
+	current.RejectedPredictionTokens += delta.RejectedPredictionTokens
+	current.RawProviderUsage = nil
 	return current
 }
 
@@ -623,19 +644,16 @@ func recordTaskFailure(report *executionReport, reportMu *sync.Mutex, total int,
 	failed := report.Failed
 	tokenUsage := report.TokenUsage
 	reportMu.Unlock()
-	emitter.emit(Event{
-		Kind:             EventTaskDone,
-		TaskSucceeded:    false,
-		TargetPath:       task.TargetPath,
-		EntryKey:         task.EntryKey,
-		FailureReason:    err.Error(),
-		Succeeded:        succeeded,
-		Failed:           failed,
-		ExecutableTotal:  total,
-		PromptTokens:     tokenUsage.PromptTokens,
-		CompletionTokens: tokenUsage.CompletionTokens,
-		TotalTokens:      tokenUsage.TotalTokens,
-	})
+	emitter.emit(eventWithTokenUsage(Event{
+		Kind:            EventTaskDone,
+		TaskSucceeded:   false,
+		TargetPath:      task.TargetPath,
+		EntryKey:        task.EntryKey,
+		FailureReason:   err.Error(),
+		Succeeded:       succeeded,
+		Failed:          failed,
+		ExecutableTotal: total,
+	}, tokenUsage))
 }
 
 func stageTaskOutput(staged map[string]stagedOutput, targetPath, sourcePath, sourceLocale, targetLocale, entryKey, value string, stageMu *sync.Mutex) error {
@@ -655,11 +673,47 @@ func stageTaskOutput(staged map[string]stagedOutput, targetPath, sourcePath, sou
 	} else if bucket.targetLocale != "" && bucket.targetLocale != targetLocale {
 		return fmt.Errorf("output staging conflict: %s has conflicting target locales", targetPath)
 	}
+	if bucket.binaryOutput {
+		return fmt.Errorf("output staging conflict: %s mixes image and text outputs", targetPath)
+	}
 
 	if existing, exists := bucket.entries[entryKey]; exists && existing != value {
 		return fmt.Errorf("output staging conflict: %s already staged with different value", taskIdentity(targetPath, entryKey))
 	}
 	bucket.entries[entryKey] = value
+	staged[targetPath] = bucket
+	return nil
+}
+
+func stageImageOutput(staged map[string]stagedOutput, targetPath, sourcePath, sourceLocale, targetLocale string, content []byte, stageMu *sync.Mutex) error {
+	if stageMu != nil {
+		stageMu.Lock()
+		defer stageMu.Unlock()
+	}
+	if len(content) == 0 {
+		return fmt.Errorf("output staging conflict: %s has empty image content", targetPath)
+	}
+
+	bucket, ok := staged[targetPath]
+	if !ok {
+		bucket = stagedOutput{entries: map[string]string{}, sourcePath: sourcePath, sourceLocale: sourceLocale, targetLocale: targetLocale}
+		staged[targetPath] = bucket
+	} else if bucket.sourcePath != sourcePath {
+		return fmt.Errorf("output staging conflict: %s has conflicting source paths", targetPath)
+	} else if bucket.sourceLocale != "" && bucket.sourceLocale != sourceLocale {
+		return fmt.Errorf("output staging conflict: %s has conflicting source locales", targetPath)
+	} else if bucket.targetLocale != "" && bucket.targetLocale != targetLocale {
+		return fmt.Errorf("output staging conflict: %s has conflicting target locales", targetPath)
+	}
+	if len(bucket.entries) > 0 && !bucket.binaryOutput {
+		return fmt.Errorf("output staging conflict: %s mixes text and image outputs", targetPath)
+	}
+	if bucket.binaryOutput && len(bucket.binary) > 0 {
+		return fmt.Errorf("output staging conflict: %s already staged with binary content", targetPath)
+	}
+
+	bucket.binary = append(bucket.binary[:0], content...)
+	bucket.binaryOutput = true
 	staged[targetPath] = bucket
 	return nil
 }

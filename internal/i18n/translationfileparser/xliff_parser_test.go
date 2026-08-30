@@ -120,6 +120,39 @@ func TestMarshalXLIFF20PreservesSrcLangAndRewritesTrgLang(t *testing.T) {
 	}
 }
 
+func TestMarshalXLIFF20MultiSegmentCurrentLimitationDuplicatesUnitValuePerTarget(t *testing.T) {
+	template := []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<xliff version="2.0" srcLang="en-US" trgLang="fr-FR" xmlns="urn:oasis:names:tc:xliff:document:2.0">
+  <file id="f1">
+    <unit id="hello">
+      <segment>
+        <source>Hello </source>
+        <target>Bonjour </target>
+      </segment>
+      <segment>
+        <source>world</source>
+        <target>monde</target>
+      </segment>
+    </unit>
+  </file>
+</xliff>`)
+
+	out, err := MarshalXLIFF(template, map[string]string{"hello": "Salut tout le monde"}, "en-US", "fr-FR")
+	if err != nil {
+		t.Fatalf("marshal xliff: %v", err)
+	}
+
+	content := string(out)
+	// This locks today's limitation, not desired XLIFF 2.x behavior. When
+	// segment-level rewrite is implemented, replace this with per-segment checks.
+	if strings.Count(content, `>Salut tout le monde</target>`) != 2 {
+		t.Fatalf("expected current unit-level rewrite to replace each segment target with the unit value, got %q", content)
+	}
+	if !strings.Contains(content, `>Hello </source>`) || !strings.Contains(content, `>world</source>`) {
+		t.Fatalf("expected segment sources preserved when targets exist, got %q", content)
+	}
+}
+
 func TestMarshalXLIFFAddsMissingTargetLocaleAttrs(t *testing.T) {
 	xliff12 := []byte(`<?xml version="1.0" encoding="UTF-8"?>
 <xliff version="1.2">
@@ -477,5 +510,41 @@ func TestMarshalXLIFFOverridesWrongSourceLanguageFromTemplate(t *testing.T) {
 	}
 	if !strings.Contains(content, `target-language="vi-VN"`) {
 		t.Fatalf("expected target-language to match target locale, got %q", content)
+	}
+}
+
+func TestXLIFFParserDecodesEntities(t *testing.T) {
+	content := []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<xliff version="1.2">
+  <file source-language="en-US">
+    <body>
+      <trans-unit id="ent">
+        <source>A &amp; B &lt; C</source>
+      </trans-unit>
+      <trans-unit id="mixed">
+        <source>Value &amp; <ph id="1"/> markup</source>
+      </trans-unit>
+      <trans-unit id="cdata">
+        <source><![CDATA[ </source> ]]></source>
+      </trans-unit>
+    </body>
+  </file>
+</xliff>`)
+
+	got, err := (XLIFFParser{}).Parse(content)
+	if err != nil {
+		t.Fatalf("parse xliff: %v", err)
+	}
+	// Note: We expect entities to be normalized/re-escaped in the output to maintain
+	// well-formed XML for downstream processing of mixed content.
+	if got["ent"] != "A &amp; B &lt; C" {
+		t.Errorf("expected 'A &amp; B &lt; C', got %q", got["ent"])
+	}
+	wantMixed := `Value &amp; <ph id="1"></ph> markup`
+	if got["mixed"] != wantMixed {
+		t.Errorf("expected %q, got %q", wantMixed, got["mixed"])
+	}
+	if got["cdata"] != " &lt;/source&gt; " {
+		t.Errorf("expected re-escaped CDATA content, got %q", got["cdata"])
 	}
 }

@@ -1,10 +1,12 @@
 package icuparser
 
 import (
-	"fmt"
+	"cmp"
 	"slices"
-	"sort"
+	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 type Invariant struct {
@@ -15,6 +17,7 @@ type Invariant struct {
 type BlockSignature struct {
 	Arg     string
 	Type    string
+	Offset  int
 	Options []string
 	Pounds  []int
 }
@@ -29,25 +32,47 @@ func ParseInvariant(s string) (Invariant, error) {
 		}
 	}
 
-	inv := Invariant{}
+	numBraces := strings.Count(s, "{")
+	numPounds := strings.Count(s, "#")
+	inv := Invariant{
+		Placeholders: make([]string, 0, numBraces+numPounds),
+	}
 	collectInvariantFromElements(elems, &inv, "")
 
-	sort.Strings(inv.Placeholders)
-	sort.Slice(inv.ICUBlocks, func(i, j int) bool {
-		if inv.ICUBlocks[i].Arg != inv.ICUBlocks[j].Arg {
-			return inv.ICUBlocks[i].Arg < inv.ICUBlocks[j].Arg
-		}
-		if inv.ICUBlocks[i].Type != inv.ICUBlocks[j].Type {
-			return inv.ICUBlocks[i].Type < inv.ICUBlocks[j].Type
-		}
-		left := strings.Join(inv.ICUBlocks[i].Options, "\x00") + "|" + formatPoundCounts(inv.ICUBlocks[i].Pounds)
-		right := strings.Join(inv.ICUBlocks[j].Options, "\x00") + "|" + formatPoundCounts(inv.ICUBlocks[j].Pounds)
-		return left < right
-	})
+	if !isSortedAndUnique(inv.Placeholders) {
+		slices.Sort(inv.Placeholders)
+		inv.Placeholders = slices.Compact(inv.Placeholders)
+	}
+	if len(inv.ICUBlocks) > 1 {
+		slices.SortFunc(inv.ICUBlocks, func(a, b BlockSignature) int {
+			if c := cmp.Compare(a.Arg, b.Arg); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(a.Type, b.Type); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(a.Offset, b.Offset); c != 0 {
+				return c
+			}
+			if c := slices.Compare(a.Options, b.Options); c != 0 {
+				return c
+			}
+			return slices.Compare(a.Pounds, b.Pounds)
+		})
+	}
+	if len(inv.Placeholders) == 0 {
+		inv.Placeholders = nil
+	}
+	if len(inv.ICUBlocks) == 0 {
+		inv.ICUBlocks = nil
+	}
 	return inv, nil
 }
 
 func SamePlaceholderSet(a, b []string) bool {
+	if isSortedAndUnique(a) && isSortedAndUnique(b) {
+		return slices.Equal(a, b)
+	}
 	return slicesEqual(uniqueStrings(a), uniqueStrings(b))
 }
 
@@ -56,7 +81,7 @@ func SameICUBlocks(a, b []BlockSignature) bool {
 		return false
 	}
 	for i := range a {
-		if a[i].Arg != b[i].Arg || a[i].Type != b[i].Type || !slicesEqual(a[i].Options, b[i].Options) {
+		if a[i].Arg != b[i].Arg || a[i].Type != b[i].Type || a[i].Offset != b[i].Offset || !slicesEqual(a[i].Options, b[i].Options) {
 			return false
 		}
 	}
@@ -78,34 +103,89 @@ func FormatICUBlocks(blocks []BlockSignature) string {
 	if len(blocks) == 0 {
 		return "[]"
 	}
-	parts := make([]string, 0, len(blocks))
-	for _, b := range blocks {
-		if hasNonZeroPounds(b.Pounds) {
-			parts = append(parts, fmt.Sprintf("%s:%s%v#%v", b.Arg, b.Type, b.Options, b.Pounds))
-			continue
+	var b strings.Builder
+	b.WriteByte('[')
+	for i, block := range blocks {
+		if i > 0 {
+			b.WriteString(", ")
 		}
-		parts = append(parts, fmt.Sprintf("%s:%s%v", b.Arg, b.Type, b.Options))
+		b.WriteString(block.Arg)
+		if block.Offset != 0 {
+			b.WriteByte('(')
+			b.WriteString("offset:")
+			b.WriteString(strconv.Itoa(block.Offset))
+			b.WriteByte(')')
+		}
+		b.WriteByte(':')
+		b.WriteString(block.Type)
+		b.WriteByte('[')
+		for j, opt := range block.Options {
+			if j > 0 {
+				b.WriteByte(' ')
+			}
+			b.WriteString(opt)
+		}
+		b.WriteByte(']')
+
+		if hasNonZeroPounds(block.Pounds) {
+			b.WriteString("#[")
+			for j, p := range block.Pounds {
+				if j > 0 {
+					b.WriteByte(' ')
+				}
+				b.WriteString(strconv.Itoa(p))
+			}
+			b.WriteByte(']')
+		}
 	}
-	return "[" + strings.Join(parts, ", ") + "]"
+	b.WriteByte(']')
+	return b.String()
 }
 
 func normalizeMustachePlaceholders(s string) string {
+	// BOLT OPTIMIZATION: Fast-path for strings without mustache placeholders
+	// to avoid strings.Builder allocations and byte-by-byte iteration.
+	if !strings.Contains(s, "{{") {
+		return s
+	}
+
 	var b strings.Builder
+	b.Grow(len(s))
 
 	for i := 0; i < len(s); {
 		if i+3 < len(s) && s[i] == '{' && s[i+1] == '{' {
-			j := i + 2
+			isTriple := i+2 < len(s) && s[i+2] == '{'
+			startOffset := 2
+			if isTriple {
+				startOffset = 3
+			}
+
+			j := i + startOffset
 			for j < len(s) && s[j] != '}' {
 				j++
 			}
-			if j+1 < len(s) && s[j] == '}' && s[j+1] == '}' {
-				name := strings.TrimSpace(s[i+2 : j])
+
+			braceCount := 2
+			if isTriple {
+				braceCount = 3
+			}
+
+			match := true
+			for k := 0; k < braceCount; k++ {
+				if j+k >= len(s) || s[j+k] != '}' {
+					match = false
+					break
+				}
+			}
+
+			if match {
+				name := strings.TrimSpace(s[i+braceCount : j])
 				if isPlaceholderName(name) {
 					// Convert moustache placeholders to ICU-style arguments for fallback parsing.
 					b.WriteByte('{')
 					b.WriteString(name)
 					b.WriteByte('}')
-					i = j + 2
+					i = j + braceCount
 					continue
 				}
 			}
@@ -128,11 +208,11 @@ func collectInvariantFromElement(el Element, inv *Invariant, pluralArg string) {
 	case ArgumentElement:
 		appendPlaceholder(inv, v.Value)
 	case NumberElement:
-		appendPlaceholder(inv, v.Value)
+		appendTypedBlockInvariant(inv, v.Value, "number", v.Style)
 	case DateElement:
-		appendPlaceholder(inv, v.Value)
+		appendTypedBlockInvariant(inv, v.Value, "date", v.Style)
 	case TimeElement:
-		appendPlaceholder(inv, v.Value)
+		appendTypedBlockInvariant(inv, v.Value, "time", v.Style)
 	case SelectElement:
 		appendSelectBlockInvariant(inv, v, pluralArg)
 	case PluralElement:
@@ -158,7 +238,20 @@ func appendPlaceholder(inv *Invariant, value string) {
 	}
 }
 
+func appendTypedBlockInvariant(inv *Invariant, arg, kind, style string) {
+	appendPlaceholder(inv, arg)
+	sig := BlockSignature{
+		Arg:  arg,
+		Type: kind,
+	}
+	if style != "" {
+		sig.Options = []string{style}
+	}
+	inv.ICUBlocks = append(inv.ICUBlocks, sig)
+}
+
 func appendSelectBlockInvariant(inv *Invariant, v SelectElement, pluralArg string) {
+	appendPlaceholder(inv, v.Value)
 	inv.ICUBlocks = append(inv.ICUBlocks, BlockSignature{
 		Arg:     v.Value,
 		Type:    "select",
@@ -180,6 +273,7 @@ func appendPluralBlockInvariant(inv *Invariant, v PluralElement) {
 	inv.ICUBlocks = append(inv.ICUBlocks, BlockSignature{
 		Arg:     v.Value,
 		Type:    blockType,
+		Offset:  v.Offset,
 		Options: sortedOptions,
 		Pounds:  poundCounts,
 	})
@@ -189,35 +283,60 @@ func appendPluralBlockInvariant(inv *Invariant, v PluralElement) {
 }
 
 func sortedSelectors(opts []SelectOption) []string {
-	out := make([]string, 0, len(opts))
-	for _, o := range opts {
-		out = append(out, o.Selector)
+	if len(opts) == 0 {
+		return nil
 	}
-	sort.Strings(out)
+	out := make([]string, len(opts))
+	for i, o := range opts {
+		out[i] = o.Selector
+	}
+	slices.Sort(out)
 	return out
 }
 
 func sortedPluralOptionSignatures(opts []PluralOption) ([]string, []int) {
+	if len(opts) == 0 {
+		return nil, nil
+	}
+
 	type optionSig struct {
 		selector string
 		pounds   int
 	}
-	sigs := make([]optionSig, 0, len(opts))
+	var sigsBuf [8]optionSig
+	var sigs []optionSig
+	if len(opts) <= 8 {
+		sigs = sigsBuf[:0]
+	} else {
+		sigs = make([]optionSig, 0, len(opts))
+	}
+
+	hasNonZero := false
 	for _, o := range opts {
-		sigs = append(sigs, optionSig{selector: o.Selector, pounds: countPounds(o.Value)})
+		p := countPounds(o.Value)
+		if p != 0 {
+			hasNonZero = true
+		}
+		sigs = append(sigs, optionSig{selector: o.Selector, pounds: p})
 	}
-	sort.Slice(sigs, func(i, j int) bool {
-		return sigs[i].selector < sigs[j].selector
+
+	slices.SortFunc(sigs, func(a, b optionSig) int {
+		return cmp.Compare(a.selector, b.selector)
 	})
-	selectors := make([]string, 0, len(sigs))
-	pounds := make([]int, 0, len(sigs))
-	for _, sig := range sigs {
-		selectors = append(selectors, sig.selector)
-		pounds = append(pounds, sig.pounds)
+
+	selectors := make([]string, len(sigs))
+	var pounds []int
+	if hasNonZero {
+		pounds = make([]int, len(sigs))
 	}
-	if !hasNonZeroPounds(pounds) {
-		pounds = nil
+
+	for i, sig := range sigs {
+		selectors[i] = sig.selector
+		if pounds != nil {
+			pounds[i] = sig.pounds
+		}
 	}
+
 	return selectors, pounds
 }
 
@@ -230,13 +349,21 @@ func countPounds(elems []Element) int {
 		case TagElement:
 			total += countPounds(v.Children)
 		case SelectElement:
+			// For select elements, we take the maximum number of pounds found in any of its
+			// branches. Only one branch can be active at a time, so this correctly
+			// represents the contribution of this select block to the parent plural's
+			// pound count.
+			maxPounds := 0
 			for _, opt := range v.Options {
-				total += countPounds(opt.Value)
+				if n := countPounds(opt.Value); n > maxPounds {
+					maxPounds = n
+				}
 			}
+			total += maxPounds
 		case PluralElement:
-			for _, opt := range v.Options {
-				total += countPounds(opt.Value)
-			}
+			// Stop recursion into nested plurals because '#' within them
+			// refers to the nested plural's argument.
+			continue
 		}
 	}
 	return total
@@ -251,63 +378,103 @@ func hasNonZeroPounds(values []int) bool {
 	return false
 }
 
-func formatPoundCounts(values []int) string {
-	if len(values) == 0 {
-		return ""
-	}
-	parts := make([]string, len(values))
-	for i, v := range values {
-		parts[i] = fmt.Sprintf("%d", v)
-	}
-	return strings.Join(parts, ",")
-}
-
 func uniqueStrings(values []string) []string {
 	if len(values) == 0 {
 		return nil
 	}
+	if isSortedAndUnique(values) {
+		return values
+	}
 	sorted := append([]string(nil), values...)
 	slices.Sort(sorted)
-	out := make([]string, 0, len(sorted))
-	var last string
-	for i, value := range sorted {
-		if i == 0 || value != last {
-			out = append(out, value)
-			last = value
-		}
-	}
-	return out
+	return slices.Compact(sorted)
 }
 
-func slicesEqual[T comparable](a, b []T) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
+func isSortedAndUnique(values []string) bool {
+	for i := 1; i < len(values); i++ {
+		if values[i-1] >= values[i] {
 			return false
 		}
 	}
 	return true
 }
 
+func slicesEqual[T comparable](a, b []T) bool {
+	return slices.Equal(a, b)
+}
+
 func isPlaceholderName(s string) bool {
-	s = strings.TrimSpace(s)
+	// BOLT OPTIMIZATION: Internal callers (readIdentifierLike, normalizeMustachePlaceholders)
+	// already provide trimmed strings, so we skip TrimSpace here.
 	if s == "" {
 		return false
 	}
-	for i, r := range s {
+
+	for i := 0; i < len(s); {
+		// BOLT OPTIMIZATION: Fast-path for ASCII to avoid range rune decoding and unicode checks.
+		ch := s[i]
+		if ch < 0x80 {
+			if i == 0 {
+				if !isASCIIPlaceholderFirst(ch) {
+					return false
+				}
+				i++
+				continue
+			}
+
+			// Support array index notation: items[0]
+			if ch == '[' {
+				i++
+				digitCount := 0
+				for i < len(s) && isASCIIDigit(s[i]) {
+					i++
+					digitCount++
+				}
+				if digitCount == 0 || i >= len(s) || s[i] != ']' {
+					return false
+				}
+				i++
+				// Array indices must be at the end of the identifier or followed by
+				// another property access (.) or array index ([).
+				if i < len(s) && s[i] != '.' && s[i] != '[' {
+					return false
+				}
+				continue
+			}
+
+			if !isASCIIPlaceholderSubsequent(ch) {
+				return false
+			}
+			if ch == '.' {
+				if i+1 >= len(s) || s[i+1] == '.' || s[i+1] == '[' {
+					return false
+				}
+			}
+			i++
+			continue
+		}
+
+		r, w := utf8.DecodeRuneInString(s[i:])
 		if i == 0 {
 			if !isPlaceholderFirstRune(r) {
 				return false
 			}
-			continue
+		} else {
+			if !isPlaceholderSubsequentRune(r) {
+				return false
+			}
 		}
-		if !isPlaceholderSubsequentRune(r) {
-			return false
-		}
+		i += w
 	}
 	return true
+}
+
+func isASCIIPlaceholderFirst(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+}
+
+func isASCIIPlaceholderSubsequent(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-' || b == '$'
 }
 
 func isASCIIDigit(b byte) bool {
@@ -315,15 +482,11 @@ func isASCIIDigit(b byte) bool {
 }
 
 func isPlaceholderFirstRune(r rune) bool {
-	return isASCIILetter(r) || r == '_' || r == '$'
+	return unicode.IsLetter(r) || isASCIIDigitRune(r) || r == '_' || r == '$'
 }
 
 func isPlaceholderSubsequentRune(r rune) bool {
-	return isASCIILetter(r) || isASCIIDigitRune(r) || r == '_' || r == '.' || r == '-' || r == '$'
-}
-
-func isASCIILetter(r rune) bool {
-	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
+	return unicode.IsLetter(r) || isASCIIDigitRune(r) || r == '_' || r == '.' || r == '-' || r == '$'
 }
 
 func isASCIIDigitRune(r rune) bool {

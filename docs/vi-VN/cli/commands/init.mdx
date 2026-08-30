@@ -1,0 +1,40 @@
+---
+title: "khởi tạo"
+description: "Tạo hoặc ghi đè mẫu i18n.yml trong dự án của bạn."
+---
+
+## Cách sử dụng
+
+```bash
+hyperlocalise init [--force]
+```
+
+## Nó làm gì
+
+- viết một `i18n.yml` tối giản, có thể chạy được từ mẫu có sẵn
+- bắt đầu chỉ với `locales`, `buckets`, và `llm.profiles.default`
+- để lại cấu hình nâng cao như `groups`, `llm.rules`, `context_memory` và `cache` ra khỏi tệp khởi đầu
+- thất bại nếu tệp đã tồn tại (trừ khi `--force`)
+
+## Cờ
+
+- `--force`: ghi đè một `i18n.yml` hiện có
+
+## Hình dạng khởi đầu
+
+Starter được tạo giữ cho lộ trình dành cho người mới bắt đầu thật nhỏ gọn:
+
+- `locales`: ngôn ngữ nguồn và các ngôn ngữ đích
+- `buckets`: ánh xạ tệp nguồn sang đích
+- `llm.profiles.default`: nhà cung cấp và mô hình
+
+Khi `groups` bị bỏ qua, Hyperlocalise sẽ tự động coi cấu hình như một nhóm `default` ngầm định duy nhất bao gồm tất cả các locale đích và tất cả các bucket.
+
+Để xem các ví dụ đầy đủ về `groups`, `llm.rules`, `context_memory`, các phương án dự phòng và bộ nhớ đệm, hãy xem [i18n config](/configuration/i18n-config).
+
+## Luồng điển hình
+
+```bash
+hyperlocalise init
+hyperlocalise run --dry-run
+```

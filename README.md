@@ -11,12 +11,13 @@ It combines a local-first CLI, CI automation, and storage adapters so localizati
 
 The full product documentation lives at [hyperlocalise.dev](https://hyperlocalise.dev).
 
-- Getting started: [Install](https://hyperlocalise.dev/getting-started/install), [Quickstart](https://hyperlocalise.dev/getting-started/quickstart), [First project](https://hyperlocalise.dev/getting-started/first-project)
-- Configuration: [i18n config](https://hyperlocalise.dev/configuration/i18n-config), [provider credentials](https://hyperlocalise.dev/configuration/provider-credentials)
-- Commands: [CLI overview](https://hyperlocalise.dev/commands/overview), [`run`](https://hyperlocalise.dev/commands/run), [`eval`](https://hyperlocalise.dev/commands/eval), [`status`](https://hyperlocalise.dev/commands/status), [`sync pull`](https://hyperlocalise.dev/commands/sync-pull), [`sync push`](https://hyperlocalise.dev/commands/sync-push)
-- Workflows: [local generation](https://hyperlocalise.dev/workflows/local-generation), [CI automation](https://hyperlocalise.dev/workflows/ci-automation), [TMS curation loop](https://hyperlocalise.dev/workflows/tms-curation-loop)
-- Providers: [provider overview](https://hyperlocalise.dev/providers/overview)
-- TMS adapters: [storage overview](https://hyperlocalise.dev/storage/overview)
+- Cloud: [Platform overview](https://hyperlocalise.dev)
+- CLI getting started: [Install](https://hyperlocalise.dev/cli/getting-started/install), [Quickstart](https://hyperlocalise.dev/cli/getting-started/quickstart), [First project](https://hyperlocalise.dev/cli/getting-started/first-project)
+- Configuration: [i18n config](https://hyperlocalise.dev/cli/configuration/i18n-config), [provider credentials](https://hyperlocalise.dev/cli/configuration/provider-credentials)
+- Commands: [CLI overview](https://hyperlocalise.dev/cli/commands/overview), [`run`](https://hyperlocalise.dev/cli/commands/run), [`eval`](https://hyperlocalise.dev/cli/commands/eval), [`status`](https://hyperlocalise.dev/cli/commands/status), [`sync pull`](https://hyperlocalise.dev/cli/commands/sync-pull), [`sync push`](https://hyperlocalise.dev/cli/commands/sync-push)
+- Workflows: [local generation](https://hyperlocalise.dev/cli/workflows/local-generation), [CI automation](https://hyperlocalise.dev/cli/workflows/ci-automation), [TMS curation loop](https://hyperlocalise.dev/cli/workflows/tms-curation-loop)
+- Providers: [provider overview](https://hyperlocalise.dev/cli/providers/overview)
+- TMS adapters: [storage overview](https://hyperlocalise.dev/cli/storage/overview)
 
 ## Install
 
@@ -55,11 +56,32 @@ The CLI centers on four workflows:
 
 Other commands include `init`, `completion`, `update`, and `version`.
 
+For review-time validation, `check` also supports `--diff-stdin` to scope findings to changed keys from a unified patch for configured `.json`, `.jsonc`, and `.arb` translation files.
+
+Local generation supports common app resource formats including JSON/JSONC, ARB, XLIFF, PO, HTML, Liquid, Markdown/MDX, Apple `.strings`/`.stringsdict`, CSV, and Android `res/values*/strings.xml` resource files.
+
 Use `hyperlocalise --help` for the local command surface, or see the docs for full flags, examples, and provider-specific setup.
 
 ## GitHub Action
 
-This repository also ships a composite GitHub Action at [`action.yml`](action.yml).
+This repository ships two composite GitHub Actions:
+
+- [`action.yml`](action.yml): opinionated localization CI checks (`drift` and `check`)
+- [`install/action.yml`](install/action.yml): install the Hyperlocalise CLI from GitHub releases
+
+Install the CLI in a workflow:
+
+```yaml
+- uses: hyperlocalise/hyperlocalise/install@v1
+  with:
+    version: latest
+```
+
+Use `@v1` for the latest compatible release, or pin an exact tag such as `@v1.3.1` for stricter control.
+
+### Hyperlocalise CI
+
+The root action at [`action.yml`](action.yml) runs localization checks in CI.
 
 Current scope:
 
@@ -67,6 +89,7 @@ Current scope:
 - Supported checks in `v1`: `drift` and `check`
 - `drift` runs `hyperlocalise run --dry-run` and reports planned localization changes
 - `check` runs `hyperlocalise check --format json` and reports localization integrity findings
+- `check` can pass the GitHub pull request diff to `hyperlocalise check --diff-stdin` so annotations focus on changed translation keys
 
 This repository publishes a moving major ref for stable v1 releases. Use `@v1` for the latest compatible action, or pin an exact tag such as `@v1.3.1` for stricter control.
 
@@ -78,6 +101,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@v4
 
@@ -87,6 +111,7 @@ jobs:
           config-path: i18n.yml
           hyperlocalise-version: latest
           fail-on-findings: true
+          github-diff: true
           upload-artifact: true
 ```
 
@@ -122,6 +147,7 @@ Inputs from [`action.yml`](action.yml):
 - `fail-on-findings`: fail the action when `check` findings are detected. Default: `true`
 - `upload-artifact`: upload the JSON report and text summary. Default: `true`
 - `github-annotations`: emit inline GitHub workflow annotations for `check` findings. Default: `true`
+- `github-diff`: in `check` mode on pull requests, fetch the GitHub PR diff and pass it to `hyperlocalise check --diff-stdin`. Default: `false`
 
 Outputs:
 
@@ -137,7 +163,8 @@ Outputs:
 Operational notes:
 
 - In `drift` mode, the action runs `hyperlocalise run --dry-run --output <report-path>`.
-- In `check` mode, the action runs `hyperlocalise check --format json --no-fail --output-file <report-path>` and then applies `fail-on-findings` in the action.
+- In `check` mode, the action runs `hyperlocalise check --no-fail --json-report <report-path>` and then applies `fail-on-findings` in the action.
+- When `github-diff` is `true`, `check` mode runs with `--diff-stdin`; this checks changed keys only for supported `.json`, `.jsonc`, and `.arb` translation files and uses those findings for annotations.
 - If the CLI fails before completing a clean report run, the action fails.
 - If the report state cannot be determined, the action fails.
 - When `upload-artifact` is enabled, the action uploads both the JSON report and the text summary.
@@ -149,7 +176,7 @@ Operational notes:
 
 ## Supported integrations
 
-LLM providers are documented in the docs site and currently include `openai`, `azure_openai`, `anthropic`, `lmstudio`, `groq`, `mistral`, `ollama`, `gemini`, and `bedrock`.
+LLM providers are documented in the docs site and currently include `openai`, `azure_openai`, `anthropic`, `lmstudio`, `groq`, `mistral`, `ollama`, `gemini`, `bedrock`, `openrouter`, and `ai_gateway`.
 
 Storage adapters are documented in the docs site and in `internal/i18n/storage/`, with support for `crowdin`, `lilt`, `lokalise`, `phrase`, `poeditor`, and `smartling`.
 
@@ -159,7 +186,7 @@ Useful repo paths:
 
 - `apps/cli/`: CLI application entrypoint
 - `apps/cli/cmd/`: CLI command handlers
-- `apps/web/`: web app workspace
+- `apps/hyperlocalise-web/`: web app workspace
 - `internal/`: shared internal packages
 - `pkg/platform/`: runtime, auth, transport, and observability helpers
 - `api/proto/`: protobuf contract workspace
@@ -187,6 +214,24 @@ git push origin v0.1.0
 ```
 
 Release assets are built by [GoReleaser](https://goreleaser.com/) via [`.github/workflows/release.yml`](.github/workflows/release.yml) and [`.goreleaser.yml`](.goreleaser.yml).
+
+## License
+
+The CLI, shared Go packages, GitHub Actions, and repository files are licensed
+under the MIT License unless a more specific license file applies.
+
+The web application in [`apps/hyperlocalise-web/`](apps/hyperlocalise-web/),
+the Canva app in [`apps/canva-app/`](apps/canva-app/), and the Mac app in
+[`apps/mac-app/`](apps/mac-app/) are licensed separately under the Business
+Source License 1.1 by Hyperlocalise Pty Ltd. See each directory's `LICENSE`
+file for the Licensed Work definition, Additional Use Grant, Change Date, and
+Change License. Hyperlocalise-owned source files in those trees carry a BSL
+header; third-party files retain their own notices. Use
+`node scripts/add-bsl-headers.mjs` when adding new files.
+
+The Figma plugin in [`apps/figma-plugin/`](apps/figma-plugin/) is also licensed
+separately under the Business Source License 1.1. See
+[`apps/figma-plugin/LICENSE`](apps/figma-plugin/LICENSE).
 
 ## Contributing
 

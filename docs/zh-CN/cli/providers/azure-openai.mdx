@@ -1,0 +1,38 @@
+---
+title: "Azure OpenAI"
+description: "将 Azure OpenAI 配置为翻译生成的 LLM 提供程序。"
+---
+
+## 提供者值
+
+在`azure_openai`中使用`llm.profiles.<name>.provider`。
+
+## 示例资料
+
+```json
+{
+  "llm": {
+    "profiles": {
+      "default": {
+        "provider": "azure_openai",
+        "model": "gpt-4.1-mini",
+        "prompt": "Translate from {{source}} to {{target}}:\n\n{{input}}"
+      }
+    }
+  }
+}
+```
+
+## 必需的环境变量
+
+<CodeGroup>
+```bash Export
+export AZURE_OPENAI_BASE_URL="https://<resource>.openai.azure.com/openai/v1"
+export AZURE_OPENAI_API_KEY="your-azure-openai-api-key"
+```
+
+```bash .env.local
+AZURE_OPENAI_BASE_URL="https://<resource>.openai.azure.com/openai/v1"
+AZURE_OPENAI_API_KEY="your-azure-openai-api-key"
+```
+</CodeGroup>

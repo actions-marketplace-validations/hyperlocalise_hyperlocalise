@@ -1,0 +1,147 @@
+/*
+ * Copyright (c) 2026 Hyperlocalise Pty Ltd
+ *
+ * Use of this software is governed by the Business Source License 1.1
+ * included in this application's LICENSE file.
+ *
+ * Change Date: Four years after publication of the applicable version.
+ *
+ * On the Change Date, in accordance with the Business Source License, use
+ * of this software will be governed by the GNU General Public License
+ * Version 2.0 or later.
+ */
+import { sql } from "drizzle-orm";
+import {
+  boolean,
+  check,
+  index,
+  integer,
+  jsonb,
+  pgTable,
+  text,
+  timestamp,
+  uniqueIndex,
+  uuid,
+} from "drizzle-orm/pg-core";
+
+import { externalTmsProviderKindEnum, projectSourceEnum } from "./enums";
+import { organizations, teams, users } from "./organizations";
+import { organizationExternalTmsProviderCredentials } from "./providers";
+
+// Keys are static issue template keys (e.g. "tpl_context_request") defined in
+// lib/projects/issue-sheet/issue-sheet-templates.ts. Kept as plain strings here rather than
+// importing that module's union type, since template definitions are app-layer code and this is
+// the database schema layer.
+export type ProjectIssueTemplateConfig = {
+  defaultTemplateKey?: string;
+  assigneeByTemplate?: Record<string, string>;
+};
+
+/**
+ * Stores localization projects, whether native or external-TMS-backed. Projects carry translation context, locale metadata, provider links, and ownership information used by jobs and assets.
+ */
+export const projects = pgTable(
+  "projects",
+  {
+    // Stable project identifier used by jobs and future translation assets.
+    id: text("id").primaryKey(),
+    // Tenant that owns this project, stored as an internal organization ID.
+    organizationId: uuid("organization_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    // Team that owns this project for membership-scoped access.
+    teamId: uuid("team_id").references(() => teams.id, { onDelete: "restrict" }),
+    // User who created the project, stored as an internal user ID.
+    createdByUserId: uuid("created_by_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    // User who last updated project metadata, stored as an internal user ID.
+    updatedByUserId: uuid("updated_by_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    // Human-readable project name shown in app lists and settings.
+    name: text("name").notNull(),
+    // Short prefix for human-readable issue IDs (e.g. HL → HL-123). Unique per organization.
+    // Default is only for schema migrations on existing rows; app code always sets a real prefix.
+    identifier: text("identifier")
+      .notNull()
+      .default(sql`'P' || upper(substr(replace(gen_random_uuid()::text, '-', ''), 1, 9))`),
+    // Last allocated per-project issue serial number.
+    issueNumberSeq: integer("issue_number_seq").notNull().default(0),
+    // Optional long-form description for operator context.
+    description: text("description").notNull().default(""),
+    // Shared project-level translation guidance injected into job execution.
+    translationContext: text("translation_context").notNull().default(""),
+    // Where this project originated from.
+    source: projectSourceEnum("source").notNull().default("native"),
+    // Provider kind when sourced from external TMS.
+    externalProviderKind: externalTmsProviderKindEnum("external_provider_kind"),
+    // External provider credential backing this project.
+    externalProviderCredentialId: uuid("external_provider_credential_id").references(
+      () => organizationExternalTmsProviderCredentials.id,
+      { onDelete: "set null" },
+    ),
+    // Stable project ID from the external TMS provider.
+    externalProjectId: text("external_project_id"),
+    // Source locale from provider metadata.
+    sourceLocale: text("source_locale"),
+    // Target locales from provider metadata.
+    targetLocales: jsonb("target_locales")
+      .$type<string[]>()
+      .notNull()
+      .default(sql`'[]'::jsonb`),
+    // Optional direct project URL in provider UI.
+    externalProjectUrl: text("external_project_url"),
+    // Whether provider reports this project as active.
+    isActive: boolean("is_active").notNull().default(true),
+    // Last successful sync timestamp.
+    lastSyncedAt: timestamp("last_synced_at", { withTimezone: true }),
+    // Last sync failure timestamp and message.
+    lastSyncErrorAt: timestamp("last_sync_error_at", { withTimezone: true }),
+    lastSyncErrorMessage: text("last_sync_error_message"),
+    // Raw provider metadata for debugging and forward compatibility.
+    providerMetadata: jsonb("provider_metadata")
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    // Project-admin-configured issue template defaults. Empty object means "no default", so
+    // existing projects are unaffected until an admin opts in. Template definitions themselves are
+    // static code (see lib/projects/issue-sheet/issue-sheet-templates.ts); this column only stores
+    // the per-project binding of which template (if any) is the default and which assignee (if
+    // any) each template should prefill.
+    issueTemplateConfig: jsonb("issue_template_config")
+      .$type<ProjectIssueTemplateConfig>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    // Explicit opt-in for CAT grouping. HL-619 consumes this policy without rewriting string data.
+    automaticallyGroupIdenticalStrings: boolean("automatically_group_identical_strings")
+      .notNull()
+      .default(false),
+    // Changes whenever grouping policy changes so open CAT workspaces can defer a safe refresh.
+    contentEditorGroupingRevision: integer("cat_grouping_revision").notNull().default(0),
+    // When the project record was first created.
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    // When project metadata was last changed.
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdateFn(() => new Date()),
+  },
+  (table) => [
+    uniqueIndex("projects_id_organization_id_key").on(table.id, table.organizationId),
+    uniqueIndex("projects_organization_id_identifier_key").on(
+      table.organizationId,
+      table.identifier,
+    ),
+    uniqueIndex("projects_org_provider_external_project_key").on(
+      table.organizationId,
+      table.externalProviderKind,
+      table.externalProjectId,
+    ),
+    index("idx_projects_org_created_at").on(table.organizationId, table.createdAt),
+    index("idx_projects_team_id").on(table.teamId),
+    index("idx_projects_created_by_user_id").on(table.createdByUserId),
+    check("projects_identifier_format_check", sql`${table.identifier} ~ '^[A-Z][A-Z0-9]{0,9}$'`),
+    check("projects_issue_number_seq_check", sql`${table.issueNumberSeq} >= 0`),
+  ],
+);

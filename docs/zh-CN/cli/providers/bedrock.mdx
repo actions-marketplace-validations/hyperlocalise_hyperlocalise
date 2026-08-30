@@ -1,0 +1,44 @@
+---
+title: "AWS Bedrock"
+description: "将 AWS Bedrock 配置为用于生成翻译的 LLM 提供程序。"
+---
+
+## 提供者值
+
+在 `llm.profiles.<name>.provider` 中使用 `bedrock`。
+
+## 示例个人资料
+
+```json
+{
+  "llm": {
+    "profiles": {
+      "default": {
+        "provider": "bedrock",
+        "model": "anthropic.claude-3-5-sonnet-20241022-v2:0",
+        "prompt": "Translate from {{source}} to {{target}}:\n\n{{input}}"
+      }
+    }
+  }
+}
+```
+
+## 必需的环境变量
+
+<CodeGroup>
+```bash Export
+export AWS_REGION="us-east-1"
+export AWS_ACCESS_KEY_ID="your-access-key-id"
+export AWS_SECRET_ACCESS_KEY="your-secret-access-key"
+```
+
+```bash .env.local
+AWS_REGION="us-east-1"
+AWS_ACCESS_KEY_ID="your-access-key-id"
+AWS_SECRET_ACCESS_KEY="your-secret-access-key"
+```
+</CodeGroup>
+
+## 可选环境变量
+
+`AWS_SESSION_TOKEN` 使用临时凭证时。

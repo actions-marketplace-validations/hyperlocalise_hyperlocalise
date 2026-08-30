@@ -1,8 +1,10 @@
 package runsvc
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha512"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -12,8 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
-	"github.com/hyperlocalise/hyperlocalise/apps/cli/internal/i18n/cache"
 	"github.com/hyperlocalise/hyperlocalise/apps/cli/internal/i18n/lockfile"
 	"github.com/hyperlocalise/hyperlocalise/apps/cli/internal/i18n/pathresolver"
 	"github.com/hyperlocalise/hyperlocalise/internal/i18n/translationfileparser"
@@ -28,22 +30,70 @@ const (
 )
 
 type Input struct {
-	ConfigPath                string
-	Bucket                    string
-	Group                     string
-	TargetLocales             []string
-	SourcePaths               []string
-	DryRun                    bool
-	Force                     bool
-	Prune                     bool
-	PruneLimit                int
-	PruneForce                bool
+	ConfigPath    string
+	Bucket        string
+	Group         string
+	TargetLocales []string
+	SourcePaths   []string
+	DryRun        bool
+	Force         bool
+	Prune         bool
+	PruneLimit    int
+	PruneForce    bool
+	// MaxTranslations caps how many executable tasks run in this session after lock
+	// filtering and prefill. 0 means unlimited. Deferred tasks remain unlocked so a
+	// later run without --force can continue.
+	MaxTranslations           int
 	LockPath                  string
 	Workers                   int
 	ExperimentalContextMemory bool
 	ContextMemoryScope        string
 	ContextMemoryMaxChars     int
 	OnEvent                   func(Event)
+	FixTargets                []FixTarget
+	FixMarkdownScopes         []FixMarkdownScope
+	// ReportJSONDetail controls --output JSON shape: summary (aggregate-only) or full (complete report).
+	// The CLI defaults to summary; an empty value normalizes to full for backward compatibility with
+	// library callers that omit the field. Run applies NormalizeReportJSONDetail again (idempotent).
+	ReportJSONDetail string
+	// PrefilledEntries is the legacy flat map keyed by entry id. Requires PrefilledTargetPath.
+	PrefilledEntries map[string]string
+	// PrefilledByLocale is locale -> entry id -> value. Mutually exclusive with PrefilledEntries.
+	// Target paths are resolved from planned tasks; PrefilledTargetPath must be empty.
+	PrefilledByLocale   map[string]map[string]string
+	PrefilledTargetPath string
+}
+
+// FixTarget selects a subset of planned translation tasks when non-empty.
+type FixTarget struct {
+	SourcePath   string
+	TargetPath   string
+	TargetLocale string
+	EntryKey     string
+}
+
+// FixMarkdownScope requests all translation tasks for one MD/MDX source/target/locale (e.g. AST parity fix).
+type FixMarkdownScope struct {
+	SourcePath   string
+	TargetPath   string
+	TargetLocale string
+}
+
+func fixTargetMatchKey(sourcePath, targetPath, targetLocale, entryKey string) string {
+	return strings.Join([]string{
+		filepath.Clean(sourcePath),
+		filepath.Clean(targetPath),
+		strings.TrimSpace(targetLocale),
+		strings.TrimSpace(entryKey),
+	}, "\x00")
+}
+
+func fixMarkdownScopeKey(sourcePath, targetPath, targetLocale string) string {
+	return strings.Join([]string{
+		filepath.Clean(sourcePath),
+		filepath.Clean(targetPath),
+		strings.TrimSpace(targetLocale),
+	}, "\x00")
 }
 
 const (
@@ -81,31 +131,47 @@ const (
 )
 
 type Event struct {
-	Kind                   EventKind `json:"kind"`
-	Phase                  string    `json:"phase,omitempty"`
-	PlannedTotal           int       `json:"plannedTotal,omitempty"`
-	SkippedByLock          int       `json:"skippedByLock,omitempty"`
-	ExecutableTotal        int       `json:"executableTotal,omitempty"`
-	Succeeded              int       `json:"succeeded,omitempty"`
-	Failed                 int       `json:"failed,omitempty"`
-	PersistedToLock        int       `json:"persistedToLock,omitempty"`
-	PruneCandidates        int       `json:"pruneCandidates,omitempty"`
-	PruneApplied           int       `json:"pruneApplied,omitempty"`
-	PromptTokens           int       `json:"promptTokens,omitempty"`
-	CompletionTokens       int       `json:"completionTokens,omitempty"`
-	TotalTokens            int       `json:"totalTokens,omitempty"`
-	TaskSucceeded          bool      `json:"taskSucceeded,omitempty"`
-	TargetPath             string    `json:"targetPath,omitempty"`
-	EntryKey               string    `json:"entryKey,omitempty"`
-	FailureReason          string    `json:"failureReason,omitempty"`
-	Message                string    `json:"message,omitempty"`
-	ContextMemoryTotal     int       `json:"contextMemoryTotal,omitempty"`
-	ContextMemoryProcessed int       `json:"contextMemoryProcessed,omitempty"`
-	ContextMemoryFallbacks int       `json:"contextMemoryFallbacks,omitempty"`
-	ContextMemoryState     string    `json:"contextMemoryState,omitempty"`
+	Kind                     EventKind `json:"kind"`
+	Phase                    string    `json:"phase,omitempty"`
+	PlannedTotal             int       `json:"plannedTotal,omitempty"`
+	SkippedByLock            int       `json:"skippedByLock,omitempty"`
+	ExecutableTotal          int       `json:"executableTotal,omitempty"`
+	DeferredByLimit          int       `json:"deferredByLimit,omitempty"`
+	Succeeded                int       `json:"succeeded,omitempty"`
+	Failed                   int       `json:"failed,omitempty"`
+	PersistedToLock          int       `json:"persistedToLock,omitempty"`
+	PruneCandidates          int       `json:"pruneCandidates,omitempty"`
+	PruneApplied             int       `json:"pruneApplied,omitempty"`
+	PromptTokens             int       `json:"promptTokens,omitempty"`
+	CompletionTokens         int       `json:"completionTokens,omitempty"`
+	TotalTokens              int       `json:"totalTokens,omitempty"`
+	InputTokens              int       `json:"inputTokens,omitempty"`
+	OutputTokens             int       `json:"outputTokens,omitempty"`
+	CachedInputTokens        int       `json:"cachedInputTokens,omitempty"`
+	CacheWriteInputTokens    int       `json:"cacheWriteInputTokens,omitempty"`
+	ReasoningTokens          int       `json:"reasoningTokens,omitempty"`
+	TextInputTokens          int       `json:"textInputTokens,omitempty"`
+	ImageInputTokens         int       `json:"imageInputTokens,omitempty"`
+	AudioInputTokens         int       `json:"audioInputTokens,omitempty"`
+	TextOutputTokens         int       `json:"textOutputTokens,omitempty"`
+	ImageOutputTokens        int       `json:"imageOutputTokens,omitempty"`
+	AudioOutputTokens        int       `json:"audioOutputTokens,omitempty"`
+	ToolInputTokens          int       `json:"toolInputTokens,omitempty"`
+	AcceptedPredictionTokens int       `json:"acceptedPredictionTokens,omitempty"`
+	RejectedPredictionTokens int       `json:"rejectedPredictionTokens,omitempty"`
+	TaskSucceeded            bool      `json:"taskSucceeded,omitempty"`
+	TargetPath               string    `json:"targetPath,omitempty"`
+	EntryKey                 string    `json:"entryKey,omitempty"`
+	FailureReason            string    `json:"failureReason,omitempty"`
+	Message                  string    `json:"message,omitempty"`
+	ContextMemoryTotal       int       `json:"contextMemoryTotal,omitempty"`
+	ContextMemoryProcessed   int       `json:"contextMemoryProcessed,omitempty"`
+	ContextMemoryFallbacks   int       `json:"contextMemoryFallbacks,omitempty"`
+	ContextMemoryState       string    `json:"contextMemoryState,omitempty"`
 }
 
 type Task struct {
+	Kind         string `json:"kind,omitempty"`
 	SourceLocale string `json:"sourceLocale"`
 	TargetLocale string `json:"targetLocale"`
 	SourcePath   string `json:"sourcePath"`
@@ -118,6 +184,10 @@ type Task struct {
 	SystemPrompt string `json:"systemPrompt,omitempty"`
 	UserPrompt   string `json:"userPrompt,omitempty"`
 	LegacyPrompt bool   `json:"-"`
+	// Prompt*Template are profile templates; SystemPrompt/UserPrompt are rendered lazily for memory.
+	PromptLegacyTemplate string `json:"-"`
+	PromptSystemTemplate string `json:"-"`
+	PromptUserTemplate   string `json:"-"`
 	// ContextProvider/ContextModel are pre-resolved during planning.
 	// They always contain the provider/model used for context-memory generation.
 	ContextProvider string `json:"-"`
@@ -129,13 +199,12 @@ type Task struct {
 	SourceContext   string `json:"-"`
 	ParserMode      string `json:"-"`
 	PromptVersion   string `json:"-"`
-	GlossaryVersion string `json:"-"`
-	RAGSnapshot     string `json:"-"`
+	OutputFormat    string `json:"-"`
 
-	sourceTextHash            string
-	sourceContextFingerprint  string
-	contextMemoryFingerprint  string
-	stableExactCacheKeyPrefix string
+	sourceTextHash           string
+	sourceContextFingerprint string
+	sourceFingerprint        string
+	sourceImage              []byte
 }
 
 type Failure struct {
@@ -145,9 +214,53 @@ type Failure struct {
 }
 
 type TokenUsage struct {
+	InputTokens  int `json:"inputTokens"`
+	OutputTokens int `json:"outputTokens"`
+	TotalTokens  int `json:"totalTokens"`
+
+	// PromptTokens and CompletionTokens are compatibility aliases for JSON and
+	// terminal consumers that still use the OpenAI Chat Completions names.
 	PromptTokens     int `json:"promptTokens"`
 	CompletionTokens int `json:"completionTokens"`
-	TotalTokens      int `json:"totalTokens"`
+
+	CachedInputTokens        int             `json:"cachedInputTokens,omitempty"`
+	CacheWriteInputTokens    int             `json:"cacheWriteInputTokens,omitempty"`
+	ReasoningTokens          int             `json:"reasoningTokens,omitempty"`
+	TextInputTokens          int             `json:"textInputTokens,omitempty"`
+	ImageInputTokens         int             `json:"imageInputTokens,omitempty"`
+	AudioInputTokens         int             `json:"audioInputTokens,omitempty"`
+	TextOutputTokens         int             `json:"textOutputTokens,omitempty"`
+	ImageOutputTokens        int             `json:"imageOutputTokens,omitempty"`
+	AudioOutputTokens        int             `json:"audioOutputTokens,omitempty"`
+	ToolInputTokens          int             `json:"toolInputTokens,omitempty"`
+	AcceptedPredictionTokens int             `json:"acceptedPredictionTokens,omitempty"`
+	RejectedPredictionTokens int             `json:"rejectedPredictionTokens,omitempty"`
+	RawProviderUsage         json.RawMessage `json:"rawProviderUsage,omitempty"`
+}
+
+// NormalizeTokenUsage fills canonical token fields and compatibility aliases.
+func NormalizeTokenUsage(u TokenUsage) TokenUsage {
+	if u.InputTokens == 0 && u.PromptTokens != 0 {
+		u.InputTokens = u.PromptTokens
+	}
+	if u.OutputTokens == 0 && u.CompletionTokens != 0 {
+		u.OutputTokens = u.CompletionTokens
+	}
+	if u.PromptTokens == 0 && u.InputTokens != 0 {
+		u.PromptTokens = u.InputTokens
+	}
+	if u.CompletionTokens == 0 && u.OutputTokens != 0 {
+		u.CompletionTokens = u.OutputTokens
+	}
+	if u.TotalTokens == 0 {
+		u.TotalTokens = u.InputTokens + u.OutputTokens
+	}
+	return u
+}
+
+func tokenUsageWithoutRaw(u TokenUsage) TokenUsage {
+	u.RawProviderUsage = nil
+	return u
 }
 
 type BatchUsage struct {
@@ -163,9 +276,12 @@ type Report struct {
 	PlannedTotal    int       `json:"plannedTotal"`
 	SkippedByLock   int       `json:"skippedByLock"`
 	ExecutableTotal int       `json:"executableTotal"`
-	Succeeded       int       `json:"succeeded"`
-	Failed          int       `json:"failed"`
-	PersistedToLock int       `json:"persistedToLock"`
+	// DeferredByLimit is the number of executable tasks left for a later session
+	// because MaxTranslations capped this run.
+	DeferredByLimit int `json:"deferredByLimit"`
+	Succeeded       int `json:"succeeded"`
+	Failed          int `json:"failed"`
+	PersistedToLock int `json:"persistedToLock"`
 	TokenUsage
 	LocaleUsage                 map[string]TokenUsage `json:"localeUsage,omitempty"`
 	Batches                     []BatchUsage          `json:"batches,omitempty"`
@@ -193,10 +309,13 @@ type Service struct {
 	readFile   func(path string) ([]byte, error)
 	writeFile  func(path string, content []byte) error
 	translate  func(ctx context.Context, req translator.Request) (string, error)
+	editImage  func(ctx context.Context, req translator.ImageEditRequest) ([]byte, error)
 	newParser  func() *translationfileparser.Strategy
-	newCache   func(cfg config.CacheConfig) (*cache.Service, error)
 	now        func() time.Time
 	numCPU     func() int
+
+	enforceProjectPaths bool
+	projectRoot         string
 
 	lockPersistBatchSize     int
 	lockPersistFlushInterval time.Duration
@@ -212,8 +331,8 @@ func New() *Service {
 			return writeBytesAtomic(path, content)
 		},
 		translate: translator.Translate,
+		editImage: translator.EditImage,
 		newParser: translationfileparser.NewDefaultStrategy,
-		newCache:  cache.NewFromConfig,
 		now:       func() time.Time { return time.Now().UTC() },
 		numCPU:    runtime.NumCPU,
 
@@ -226,7 +345,7 @@ func Run(ctx context.Context, in Input) (Report, error) {
 	return New().Run(ctx, in)
 }
 
-func (s *Service) planTasks(cfg *config.I18NConfig, onlyBucket, onlyGroup string, onlyTargetLocales, onlySourcePaths []string) ([]Task, error) {
+func (s *Service) planTasks(cfg *config.I18NConfig, onlyBucket, onlyGroup string, onlyTargetLocales, onlySourcePaths []string, fixTargets []FixTarget, fixMarkdownScopes []FixMarkdownScope) ([]Task, []string, error) {
 	parser := s.newParser()
 	sourceCache := map[string]plannedSourceSnapshot{}
 	resolvedSourcesCache := map[string][]string{}
@@ -234,25 +353,23 @@ func (s *Service) planTasks(cfg *config.I18NConfig, onlyBucket, onlyGroup string
 	buckets := sortedBucketNames(cfg.Buckets)
 	filteredBucket := strings.TrimSpace(onlyBucket)
 	filteredGroup := strings.TrimSpace(onlyGroup)
-	glossaryVersion := resolveGlossaryVersion(cfg)
-	ragSnapshot := resolveRetrievalSnapshot(cfg)
 	filteredTargets, err := normalizeTargetLocales(onlyTargetLocales)
 	if err != nil {
-		return nil, fmt.Errorf("planning tasks: %w", err)
+		return nil, nil, fmt.Errorf("planning tasks: %w", err)
 	}
 	filteredSourcePaths, err := normalizeSourcePaths(onlySourcePaths)
 	if err != nil {
-		return nil, fmt.Errorf("planning tasks: %w", err)
+		return nil, nil, fmt.Errorf("planning tasks: %w", err)
 	}
 	matchedSourcePaths := make(map[string]struct{}, len(filteredSourcePaths))
 	if filteredBucket != "" {
 		if _, ok := cfg.Buckets[filteredBucket]; !ok {
-			return nil, fmt.Errorf("planning tasks: unknown bucket %q", filteredBucket)
+			return nil, nil, fmt.Errorf("planning tasks: unknown bucket %q", filteredBucket)
 		}
 	}
 	if filteredGroup != "" {
 		if _, ok := cfg.Groups[filteredGroup]; !ok {
-			return nil, fmt.Errorf("planning tasks: unknown group %q", filteredGroup)
+			return nil, nil, fmt.Errorf("planning tasks: unknown group %q", filteredGroup)
 		}
 	}
 	if len(filteredTargets) > 0 {
@@ -262,10 +379,32 @@ func (s *Service) planTasks(cfg *config.I18NConfig, onlyBucket, onlyGroup string
 		}
 		for _, target := range filteredTargets {
 			if _, ok := targetSet[target]; !ok {
-				return nil, fmt.Errorf("planning tasks: unknown target locale %q", target)
+				return nil, nil, fmt.Errorf("planning tasks: unknown target locale %q", target)
 			}
 		}
 	}
+
+	var fixSet map[string]struct{}
+	var matchedFix map[string]struct{}
+	if len(fixTargets) > 0 {
+		fixSet = make(map[string]struct{}, len(fixTargets))
+		for _, ft := range fixTargets {
+			fixSet[fixTargetMatchKey(ft.SourcePath, ft.TargetPath, ft.TargetLocale, ft.EntryKey)] = struct{}{}
+		}
+		matchedFix = make(map[string]struct{}, len(fixSet))
+	}
+
+	var markdownScopeSet map[string]struct{}
+	var matchedMarkdownScopes map[string]struct{}
+	if len(fixMarkdownScopes) > 0 {
+		markdownScopeSet = make(map[string]struct{}, len(fixMarkdownScopes))
+		for _, ms := range fixMarkdownScopes {
+			markdownScopeSet[fixMarkdownScopeKey(ms.SourcePath, ms.TargetPath, ms.TargetLocale)] = struct{}{}
+		}
+		matchedMarkdownScopes = make(map[string]struct{}, len(markdownScopeSet))
+	}
+
+	filterFixes := len(fixSet) > 0 || len(markdownScopeSet) > 0
 
 	tasks := make([]Task, 0)
 
@@ -276,7 +415,7 @@ func (s *Service) planTasks(cfg *config.I18NConfig, onlyBucket, onlyGroup string
 		group := cfg.Groups[groupName]
 		profileName, profile, err := resolveProfile(cfg, groupName)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		contextProvider, contextModel := resolveContextMemoryModel(profile, cfg.LLM.ContextMemory)
 		promptVersion := resolvePromptVersion(profile)
@@ -304,7 +443,7 @@ func (s *Service) planTasks(cfg *config.I18NConfig, onlyBucket, onlyGroup string
 			}
 			bucket, ok := cfg.Buckets[bucketName]
 			if !ok {
-				return nil, fmt.Errorf("planning tasks: group %q references unknown bucket %q", groupName, bucketName)
+				return nil, nil, fmt.Errorf("planning tasks: group %q references unknown bucket %q", groupName, bucketName)
 			}
 
 			for _, file := range bucket.Files {
@@ -313,12 +452,12 @@ func (s *Service) planTasks(cfg *config.I18NConfig, onlyBucket, onlyGroup string
 				if !ok {
 					sources, err = resolveSourcePaths(sourcePattern)
 					if err != nil {
-						return nil, fmt.Errorf("planning tasks: resolve source paths for %q: %w", sourcePattern, err)
+						return nil, nil, fmt.Errorf("planning tasks: resolve source paths for %q: %w", sourcePattern, err)
 					}
 					resolvedSourcesCache[sourcePattern] = sources
 				}
 				if len(sources) == 0 {
-					return nil, fmt.Errorf("planning tasks: source pattern %q matched no files", sourcePattern)
+					return nil, nil, fmt.Errorf("planning tasks: source pattern %q matched no files", sourcePattern)
 				}
 
 				for _, sourcePath := range sources {
@@ -330,53 +469,154 @@ func (s *Service) planTasks(cfg *config.I18NConfig, onlyBucket, onlyGroup string
 					if shouldIgnoreSourcePath(sourcePath, cfg.Locales.Targets) {
 						continue
 					}
+					if err := s.validateProjectPath(sourcePath); err != nil {
+						return nil, nil, fmt.Errorf("planning tasks: source path %q: %w", sourcePath, err)
+					}
 					if len(filteredSourcePaths) > 0 {
 						matchedSourcePaths[sourcePath] = struct{}{}
 					}
-					sourceEntries, sourceContextByKey, parserMode, err := s.loadSourceEntriesCached(parser, sourceCache, sourcePath)
-					if err != nil {
-						return nil, err
+					if isSupportedImagePath(sourcePath) {
+						sourceContent, err := s.readProjectFile(sourcePath)
+						if err != nil {
+							if os.IsNotExist(err) {
+								return nil, nil, fmt.Errorf("planning tasks: source file %q does not exist", sourcePath)
+							}
+							return nil, nil, fmt.Errorf("planning tasks: read source image %q: %w", sourcePath, err)
+						}
+						sourceFingerprint := imageLockSourceHash(sourceContent)
+						if strings.ToLower(strings.TrimSpace(profile.Provider)) != translator.ProviderOpenAI {
+							return nil, nil, fmt.Errorf("planning tasks: image source %q uses profile %q with provider %q; image localization is only supported with provider %q", sourcePath, profileName, profile.Provider, translator.ProviderOpenAI)
+						}
+						if !filterFixes && cap(tasks)-len(tasks) < len(targets) {
+							tasks = slices.Grow(tasks, len(targets))
+						}
+						for _, target := range targets {
+							resolvedTargetPattern := pathresolver.ResolveTargetPath(file.To, cfg.Locales.Source, target)
+							targetPath, err := resolveTargetPath(sourcePattern, resolvedTargetPattern, sourcePath)
+							if err != nil {
+								return nil, nil, fmt.Errorf("planning tasks: resolve target path for source %q: %w", sourcePath, err)
+							}
+							if err := s.validateProjectPath(targetPath); err != nil {
+								return nil, nil, fmt.Errorf("planning tasks: target path %q: %w", targetPath, err)
+							}
+							outputFormat, err := imageOutputFormat(targetPath)
+							if err != nil {
+								return nil, nil, fmt.Errorf("planning tasks: image target %q: %w", targetPath, err)
+							}
+							task := Task{
+								Kind:              taskKindImage,
+								SourceLocale:      cfg.Locales.Source,
+								TargetLocale:      target,
+								SourcePath:        sourcePath,
+								TargetPath:        targetPath,
+								EntryKey:          imageEntryKey,
+								SourceText:        sourcePath,
+								ProfileName:       profileName,
+								Provider:          translator.ProviderOpenAI,
+								Model:             translator.OpenAIImageModel,
+								ContextProvider:   contextProvider,
+								ContextModel:      contextModel,
+								GroupName:         groupName,
+								BucketName:        bucketName,
+								ParserMode:        taskKindImage,
+								PromptVersion:     imagePromptVersion,
+								OutputFormat:      outputFormat,
+								sourceFingerprint: sourceFingerprint,
+								sourceImage:       sourceContent,
+							}
+							precomputeStableTaskCacheFields(&task)
+							if filterFixes {
+								if len(fixSet) == 0 {
+									continue
+								}
+								mk := fixTargetMatchKey(task.SourcePath, task.TargetPath, task.TargetLocale, task.EntryKey)
+								if _, ok := fixSet[mk]; ok {
+									matchedFix[mk] = struct{}{}
+								} else {
+									continue
+								}
+							}
+							tasks = append(tasks, task)
+						}
+						continue
 					}
+					snapshot, err := s.loadSourceEntriesCached(parser, sourceCache, sourcePath)
+					if err != nil {
+						return nil, nil, err
+					}
+					sourceEntries := snapshot.entries
+					sourceContextByKey := snapshot.entryContext
+					parserMode := snapshot.parserMode
 					keys := sortedEntryKeys(sourceEntries)
+
+					// Fix runs keep only a small matching subset after filterFixes;
+					// skip bulk reservation so large catalogs do not OOM.
+					if !filterFixes {
+						expectedNewTasks := len(keys) * len(targets)
+						if cap(tasks)-len(tasks) < expectedNewTasks {
+							tasks = slices.Grow(tasks, expectedNewTasks)
+						}
+					}
+
 					for _, target := range targets {
 						resolvedTargetPattern := pathresolver.ResolveTargetPath(file.To, cfg.Locales.Source, target)
 						targetPath, err := resolveTargetPath(sourcePattern, resolvedTargetPattern, sourcePath)
 						if err != nil {
-							return nil, fmt.Errorf("planning tasks: resolve target path for source %q: %w", sourcePath, err)
+							return nil, nil, fmt.Errorf("planning tasks: resolve target path for source %q: %w", sourcePath, err)
+						}
+						if err := s.validateProjectPath(targetPath); err != nil {
+							return nil, nil, fmt.Errorf("planning tasks: target path %q: %w", targetPath, err)
 						}
 						for _, key := range keys {
 							sourceText := sourceEntries[key]
-							legacyPrompt := renderPrompt(profile.Prompt, cfg.Locales.Source, target, sourceText)
-							systemPrompt := renderPrompt(profile.SystemPrompt, cfg.Locales.Source, target, sourceText)
-							userPrompt := renderPrompt(profile.UserPrompt, cfg.Locales.Source, target, sourceText)
-							legacyPromptUsed := strings.TrimSpace(legacyPrompt) != "" && strings.TrimSpace(systemPrompt) == "" && strings.TrimSpace(userPrompt) == ""
-							if strings.TrimSpace(systemPrompt) == "" {
-								systemPrompt = legacyPrompt
-							}
+							legacyRendered := renderPrompt(profile.Prompt, cfg.Locales.Source, target, sourceText)
+							legacyPromptUsed := strings.TrimSpace(legacyRendered) != "" && strings.TrimSpace(profile.SystemPrompt) == "" && strings.TrimSpace(profile.UserPrompt) == ""
 							task := Task{
-								SourceLocale:    cfg.Locales.Source,
-								TargetLocale:    target,
-								SourcePath:      sourcePath,
-								TargetPath:      targetPath,
-								EntryKey:        key,
-								SourceText:      sourceText,
-								ProfileName:     profileName,
-								Provider:        profile.Provider,
-								Model:           profile.Model,
-								SystemPrompt:    systemPrompt,
-								UserPrompt:      userPrompt,
-								LegacyPrompt:    legacyPromptUsed,
-								SourceContext:   sourceContextByKey[key],
-								ContextProvider: contextProvider,
-								ContextModel:    contextModel,
-								GroupName:       groupName,
-								BucketName:      bucketName,
-								ParserMode:      parserMode,
-								PromptVersion:   promptVersion,
-								GlossaryVersion: glossaryVersion,
-								RAGSnapshot:     ragSnapshot,
+								SourceLocale:             cfg.Locales.Source,
+								TargetLocale:             target,
+								SourcePath:               sourcePath,
+								TargetPath:               targetPath,
+								EntryKey:                 key,
+								SourceText:               sourceText,
+								ProfileName:              profileName,
+								Provider:                 profile.Provider,
+								Model:                    profile.Model,
+								LegacyPrompt:             legacyPromptUsed,
+								PromptLegacyTemplate:     profile.Prompt,
+								PromptSystemTemplate:     profile.SystemPrompt,
+								PromptUserTemplate:       profile.UserPrompt,
+								SourceContext:            sourceContextByKey[key],
+								ContextProvider:          contextProvider,
+								ContextModel:             contextModel,
+								GroupName:                groupName,
+								BucketName:               bucketName,
+								ParserMode:               parserMode,
+								PromptVersion:            promptVersion,
+								sourceTextHash:           snapshot.sourceTextHashes[key],
+								sourceContextFingerprint: snapshot.sourceContextFingerprints[key],
 							}
 							precomputeStableTaskCacheFields(&task)
+							if filterFixes {
+								mk := fixTargetMatchKey(task.SourcePath, task.TargetPath, task.TargetLocale, task.EntryKey)
+								sk := fixMarkdownScopeKey(task.SourcePath, task.TargetPath, task.TargetLocale)
+								inKey := false
+								if len(fixSet) > 0 {
+									_, inKey = fixSet[mk]
+								}
+								inMd := false
+								if len(markdownScopeSet) > 0 {
+									_, inMd = markdownScopeSet[sk]
+								}
+								if inKey {
+									matchedFix[mk] = struct{}{}
+								}
+								if inMd {
+									matchedMarkdownScopes[sk] = struct{}{}
+								}
+								if !inKey && !inMd {
+									continue
+								}
+							}
 							tasks = append(tasks, task)
 						}
 					}
@@ -395,19 +635,58 @@ func (s *Service) planTasks(cfg *config.I18NConfig, onlyBucket, onlyGroup string
 		slices.Sort(unmatched)
 		if len(unmatched) > 0 {
 			if len(unmatched) == 1 {
-				return nil, fmt.Errorf("planning tasks: unknown source file %q", unmatched[0])
+				return nil, nil, fmt.Errorf("planning tasks: unknown source file %q", unmatched[0])
 			}
-			return nil, fmt.Errorf("planning tasks: unknown source files: %s", strings.Join(unmatched, ", "))
+			return nil, nil, fmt.Errorf("planning tasks: unknown source files: %s", strings.Join(unmatched, ", "))
 		}
 	}
 
-	return tasks, nil
+	var planWarnings []string
+	if len(fixSet) > 0 {
+		seen := make(map[string]struct{})
+		for _, ft := range fixTargets {
+			mk := fixTargetMatchKey(ft.SourcePath, ft.TargetPath, ft.TargetLocale, ft.EntryKey)
+			if _, ok := matchedFix[mk]; ok {
+				continue
+			}
+			if _, dup := seen[mk]; dup {
+				continue
+			}
+			seen[mk] = struct{}{}
+			planWarnings = append(planWarnings, fmt.Sprintf(
+				"fix target matched no planned task (source=%s target=%s locale=%s key=%s)",
+				ft.SourcePath, ft.TargetPath, ft.TargetLocale, ft.EntryKey,
+			))
+		}
+	}
+	if len(markdownScopeSet) > 0 {
+		seen := make(map[string]struct{})
+		for _, ms := range fixMarkdownScopes {
+			sk := fixMarkdownScopeKey(ms.SourcePath, ms.TargetPath, ms.TargetLocale)
+			if _, ok := matchedMarkdownScopes[sk]; ok {
+				continue
+			}
+			if _, dup := seen[sk]; dup {
+				continue
+			}
+			seen[sk] = struct{}{}
+			planWarnings = append(planWarnings, fmt.Sprintf(
+				"fix markdown scope matched no planned task (source=%s target=%s locale=%s)",
+				ms.SourcePath, ms.TargetPath, ms.TargetLocale,
+			))
+		}
+	}
+	slices.Sort(planWarnings)
+
+	return tasks, planWarnings, nil
 }
 
 type plannedSourceSnapshot struct {
-	entries      map[string]string
-	entryContext map[string]string
-	parserMode   string
+	entries                   map[string]string
+	entryContext              map[string]string
+	parserMode                string
+	sourceTextHashes          map[string]string
+	sourceContextFingerprints map[string]string
 }
 
 func normalizeTargetLocales(locales []string) ([]string, error) {
@@ -468,14 +747,6 @@ func intersectLocales(locales, selected []string) []string {
 	return intersection
 }
 
-func resolveGlossaryVersion(cfg *config.I18NConfig) string {
-	version := strings.TrimSpace(cfg.Cache.GlossaryTermbaseVersion)
-	if version == "" {
-		return "none"
-	}
-	return version
-}
-
 func resolvePromptVersion(profile config.LLMProfile) string {
 	return hashSourceText(strings.Join([]string{
 		"prompt_template=" + strings.TrimSpace(profile.Prompt),
@@ -484,23 +755,8 @@ func resolvePromptVersion(profile config.LLMProfile) string {
 	}, "\n"))
 }
 
-func resolveRetrievalSnapshot(cfg *config.I18NConfig) string {
-	version := strings.TrimSpace(cfg.Cache.RetrievalCorpusSnapshotVersion)
-	if version != "" {
-		return version
-	}
-	parts := []string{
-		"snapshot=none",
-		"rag_enabled=" + fmt.Sprintf("%t", cfg.Cache.RAG.Enabled),
-	}
-	if cfg.Cache.RAG.Enabled {
-		parts = append(parts, "rag_top_k="+fmt.Sprintf("%d", cfg.Cache.RAG.TopK))
-	}
-	return hashSourceText(strings.Join(parts, "\n"))
-}
-
 func (s *Service) loadSourceEntries(parser *translationfileparser.Strategy, sourcePath string) (map[string]string, map[string]string, string, error) {
-	content, err := s.readFile(sourcePath)
+	content, err := s.readProjectFile(sourcePath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil, "", fmt.Errorf("planning tasks: source file %q does not exist", sourcePath)
@@ -516,21 +772,37 @@ func (s *Service) loadSourceEntries(parser *translationfileparser.Strategy, sour
 	return entries, entryContext, parserModeForSource(sourcePath, content), nil
 }
 
-func (s *Service) loadSourceEntriesCached(parser *translationfileparser.Strategy, sourceCache map[string]plannedSourceSnapshot, sourcePath string) (map[string]string, map[string]string, string, error) {
+func (s *Service) loadSourceEntriesCached(parser *translationfileparser.Strategy, sourceCache map[string]plannedSourceSnapshot, sourcePath string) (plannedSourceSnapshot, error) {
 	if cached, ok := sourceCache[sourcePath]; ok {
-		return cached.entries, cached.entryContext, cached.parserMode, nil
+		return cached, nil
 	}
 
 	entries, entryContext, parserMode, err := s.loadSourceEntries(parser, sourcePath)
 	if err != nil {
-		return nil, nil, "", err
+		return plannedSourceSnapshot{}, err
 	}
-	sourceCache[sourcePath] = plannedSourceSnapshot{
-		entries:      entries,
-		entryContext: entryContext,
-		parserMode:   parserMode,
+
+	sourceTextHashes := make(map[string]string, len(entries))
+	sourceContextFingerprints := make(map[string]string, len(entries))
+	for key, text := range entries {
+		sourceTextHashes[key] = hashSourceText(normalizeSourceForCache(text))
+
+		ctxVal := entryContext[key]
+		effectiveContext := sanitizePromptContext(ctxVal, maxSourceContextLen)
+		sourceContextFingerprints[key] = hashSourceText(strings.Join([]string{
+			"source_context=" + normalizeSourceForCache(effectiveContext),
+		}, "\n"))
 	}
-	return entries, entryContext, parserMode, nil
+
+	snapshot := plannedSourceSnapshot{
+		entries:                   entries,
+		entryContext:              entryContext,
+		parserMode:                parserMode,
+		sourceTextHashes:          sourceTextHashes,
+		sourceContextFingerprints: sourceContextFingerprints,
+	}
+	sourceCache[sourcePath] = snapshot
+	return snapshot, nil
 }
 
 type eventEmitter struct {
@@ -682,19 +954,98 @@ func sortedEntryKeys(entries map[string]string) []string {
 }
 
 func renderPrompt(prompt, sourceLocale, targetLocale, sourceText string) string {
+	// BOLT OPTIMIZATION: Early returns for empty prompts or prompts without token delimiters.
+	if prompt == "" {
+		return ""
+	}
+	if !strings.Contains(prompt, "{") {
+		return prompt
+	}
 	rendered := strings.ReplaceAll(prompt, tokenSource, sourceLocale)
 	rendered = strings.ReplaceAll(rendered, tokenTarget, targetLocale)
 	rendered = strings.ReplaceAll(rendered, tokenInput, sourceText)
 	return rendered
 }
 
+func materializeTaskPrompts(task *Task) {
+	if task == nil {
+		return
+	}
+	// Invariant: assignment sites set SystemPrompt and UserPrompt together after rendering. The OR guard
+	// is only safe under that pairing—if one field were set alone, returning here could skip filling the other.
+	if strings.TrimSpace(task.SystemPrompt) != "" || strings.TrimSpace(task.UserPrompt) != "" {
+		return
+	}
+	legacyRendered := renderPrompt(task.PromptLegacyTemplate, task.SourceLocale, task.TargetLocale, task.SourceText)
+	systemRendered := renderPrompt(task.PromptSystemTemplate, task.SourceLocale, task.TargetLocale, task.SourceText)
+	userRendered := renderPrompt(task.PromptUserTemplate, task.SourceLocale, task.TargetLocale, task.SourceText)
+	if strings.TrimSpace(systemRendered) == "" {
+		systemRendered = legacyRendered
+	}
+	task.SystemPrompt = systemRendered
+	task.UserPrompt = userRendered
+}
+
+func materializeReportTaskPrompts(r *Report) {
+	if r == nil {
+		return
+	}
+	for i := range r.Executable {
+		materializeTaskPrompts(&r.Executable[i])
+	}
+	for i := range r.Skipped {
+		materializeTaskPrompts(&r.Skipped[i])
+	}
+}
+
 func taskIdentity(targetPath, entryKey string) string {
 	return targetPath + "::" + entryKey
 }
 
+func taskIdentityCandidates(task Task) []string {
+	identities := []string{taskIdentity(task.TargetPath, task.EntryKey)}
+	if isMarkdownEntryKey(task.EntryKey) {
+		for _, entryKey := range legacyMarkdownEntryKeyCandidates(task.EntryKey) {
+			identities = append(identities, taskIdentity(task.TargetPath, entryKey))
+		}
+	}
+	return dedupeStrings(identities)
+}
+
 func hashSourceText(source string) string {
-	sum := sha512.Sum512([]byte(source))
-	return fmt.Sprintf("%x", sum)
+	// BOLT OPTIMIZATION: Use unsafe string slice to avoid []byte(source) heap allocations.
+	sum := sha512.Sum512(unsafe.Slice(unsafe.StringData(source), len(source)))
+	// Bolt: Use hex.EncodeToString instead of fmt.Sprintf("%x") to avoid reflection/formatting overhead
+	return hex.EncodeToString(sum[:])
+}
+
+// lockStoredFingerprint is a compact SHA-512 prefix (32 hex chars) stored in the lockfile.
+// hashSourceText remains full-length for exact-cache keys and other non-lock uses.
+func lockStoredFingerprint(preimage string) string {
+	// BOLT OPTIMIZATION: Use unsafe string slice to avoid []byte(preimage) heap allocations.
+	sum := sha512.Sum512(unsafe.Slice(unsafe.StringData(preimage), len(preimage)))
+	// Bolt: Use hex.EncodeToString instead of fmt.Sprintf("%x") to avoid reflection/formatting overhead
+	return hex.EncodeToString(sum[:16])
+}
+
+// lockFingerprintEqual reports whether a fingerprint stored in the lockfile
+// equals a freshly computed compact fingerprint (32 hex chars).
+// stored may be either the compact 32-char form or a legacy full-length
+// 128-char SHA-512 hex digest; computed must always be the 32-char form.
+// Argument order is load-bearing: do not pass (computed, stored).
+func lockFingerprintEqual(stored, computed string) bool {
+	if stored == computed {
+		return true
+	}
+	if len(stored) != 128 {
+		return false
+	}
+	decoded, err := hex.DecodeString(stored)
+	if err != nil || len(decoded) != 64 {
+		return false
+	}
+	// Bolt: Use hex.EncodeToString instead of fmt.Sprintf("%x") to avoid reflection/formatting overhead
+	return hex.EncodeToString(decoded[:16]) == computed
 }
 
 func parserModeForSource(path string, content []byte) string {
@@ -702,6 +1053,10 @@ func parserModeForSource(path string, content []byte) string {
 	switch {
 	case strings.HasSuffix(normalized, ".arb"):
 		return "arb"
+	case strings.HasSuffix(normalized, ".php"):
+		return "php_array"
+	case translationfileparser.IsAndroidStringResourcePath(path):
+		return "android_xml"
 	case strings.HasSuffix(normalized, ".json"):
 		if isStrictFormatJSON(content) {
 			return "formatjs"
@@ -713,6 +1068,12 @@ func parserModeForSource(path string, content []byte) string {
 }
 
 func isStrictFormatJSON(content []byte) bool {
+	// BOLT OPTIMIZATION: Pre-screen for "defaultMessage" string before parsing JSON payload.
+	// FormatJS JSON keys require defaultMessage; skipping unmarshal for non-FormatJS JSON saves
+	// hundreds of map/interface allocations per file parse.
+	if !bytes.Contains(content, []byte("defaultMessage")) {
+		return false
+	}
 	var payload map[string]any
 	if err := json.Unmarshal(content, &payload); err != nil {
 		return false

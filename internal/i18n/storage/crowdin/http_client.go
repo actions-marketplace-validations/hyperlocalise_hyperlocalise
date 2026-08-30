@@ -4,9 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -17,13 +21,19 @@ import (
 )
 
 type HTTPClient struct {
-	client *sdkcrowdin.Client
+	client      *sdkcrowdin.Client
+	httpClient  *http.Client
+	debugWriter io.Writer
 }
 
 const (
 	maxUpsertRetries = 3
 	retryBaseDelay   = 250 * time.Millisecond
 	pageLimit        = 500
+
+	envCrowdinDebug      = "HYPERLOCALISE_CROWDIN_DEBUG"
+	envCrowdinDebugColor = "HYPERLOCALISE_CROWDIN_DEBUG_COLOR"
+	envGenericDebug      = "DEBUG"
 )
 
 type partialUpsertError struct {
@@ -95,6 +105,14 @@ func NewHTTPClient(cfg Config) (*HTTPClient, error) {
 			cloudHost: "api.crowdin.com",
 		}
 	}
+	debug := debugEnabled(os.Getenv(envCrowdinDebug)) || debugEnabled(os.Getenv(envGenericDebug))
+	if debug {
+		httpClient.Transport = &debugRoundTripper{
+			base:   httpClient.Transport,
+			writer: os.Stdout,
+			color:  debugEnabled(os.Getenv(envCrowdinDebugColor)),
+		}
+	}
 
 	client, err := sdkcrowdin.NewClient(
 		cfg.APIToken,
@@ -104,7 +122,145 @@ func NewHTTPClient(cfg Config) (*HTTPClient, error) {
 		return nil, fmt.Errorf("crowdin client init: %w", err)
 	}
 
-	return &HTTPClient{client: client}, nil
+	httpCrowdinClient := &HTTPClient{client: client, httpClient: httpClient}
+	if debug {
+		httpCrowdinClient.debugWriter = os.Stdout
+	}
+	return httpCrowdinClient, nil
+}
+
+func debugEnabled(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *HTTPClient) debugf(format string, args ...any) {
+	if c == nil || c.debugWriter == nil {
+		return
+	}
+	_, _ = fmt.Fprintf(c.debugWriter, "crowdin debug: "+format+"\n", args...)
+}
+
+type debugRoundTripper struct {
+	base   http.RoundTripper
+	writer io.Writer
+	color  bool
+}
+
+func (rt *debugRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	base := rt.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+
+	start := time.Now()
+	resp, err := base.RoundTrip(req)
+	duration := time.Since(start)
+	rt.write(req, resp, duration, err)
+	return resp, err
+}
+
+func (rt *debugRoundTripper) write(req *http.Request, resp *http.Response, duration time.Duration, err error) {
+	if rt == nil || rt.writer == nil || req == nil {
+		return
+	}
+
+	status := "error"
+	statusCode := 0
+	if resp != nil {
+		status = resp.Status
+		statusCode = resp.StatusCode
+	}
+
+	method := req.Method
+	if method == "" {
+		method = http.MethodGet
+	}
+	endpoint := sanitizeHTTPDebugEndpoint(req.URL)
+	line := fmt.Sprintf("crowdin http: %s %s status=%s duration=%s", method, endpoint, status, duration.Round(time.Millisecond))
+	if err != nil {
+		line += " error=" + sanitizeHTTPDebugError(err)
+	}
+	if rt.color {
+		line = colorHTTPDebugLine(line, statusCode, err)
+	}
+	_, _ = fmt.Fprintln(rt.writer, line)
+}
+
+func sanitizeHTTPDebugEndpoint(u *url.URL) string {
+	if u == nil {
+		return "<unknown>"
+	}
+	if !strings.HasPrefix(u.Path, "/api/v2/") {
+		return "crowdin-artifact"
+	}
+
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	for i, part := range parts {
+		if isSensitiveHTTPDebugPathSegment(part) {
+			parts[i] = ":id"
+		}
+	}
+	return "/" + strings.Join(parts, "/")
+}
+
+func isSensitiveHTTPDebugPathSegment(part string) bool {
+	if part == "" {
+		return false
+	}
+	allDigits := true
+	for _, r := range part {
+		if r < '0' || r > '9' {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits {
+		return true
+	}
+	if len(part) < 24 {
+		return false
+	}
+	for _, r := range part {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func sanitizeHTTPDebugError(err error) string {
+	if err == nil {
+		return ""
+	}
+	message := err.Error()
+	if parsed, parseErr := url.Parse(message); parseErr == nil && parsed.Scheme != "" && parsed.Host != "" {
+		return parsed.Scheme + "://" + parsed.Host + "/..."
+	}
+	return strings.ReplaceAll(message, "\n", " ")
+}
+
+func colorHTTPDebugLine(line string, statusCode int, err error) string {
+	const (
+		reset  = "\x1b[0m"
+		dim    = "\x1b[2m"
+		green  = "\x1b[32m"
+		yellow = "\x1b[33m"
+		red    = "\x1b[31m"
+	)
+
+	color := green
+	if err != nil || statusCode >= 500 {
+		color = red
+	} else if statusCode >= 400 {
+		color = yellow
+	}
+	return dim + "crowdin http:" + reset + color + strings.TrimPrefix(line, "crowdin http:") + reset
 }
 
 type apiBaseURLRoundTripper struct {
@@ -269,22 +425,19 @@ func (c *HTTPClient) listTranslationTexts(
 	return texts, nil
 }
 
-func (c *HTTPClient) resolveLocales(ctx context.Context, projectID int, inLocales []string) ([]string, error) {
-	out := make([]string, 0, len(inLocales))
-	seen := make(map[string]struct{}, len(inLocales))
+func (c *HTTPClient) resolveLocales(ctx context.Context, projectID int, inLocales []string) ([]ResolvedLocale, error) {
+	requested := make([]string, 0, len(inLocales))
+	requestedSeen := make(map[string]struct{}, len(inLocales))
 	for _, locale := range inLocales {
 		trimmed := strings.TrimSpace(locale)
 		if trimmed == "" {
 			continue
 		}
-		if _, exists := seen[trimmed]; exists {
+		if _, exists := requestedSeen[trimmed]; exists {
 			continue
 		}
-		seen[trimmed] = struct{}{}
-		out = append(out, trimmed)
-	}
-	if len(out) > 0 {
-		return out, nil
+		requestedSeen[trimmed] = struct{}{}
+		requested = append(requested, trimmed)
 	}
 
 	project, _, err := c.client.Projects.Get(ctx, projectID)
@@ -294,19 +447,477 @@ func (c *HTTPClient) resolveLocales(ctx context.Context, projectID int, inLocale
 	if project == nil {
 		return nil, fmt.Errorf("get project: empty response")
 	}
+	languages, err := c.supportedLanguageLookup(ctx)
+	if err != nil {
+		return nil, err
+	}
 
-	for _, locale := range project.TargetLanguageIDs {
-		trimmed := strings.TrimSpace(locale)
-		if trimmed == "" {
+	if len(requested) > 0 {
+		out := make([]ResolvedLocale, 0, len(requested))
+		seen := make(map[string]struct{}, len(requested))
+		for _, token := range requested {
+			resolved := resolveRequestedLocale(token, project.TargetLanguages, languages)
+			languageID := strings.TrimSpace(resolved.LanguageID)
+			if languageID == "" {
+				languageID = token
+			}
+			if _, exists := seen[languageID]; exists {
+				continue
+			}
+			seen[languageID] = struct{}{}
+			out = append(out, resolved)
+		}
+		c.debugf("action=resolve-locales project_id=%d requested=%s resolved=%s", projectID, strings.Join(requested, ","), strings.Join(resolvedLocaleIDs(out), ","))
+		return out, nil
+	}
+
+	languageIDs := make([]string, 0, len(project.TargetLanguageIDs)+len(project.TargetLanguages))
+	for _, languageID := range project.TargetLanguageIDs {
+		if trimmed := strings.TrimSpace(languageID); trimmed != "" {
+			languageIDs = append(languageIDs, trimmed)
+		}
+	}
+	if len(languageIDs) == 0 {
+		for _, language := range project.TargetLanguages {
+			if language == nil {
+				continue
+			}
+			if trimmed := strings.TrimSpace(language.ID); trimmed != "" {
+				languageIDs = append(languageIDs, trimmed)
+			}
+		}
+	}
+
+	out := make([]ResolvedLocale, 0, len(languageIDs))
+	seen := make(map[string]struct{}, len(languageIDs))
+	for _, languageID := range languageIDs {
+		if _, exists := seen[languageID]; exists {
 			continue
 		}
-		if _, exists := seen[trimmed]; exists {
+		seen[languageID] = struct{}{}
+		out = append(out, ResolvedLocale{LanguageID: languageID, Locale: resolveFolderLocale(languageID, project.TargetLanguages, languages.localeByID)})
+	}
+	c.debugf("action=resolve-locales project_id=%d requested=all resolved=%s", projectID, strings.Join(resolvedLocaleIDs(out), ","))
+	return out, nil
+}
+
+func resolveRequestedLocale(token string, projectLanguages []*model.Language, languages supportedLanguageLookup) ResolvedLocale {
+	for _, language := range projectLanguages {
+		if language == nil {
 			continue
 		}
-		seen[trimmed] = struct{}{}
-		out = append(out, trimmed)
+		if strings.TrimSpace(language.ID) == token {
+			return ResolvedLocale{
+				LanguageID: token,
+				Locale:     resolveFolderLocale(token, projectLanguages, languages.localeByID),
+			}
+		}
+		if strings.EqualFold(strings.TrimSpace(language.Locale), token) {
+			return ResolvedLocale{LanguageID: strings.TrimSpace(language.ID), Locale: strings.TrimSpace(language.Locale)}
+		}
+	}
+	if locale := languages.localeByID[token]; locale != "" {
+		return ResolvedLocale{LanguageID: token, Locale: locale}
+	}
+	if languageID := languages.idByLocale[token]; languageID != "" {
+		return ResolvedLocale{LanguageID: languageID, Locale: token}
+	}
+	return ResolvedLocale{LanguageID: token, Locale: token}
+}
+
+type supportedLanguageLookup struct {
+	localeByID map[string]string
+	idByLocale map[string]string
+}
+
+func (c *HTTPClient) supportedLanguageLookup(ctx context.Context) (supportedLanguageLookup, error) {
+	out := supportedLanguageLookup{
+		localeByID: make(map[string]string),
+		idByLocale: make(map[string]string),
+	}
+	offset := 0
+	for {
+		languages, _, err := c.client.Languages.List(ctx, &model.ListOptions{
+			Limit:  pageLimit,
+			Offset: offset,
+		})
+		if err != nil {
+			return supportedLanguageLookup{}, fmt.Errorf("list supported languages: %w", err)
+		}
+		for _, language := range languages {
+			addLanguageLookup(&out, language)
+		}
+		if len(languages) < pageLimit {
+			break
+		}
+		offset += pageLimit
 	}
 	return out, nil
+}
+
+func addLanguageLookup(out *supportedLanguageLookup, language *model.Language) {
+	if out == nil || language == nil || strings.TrimSpace(language.ID) == "" {
+		return
+	}
+	id := strings.TrimSpace(language.ID)
+	if locale := strings.TrimSpace(language.Locale); locale != "" {
+		out.localeByID[id] = locale
+		if _, exists := out.idByLocale[locale]; !exists {
+			out.idByLocale[locale] = id
+		}
+	}
+}
+
+func resolveFolderLocale(languageID string, projectLanguages []*model.Language, supportedLocaleByID map[string]string) string {
+	for _, language := range projectLanguages {
+		if language == nil || strings.TrimSpace(language.ID) != languageID {
+			continue
+		}
+		if locale := strings.TrimSpace(language.Locale); locale != "" {
+			return locale
+		}
+	}
+	if locale := supportedLocaleByID[languageID]; locale != "" {
+		return locale
+	}
+	return languageID
+}
+
+func resolvedLocaleIDs(locales []ResolvedLocale) []string {
+	out := make([]string, 0, len(locales))
+	for _, locale := range locales {
+		out = append(out, locale.LanguageID)
+	}
+	return out
+}
+
+func (c *HTTPClient) ResolveLocales(ctx context.Context, projectID string, requested []string) ([]ResolvedLocale, error) {
+	projectInt, err := parseProjectID(projectID)
+	if err != nil {
+		return nil, err
+	}
+	return c.resolveLocales(ctx, projectInt, requested)
+}
+
+func (c *HTTPClient) ResolveBranch(ctx context.Context, projectID, branch string) (int, error) {
+	projectInt, err := parseProjectID(projectID)
+	if err != nil {
+		return 0, err
+	}
+	branch = strings.TrimSpace(branch)
+	if branch == "" {
+		return 0, nil
+	}
+	offset := 0
+	for {
+		branches, _, err := c.client.Branches.List(ctx, projectInt, &model.BranchesListOptions{
+			Name: branch,
+			ListOptions: model.ListOptions{
+				Limit:  pageLimit,
+				Offset: offset,
+			},
+		})
+		if err != nil {
+			return 0, fmt.Errorf("list branches for %q: %w", branch, err)
+		}
+		for _, item := range branches {
+			if item != nil && item.Name == branch {
+				return item.ID, nil
+			}
+		}
+		if len(branches) < pageLimit {
+			break
+		}
+		offset += pageLimit
+	}
+	return 0, fmt.Errorf("crowdin branch %q not found", branch)
+}
+
+func (c *HTTPClient) EnsureDirectory(ctx context.Context, projectID string, branchID int, path string) (int, error) {
+	projectInt, err := parseProjectID(projectID)
+	if err != nil {
+		return 0, err
+	}
+	normalized := strings.Trim(strings.TrimSpace(filepath.ToSlash(path)), "/")
+	if normalized == "" {
+		return 0, nil
+	}
+
+	parentID := 0
+	for _, segment := range strings.Split(normalized, "/") {
+		directory, err := c.findDirectory(ctx, projectInt, branchID, parentID, segment)
+		if err != nil {
+			return 0, err
+		}
+		if directory == nil {
+			req := &model.DirectoryAddRequest{Name: segment}
+			if parentID > 0 {
+				req.DirectoryID = parentID
+			} else if branchID > 0 {
+				req.BranchID = branchID
+			}
+			directory, _, err = c.client.SourceFiles.AddDirectory(ctx, projectInt, req)
+			if err != nil {
+				if !isConflictError(err) {
+					return 0, fmt.Errorf("create directory %q: %w", segment, err)
+				}
+				directory, err = c.findDirectory(ctx, projectInt, branchID, parentID, segment)
+				if err != nil {
+					return 0, err
+				}
+				if directory == nil {
+					return 0, fmt.Errorf("create directory %q: %w", segment, err)
+				}
+			}
+		}
+		parentID = directory.ID
+	}
+	return parentID, nil
+}
+
+func (c *HTTPClient) FindDirectory(ctx context.Context, projectID string, branchID int, path string) (int, error) {
+	projectInt, err := parseProjectID(projectID)
+	if err != nil {
+		return 0, err
+	}
+	normalized := strings.Trim(strings.TrimSpace(filepath.ToSlash(path)), "/")
+	if normalized == "" {
+		return 0, nil
+	}
+
+	parentID := 0
+	for _, segment := range strings.Split(normalized, "/") {
+		directory, err := c.findDirectory(ctx, projectInt, branchID, parentID, segment)
+		if err != nil {
+			return 0, err
+		}
+		if directory == nil {
+			return 0, fmt.Errorf("remote directory %q not found", normalized)
+		}
+		parentID = directory.ID
+	}
+	return parentID, nil
+}
+
+func (c *HTTPClient) UpsertSourceFile(ctx context.Context, projectID string, branchID, directoryID int, name, localPath string, group storage.FileGroupSpec) (int, error) {
+	projectInt, err := parseProjectID(projectID)
+	if err != nil {
+		return 0, err
+	}
+	storageID, err := c.uploadStorage(ctx, localPath)
+	if err != nil {
+		return 0, err
+	}
+
+	file, err := c.findFile(ctx, projectInt, branchID, directoryID, name)
+	if err != nil {
+		return 0, err
+	}
+	if file == nil {
+		req := &model.FileAddRequest{
+			StorageID:               storageID,
+			Name:                    name,
+			ExcludedTargetLanguages: append([]string(nil), group.ExcludedTargetLanguages...),
+		}
+		if directoryID > 0 {
+			req.DirectoryID = directoryID
+		} else if branchID > 0 {
+			req.BranchID = branchID
+		}
+		file, _, err = c.client.SourceFiles.AddFile(ctx, projectInt, req)
+		if err != nil {
+			return 0, fmt.Errorf("add source file %q: %w", name, err)
+		}
+		return file.ID, nil
+	}
+
+	file, _, err = c.client.SourceFiles.UpdateOrRestoreFile(ctx, projectInt, file.ID, &model.FileUpdateRestoreRequest{
+		StorageID:    storageID,
+		Name:         name,
+		UpdateOption: "keep_translations_and_approvals",
+	})
+	if err != nil {
+		return 0, fmt.Errorf("update source file %q: %w", name, err)
+	}
+	if excludedTargetLanguagesDiffer(file.ExcludeTargetLanguages, group.ExcludedTargetLanguages) {
+		file, _, err = c.client.SourceFiles.EditFile(ctx, projectInt, file.ID, []*model.UpdateRequest{{
+			Op:    model.OpReplace,
+			Path:  "/excludedTargetLanguages",
+			Value: normalizeDistinct(group.ExcludedTargetLanguages),
+		}})
+		if err != nil {
+			return 0, fmt.Errorf("update excluded target languages for %q: %w", name, err)
+		}
+	}
+	return file.ID, nil
+}
+
+func (c *HTTPClient) FindFile(ctx context.Context, projectID string, branchID, directoryID int, name string) (int, error) {
+	projectInt, err := parseProjectID(projectID)
+	if err != nil {
+		return 0, err
+	}
+	file, err := c.findFile(ctx, projectInt, branchID, directoryID, name)
+	if err != nil {
+		return 0, err
+	}
+	if file == nil {
+		return 0, fmt.Errorf("remote source file %q not found", name)
+	}
+	return file.ID, nil
+}
+
+func (c *HTTPClient) UploadTranslationFile(ctx context.Context, projectID, languageID string, fileID int, localPath string) error {
+	projectInt, err := parseProjectID(projectID)
+	if err != nil {
+		return err
+	}
+	storageID, err := c.uploadStorage(ctx, localPath)
+	if err != nil {
+		return err
+	}
+	_, _, err = c.client.Translations.UploadTranslations(ctx, projectInt, languageID, &model.UploadTranslationsRequest{
+		StorageID: storageID,
+		FileID:    fileID,
+	})
+	if err != nil {
+		return fmt.Errorf("upload translations for %s: %w", languageID, err)
+	}
+	return nil
+}
+
+func (c *HTTPClient) DownloadSourceFile(ctx context.Context, projectID string, fileID int) ([]byte, error) {
+	projectInt, err := parseProjectID(projectID)
+	if err != nil {
+		return nil, err
+	}
+	c.debugf("action=download-source project_id=%d file_id=%d phase=request-link", projectInt, fileID)
+	link, _, err := c.client.SourceFiles.DownloadFile(ctx, projectInt, fileID)
+	if err != nil {
+		return nil, fmt.Errorf("download source file %d: %w", fileID, err)
+	}
+	if link == nil || strings.TrimSpace(link.URL) == "" {
+		return nil, fmt.Errorf("download source file %d: empty download link", fileID)
+	}
+	c.debugf("action=download-source project_id=%d file_id=%d phase=download-artifact", projectInt, fileID)
+	return c.downloadURL(ctx, link.URL)
+}
+
+func (c *HTTPClient) DownloadTranslationFile(ctx context.Context, projectID string, fileID int, languageID string, opts storage.FileExportOptions) ([]byte, error) {
+	projectInt, err := parseProjectID(projectID)
+	if err != nil {
+		return nil, err
+	}
+	req := &model.BuildProjectFileTranslationRequest{
+		TargetLanguageID:        languageID,
+		SkipUntranslatedStrings: opts.SkipUntranslatedStrings,
+		SkipUntranslatedFiles:   opts.SkipUntranslatedFiles,
+		ExportApprovedOnly:      opts.ExportOnlyApproved,
+	}
+	c.debugf("action=download-translation project_id=%d file_id=%d language_id=%s skip_untranslated_strings=%s skip_untranslated_files=%s export_approved_only=%s phase=build-link", projectInt, fileID, languageID, debugBoolPtr(opts.SkipUntranslatedStrings), debugBoolPtr(opts.SkipUntranslatedFiles), debugBoolPtr(opts.ExportOnlyApproved))
+	link, _, err := c.client.Translations.BuildProjectFileTranslation(ctx, projectInt, fileID, req, "")
+	if err != nil {
+		return nil, fmt.Errorf("build translation for file %d locale %s: %w", fileID, languageID, err)
+	}
+	if link == nil || strings.TrimSpace(link.URL) == "" {
+		c.debugf("action=download-translation project_id=%d file_id=%d language_id=%s phase=skipped", projectInt, fileID, languageID)
+		return nil, nil
+	}
+	c.debugf("action=download-translation project_id=%d file_id=%d language_id=%s phase=download-artifact", projectInt, fileID, languageID)
+	return c.downloadURL(ctx, link.URL)
+}
+
+func debugBoolPtr(value *bool) string {
+	if value == nil {
+		return "unset"
+	}
+	if *value {
+		return "true"
+	}
+	return "false"
+}
+
+func (c *HTTPClient) uploadStorage(ctx context.Context, localPath string) (int, error) {
+	file, err := os.Open(localPath)
+	if err != nil {
+		return 0, fmt.Errorf("open local file %q: %w", localPath, err)
+	}
+	defer func() {
+		_ = file.Close()
+	}()
+
+	store, _, err := c.client.Storages.Add(ctx, file)
+	if err != nil {
+		return 0, fmt.Errorf("upload storage %q: %w", localPath, err)
+	}
+	if store == nil || store.ID <= 0 {
+		return 0, fmt.Errorf("upload storage %q: empty storage id", localPath)
+	}
+	return store.ID, nil
+}
+
+func (c *HTTPClient) findDirectory(ctx context.Context, projectID, branchID, parentDirectoryID int, name string) (*model.Directory, error) {
+	opts := &model.DirectoryListOptions{Filter: name, ListOptions: model.ListOptions{Limit: pageLimit}}
+	if parentDirectoryID > 0 {
+		opts.DirectoryID = parentDirectoryID
+	} else if branchID > 0 {
+		opts.BranchID = branchID
+	}
+	directories, _, err := c.client.SourceFiles.ListDirectories(ctx, projectID, opts)
+	if err != nil {
+		return nil, fmt.Errorf("list directories for %q: %w", name, err)
+	}
+	for _, directory := range directories {
+		if directory != nil && directory.Name == name {
+			return directory, nil
+		}
+	}
+	return nil, nil
+}
+
+func (c *HTTPClient) findFile(ctx context.Context, projectID, branchID, directoryID int, name string) (*model.File, error) {
+	opts := &model.FileListOptions{Filter: name, ListOptions: model.ListOptions{Limit: pageLimit}}
+	if directoryID > 0 {
+		opts.DirectoryID = directoryID
+	} else if branchID > 0 {
+		opts.BranchID = branchID
+	}
+	files, _, err := c.client.SourceFiles.ListFiles(ctx, projectID, opts)
+	if err != nil {
+		return nil, fmt.Errorf("list files for %q: %w", name, err)
+	}
+	for _, file := range files {
+		if file != nil && file.Name == name {
+			return file, nil
+		}
+	}
+	return nil, nil
+}
+
+func (c *HTTPClient) downloadURL(ctx context.Context, rawURL string) ([]byte, error) {
+	httpClient := c.httpClient
+	if httpClient == nil {
+		httpClient = http.DefaultClient
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("create download request: %w", err)
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("download artifact: %w", err)
+	}
+	defer func() {
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("download artifact: unexpected status %s", resp.Status)
+	}
+	payload, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read artifact: %w", err)
+	}
+	return payload, nil
 }
 
 func (c *HTTPClient) ListStrings(ctx context.Context, in ListStringsInput) ([]StringTranslation, string, error) {
@@ -332,7 +943,7 @@ func (c *HTTPClient) ListStrings(ctx context.Context, in ListStringsInput) ([]St
 			translations, _, listErr := c.client.StringTranslations.ListLanguageTranslations(
 				ctx,
 				projectID,
-				locale,
+				locale.LanguageID,
 				&model.LanguageTranslationsListOptions{
 					ListOptions: model.ListOptions{
 						Limit:  pageLimit,
@@ -341,7 +952,7 @@ func (c *HTTPClient) ListStrings(ctx context.Context, in ListStringsInput) ([]St
 				},
 			)
 			if listErr != nil {
-				return nil, "", fmt.Errorf("list language translations (%s): %w", locale, listErr)
+				return nil, "", fmt.Errorf("list language translations (%s): %w", locale.LanguageID, listErr)
 			}
 
 			for _, tr := range translations {
@@ -356,13 +967,13 @@ func (c *HTTPClient) ListStrings(ctx context.Context, in ListStringsInput) ([]St
 				if !exists {
 					continue
 				}
-				if !entryFilter.matches(source.key, source.context, locale) {
+				if !entryFilter.allowsLocale(source.key, source.context, locale) {
 					continue
 				}
 				entries = append(entries, StringTranslation{
 					Key:     source.key,
 					Context: source.context,
-					Locale:  locale,
+					Locale:  locale.Locale,
 					Value:   value,
 				})
 			}
@@ -386,6 +997,7 @@ func (c *HTTPClient) UpsertTranslations(ctx context.Context, in UpsertTranslatio
 	if err != nil {
 		return UpsertTranslationsResult{}, err
 	}
+	var languageIDByLocale map[string]string
 	translationsByTarget := make(map[translationLookupKey]map[string]struct{}, len(in.Entries))
 	result := UpsertTranslationsResult{
 		Applied:  make([]int, 0, len(in.Entries)),
@@ -394,7 +1006,7 @@ func (c *HTTPClient) UpsertTranslations(ctx context.Context, in UpsertTranslatio
 	}
 
 	for idx, entry := range in.Entries {
-		outcome, upsertErr := c.upsertTranslationEntry(ctx, projectID, entry, sourceByKey, translationsByTarget)
+		outcome, upsertErr := c.upsertTranslationEntry(ctx, projectID, entry, sourceByKey, &languageIDByLocale, translationsByTarget)
 		if upsertErr != nil {
 			return result, &partialUpsertError{sentIndexes: result.Applied, cause: upsertErr}
 		}
@@ -430,6 +1042,7 @@ func (c *HTTPClient) upsertTranslationEntry(
 	projectID int,
 	entry StringTranslation,
 	sourceByKey map[sourceStringKey]int,
+	languageIDByLocale *map[string]string,
 	translationsByTarget map[translationLookupKey]map[string]struct{},
 ) (upsertTranslationOutcome, error) {
 	key, locale := strings.TrimSpace(entry.Key), strings.TrimSpace(entry.Locale)
@@ -442,7 +1055,11 @@ func (c *HTTPClient) upsertTranslationEntry(
 		return upsertTranslationOutcome{conflict: classifySourceStringConflict(err)}, nil
 	}
 
-	knownTexts, err := c.ensureKnownTranslationTexts(ctx, projectID, stringID, locale, translationsByTarget)
+	languageID, err := c.resolveCrowdinLanguageID(ctx, projectID, locale, languageIDByLocale)
+	if err != nil {
+		return upsertTranslationOutcome{}, err
+	}
+	knownTexts, err := c.ensureKnownTranslationTexts(ctx, projectID, stringID, languageID, translationsByTarget)
 	if err != nil {
 		return upsertTranslationOutcome{}, err
 	}
@@ -450,7 +1067,7 @@ func (c *HTTPClient) upsertTranslationEntry(
 		return upsertTranslationOutcome{}, nil
 	}
 
-	if err := c.addTranslationWithRetry(ctx, projectID, stringID, locale, entry.Value); err != nil {
+	if err := c.addTranslationWithRetry(ctx, projectID, stringID, languageID, entry.Value); err != nil {
 		return upsertTranslationOutcome{}, fmt.Errorf("add translation: %w", err)
 	}
 
@@ -468,6 +1085,72 @@ func resolveSourceStringID(sourceByKey map[sourceStringKey]int, key, context str
 		return 0, fmt.Errorf("ambiguous source string for key=%q context=%q", key, ctx)
 	}
 	return stringID, nil
+}
+
+func (c *HTTPClient) resolveCrowdinLanguageID(ctx context.Context, projectID int, locale string, languageIDByLocale *map[string]string) (string, error) {
+	locale = strings.TrimSpace(locale)
+	if !mayBeCrowdinFolderLocale(locale) {
+		return locale, nil
+	}
+	if languageIDByLocale == nil {
+		return locale, nil
+	}
+	if *languageIDByLocale == nil {
+		lookup, err := c.languageIDLookupByLocale(ctx, projectID)
+		if err != nil {
+			return "", err
+		}
+		*languageIDByLocale = lookup
+	}
+	if languageID := strings.TrimSpace((*languageIDByLocale)[locale]); languageID != "" {
+		return languageID, nil
+	}
+	return locale, nil
+}
+
+func mayBeCrowdinFolderLocale(locale string) bool {
+	return strings.ContainsAny(locale, "-_")
+}
+
+func (c *HTTPClient) languageIDLookupByLocale(ctx context.Context, projectID int) (map[string]string, error) {
+	project, _, err := c.client.Projects.Get(ctx, projectID)
+	if err != nil {
+		return nil, fmt.Errorf("get project: %w", err)
+	}
+	if project == nil {
+		return nil, fmt.Errorf("get project: empty response")
+	}
+
+	languages, err := c.supportedLanguageLookup(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(project.TargetLanguageIDs)*2)
+	for _, languageID := range project.TargetLanguageIDs {
+		trimmedID := strings.TrimSpace(languageID)
+		if trimmedID == "" {
+			continue
+		}
+		out[trimmedID] = trimmedID
+		if locale := strings.TrimSpace(resolveFolderLocale(trimmedID, project.TargetLanguages, languages.localeByID)); locale != "" {
+			out[locale] = trimmedID
+		}
+	}
+	return out, nil
+}
+
+func isConflictError(err error) bool {
+	var apiErr *model.ErrorResponse
+	if errors.As(err, &apiErr) && apiErr.Response != nil {
+		return apiErr.Response.StatusCode == http.StatusConflict
+	}
+
+	var validationErr *model.ValidationErrorResponse
+	return errors.As(err, &validationErr) && validationErr.Status == http.StatusConflict
+}
+
+func excludedTargetLanguagesDiffer(current, desired []string) bool {
+	return !slices.Equal(normalizeDistinct(current), normalizeDistinct(desired))
 }
 
 func (c *HTTPClient) ensureKnownTranslationTexts(
@@ -550,6 +1233,10 @@ func (f entryFilter) matches(key, context, locale string) bool {
 		}
 	}
 	return false
+}
+
+func (f entryFilter) allowsLocale(key, context string, locale ResolvedLocale) bool {
+	return f.matches(key, context, locale.LanguageID) || f.matches(key, context, locale.Locale)
 }
 
 func classifySourceStringConflict(err error) *upsertConflict {

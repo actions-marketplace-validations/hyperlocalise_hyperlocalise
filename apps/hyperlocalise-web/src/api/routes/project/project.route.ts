@@ -1,83 +1,566 @@
+/*
+ * Copyright (c) 2026 Hyperlocalise Pty Ltd
+ *
+ * Use of this software is governed by the Business Source License 1.1
+ * included in this application's LICENSE file.
+ *
+ * Change Date: Four years after publication of the applicable version.
+ *
+ * On the Change Date, in accordance with the Business Source License, use
+ * of this software will be governed by the GNU General Public License
+ * Version 2.0 or later.
+ */
 import { randomUUID } from "node:crypto";
+import path from "node:path";
 
-import { desc, eq } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { validator } from "hono/validator";
 
 import { workosAuthMiddleware, type ApiAuthContext, type AuthVariables } from "@/api/auth/workos";
-import { db, schema } from "@/lib/database";
-import { createInngestTranslationJobQueue, type TranslationJobQueue } from "@/lib/inngest";
+import {
+  badRequestResponse,
+  conflictResponse,
+  forbiddenResponse as sharedForbiddenResponse,
+  notFoundResponse,
+  serviceUnavailableResponse,
+} from "@/api/response.schema";
+import { createProjectKnowledgeMemoryRoutes } from "@/api/routes/knowledge-memory/project-knowledge-memory.route";
+import {
+  deleteProjectWithTeamGlossaryGuard,
+  glossaryTeamProjectRequiredResponse,
+} from "@/api/routes/glossary/glossary.shared";
+import { translationsNotFoundResponse } from "@/api/routes/public-translations/public-translations.shared";
+import {
+  withWorkspaceResourceLimit,
+  workspaceResourceFeatureIds,
+  workspaceResourceLimitErrorDetails,
+  workspaceResourceLimitMessage,
+} from "@/lib/billing/workspace-resource-limits";
+import { db, schema, type DatabaseClient } from "@/lib/database/client";
+import type { Project } from "@/lib/database/types";
+import { getFileStorageAdapter } from "@/lib/file-storage/get-file-storage-adapter";
+import type { FileStorageAdapter } from "@/lib/file-storage/types";
+import { PRODUCT_USAGE_ANALYTICS_EVENTS } from "@/lib/analytics/events";
+import { serverAnalytics } from "@/lib/analytics/server";
+import { isReleaseContentEditorAllFilesEnabled } from "@/lib/flags/release-flags";
+import { createLogger } from "@/lib/log";
+import { ensureDefaultNativeProjectMemory } from "@/lib/memory/ensure-default-native-project-memory";
+import {
+  insertWithAllocatedProjectIdentifier,
+  isProjectIdentifierTaken,
+} from "@/lib/projects/issue-identifier/allocate-issue-identifier";
+import { projectIssueIdentifierSchema } from "@/lib/projects/issue-identifier/project-issue-identifier";
+import {
+  createRepositorySourceFileVersion,
+  createStoredFile,
+  getLatestRepositorySourceFileVersion,
+} from "@/lib/file-storage/records";
+import { sourceContentType } from "@/lib/file-storage/source-file-metadata";
+import {
+  isContentEditorAllFilesSourcePath,
+  parseCatSourcePathsFilter,
+} from "@/lib/projects/content-editor-all-files";
+
+import {
+  countTmsProviderLiveOpenJobsForProject,
+  getTmsProviderLiveContentEditorAllFiles,
+  getTmsProviderLiveCatFile,
+  getTmsProviderLiveCatSegmentComments,
+  getTmsProviderLiveCatSegmentTarget,
+  getTmsProviderLiveFileDetail,
+  getTmsProviderLiveProject,
+  listTmsProviderLiveFilesForProject,
+  listTmsProviderLiveProjectBranches,
+  saveTmsProviderLiveCatTranslation,
+  saveTmsProviderLiveCatComment,
+  setTmsProviderLiveCatStringsHidden,
+  resolveTmsProviderLiveCatComment,
+} from "@/lib/providers/jobs/tms-provider-live";
+import { listOrganizationProjects } from "@/lib/projects/organization/organization-project-service";
+import {
+  getNativeProjectContentEditorFile,
+  getNativeProjectContentEditorSegmentComments,
+  fileBackedCatSegmentIds,
+  getNativeProjectContentEditorSegmentTarget,
+  resolveNativeProjectContentEditorLegacyIssueComment,
+  saveNativeProjectContentEditorComment,
+  saveNativeProjectContentEditorTranslation,
+  setNativeProjectContentEditorStringsHidden,
+  setNativeProjectContentEditorKeyMaxLength,
+  updateNativeProjectTranslationStatus,
+} from "@/lib/projects/content-editor/native-content-editor-service";
+import {
+  enrichExternalContentEditorFileImageFields,
+  enrichExternalContentEditorTranslationImageFields,
+  getExternalContentEditorStringOverlay,
+  setExternalContentEditorStringTreatAsImage,
+  storeExternalContentEditorImageUpload,
+  cleanupFailedExternalContentEditorImageUpload,
+} from "@/lib/projects/content-editor/external-content-editor-string-overlay-service";
+import {
+  attachCatSegmentLocks,
+  listLockedCatSegmentIds,
+  setCatSegmentLocks,
+} from "@/lib/projects/content-editor/content-editor-segment-lock-service";
+import { resolveProjectFileContentEditorPagination } from "@/lib/projects/content-editor/project-file-content-editor-pagination";
+import {
+  buildCatFilteredExportPayload,
+  collectCatFilteredExportRows,
+} from "@/lib/projects/content-editor/content-editor-filtered-export-service";
+import { maxCatFilteredExportSegments } from "@/lib/projects/content-editor/content-editor-filtered-export";
+import {
+  getProjectFileDetail,
+  listFilteredProjectFiles,
+} from "@/lib/projects/files/project-file-service";
+import { enqueueSourceFileIngestAfterUpload } from "@/lib/projects/files/source-file-ingest";
+import {
+  localizeAndStoreImageVariant,
+  projectImageAssetPath,
+  replaceImageVariantBytes,
+  updateImageVariantStatus,
+} from "@/lib/projects/files/image-variant-service";
+import {
+  isImageUrlContentKind,
+  localizeImageUrlTranslation,
+  replaceImageUrlTranslationBytes,
+  setTranslationKeyTreatAsImage,
+} from "@/lib/projects/files/image-url-translation-service";
+import {
+  localizeAndStoreVideoVariant,
+  projectVideoAssetPath,
+  replaceVideoVariantBytes,
+  updateVideoVariantStatus,
+} from "@/lib/projects/files/video-variant-service";
+import {
+  isVideoUrlContentKind,
+  localizeVideoUrlTranslation,
+  replaceVideoUrlTranslationBytes,
+  setTranslationKeyTreatAsVideo,
+} from "@/lib/projects/files/video-url-translation-service";
+import {
+  lookupCachedProjectFileStringRepositoryContext,
+  lookupProjectFileStringRepositoryContext,
+} from "@/lib/projects/string-context/project-string-context-service";
+import {
+  getRepositorySourceFileByPath,
+  loadProjectTranslationsAsPrefilledEntries,
+} from "@/lib/projects/translations/project-translation-service";
+import type { ExternalTmsFileKeyMetadata } from "@/lib/providers/jobs/tms-provider-types";
+import type {
+  JobQueue,
+  TranslationFileImportQueue,
+  TranslationJobEventData,
+} from "@/lib/workflow/types";
+import {
+  createTranslationFileImportQueue,
+  createTranslationJobEventQueue,
+} from "@/workflows/adapters";
 
 import {
   createProjectBodySchema,
+  maxProjectFileUploadBytes,
+  projectFileCatSegmentParamsSchema,
+  projectFileCatSegmentQuerySchema,
+  projectFileCatQuerySchema,
+  projectFileCatExportQuerySchema,
+  projectFileCatConcordanceBodySchema,
+  projectFileCatCommentBodySchema,
+  projectFileCatCommentResolveBodySchema,
+  projectFileCatHiddenStringsBodySchema,
+  projectFileCatLockedStringsBodySchema,
+  projectFileCatMaxLengthBodySchema,
+  projectFileCatImageRegenerateBodySchema,
+  projectFileCatImageStatusBodySchema,
+  projectFileCatRecommendationBodySchema,
+  projectFileCatStatusBodySchema,
+  projectFileCatTreatAsImageBodySchema,
+  projectFileCatTreatAsVideoBodySchema,
+  projectFileCatTranslationBodySchema,
+  projectFileCatVisualContextBodySchema,
+  projectFileDetailQuerySchema,
+  projectFileStringContextBodySchema,
+  projectFileUploadBodySchema,
+  projectFileTranslationImportBodySchema,
+  projectFileTranslationDownloadQuerySchema,
+  projectFilesQuerySchema,
   projectIdParamsSchema,
+  projectFileCatCommentIdParamsSchema,
   updateProjectBodySchema,
+  updateProjectContentEditorBehaviorBodySchema,
   type CreateProjectBody,
+  type ProjectFileContentEditorQuery,
+  type ProjectFileContentEditorQueueFile,
   type UpdateProjectBody,
 } from "./project.schema";
+import { getVisibleTeamIds, hasOrganizationWideProjectAccess } from "@/api/auth/team-access";
+import { normalizeProjectLocalePatch, type ProjectLocalePatchError } from "@/lib/i18n/locales";
+import { err, isErr, ok, type Result } from "@/lib/primitives/result/results";
 import {
-  forbiddenResponse,
+  ensureDefaultWorkspaceTeam,
+  ensureTeamMembership,
+} from "@/lib/teams/default-workspace-team";
+import { ensureOrganizationProjectRecord } from "@/lib/projects/organization/organization-project-service";
+import { normalizeProjectId } from "@/lib/projects/identity/project-id";
+import { parseProviderProjectId } from "@/lib/providers/jobs/tms-provider-resource-id";
+
+import {
+  getProjectTeamContext,
+  hasAttachedGlossarySourceLocaleConflict,
+  listAttachedTeamGlossaries,
+  listContributorTeams,
+} from "@/lib/glossary/attached-team-glossaries";
+import {
+  isGlossaryContributorRole,
+  isGlossaryManageAllowed,
+} from "@/api/routes/glossary/glossary.shared";
+import {
+  isAiActionAllowed,
+  isProjectContentEditorBehaviorMutationAllowed,
+  isReviewApproveAllowed,
+  isWriteBackTranslationAllowed,
+} from "@/api/auth/capability-guards";
+import {
+  previewIdenticalStringGrouping,
+  updateProjectContentEditorGroupingPolicy,
+} from "@/lib/projects/content-editor/project-content-editor-behavior-service";
+import {
+  buildAccessibleProjectsWhere,
+  projectForbiddenResponse,
+  getOwnedProject,
+  getOwnedProjectRecord,
   invalidProjectPayloadResponse,
+  isProjectCreateAllowed,
   isProjectMutationAllowed,
   ownedProjectWhere,
   projectNotFoundResponse,
+  providerProjectUnavailableResponse,
+  contentEditorAllFilesProviderKindFromTarget,
+  resolveProjectResourceTarget,
+  scheduleProjectNotFoundDiagnostics,
+  tmsProviderLiveErrorResponse,
+  unsupportedProjectFileResponse,
 } from "./project.shared";
-import { createTranslationJobRoutes } from "./translation-job.route";
+import { createJobRoutes } from "./job.route";
+import { createIssueSheetRoutes } from "./issue-sheet.route";
+import { createProjectAssetRoutes } from "./project-assets.route";
+import {
+  generateContentEditorAiRecommendation,
+  loadContentEditorSegmentConcordance,
+  loadContentEditorSegmentVisualContext,
+} from "@/lib/translation/content-editor-core";
+import {
+  inferSupportedFileTranslationFileFormat,
+  inferSupportedImageTranslationFileFormat,
+  inferSupportedSourceUploadFormat,
+  inferSupportedVideoTranslationFileFormat,
+  inferSupportedWholeFileTranslationFileFormat,
+  looksLikeImageUrl,
+  looksLikeVideoUrl,
+} from "@/lib/translation/file-formats";
+
+type ProjectUpdateErrorCode =
+  | "invalid_project_team"
+  | "external_project_locales_readonly"
+  | "project_source_locale_attached_glossaries"
+  | "identifier_taken"
+  | "invalid_identifier"
+  | ProjectLocalePatchError;
+
+type ProjectUpdateError = {
+  code: ProjectUpdateErrorCode;
+  message?: string;
+};
+
+type ProjectUpdateResult = Result<Project | null, ProjectUpdateError>;
+
+const projectLocalePatchErrorMessages: Record<
+  Exclude<
+    ProjectUpdateErrorCode,
+    "invalid_project_team" | "identifier_taken" | "invalid_identifier"
+  >,
+  string
+> = {
+  external_project_locales_readonly: "External TMS project locales are read-only",
+  project_source_locale_attached_glossaries:
+    "Cannot change the project source locale while attached glossaries use a different source locale",
+  invalid_source_locale: "Invalid source locale",
+  invalid_target_locales: "Invalid target locales",
+  source_in_targets: "Source locale cannot also be a target locale",
+};
 
 type ProjectStore = {
-  list(auth: ApiAuthContext): Promise<unknown>;
-  create(auth: ApiAuthContext, payload: CreateProjectBody): Promise<unknown>;
-  getById(auth: ApiAuthContext, projectId: string): Promise<unknown>;
-  update(auth: ApiAuthContext, projectId: string, payload: UpdateProjectBody): Promise<unknown>;
+  list(auth: ApiAuthContext): Promise<Project[]>;
+  create(
+    auth: ApiAuthContext,
+    payload: CreateProjectBody,
+    database?: DatabaseClient,
+  ): Promise<Project>;
+  getById(auth: ApiAuthContext, projectId: string): Promise<Project | null>;
+  update(
+    auth: ApiAuthContext,
+    projectId: string,
+    payload: UpdateProjectBody,
+  ): Promise<ProjectUpdateResult>;
   delete(auth: ApiAuthContext, projectId: string): Promise<boolean>;
 };
+
+async function countOpenJobs(auth: ApiAuthContext, projectId: string): Promise<number> {
+  const [row] = await db
+    .select({ count: sql<number>`count(*)`.mapWith(Number) })
+    .from(schema.jobs)
+    .where(
+      and(
+        eq(schema.jobs.organizationId, auth.organization.localOrganizationId),
+        eq(schema.jobs.projectId, projectId),
+        inArray(schema.jobs.status, ["queued", "running", "waiting_for_review"]),
+      ),
+    );
+  return row?.count ?? 0;
+}
+
+async function resolveProjectTeamId(auth: ApiAuthContext, requestedTeamId?: string) {
+  if (requestedTeamId) {
+    if (!hasOrganizationWideProjectAccess(auth)) {
+      const visibleTeamIds = await getVisibleTeamIds(auth);
+      if (!visibleTeamIds.includes(requestedTeamId)) {
+        return null;
+      }
+    }
+
+    const [team] = await db
+      .select({ id: schema.teams.id })
+      .from(schema.teams)
+      .where(
+        and(
+          eq(schema.teams.id, requestedTeamId),
+          eq(schema.teams.organizationId, auth.organization.localOrganizationId),
+        ),
+      )
+      .limit(1);
+
+    return team?.id ?? null;
+  }
+
+  if (auth.activeTeam) {
+    return auth.activeTeam.id;
+  }
+
+  const defaultTeam = await ensureDefaultWorkspaceTeam(auth.organization.localOrganizationId);
+  return defaultTeam.id;
+}
 
 const projectStore: ProjectStore = {
   async list(auth) {
     return db
       .select()
-      .from(schema.translationProjects)
-      .where(eq(schema.translationProjects.organizationId, auth.organization.localOrganizationId))
-      .orderBy(desc(schema.translationProjects.createdAt));
+      .from(schema.projects)
+      .where(await buildAccessibleProjectsWhere(auth))
+      .orderBy(desc(schema.projects.createdAt));
   },
-  async create(auth, payload) {
-    const [project] = await db
-      .insert(schema.translationProjects)
-      .values({
-        id: `project_${randomUUID()}`,
-        organizationId: auth.organization.localOrganizationId,
-        createdByUserId: auth.user.localUserId,
-        name: payload.name,
-        description: payload.description ?? "",
-        translationContext: payload.translationContext ?? "",
-      })
-      .returning();
+  async create(auth, payload, database = db) {
+    const teamId = await resolveProjectTeamId(auth, payload.teamId);
+    if (!teamId) {
+      throw new Error("invalid_project_team");
+    }
+
+    const [project] = await insertWithAllocatedProjectIdentifier({
+      organizationId: auth.organization.localOrganizationId,
+      name: payload.name,
+      database,
+      insert: async (identifier, attemptDb) => {
+        const created = await attemptDb
+          .insert(schema.projects)
+          .values({
+            id: `project_${randomUUID()}`,
+            organizationId: auth.organization.localOrganizationId,
+            teamId,
+            createdByUserId: auth.user.localUserId,
+            name: payload.name,
+            identifier,
+            description: payload.description ?? "",
+            translationContext: payload.translationContext ?? "",
+            source: "native",
+            sourceLocale: payload.sourceLocale,
+            targetLocales: payload.targetLocales,
+          })
+          .returning();
+        const createdProject = created[0];
+        if (createdProject) {
+          await ensureDefaultNativeProjectMemory({
+            organizationId: auth.organization.localOrganizationId,
+            projectId: createdProject.id,
+            projectName: createdProject.name,
+            createdByUserId: auth.user.localUserId,
+            database: attemptDb,
+          });
+        }
+        return created;
+      },
+    });
+
+    // Creators without teams:write only see projects on teams they belong to.
+    // Mirror team-create behavior so the new project is immediately listable.
+    if (!hasOrganizationWideProjectAccess(auth)) {
+      await ensureTeamMembership({
+        teamId,
+        userId: auth.user.localUserId,
+        role: "member",
+        database,
+      });
+    }
 
     return project;
   },
   async getById(auth, projectId) {
     const [project] = await db
       .select()
-      .from(schema.translationProjects)
-      .where(ownedProjectWhere(auth, projectId))
+      .from(schema.projects)
+      .where(await ownedProjectWhere(auth, projectId))
       .limit(1);
 
     return project ?? null;
   },
-  async update(auth, projectId, payload) {
+  async update(auth, projectId, payload): Promise<ProjectUpdateResult> {
+    const existing = await this.getById(auth, projectId);
+    if (!existing) {
+      return ok(null);
+    }
+
+    const { teamId, sourceLocale, targetLocales, identifier, ...updates } = payload;
+    const updateValues: typeof updates & {
+      teamId?: string;
+      sourceLocale?: string;
+      targetLocales?: string[];
+      identifier?: string;
+    } = { ...updates };
+
+    if (existing.source === "external_tms") {
+      delete updateValues.name;
+      delete updateValues.description;
+      delete updateValues.translationContext;
+    }
+
+    if (identifier !== undefined) {
+      const parsedIdentifier = projectIssueIdentifierSchema.safeParse(identifier);
+      if (!parsedIdentifier.success) {
+        return err({
+          code: "invalid_identifier",
+          message: "Invalid project identifier",
+        });
+      }
+
+      if (parsedIdentifier.data !== existing.identifier) {
+        const taken = await isProjectIdentifierTaken({
+          organizationId: existing.organizationId,
+          identifier: parsedIdentifier.data,
+          excludeProjectId: projectId,
+        });
+
+        if (taken) {
+          return err({
+            code: "identifier_taken",
+            message: "Project identifier is already in use in this organization",
+          });
+        }
+
+        updateValues.identifier = parsedIdentifier.data;
+      }
+    }
+
+    if (teamId !== undefined) {
+      const resolvedTeamId = await resolveProjectTeamId(auth, teamId);
+      if (!resolvedTeamId) {
+        return err({ code: "invalid_project_team" });
+      }
+
+      updateValues.teamId = resolvedTeamId;
+    }
+
+    if (
+      existing.source === "external_tms" &&
+      (sourceLocale !== undefined || targetLocales !== undefined)
+    ) {
+      return err({
+        code: "external_project_locales_readonly",
+        message: projectLocalePatchErrorMessages.external_project_locales_readonly,
+      });
+    }
+
+    if (sourceLocale !== undefined || targetLocales !== undefined) {
+      const normalized = normalizeProjectLocalePatch({
+        existingSourceLocale: existing.sourceLocale,
+        existingTargetLocales: existing.targetLocales,
+        sourceLocale,
+        targetLocales,
+      });
+
+      if ("error" in normalized) {
+        return err({
+          code: normalized.error,
+          message: projectLocalePatchErrorMessages[normalized.error],
+        });
+      }
+
+      if (normalized.sourceLocale !== undefined) {
+        updateValues.sourceLocale = normalized.sourceLocale;
+      }
+      if (normalized.targetLocales !== undefined) {
+        updateValues.targetLocales = normalized.targetLocales;
+      }
+    }
+
+    if (Object.keys(updateValues).length === 0) {
+      return ok(existing);
+    }
+
+    if (updateValues.sourceLocale !== undefined) {
+      const projectWhere = await ownedProjectWhere(auth, projectId);
+      return db.transaction(async (tx) => {
+        const [lockedProject] = await tx
+          .select({ id: schema.projects.id })
+          .from(schema.projects)
+          .where(projectWhere)
+          .limit(1)
+          .for("update");
+
+        if (!lockedProject) {
+          return ok(null);
+        }
+
+        if (
+          await hasAttachedGlossarySourceLocaleConflict(projectId, updateValues.sourceLocale!, tx)
+        ) {
+          return err({
+            code: "project_source_locale_attached_glossaries",
+            message: projectLocalePatchErrorMessages.project_source_locale_attached_glossaries,
+          });
+        }
+
+        const [project] = await tx
+          .update(schema.projects)
+          .set(updateValues)
+          .where(projectWhere)
+          .returning();
+
+        return ok(project ?? null);
+      });
+    }
+
     const [project] = await db
-      .update(schema.translationProjects)
-      .set(payload)
-      .where(ownedProjectWhere(auth, projectId))
+      .update(schema.projects)
+      .set(updateValues)
+      .where(await ownedProjectWhere(auth, projectId))
       .returning();
 
-    return project ?? null;
+    return ok(project ?? null);
   },
   async delete(auth, projectId) {
     const deletedProjects = await db
-      .delete(schema.translationProjects)
-      .where(ownedProjectWhere(auth, projectId))
-      .returning({ id: schema.translationProjects.id });
+      .delete(schema.projects)
+      .where(await ownedProjectWhere(auth, projectId))
+      .returning({ id: schema.projects.id });
 
     return deletedProjects.length > 0;
   },
@@ -85,9 +568,310 @@ const projectStore: ProjectStore = {
 
 const validateProjectParams = validator("param", (value, c) => {
   const parsed = projectIdParamsSchema.safeParse(value);
+  const rawProjectId =
+    typeof value === "object" && value !== null && "projectId" in value
+      ? typeof (value as { projectId?: unknown }).projectId === "string"
+        ? (value as { projectId: string }).projectId
+        : ""
+      : "";
 
   if (!parsed.success) {
+    projectDetailRouteLogger.warn(
+      {
+        route: "project.detail.params",
+        organizationId: c.var.auth?.organization.localOrganizationId ?? null,
+        ...projectIdEncodingDiagnostics(rawProjectId, normalizeProjectId(rawProjectId) as string),
+        validationIssueCodes: parsed.error.issues.map((issue) => issue.code),
+      },
+      "project id param validation failed",
+    );
     return projectNotFoundResponse(c);
+  }
+
+  return parsed.data;
+});
+
+const validateProjectFileContentEditorCommentIdParams = validator("param", (value, c) => {
+  const parsed = projectFileCatCommentIdParamsSchema.safeParse(value);
+
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
+  }
+
+  return parsed.data;
+});
+
+const validateProjectFileDetailQuery = validator("query", (value, c) => {
+  const parsed = projectFileDetailQuerySchema.safeParse(value);
+
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
+  }
+
+  return parsed.data;
+});
+
+const validateProjectFileContentEditorSegmentParams = validator("param", (value, c) => {
+  const parsed = projectFileCatSegmentParamsSchema.safeParse(value);
+
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
+  }
+
+  return parsed.data;
+});
+
+const validateProjectFileContentEditorSegmentQuery = validator("query", (value, c) => {
+  const parsed = projectFileCatSegmentQuerySchema.safeParse(value);
+
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
+  }
+
+  return parsed.data;
+});
+
+const validateProjectFileContentEditorQuery = validator("query", (value, c) => {
+  const parsed = projectFileCatQuerySchema.safeParse(value);
+
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
+  }
+
+  return parsed.data;
+});
+
+const validateProjectFileContentEditorExportQuery = validator("query", (value, c) => {
+  const parsed = projectFileCatExportQuerySchema.safeParse(value);
+
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
+  }
+
+  return parsed.data;
+});
+
+const validateProjectFileContentEditorTranslationBody = validator("json", (value, c) => {
+  const parsed = projectFileCatTranslationBodySchema.safeParse(value);
+
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
+  }
+
+  return parsed.data;
+});
+
+const validateProjectFileContentEditorCommentBody = validator("json", (value, c) => {
+  const parsed = projectFileCatCommentBodySchema.safeParse(value);
+
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
+  }
+
+  return parsed.data;
+});
+
+const validateProjectFileContentEditorCommentResolveBody = validator("json", (value, c) => {
+  const parsed = projectFileCatCommentResolveBodySchema.safeParse(value);
+
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
+  }
+
+  return parsed.data;
+});
+
+const validateProjectFileContentEditorConcordanceBody = validator("json", (value, c) => {
+  const parsed = projectFileCatConcordanceBodySchema.safeParse(value);
+
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
+  }
+
+  return parsed.data;
+});
+
+const validateProjectFileContentEditorVisualContextBody = validator("json", (value, c) => {
+  const parsed = projectFileCatVisualContextBodySchema.safeParse(value);
+
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
+  }
+
+  return parsed.data;
+});
+
+const validateProjectFileContentEditorRecommendationBody = validator("json", (value, c) => {
+  const parsed = projectFileCatRecommendationBodySchema.safeParse(value);
+
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
+  }
+
+  return parsed.data;
+});
+
+const validateProjectFileContentEditorStatusBody = validator("json", (value, c) => {
+  const parsed = projectFileCatStatusBodySchema.safeParse(value);
+
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
+  }
+
+  return parsed.data;
+});
+
+const validateProjectFileContentEditorHiddenStringsBody = validator("json", (value, c) => {
+  const parsed = projectFileCatHiddenStringsBodySchema.safeParse(value);
+
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
+  }
+
+  return parsed.data;
+});
+
+const validateProjectFileContentEditorLockedStringsBody = validator("json", (value, c) => {
+  const parsed = projectFileCatLockedStringsBodySchema.safeParse(value);
+
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
+  }
+
+  return parsed.data;
+});
+
+const validateProjectFileContentEditorMaxLengthBody = validator("json", (value, c) => {
+  const parsed = projectFileCatMaxLengthBodySchema.safeParse(value);
+
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
+  }
+
+  return parsed.data;
+});
+
+const validateProjectFileContentEditorImageRegenerateBody = validator("json", (value, c) => {
+  const parsed = projectFileCatImageRegenerateBodySchema.safeParse(value);
+
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
+  }
+
+  return parsed.data;
+});
+
+const validateProjectFileContentEditorImageStatusBody = validator("json", (value, c) => {
+  const parsed = projectFileCatImageStatusBodySchema.safeParse(value);
+
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
+  }
+
+  return parsed.data;
+});
+
+const validateProjectFileContentEditorTreatAsImageBody = validator("json", (value, c) => {
+  const parsed = projectFileCatTreatAsImageBodySchema.safeParse(value);
+
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
+  }
+
+  return parsed.data;
+});
+
+const validateProjectFileContentEditorTreatAsVideoBody = validator("json", (value, c) => {
+  const parsed = projectFileCatTreatAsVideoBodySchema.safeParse(value);
+
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
+  }
+
+  return parsed.data;
+});
+
+const validateProjectFileStringContextBody = validator("json", (value, c) => {
+  const parsed = projectFileStringContextBodySchema.safeParse(value);
+
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
+  }
+
+  return parsed.data;
+});
+
+function asString(value: unknown) {
+  return typeof value === "string" ? value : undefined;
+}
+
+function asFile(value: unknown) {
+  const values = Array.isArray(value) ? value : value ? [value] : [];
+  return values.find((item): item is File => item instanceof File && item.size > 0) ?? null;
+}
+
+async function getNativeContentEditorTranslationKey(input: {
+  organizationId: string;
+  projectId: string;
+  translationKeyId: string;
+}) {
+  const [key] = await db
+    .select({
+      id: schema.projectTranslationKeys.id,
+      sourceText: schema.projectTranslationKeys.sourceText,
+      metadata: schema.projectTranslationKeys.metadata,
+    })
+    .from(schema.projectTranslationKeys)
+    .where(
+      and(
+        eq(schema.projectTranslationKeys.id, input.translationKeyId),
+        eq(schema.projectTranslationKeys.organizationId, input.organizationId),
+        eq(schema.projectTranslationKeys.projectId, input.projectId),
+      ),
+    )
+    .limit(1);
+  return key ?? null;
+}
+
+function isNativeVideoUrlKey(key: {
+  sourceText: string;
+  metadata: Record<string, unknown> | null;
+}) {
+  return isVideoUrlContentKind(key.metadata) || looksLikeVideoUrl(key.sourceText);
+}
+
+const stringContextRouteLogger = createLogger("project-file-string-context-route");
+const projectDetailRouteLogger = createLogger("project-detail-route");
+const projectFileRouteLogger = createLogger("project-file-route");
+
+function projectIdEncodingDiagnostics(rawProjectId: string, validatedProjectId: string) {
+  let singleDecodedProjectId: string | undefined;
+  try {
+    const decoded = decodeURIComponent(rawProjectId);
+    if (decoded !== rawProjectId) {
+      singleDecodedProjectId = decoded;
+    }
+  } catch {
+    singleDecodedProjectId = undefined;
+  }
+
+  return {
+    rawPathProjectId: rawProjectId,
+    validatedProjectId,
+    singleDecodedProjectId,
+    validatedMatchesRaw: validatedProjectId === rawProjectId,
+    validatedMatchesSingleDecoded:
+      singleDecodedProjectId !== undefined
+        ? validatedProjectId === singleDecodedProjectId
+        : undefined,
+  };
+}
+
+const validateProjectFilesQuery = validator("query", (value, c) => {
+  const parsed = projectFilesQuerySchema.safeParse(value);
+
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
   }
 
   return parsed.data;
@@ -113,63 +897,2885 @@ const validateUpdateProjectBody = validator("json", (value, c) => {
   return parsed.data;
 });
 
+const validateUpdateProjectContentEditorBehaviorBody = validator("json", (value, c) => {
+  const parsed = updateProjectContentEditorBehaviorBodySchema.safeParse(value);
+
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
+  }
+
+  return parsed.data;
+});
+
 type CreateProjectRoutesOptions = {
-  translationJobQueue?: TranslationJobQueue;
+  jobQueue?: JobQueue<TranslationJobEventData>;
+  fileStorageAdapter?: FileStorageAdapter;
+  translationFileImportQueue?: TranslationFileImportQueue;
 };
 
+async function withCatTeamGlossaryContext(
+  auth: AuthVariables["auth"],
+  projectId: string,
+  contentEditorQueue: ProjectFileContentEditorQueueFile,
+): Promise<ProjectFileContentEditorQueueFile> {
+  const [teamGlossaries, projectTeam, contributorTeams] = await Promise.all([
+    listAttachedTeamGlossaries(projectId),
+    getProjectTeamContext(projectId),
+    listContributorTeams(auth.user.localUserId, auth.organization.localOrganizationId, {
+      organizationWideAccess: isGlossaryManageAllowed(auth.membership.role),
+    }),
+  ]);
+  return {
+    ...contentEditorQueue,
+    teamGlossaries,
+    contributorTeams,
+    canContributeTeamGlossary:
+      contentEditorQueue.provider == null && isGlossaryContributorRole(auth.membership.role),
+    ...(projectTeam?.teamId ? { projectTeamId: projectTeam.teamId } : {}),
+    ...(projectTeam?.teamName ? { teamName: projectTeam.teamName } : {}),
+    ...(projectTeam?.teamSlug ? { projectTeamSlug: projectTeam.teamSlug } : {}),
+  };
+}
+
+export async function loadProjectFileContentEditorQueue(
+  auth: AuthVariables["auth"],
+  projectId: string,
+  query: ProjectFileContentEditorQuery,
+) {
+  const pagination = resolveProjectFileContentEditorPagination(query);
+  const target = await resolveProjectResourceTarget(auth, projectId);
+  const organizationSlug = auth.organization.slug ?? auth.organization.localOrganizationId;
+  const allFiles = isContentEditorAllFilesSourcePath(query.sourcePath);
+  const sourcePathsFilter = allFiles ? parseCatSourcePathsFilter(query.sourcePaths) : null;
+
+  if (allFiles) {
+    const providerKind = contentEditorAllFilesProviderKindFromTarget(target);
+    // Provider support lives in decide(); Flags Explorer overrides still win.
+    if (!(await isReleaseContentEditorAllFilesEnabled(providerKind))) {
+      return { kind: "feature_unavailable" as const };
+    }
+  }
+
+  if (target.kind === "provider_unavailable") {
+    return { kind: "provider_unavailable" as const, target };
+  }
+
+  if (target.kind !== "provider") {
+    const project = await getOwnedProject(auth, projectId);
+    if (!project) {
+      return { kind: "project_not_found" as const };
+    }
+
+    const contentEditorQueue = await getNativeProjectContentEditorFile({
+      organizationId: auth.organization.localOrganizationId,
+      projectId,
+      sourcePath: query.sourcePath,
+      targetLocale: query.targetLocale,
+      canEditTranslations: isWriteBackTranslationAllowed(auth.membership.role),
+      organizationSlug,
+      pagination,
+      sourcePaths: sourcePathsFilter,
+    });
+
+    if (!contentEditorQueue) {
+      return { kind: "source_file_not_found" as const };
+    }
+
+    return {
+      kind: "ok" as const,
+      contentEditorQueue: await withCatTeamGlossaryContext(
+        auth,
+        projectId,
+        await attachCatSegmentLocks({
+          organizationId: auth.organization.localOrganizationId,
+          projectId,
+          contentEditorQueue,
+        }),
+      ),
+    };
+  }
+
+  try {
+    const contentEditorQueue = allFiles
+      ? await getTmsProviderLiveContentEditorAllFiles(
+          auth.organization.localOrganizationId,
+          target.externalProjectId,
+          query.targetLocale,
+          {
+            actorUserId: auth.user.localUserId,
+            canEditTranslations: isWriteBackTranslationAllowed(auth.membership.role),
+            pagination,
+            sourcePaths: sourcePathsFilter,
+          },
+        )
+      : await getTmsProviderLiveCatFile(
+          auth.organization.localOrganizationId,
+          target.externalProjectId,
+          query.sourcePath,
+          query.targetLocale,
+          {
+            actorUserId: auth.user.localUserId,
+            canEditTranslations: isWriteBackTranslationAllowed(auth.membership.role),
+            externalResourceId: query.externalResourceId,
+            resourceType: query.resourceType,
+            pagination,
+          },
+        );
+
+    if (!contentEditorQueue) {
+      return { kind: "project_not_found" as const };
+    }
+
+    const enrichedCatQueue = await enrichExternalContentEditorFileImageFields({
+      organizationId: auth.organization.localOrganizationId,
+      projectId,
+      contentEditorFile: contentEditorQueue,
+    });
+
+    return {
+      kind: "ok" as const,
+      contentEditorQueue: await withCatTeamGlossaryContext(
+        auth,
+        projectId,
+        await attachCatSegmentLocks({
+          organizationId: auth.organization.localOrganizationId,
+          projectId,
+          contentEditorQueue: enrichedCatQueue,
+        }),
+      ),
+    };
+  } catch (error) {
+    return { kind: "provider_error" as const, error };
+  }
+}
+
+async function contentEditorSegmentLockedResponse(
+  c: Parameters<typeof conflictResponse>[0],
+  input: {
+    organizationId: string;
+    projectId: string;
+    targetLocale: string;
+    externalStringId?: string | null;
+    externalStringIds?: string[];
+  },
+) {
+  const externalStringIds = [
+    ...new Set(
+      [...(input.externalStringIds ?? []), input.externalStringId ?? ""]
+        .map((id) => id.trim())
+        .filter((id) => id.length > 0),
+    ),
+  ];
+  if (externalStringIds.length === 0) {
+    return null;
+  }
+
+  const lockedIds = await listLockedCatSegmentIds({
+    organizationId: input.organizationId,
+    projectId: input.projectId,
+    targetLocale: input.targetLocale,
+    externalStringIds,
+  });
+  if (lockedIds.size === 0) {
+    return null;
+  }
+
+  return conflictResponse(c, "translation_locked", "This string is locked. Unlock it to edit.");
+}
+
 export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
-  const translationJobQueue = options.translationJobQueue ?? createInngestTranslationJobQueue();
+  const jobQueue = options.jobQueue ?? createTranslationJobEventQueue();
+  const translationFileImportQueue =
+    options.translationFileImportQueue ?? createTranslationFileImportQueue();
 
   return new Hono<{ Variables: AuthVariables }>()
     .use("*", workosAuthMiddleware)
     .get("/", async (c) => {
-      const projects = await projectStore.list(c.var.auth);
+      const projects = await listOrganizationProjects(c.var.auth);
       return c.json({ projects }, 200);
     })
     .post("/", validateCreateProjectBody, async (c) => {
-      if (!isProjectMutationAllowed(c.var.auth.membership.role)) {
-        return forbiddenResponse(c);
+      if (!isProjectCreateAllowed(c.var.auth.membership.role)) {
+        return projectForbiddenResponse(c);
       }
 
       const payload = c.req.valid("json");
-      const project = await projectStore.create(c.var.auth, payload);
-      return c.json({ project }, 201);
+
+      try {
+        const limitResult = await withWorkspaceResourceLimit(
+          {
+            organizationId: c.var.auth.organization.localOrganizationId,
+            featureId: workspaceResourceFeatureIds.projects,
+          },
+          async (tx) => projectStore.create(c.var.auth, payload, tx),
+        );
+        if (!limitResult.ok) {
+          if (limitResult.error.code === "workspace_resource_limit_check_failed") {
+            return serviceUnavailableResponse(
+              c,
+              limitResult.error.code,
+              "Unable to verify project limits. Try again later.",
+            );
+          }
+
+          return conflictResponse(
+            c,
+            limitResult.error.code,
+            workspaceResourceLimitMessage(limitResult.error.featureId),
+            workspaceResourceLimitErrorDetails(limitResult.error),
+          );
+        }
+
+        const project = limitResult.value;
+        return c.json({ project: { ...project, openJobCount: 0 } }, 201);
+      } catch (error) {
+        if (error instanceof Error && error.message === "invalid_project_team") {
+          return invalidProjectPayloadResponse(c);
+        }
+
+        throw error;
+      }
     })
-    .route("/:projectId/jobs", createTranslationJobRoutes({ translationJobQueue }))
-    .get("/:projectId", validateProjectParams, async (c) => {
+    .route("/:projectId/jobs", createJobRoutes({ jobQueue }))
+    .route("/:projectId/issue-sheet", createIssueSheetRoutes())
+    .route("/:projectId/knowledge-memory", createProjectKnowledgeMemoryRoutes())
+    .route(
+      "/:projectId/assets",
+      createProjectAssetRoutes({ fileStorageAdapter: options.fileStorageAdapter }),
+    )
+    .get(
+      "/:projectId/files/detail/cat/queue",
+      validateProjectParams,
+      validateProjectFileContentEditorQuery,
+      async (c) => {
+        const params = c.req.valid("param");
+        const query = c.req.valid("query");
+        const result = await loadProjectFileContentEditorQueue(c.var.auth, params.projectId, query);
+
+        if (result.kind === "feature_unavailable") {
+          return sharedForbiddenResponse(
+            c,
+            "feature_unavailable",
+            "All Files CAT is not enabled for this organization",
+          );
+        }
+        if (result.kind === "provider_unavailable") {
+          return providerProjectUnavailableResponse(c, result.target);
+        }
+        if (result.kind === "project_not_found") {
+          return projectNotFoundResponse(c);
+        }
+        if (result.kind === "source_file_not_found") {
+          return badRequestResponse(
+            c,
+            "source_file_not_found",
+            "Source file not found for the given path",
+          );
+        }
+        if (result.kind === "provider_error") {
+          return tmsProviderLiveErrorResponse(c, result.error);
+        }
+
+        return c.json({ contentEditorQueue: result.contentEditorQueue }, 200);
+      },
+    )
+    .get(
+      "/:projectId/files/detail/cat/export",
+      validateProjectParams,
+      validateProjectFileContentEditorExportQuery,
+      async (c) => {
+        const params = c.req.valid("param");
+        const query = c.req.valid("query");
+        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind === "provider_unavailable") {
+          return providerProjectUnavailableResponse(c, target);
+        }
+
+        let sourceLocale = query.sourceLocale?.trim() || "";
+        if (!sourceLocale) {
+          if (target.kind === "provider") {
+            sourceLocale = "en";
+          } else {
+            const project = await getOwnedProjectRecord(c.var.auth, params.projectId);
+            if (!project) {
+              return projectNotFoundResponse(c);
+            }
+            sourceLocale = project.sourceLocale?.trim() || "en";
+          }
+        }
+
+        const { format, sourceLocale: _sourceLocale, ...contentEditorQuery } = query;
+        const collected = await collectCatFilteredExportRows({
+          auth: c.var.auth,
+          projectId: params.projectId,
+          query: contentEditorQuery,
+          sourceLocale,
+          loadCatQueue: loadProjectFileContentEditorQueue,
+          externalProjectId: target.kind === "provider" ? target.externalProjectId : null,
+        });
+
+        if (collected.kind === "feature_unavailable") {
+          return sharedForbiddenResponse(
+            c,
+            "feature_unavailable",
+            "All Files CAT is not enabled for this organization",
+          );
+        }
+        if (collected.kind === "provider_unavailable") {
+          return providerProjectUnavailableResponse(c, collected.target);
+        }
+        if (collected.kind === "project_not_found") {
+          return projectNotFoundResponse(c);
+        }
+        if (collected.kind === "source_file_not_found") {
+          return badRequestResponse(
+            c,
+            "source_file_not_found",
+            "Source file not found for the given path",
+          );
+        }
+        if (collected.kind === "provider_error") {
+          return tmsProviderLiveErrorResponse(c, collected.error);
+        }
+        if (collected.kind === "empty") {
+          return notFoundResponse(c, "cat_export_empty", "No segments match the current filters.");
+        }
+
+        const payload = buildCatFilteredExportPayload({
+          format,
+          rows: collected.rows,
+          sourcePath: query.sourcePath,
+          targetLocale: query.targetLocale,
+        });
+
+        return c.body(payload.body, 200, {
+          "Content-Type": payload.contentType,
+          "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(payload.filename)}`,
+          ...(collected.truncated
+            ? {
+                "X-Hyperlocalise-Export-Truncated": "true",
+                "X-Hyperlocalise-Export-Limit": String(maxCatFilteredExportSegments),
+              }
+            : {}),
+        });
+      },
+    )
+    .get(
+      "/:projectId/files/detail/cat",
+      validateProjectParams,
+      validateProjectFileContentEditorQuery,
+      async (c) => {
+        const params = c.req.valid("param");
+        const query = c.req.valid("query");
+        const result = await loadProjectFileContentEditorQueue(c.var.auth, params.projectId, query);
+
+        if (result.kind === "feature_unavailable") {
+          return sharedForbiddenResponse(
+            c,
+            "feature_unavailable",
+            "All Files CAT is not enabled for this organization",
+          );
+        }
+        if (result.kind === "provider_unavailable") {
+          return providerProjectUnavailableResponse(c, result.target);
+        }
+        if (result.kind === "project_not_found") {
+          return projectNotFoundResponse(c);
+        }
+        if (result.kind === "source_file_not_found") {
+          return badRequestResponse(
+            c,
+            "source_file_not_found",
+            "Source file not found for the given path",
+          );
+        }
+        if (result.kind === "provider_error") {
+          return tmsProviderLiveErrorResponse(c, result.error);
+        }
+
+        return c.json({ contentEditorFile: result.contentEditorQueue }, 200);
+      },
+    )
+    .get(
+      "/:projectId/files/detail/cat/segments/:externalStringId/target",
+      validateProjectParams,
+      validateProjectFileContentEditorSegmentParams,
+      validateProjectFileContentEditorSegmentQuery,
+      async (c) => {
+        const params = c.req.valid("param");
+        const query = c.req.valid("query");
+        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind === "provider_unavailable") {
+          return providerProjectUnavailableResponse(c, target);
+        }
+
+        if (target.kind !== "provider") {
+          const project = await getOwnedProject(c.var.auth, params.projectId);
+          if (!project) {
+            return projectNotFoundResponse(c);
+          }
+
+          const segmentTarget = await getNativeProjectContentEditorSegmentTarget({
+            organizationId: c.var.auth.organization.localOrganizationId,
+            projectId: params.projectId,
+            sourcePath: query.sourcePath,
+            targetLocale: query.targetLocale,
+            externalStringId: params.externalStringId,
+            organizationSlug:
+              c.var.auth.organization.slug ?? c.var.auth.organization.localOrganizationId,
+          });
+
+          if (segmentTarget === "not_found") {
+            return notFoundResponse(c, "cat_segment_not_found");
+          }
+
+          return c.json({ target: segmentTarget }, 200);
+        }
+
+        try {
+          const segmentTarget = await getTmsProviderLiveCatSegmentTarget(
+            c.var.auth.organization.localOrganizationId,
+            target.externalProjectId,
+            query.sourcePath,
+            query.targetLocale,
+            params.externalStringId,
+            {
+              actorUserId: c.var.auth.user.localUserId,
+              externalResourceId: query.externalResourceId,
+              resourceType: query.resourceType,
+            },
+          );
+          if (segmentTarget === "not_found") {
+            return notFoundResponse(c, "cat_segment_not_found");
+          }
+
+          if (!query.externalResourceId) {
+            return c.json({ target: segmentTarget }, 200);
+          }
+
+          const overlay = await getExternalContentEditorStringOverlay({
+            organizationId: c.var.auth.organization.localOrganizationId,
+            projectId: params.projectId,
+            sourcePath: query.sourcePath,
+            externalResourceId: query.externalResourceId,
+            externalStringId: params.externalStringId,
+          });
+
+          return c.json(
+            {
+              target: segmentTarget
+                ? enrichExternalContentEditorTranslationImageFields(segmentTarget, overlay)
+                : segmentTarget,
+            },
+            200,
+          );
+        } catch (error) {
+          return tmsProviderLiveErrorResponse(c, error);
+        }
+      },
+    )
+    .get(
+      "/:projectId/files/detail/cat/segments/:externalStringId/comments",
+      validateProjectParams,
+      validateProjectFileContentEditorSegmentParams,
+      validateProjectFileContentEditorSegmentQuery,
+      async (c) => {
+        const params = c.req.valid("param");
+        const query = c.req.valid("query");
+        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind === "provider_unavailable") {
+          return providerProjectUnavailableResponse(c, target);
+        }
+
+        if (target.kind !== "provider") {
+          const project = await getOwnedProject(c.var.auth, params.projectId);
+          if (!project) {
+            return projectNotFoundResponse(c);
+          }
+
+          const comments = await getNativeProjectContentEditorSegmentComments({
+            organizationId: c.var.auth.organization.localOrganizationId,
+            projectId: params.projectId,
+            sourcePath: query.sourcePath,
+            targetLocale: query.targetLocale,
+            externalStringId: params.externalStringId,
+          });
+
+          return c.json({ comments }, 200);
+        }
+
+        try {
+          const comments = await getTmsProviderLiveCatSegmentComments(
+            c.var.auth.organization.localOrganizationId,
+            target.externalProjectId,
+            query.sourcePath,
+            query.targetLocale,
+            params.externalStringId,
+            {
+              actorUserId: c.var.auth.user.localUserId,
+              externalResourceId: query.externalResourceId,
+              resourceType: query.resourceType,
+            },
+          );
+
+          return c.json({ comments }, 200);
+        } catch (error) {
+          return tmsProviderLiveErrorResponse(c, error);
+        }
+      },
+    )
+    .post(
+      "/:projectId/files/detail/cat/translations",
+      validateProjectParams,
+      validateProjectFileContentEditorTranslationBody,
+      async (c) => {
+        if (!isWriteBackTranslationAllowed(c.var.auth.membership.role)) {
+          return projectForbiddenResponse(c);
+        }
+
+        const params = c.req.valid("param");
+        const body = c.req.valid("json");
+        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind === "provider_unavailable") {
+          return providerProjectUnavailableResponse(c, target);
+        }
+
+        const lockedResponse = await contentEditorSegmentLockedResponse(c, {
+          organizationId: c.var.auth.organization.localOrganizationId,
+          projectId: params.projectId,
+          targetLocale: body.targetLocale,
+          externalStringId: body.externalStringId,
+        });
+        if (lockedResponse) {
+          return lockedResponse;
+        }
+
+        if (target.kind !== "provider") {
+          const project = await getOwnedProject(c.var.auth, params.projectId);
+          if (!project) {
+            return projectNotFoundResponse(c);
+          }
+
+          const sourceFile = await getRepositorySourceFileByPath({
+            organizationId: c.var.auth.organization.localOrganizationId,
+            projectId: params.projectId,
+            sourcePath: body.sourcePath,
+          });
+
+          if (!sourceFile) {
+            return badRequestResponse(
+              c,
+              "source_file_not_found",
+              "Source file not found for the given path",
+            );
+          }
+
+          const translation = await saveNativeProjectContentEditorTranslation({
+            organizationId: c.var.auth.organization.localOrganizationId,
+            projectId: params.projectId,
+            sourcePath: body.sourcePath,
+            targetLocale: body.targetLocale,
+            translationKeyId: body.externalStringId,
+            text: body.text,
+            approve: body.approve,
+            actorUserId: c.var.auth.user.localUserId,
+          });
+
+          if (!translation) {
+            return badRequestResponse(c, "translation_key_not_found", "Translation key not found");
+          }
+
+          serverAnalytics.track(
+            body.approve
+              ? PRODUCT_USAGE_ANALYTICS_EVENTS.contentEditorSegmentApproved
+              : PRODUCT_USAGE_ANALYTICS_EVENTS.contentEditorSegmentDraftSaved,
+            {
+              source: "native",
+              status: body.approve ? "approved" : "draft",
+            },
+          );
+
+          return c.json({ translation }, 200);
+        }
+
+        try {
+          const translation = await saveTmsProviderLiveCatTranslation(
+            c.var.auth.organization.localOrganizationId,
+            target.externalProjectId,
+            body.sourcePath,
+            {
+              targetLocale: body.targetLocale,
+              externalStringId: body.externalStringId,
+              externalResourceId: body.externalResourceId,
+              text: body.text,
+            },
+            { actorUserId: c.var.auth.user.localUserId },
+          );
+          if (!translation) {
+            return projectNotFoundResponse(c);
+          }
+
+          serverAnalytics.track(
+            translation.isApproved
+              ? PRODUCT_USAGE_ANALYTICS_EVENTS.contentEditorSegmentApproved
+              : PRODUCT_USAGE_ANALYTICS_EVENTS.contentEditorSegmentDraftSaved,
+            {
+              source: "external_tms",
+              status: translation.isApproved ? "approved" : "draft",
+            },
+          );
+
+          return c.json({ translation }, 200);
+        } catch (error) {
+          return tmsProviderLiveErrorResponse(c, error);
+        }
+      },
+    )
+    .post(
+      "/:projectId/files/detail/cat/comments",
+      validateProjectParams,
+      validateProjectFileContentEditorCommentBody,
+      async (c) => {
+        if (!isWriteBackTranslationAllowed(c.var.auth.membership.role)) {
+          return projectForbiddenResponse(c);
+        }
+
+        const params = c.req.valid("param");
+        const body = c.req.valid("json");
+        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind === "provider_unavailable") {
+          return providerProjectUnavailableResponse(c, target);
+        }
+
+        if (target.kind !== "provider") {
+          const project = await getOwnedProject(c.var.auth, params.projectId);
+          if (!project) {
+            return projectNotFoundResponse(c);
+          }
+
+          if (body.type === "issue") {
+            return badRequestResponse(
+              c,
+              "native_cat_issue_unsupported",
+              "Native CAT issues are tracked in Issues. Create an issue from the Issues section.",
+            );
+          }
+
+          const comment = await saveNativeProjectContentEditorComment({
+            organizationId: c.var.auth.organization.localOrganizationId,
+            projectId: params.projectId,
+            sourcePath: body.sourcePath,
+            targetLocale: body.targetLocale,
+            translationKeyId: body.externalStringId,
+            text: body.text,
+            type: "comment",
+            actorUserId: c.var.auth.user.localUserId,
+          });
+
+          if (!comment) {
+            return badRequestResponse(
+              c,
+              "translation_key_not_found",
+              "Translation key not found for the given file.",
+            );
+          }
+
+          serverAnalytics.track(PRODUCT_USAGE_ANALYTICS_EVENTS.contentEditorCommentCreated, {
+            source: "native",
+            feature: "comment",
+          });
+
+          return c.json({ comment }, 200);
+        }
+
+        try {
+          const comment = await saveTmsProviderLiveCatComment(
+            c.var.auth.organization.localOrganizationId,
+            target.externalProjectId,
+            body.sourcePath,
+            {
+              targetLocale: body.targetLocale,
+              externalStringId: body.externalStringId,
+              externalResourceId: body.externalResourceId,
+              text: body.text,
+              type: body.type,
+              issueType: body.issueType,
+            },
+            { actorUserId: c.var.auth.user.localUserId },
+          );
+          if (!comment) {
+            return projectNotFoundResponse(c);
+          }
+
+          serverAnalytics.track(PRODUCT_USAGE_ANALYTICS_EVENTS.contentEditorCommentCreated, {
+            source: "external_tms",
+            feature: body.type === "issue" ? "issue" : "comment",
+          });
+
+          return c.json({ comment }, 200);
+        } catch (error) {
+          return tmsProviderLiveErrorResponse(c, error);
+        }
+      },
+    )
+    .patch(
+      "/:projectId/files/detail/cat/comments/:commentId/resolve",
+      validateProjectFileContentEditorCommentIdParams,
+      validateProjectFileContentEditorCommentResolveBody,
+      async (c) => {
+        if (!isWriteBackTranslationAllowed(c.var.auth.membership.role)) {
+          return projectForbiddenResponse(c);
+        }
+
+        const params = c.req.valid("param");
+        const body = c.req.valid("json");
+        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind === "provider_unavailable") {
+          return providerProjectUnavailableResponse(c, target);
+        }
+
+        if (target.kind !== "provider") {
+          const project = await getOwnedProject(c.var.auth, params.projectId);
+          if (!project) {
+            return projectNotFoundResponse(c);
+          }
+
+          // Native issues live in the issue sheet now. Only comments raised as
+          // issues before that change are still resolvable here.
+          const comment = await resolveNativeProjectContentEditorLegacyIssueComment({
+            organizationId: c.var.auth.organization.localOrganizationId,
+            projectId: params.projectId,
+            commentId: params.commentId,
+            actorUserId: c.var.auth.user.localUserId,
+            canResolveOthersIssues: isReviewApproveAllowed(c.var.auth.membership.role),
+          });
+
+          if (!comment) {
+            return badRequestResponse(
+              c,
+              "native_cat_issue_unsupported",
+              "Native CAT issues are tracked in Issues. Resolve them from the Issues section.",
+            );
+          }
+
+          return c.json({ comment }, 200);
+        }
+
+        try {
+          const comment = await resolveTmsProviderLiveCatComment(
+            c.var.auth.organization.localOrganizationId,
+            target.externalProjectId,
+            body.sourcePath,
+            {
+              externalCommentId: params.commentId,
+              externalResourceId: body.externalResourceId,
+            },
+            { actorUserId: c.var.auth.user.localUserId },
+          );
+          if (!comment) {
+            return projectNotFoundResponse(c);
+          }
+
+          return c.json({ comment }, 200);
+        } catch (error) {
+          return tmsProviderLiveErrorResponse(c, error);
+        }
+      },
+    )
+    .post(
+      "/:projectId/files/detail/cat/concordance",
+      validateProjectParams,
+      validateProjectFileContentEditorConcordanceBody,
+      async (c) => {
+        const params = c.req.valid("param");
+        const body = c.req.valid("json");
+        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind === "provider_unavailable") {
+          return providerProjectUnavailableResponse(c, target);
+        }
+
+        if (target.kind === "native") {
+          const project = await getOwnedProject(c.var.auth, params.projectId);
+          if (!project) {
+            return projectNotFoundResponse(c);
+          }
+        }
+
+        try {
+          const concordance = await loadContentEditorSegmentConcordance({
+            organizationId: c.var.auth.organization.localOrganizationId,
+            organizationSlug: c.var.auth.organization.slug ?? undefined,
+            projectId: params.projectId,
+            providerKind: target.kind === "provider" ? target.providerKind : null,
+            actorUserId: c.var.auth.user.localUserId,
+            sourceLocale: body.sourceLocale,
+            targetLocale: body.targetLocale,
+            sourceText: body.sourceText,
+          });
+
+          return c.json({ concordance }, 200);
+        } catch (error) {
+          return tmsProviderLiveErrorResponse(c, error);
+        }
+      },
+    )
+    .post(
+      "/:projectId/files/detail/cat/visual-context",
+      validateProjectParams,
+      validateProjectFileContentEditorVisualContextBody,
+      async (c) => {
+        const params = c.req.valid("param");
+        const body = c.req.valid("json");
+        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind === "provider_unavailable") {
+          return providerProjectUnavailableResponse(c, target);
+        }
+
+        if (target.kind !== "provider") {
+          return badRequestResponse(
+            c,
+            "visual_context_unavailable",
+            "Visual Context is only available for connected TMS provider projects.",
+          );
+        }
+
+        try {
+          const visualContext = await loadContentEditorSegmentVisualContext({
+            organizationId: c.var.auth.organization.localOrganizationId,
+            providerKind: target.providerKind,
+            externalProjectId: target.externalProjectId,
+            externalStringId: body.externalStringId,
+            sourcePath: body.sourcePath,
+            actorUserId: c.var.auth.user.localUserId,
+          });
+
+          return c.json({ visualContext }, 200);
+        } catch (error) {
+          return tmsProviderLiveErrorResponse(c, error);
+        }
+      },
+    )
+    .post(
+      "/:projectId/files/detail/cat/recommendation",
+      validateProjectParams,
+      validateProjectFileContentEditorRecommendationBody,
+      async (c) => {
+        if (!isAiActionAllowed(c.var.auth.membership.role)) {
+          return projectForbiddenResponse(c);
+        }
+
+        const params = c.req.valid("param");
+        const body = c.req.valid("json");
+        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind === "provider_unavailable") {
+          return providerProjectUnavailableResponse(c, target);
+        }
+
+        let recommendationProjectId = params.projectId;
+
+        if (target.kind === "native") {
+          const project = await getOwnedProject(c.var.auth, params.projectId);
+          if (!project) {
+            return projectNotFoundResponse(c);
+          }
+        } else {
+          const ensured = await ensureOrganizationProjectRecord({
+            organizationId: c.var.auth.organization.localOrganizationId,
+            projectId: params.projectId,
+            userId: c.var.auth.user.localUserId,
+          });
+          if (isErr(ensured)) {
+            return projectNotFoundResponse(c);
+          }
+          recommendationProjectId = ensured.value;
+        }
+
+        const filename = body.sourcePath.split("/").pop() ?? body.sourcePath;
+        const result = await generateContentEditorAiRecommendation({
+          projectId: recommendationProjectId,
+          organizationId: c.var.auth.organization.localOrganizationId,
+          sourcePath: body.sourcePath,
+          filename,
+          sourceLocale: body.sourceLocale,
+          targetLocale: body.targetLocale,
+          displayLocale: body.displayLocale,
+          key: body.key,
+          sourceText: body.sourceText,
+          targetText: body.targetText,
+          context: body.context ?? null,
+          agentContext: body.agentContext ?? null,
+          maxLength: body.maxLength,
+          glossaryTerms: body.glossaryTerms,
+          translationMemoryMatches: body.translationMemoryMatches,
+        });
+
+        if (isErr(result)) {
+          return badRequestResponse(c, result.error.code, result.error.message);
+        }
+
+        serverAnalytics.track(
+          PRODUCT_USAGE_ANALYTICS_EVENTS.contentEditorAiRecommendationRequested,
+          {
+            source: target.kind === "provider" ? "external_tms" : "native",
+          },
+        );
+
+        return c.json({ recommendation: result.value }, 200);
+      },
+    )
+    .post(
+      "/:projectId/files/detail/cat/translations/status",
+      validateProjectParams,
+      validateProjectFileContentEditorStatusBody,
+      async (c) => {
+        if (!isWriteBackTranslationAllowed(c.var.auth.membership.role)) {
+          return projectForbiddenResponse(c);
+        }
+
+        const params = c.req.valid("param");
+        const body = c.req.valid("json");
+        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind === "provider_unavailable") {
+          return providerProjectUnavailableResponse(c, target);
+        }
+
+        if (target.kind === "provider") {
+          return badRequestResponse(
+            c,
+            "provider_cat_unsupported",
+            "Native translation status updates are only available for workspace files.",
+          );
+        }
+
+        const project = await getOwnedProject(c.var.auth, params.projectId);
+        if (!project) {
+          return projectNotFoundResponse(c);
+        }
+
+        const lockedStatusResponse = await contentEditorSegmentLockedResponse(c, {
+          organizationId: c.var.auth.organization.localOrganizationId,
+          projectId: params.projectId,
+          targetLocale: body.targetLocale,
+          externalStringId: body.externalStringId,
+        });
+        if (lockedStatusResponse) {
+          return lockedStatusResponse;
+        }
+
+        const translation = await updateNativeProjectTranslationStatus({
+          organizationId: c.var.auth.organization.localOrganizationId,
+          projectId: params.projectId,
+          translationKeyId: body.externalStringId,
+          targetLocale: body.targetLocale,
+          status: body.status,
+          actorUserId: c.var.auth.user.localUserId,
+        });
+
+        if (!translation) {
+          return badRequestResponse(c, "translation_not_found", "Translation not found");
+        }
+
+        if (body.status === "approved") {
+          serverAnalytics.track(PRODUCT_USAGE_ANALYTICS_EVENTS.contentEditorSegmentApproved, {
+            source: "native",
+            status: "approved",
+          });
+        }
+
+        return c.json({ translation }, 200);
+      },
+    )
+    .post(
+      "/:projectId/files/detail/cat/strings/hidden",
+      validateProjectParams,
+      validateProjectFileContentEditorHiddenStringsBody,
+      async (c) => {
+        if (!isWriteBackTranslationAllowed(c.var.auth.membership.role)) {
+          return projectForbiddenResponse(c);
+        }
+
+        const params = c.req.valid("param");
+        const body = c.req.valid("json");
+        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind === "provider_unavailable") {
+          return providerProjectUnavailableResponse(c, target);
+        }
+
+        if (target.kind === "provider") {
+          if (target.providerKind !== "crowdin") {
+            return badRequestResponse(
+              c,
+              "provider_cat_unsupported",
+              "Hidden strings can only be updated for Crowdin CAT.",
+            );
+          }
+
+          try {
+            const result = await setTmsProviderLiveCatStringsHidden(
+              c.var.auth.organization.localOrganizationId,
+              target.externalProjectId,
+              {
+                externalStringIds: body.externalStringIds,
+                isHidden: body.isHidden,
+              },
+              { actorUserId: c.var.auth.user.localUserId },
+            );
+
+            return c.json(
+              {
+                updatedCount: result.updatedCount,
+                isHidden: result.isHidden,
+              },
+              200,
+            );
+          } catch (error) {
+            return tmsProviderLiveErrorResponse(c, error);
+          }
+        }
+
+        const project = await getOwnedProject(c.var.auth, params.projectId);
+        if (!project) {
+          return projectNotFoundResponse(c);
+        }
+
+        const result = await setNativeProjectContentEditorStringsHidden({
+          organizationId: c.var.auth.organization.localOrganizationId,
+          projectId: params.projectId,
+          translationKeyIds: body.externalStringIds,
+          isHidden: body.isHidden,
+          sourcePath: body.sourcePath,
+        });
+
+        return c.json(
+          {
+            updatedCount: result.updatedCount,
+            isHidden: body.isHidden,
+          },
+          200,
+        );
+      },
+    )
+    .post(
+      "/:projectId/files/detail/cat/strings/locked",
+      validateProjectParams,
+      validateProjectFileContentEditorLockedStringsBody,
+      async (c) => {
+        if (!isWriteBackTranslationAllowed(c.var.auth.membership.role)) {
+          return projectForbiddenResponse(c);
+        }
+
+        const params = c.req.valid("param");
+        const body = c.req.valid("json");
+        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind === "provider_unavailable") {
+          return providerProjectUnavailableResponse(c, target);
+        }
+
+        if (target.kind !== "provider") {
+          const project = await getOwnedProject(c.var.auth, params.projectId);
+          if (!project) {
+            return projectNotFoundResponse(c);
+          }
+        }
+
+        const result = await setCatSegmentLocks({
+          organizationId: c.var.auth.organization.localOrganizationId,
+          projectId: params.projectId,
+          targetLocale: body.targetLocale,
+          externalStringIds: body.externalStringIds,
+          isLocked: body.isLocked,
+          actorUserId: c.var.auth.user.localUserId,
+        });
+
+        return c.json({ contentEditorSegmentLock: result }, 200);
+      },
+    )
+    .post(
+      "/:projectId/files/detail/cat/segments/:externalStringId/max-length",
+      validateProjectParams,
+      validateProjectFileContentEditorSegmentParams,
+      validateProjectFileContentEditorMaxLengthBody,
+      async (c) => {
+        if (!isWriteBackTranslationAllowed(c.var.auth.membership.role)) {
+          return projectForbiddenResponse(c);
+        }
+
+        const params = c.req.valid("param");
+        const body = c.req.valid("json");
+        if (params.externalStringId !== body.externalStringId) {
+          return invalidProjectPayloadResponse(c);
+        }
+
+        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind === "provider_unavailable") {
+          return providerProjectUnavailableResponse(c, target);
+        }
+
+        if (target.kind === "provider") {
+          return badRequestResponse(
+            c,
+            "provider_cat_unsupported",
+            "Max length can only be updated for native CAT.",
+          );
+        }
+
+        const project = await getOwnedProject(c.var.auth, params.projectId);
+        if (!project) {
+          return projectNotFoundResponse(c);
+        }
+
+        const result = await setNativeProjectContentEditorKeyMaxLength({
+          organizationId: c.var.auth.organization.localOrganizationId,
+          projectId: params.projectId,
+          translationKeyId: body.externalStringId,
+          maxLength: body.maxLength,
+          sourcePath: body.sourcePath,
+        });
+
+        if (!result.updated) {
+          return notFoundResponse(c, "translation_key_not_found");
+        }
+
+        return c.json(
+          {
+            segment: {
+              externalStringId: body.externalStringId,
+              ...(result.maxLength != null && result.maxLength > 0
+                ? { maxLength: result.maxLength }
+                : {}),
+            },
+          },
+          200,
+        );
+      },
+    )
+    .post(
+      "/:projectId/files/detail/cat/images/regenerate",
+      validateProjectParams,
+      validateProjectFileContentEditorImageRegenerateBody,
+      async (c) => {
+        if (!isAiActionAllowed(c.var.auth.membership.role)) {
+          return projectForbiddenResponse(c);
+        }
+
+        const params = c.req.valid("param");
+        const body = c.req.valid("json");
+        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind === "provider_unavailable") {
+          return providerProjectUnavailableResponse(c, target);
+        }
+        if (target.kind === "provider") {
+          return badRequestResponse(
+            c,
+            "provider_cat_unsupported",
+            "Image regeneration is only available for workspace files.",
+          );
+        }
+
+        const project = await getOwnedProjectRecord(c.var.auth, params.projectId);
+        if (!project) {
+          return projectNotFoundResponse(c);
+        }
+
+        const organizationSlug =
+          c.var.auth.organization.slug ?? c.var.auth.organization.localOrganizationId;
+        const organizationId = c.var.auth.organization.localOrganizationId;
+
+        // File-backed segments may be locked under sourceFile.id or binary:/image:/video:
+        // aliases. Expand aliases before the write so omitting or aliasing externalStringId
+        // cannot bypass a lock (status already uses fileBackedCatSegmentIds).
+        const fileBackedSourceFile = inferSupportedWholeFileTranslationFileFormat(body.sourcePath)
+          ? await getRepositorySourceFileByPath({
+              organizationId,
+              projectId: params.projectId,
+              sourcePath: body.sourcePath,
+            })
+          : null;
+        const isFileBackedAsset = Boolean(
+          inferSupportedWholeFileTranslationFileFormat(body.sourcePath),
+        );
+        const lockedImageResponse = await contentEditorSegmentLockedResponse(c, {
+          organizationId,
+          projectId: params.projectId,
+          targetLocale: body.targetLocale,
+          externalStringId: body.externalStringId,
+          ...(isFileBackedAsset
+            ? {
+                externalStringIds: fileBackedCatSegmentIds(
+                  fileBackedSourceFile?.id,
+                  body.sourcePath,
+                ),
+              }
+            : {}),
+        });
+        if (lockedImageResponse) {
+          return lockedImageResponse;
+        }
+
+        if (inferSupportedVideoTranslationFileFormat(body.sourcePath)) {
+          const sourceFile = fileBackedSourceFile;
+          if (!sourceFile) {
+            return badRequestResponse(
+              c,
+              "source_file_not_found",
+              "Source file not found for the given path",
+            );
+          }
+
+          const latestVersion = await getLatestRepositorySourceFileVersion({
+            organizationId,
+            projectId: params.projectId,
+            sourcePath: body.sourcePath,
+          });
+          if (!latestVersion?.storedFileId) {
+            return badRequestResponse(c, "source_bytes_missing", "Source video bytes are missing");
+          }
+
+          const result = await localizeAndStoreVideoVariant({
+            organizationId,
+            projectId: params.projectId,
+            sourcePath: body.sourcePath,
+            targetLocale: body.targetLocale,
+            sourceLocale: project.sourceLocale,
+            sourceStoredFileId: latestVersion.storedFileId,
+            repositorySourceFileId: sourceFile.id,
+            instructions: body.instructions,
+            provenance: "agent",
+            createdByUserId: c.var.auth.user.localUserId,
+            force: body.force,
+          });
+
+          if (!result.ok) {
+            return badRequestResponse(c, result.error.code, "Video regeneration failed");
+          }
+
+          const targetAssetUrl = result.value.storedFileId
+            ? projectVideoAssetPath({
+                organizationSlug,
+                projectId: params.projectId,
+                fileId: result.value.storedFileId,
+              })
+            : null;
+
+          return c.json(
+            {
+              imageVariant: {
+                id: result.value.id,
+                status: result.value.status,
+                targetAssetUrl,
+                storedFileId: result.value.storedFileId,
+              },
+            },
+            200,
+          );
+        }
+
+        if (inferSupportedImageTranslationFileFormat(body.sourcePath)) {
+          const sourceFile = fileBackedSourceFile;
+          if (!sourceFile) {
+            return badRequestResponse(
+              c,
+              "source_file_not_found",
+              "Source file not found for the given path",
+            );
+          }
+
+          const latestVersion = await getLatestRepositorySourceFileVersion({
+            organizationId,
+            projectId: params.projectId,
+            sourcePath: body.sourcePath,
+          });
+          if (!latestVersion?.storedFileId) {
+            return badRequestResponse(c, "source_bytes_missing", "Source image bytes are missing");
+          }
+
+          const result = await localizeAndStoreImageVariant({
+            organizationId,
+            projectId: params.projectId,
+            sourcePath: body.sourcePath,
+            targetLocale: body.targetLocale,
+            sourceLocale: project.sourceLocale,
+            sourceStoredFileId: latestVersion.storedFileId,
+            repositorySourceFileId: sourceFile.id,
+            instructions: body.instructions,
+            provenance: "agent",
+            createdByUserId: c.var.auth.user.localUserId,
+            force: body.force,
+          });
+
+          if (!result.ok) {
+            return badRequestResponse(c, result.error.code, "Image regeneration failed");
+          }
+
+          const targetAssetUrl = result.value.storedFileId
+            ? projectImageAssetPath({
+                organizationSlug,
+                projectId: params.projectId,
+                fileId: result.value.storedFileId,
+              })
+            : null;
+
+          return c.json(
+            {
+              imageVariant: {
+                id: result.value.id,
+                status: result.value.status,
+                targetAssetUrl,
+                storedFileId: result.value.storedFileId,
+              },
+            },
+            200,
+          );
+        }
+
+        if (!body.externalStringId) {
+          return badRequestResponse(
+            c,
+            "external_string_id_required",
+            "externalStringId is required for URL-backed image regeneration",
+          );
+        }
+
+        const translationKey = await getNativeContentEditorTranslationKey({
+          organizationId,
+          projectId: params.projectId,
+          translationKeyId: body.externalStringId,
+        });
+        if (translationKey && isNativeVideoUrlKey(translationKey)) {
+          const videoResult = await localizeVideoUrlTranslation({
+            organizationId,
+            projectId: params.projectId,
+            translationKeyId: body.externalStringId,
+            targetLocale: body.targetLocale,
+            sourceLocale: project.sourceLocale,
+            instructions: body.instructions,
+            actorUserId: c.var.auth.user.localUserId,
+            force: body.force,
+          });
+
+          if (!videoResult.ok) {
+            return badRequestResponse(c, videoResult.error.code, "Video URL regeneration failed");
+          }
+
+          return c.json(
+            {
+              translation: {
+                text: videoResult.value.translation.text,
+                externalTranslationId: videoResult.value.translation.id,
+                isApproved: videoResult.value.translation.status === "approved",
+                contentKind: "video_url" as const,
+                targetAssetUrl: videoResult.value.assetUrl,
+                status: videoResult.value.translation.status,
+              },
+            },
+            200,
+          );
+        }
+
+        const result = await localizeImageUrlTranslation({
+          organizationId,
+          projectId: params.projectId,
+          translationKeyId: body.externalStringId,
+          targetLocale: body.targetLocale,
+          sourceLocale: project.sourceLocale,
+          instructions: body.instructions,
+          actorUserId: c.var.auth.user.localUserId,
+          force: body.force,
+        });
+
+        if (!result.ok) {
+          return badRequestResponse(c, result.error.code, "Image URL regeneration failed");
+        }
+
+        return c.json(
+          {
+            translation: {
+              text: result.value.translation.text,
+              externalTranslationId: result.value.translation.id,
+              isApproved: result.value.translation.status === "approved",
+              contentKind: "image_url" as const,
+              targetAssetUrl: result.value.assetUrl,
+              status: result.value.translation.status,
+            },
+          },
+          200,
+        );
+      },
+    )
+    .post(
+      "/:projectId/files/detail/cat/images/upload",
+      validateProjectParams,
+      bodyLimit({
+        maxSize: maxProjectFileUploadBytes,
+        onError: (c) => badRequestResponse(c, "file_upload_too_large", "File upload is too large"),
+      }),
+      async (c) => {
+        if (!isWriteBackTranslationAllowed(c.var.auth.membership.role)) {
+          return projectForbiddenResponse(c);
+        }
+
+        const params = c.req.valid("param");
+        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind === "provider_unavailable") {
+          return providerProjectUnavailableResponse(c, target);
+        }
+
+        const form = await c.req.parseBody({ all: true });
+        const sourcePath = asString(form.sourcePath);
+        const targetLocale = asString(form.targetLocale);
+        const externalStringId = asString(form.externalStringId);
+        const externalResourceId = asString(form.externalResourceId);
+        const forceRaw = asString(form.force);
+        const force = forceRaw === "true" || forceRaw === "1";
+        const file = asFile(form.file);
+
+        if (!sourcePath || !targetLocale || !file) {
+          return invalidProjectPayloadResponse(c);
+        }
+
+        const organizationSlug =
+          c.var.auth.organization.slug ?? c.var.auth.organization.localOrganizationId;
+        const organizationId = c.var.auth.organization.localOrganizationId;
+        const isFileBackedUpload =
+          target.kind !== "provider" &&
+          Boolean(inferSupportedWholeFileTranslationFileFormat(sourcePath));
+        const fileBackedUploadSourceFile = isFileBackedUpload
+          ? await getRepositorySourceFileByPath({
+              organizationId,
+              projectId: params.projectId,
+              sourcePath,
+            })
+          : null;
+        const lockedUploadResponse = await contentEditorSegmentLockedResponse(c, {
+          organizationId,
+          projectId: params.projectId,
+          targetLocale,
+          externalStringId,
+          ...(isFileBackedUpload
+            ? {
+                externalStringIds: fileBackedCatSegmentIds(
+                  fileBackedUploadSourceFile?.id,
+                  sourcePath,
+                ),
+              }
+            : {}),
+        });
+        if (lockedUploadResponse) {
+          return lockedUploadResponse;
+        }
+
+        const content = Buffer.from(await file.arrayBuffer());
+        const contentType = file.type || sourceContentType(file.name || sourcePath);
+
+        if (target.kind === "provider") {
+          if (!externalStringId) {
+            return badRequestResponse(
+              c,
+              "external_string_id_required",
+              "externalStringId is required for URL-backed image upload",
+            );
+          }
+
+          if (!externalResourceId) {
+            return badRequestResponse(
+              c,
+              "external_resource_id_required",
+              "externalResourceId is required for provider image upload",
+            );
+          }
+
+          if (inferSupportedVideoTranslationFileFormat(sourcePath)) {
+            return badRequestResponse(
+              c,
+              "provider_cat_unsupported",
+              "File-backed video upload is only available for workspace files.",
+            );
+          }
+
+          if (inferSupportedImageTranslationFileFormat(sourcePath)) {
+            return badRequestResponse(
+              c,
+              "provider_cat_unsupported",
+              "File-backed image upload is only available for workspace files.",
+            );
+          }
+
+          const ensured = await ensureOrganizationProjectRecord({
+            organizationId,
+            projectId: params.projectId,
+            userId: c.var.auth.user.localUserId,
+          });
+          if (isErr(ensured)) {
+            return projectNotFoundResponse(c);
+          }
+
+          const stored = await storeExternalContentEditorImageUpload({
+            organizationId,
+            projectId: ensured.value,
+            externalStringId,
+            externalResourceId,
+            sourcePath,
+            targetLocale,
+            content,
+            contentType,
+            filename: file.name || "image.png",
+            actorUserId: c.var.auth.user.localUserId,
+          });
+
+          let translation;
+          try {
+            translation = await saveTmsProviderLiveCatTranslation(
+              organizationId,
+              target.externalProjectId,
+              sourcePath,
+              {
+                targetLocale,
+                externalStringId,
+                text: stored.assetUrl,
+                externalResourceId,
+              },
+              { actorUserId: c.var.auth.user.localUserId },
+            );
+          } catch (error) {
+            await cleanupFailedExternalContentEditorImageUpload({
+              organizationId,
+              projectId: ensured.value,
+              storedFileId: stored.storedFileId,
+            });
+            return tmsProviderLiveErrorResponse(c, error);
+          }
+
+          if (!translation) {
+            await cleanupFailedExternalContentEditorImageUpload({
+              organizationId,
+              projectId: ensured.value,
+              storedFileId: stored.storedFileId,
+            });
+            return projectNotFoundResponse(c);
+          }
+
+          // Overlay is local metadata after a committed provider write-back.
+          // Never delete public media here — the provider already points at stored.assetUrl.
+          try {
+            await setExternalContentEditorStringTreatAsImage({
+              organizationId,
+              projectId: params.projectId,
+              sourcePath,
+              externalResourceId,
+              externalStringId,
+              treatAsImage: true,
+              actorUserId: c.var.auth.user.localUserId,
+            });
+          } catch {
+            // Best-effort: write-back already committed; CAT can still treat via URL heuristic.
+          }
+
+          return c.json(
+            {
+              translation: {
+                text: translation.text,
+                externalTranslationId: translation.externalTranslationId,
+                isApproved: translation.isApproved,
+                contentKind: "image_url" as const,
+                targetAssetUrl: stored.assetUrl,
+              },
+            },
+            200,
+          );
+        }
+
+        const project = await getOwnedProject(c.var.auth, params.projectId);
+        if (!project) {
+          return projectNotFoundResponse(c);
+        }
+
+        if (inferSupportedVideoTranslationFileFormat(sourcePath)) {
+          const sourceFile = fileBackedUploadSourceFile;
+          if (!sourceFile) {
+            return badRequestResponse(
+              c,
+              "source_file_not_found",
+              "Source file not found for the given path",
+            );
+          }
+
+          const result = await replaceVideoVariantBytes({
+            organizationId,
+            projectId: params.projectId,
+            sourcePath,
+            targetLocale,
+            content,
+            contentType,
+            filename: file.name || path.basename(sourcePath),
+            repositorySourceFileId: sourceFile.id,
+            createdByUserId: c.var.auth.user.localUserId,
+            force,
+          });
+
+          if (!result.ok) {
+            return badRequestResponse(c, result.error.code, "File upload failed");
+          }
+
+          const targetAssetUrl = result.value.storedFileId
+            ? projectVideoAssetPath({
+                organizationSlug,
+                projectId: params.projectId,
+                fileId: result.value.storedFileId,
+              })
+            : null;
+
+          return c.json(
+            {
+              imageVariant: {
+                id: result.value.id,
+                status: result.value.status,
+                targetAssetUrl,
+                storedFileId: result.value.storedFileId,
+              },
+            },
+            200,
+          );
+        }
+
+        if (inferSupportedWholeFileTranslationFileFormat(sourcePath)) {
+          const sourceFile = fileBackedUploadSourceFile;
+          if (!sourceFile) {
+            return badRequestResponse(
+              c,
+              "source_file_not_found",
+              "Source file not found for the given path",
+            );
+          }
+
+          const result = await replaceImageVariantBytes({
+            organizationId,
+            projectId: params.projectId,
+            sourcePath,
+            targetLocale,
+            content,
+            contentType,
+            filename: file.name || path.basename(sourcePath),
+            repositorySourceFileId: sourceFile.id,
+            createdByUserId: c.var.auth.user.localUserId,
+            force,
+          });
+
+          if (!result.ok) {
+            return badRequestResponse(c, result.error.code, "File upload failed");
+          }
+
+          const targetAssetUrl = result.value.storedFileId
+            ? projectImageAssetPath({
+                organizationSlug,
+                projectId: params.projectId,
+                fileId: result.value.storedFileId,
+              })
+            : null;
+
+          return c.json(
+            {
+              imageVariant: {
+                id: result.value.id,
+                status: result.value.status,
+                targetAssetUrl,
+                storedFileId: result.value.storedFileId,
+              },
+            },
+            200,
+          );
+        }
+
+        if (!externalStringId) {
+          return badRequestResponse(
+            c,
+            "external_string_id_required",
+            "externalStringId is required for URL-backed image upload",
+          );
+        }
+
+        const translationKey = await getNativeContentEditorTranslationKey({
+          organizationId,
+          projectId: params.projectId,
+          translationKeyId: externalStringId,
+        });
+        if (translationKey && isNativeVideoUrlKey(translationKey)) {
+          const videoResult = await replaceVideoUrlTranslationBytes({
+            organizationId,
+            projectId: params.projectId,
+            translationKeyId: externalStringId,
+            targetLocale,
+            content,
+            contentType,
+            filename: file.name || "video.mp4",
+            actorUserId: c.var.auth.user.localUserId,
+            force,
+          });
+
+          if (!videoResult.ok) {
+            return badRequestResponse(c, videoResult.error.code, "Video URL upload failed");
+          }
+
+          return c.json(
+            {
+              translation: {
+                text: videoResult.value.translation.text,
+                externalTranslationId: videoResult.value.translation.id,
+                isApproved: videoResult.value.translation.status === "approved",
+                contentKind: "video_url" as const,
+                targetAssetUrl: videoResult.value.assetUrl,
+                status: videoResult.value.translation.status,
+              },
+            },
+            200,
+          );
+        }
+
+        const result = await replaceImageUrlTranslationBytes({
+          organizationId,
+          projectId: params.projectId,
+          translationKeyId: externalStringId,
+          targetLocale,
+          content,
+          contentType,
+          filename: file.name || "image.png",
+          actorUserId: c.var.auth.user.localUserId,
+          force,
+        });
+
+        if (!result.ok) {
+          return badRequestResponse(c, result.error.code, "Image URL upload failed");
+        }
+
+        return c.json(
+          {
+            translation: {
+              text: result.value.translation.text,
+              externalTranslationId: result.value.translation.id,
+              isApproved: result.value.translation.status === "approved",
+              contentKind: "image_url" as const,
+              targetAssetUrl: result.value.assetUrl,
+              status: result.value.translation.status,
+            },
+          },
+          200,
+        );
+      },
+    )
+    .patch(
+      "/:projectId/files/detail/cat/images/status",
+      validateProjectParams,
+      validateProjectFileContentEditorImageStatusBody,
+      async (c) => {
+        if (!isWriteBackTranslationAllowed(c.var.auth.membership.role)) {
+          return projectForbiddenResponse(c);
+        }
+
+        const params = c.req.valid("param");
+        const body = c.req.valid("json");
+        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind === "provider_unavailable") {
+          return providerProjectUnavailableResponse(c, target);
+        }
+        if (target.kind === "provider") {
+          return badRequestResponse(
+            c,
+            "provider_cat_unsupported",
+            "Image status updates are only available for workspace files.",
+          );
+        }
+
+        const project = await getOwnedProject(c.var.auth, params.projectId);
+        if (!project) {
+          return projectNotFoundResponse(c);
+        }
+
+        const organizationId = c.var.auth.organization.localOrganizationId;
+        const organizationSlug =
+          c.var.auth.organization.slug ?? c.var.auth.organization.localOrganizationId;
+
+        const sourceFile = await getRepositorySourceFileByPath({
+          organizationId,
+          projectId: params.projectId,
+          sourcePath: body.sourcePath,
+        });
+        const lockedImageStatusResponse = await contentEditorSegmentLockedResponse(c, {
+          organizationId,
+          projectId: params.projectId,
+          targetLocale: body.targetLocale,
+          externalStringIds: fileBackedCatSegmentIds(sourceFile?.id, body.sourcePath),
+        });
+        if (lockedImageStatusResponse) {
+          return lockedImageStatusResponse;
+        }
+
+        if (inferSupportedVideoTranslationFileFormat(body.sourcePath)) {
+          const result = await updateVideoVariantStatus({
+            organizationId,
+            projectId: params.projectId,
+            sourcePath: body.sourcePath,
+            targetLocale: body.targetLocale,
+            status: body.status,
+            actorUserId: c.var.auth.user.localUserId,
+          });
+
+          if (!result.ok) {
+            return badRequestResponse(c, result.error.code, "File variant not found");
+          }
+
+          const targetAssetUrl = result.value.storedFileId
+            ? projectVideoAssetPath({
+                organizationSlug,
+                projectId: params.projectId,
+                fileId: result.value.storedFileId,
+              })
+            : null;
+
+          return c.json(
+            {
+              imageVariant: {
+                id: result.value.id,
+                status: result.value.status,
+                targetAssetUrl,
+                storedFileId: result.value.storedFileId,
+              },
+            },
+            200,
+          );
+        }
+
+        if (inferSupportedWholeFileTranslationFileFormat(body.sourcePath)) {
+          const result = await updateImageVariantStatus({
+            organizationId,
+            projectId: params.projectId,
+            sourcePath: body.sourcePath,
+            targetLocale: body.targetLocale,
+            status: body.status,
+            actorUserId: c.var.auth.user.localUserId,
+          });
+
+          if (!result.ok) {
+            return badRequestResponse(c, result.error.code, "File variant not found");
+          }
+
+          const targetAssetUrl = result.value.storedFileId
+            ? projectImageAssetPath({
+                organizationSlug,
+                projectId: params.projectId,
+                fileId: result.value.storedFileId,
+              })
+            : null;
+
+          return c.json(
+            {
+              imageVariant: {
+                id: result.value.id,
+                status: result.value.status,
+                targetAssetUrl,
+                storedFileId: result.value.storedFileId,
+              },
+            },
+            200,
+          );
+        }
+
+        return badRequestResponse(
+          c,
+          "image_status_unsupported",
+          "Use translations/status for URL-backed image keys.",
+        );
+      },
+    )
+    .post(
+      "/:projectId/files/detail/cat/segments/:externalStringId/treat-as-image",
+      validateProjectParams,
+      validateProjectFileContentEditorSegmentParams,
+      validateProjectFileContentEditorTreatAsImageBody,
+      async (c) => {
+        if (!isWriteBackTranslationAllowed(c.var.auth.membership.role)) {
+          return projectForbiddenResponse(c);
+        }
+
+        const params = c.req.valid("param");
+        const body = c.req.valid("json");
+        if (params.externalStringId !== body.externalStringId) {
+          return invalidProjectPayloadResponse(c);
+        }
+
+        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind === "provider_unavailable") {
+          return providerProjectUnavailableResponse(c, target);
+        }
+
+        if (target.kind === "provider") {
+          if (!body.externalResourceId) {
+            return badRequestResponse(
+              c,
+              "external_resource_id_required",
+              "externalResourceId is required for provider treat-as-image",
+            );
+          }
+
+          const result = await setExternalContentEditorStringTreatAsImage({
+            organizationId: c.var.auth.organization.localOrganizationId,
+            projectId: params.projectId,
+            sourcePath: body.sourcePath,
+            externalResourceId: body.externalResourceId,
+            externalStringId: body.externalStringId,
+            treatAsImage: body.treatAsImage,
+            actorUserId: c.var.auth.user.localUserId,
+          });
+
+          if (!result.ok) {
+            return badRequestResponse(c, result.error.code, "Failed to update image mode");
+          }
+
+          // Source text is not stored on the overlay; the client already has it.
+          // Prefer looksLikeImageUrl true when treating as image so the editor stays in image mode.
+          return c.json(
+            {
+              segment: {
+                externalStringId: body.externalStringId,
+                contentKind: body.treatAsImage ? ("image_url" as const) : ("text" as const),
+                looksLikeImageUrl: body.treatAsImage,
+                ...(body.treatAsImage ? { sourceAssetUrl: null as string | null } : {}),
+              },
+            },
+            200,
+          );
+        }
+
+        const project = await getOwnedProject(c.var.auth, params.projectId);
+        if (!project) {
+          return projectNotFoundResponse(c);
+        }
+
+        const result = await setTranslationKeyTreatAsImage({
+          organizationId: c.var.auth.organization.localOrganizationId,
+          projectId: params.projectId,
+          translationKeyId: body.externalStringId,
+          treatAsImage: body.treatAsImage,
+        });
+
+        if (!result.ok) {
+          return badRequestResponse(c, result.error.code, "Translation key not found");
+        }
+
+        return c.json(
+          {
+            segment: {
+              externalStringId: result.value.id,
+              key: result.value.key,
+              sourceText: result.value.sourceText,
+              contentKind: isImageUrlContentKind(result.value.metadata)
+                ? ("image_url" as const)
+                : ("text" as const),
+              looksLikeImageUrl: looksLikeImageUrl(result.value.sourceText),
+              ...(isImageUrlContentKind(result.value.metadata)
+                ? { sourceAssetUrl: result.value.sourceText }
+                : {}),
+            },
+          },
+          200,
+        );
+      },
+    )
+    .post(
+      "/:projectId/files/detail/cat/segments/:externalStringId/treat-as-video",
+      validateProjectParams,
+      validateProjectFileContentEditorSegmentParams,
+      validateProjectFileContentEditorTreatAsVideoBody,
+      async (c) => {
+        if (!isWriteBackTranslationAllowed(c.var.auth.membership.role)) {
+          return projectForbiddenResponse(c);
+        }
+
+        const params = c.req.valid("param");
+        const body = c.req.valid("json");
+        if (params.externalStringId !== body.externalStringId) {
+          return invalidProjectPayloadResponse(c);
+        }
+
+        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind === "provider_unavailable") {
+          return providerProjectUnavailableResponse(c, target);
+        }
+        if (target.kind === "provider") {
+          return badRequestResponse(
+            c,
+            "provider_cat_unsupported",
+            "Treat as video is only available for workspace files.",
+          );
+        }
+
+        const project = await getOwnedProject(c.var.auth, params.projectId);
+        if (!project) {
+          return projectNotFoundResponse(c);
+        }
+
+        const result = await setTranslationKeyTreatAsVideo({
+          organizationId: c.var.auth.organization.localOrganizationId,
+          projectId: params.projectId,
+          translationKeyId: body.externalStringId,
+          treatAsVideo: body.treatAsVideo,
+        });
+
+        if (!result.ok) {
+          return badRequestResponse(c, result.error.code, "Translation key not found");
+        }
+
+        return c.json(
+          {
+            segment: {
+              externalStringId: result.value.id,
+              key: result.value.key,
+              sourceText: result.value.sourceText,
+              contentKind: isVideoUrlContentKind(result.value.metadata)
+                ? ("video_url" as const)
+                : ("text" as const),
+              looksLikeVideoUrl: looksLikeVideoUrl(result.value.sourceText),
+              ...(isVideoUrlContentKind(result.value.metadata)
+                ? { sourceAssetUrl: result.value.sourceText }
+                : {}),
+            },
+          },
+          200,
+        );
+      },
+    )
+    .get(
+      "/:projectId/files/detail",
+      validateProjectParams,
+      validateProjectFileDetailQuery,
+      async (c) => {
+        const params = c.req.valid("param");
+        const query = c.req.valid("query");
+        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind === "provider_unavailable") {
+          return providerProjectUnavailableResponse(c, target);
+        }
+
+        if (target.kind === "provider") {
+          try {
+            const file = await getTmsProviderLiveFileDetail(
+              c.var.auth.organization.localOrganizationId,
+              target.externalProjectId,
+              query.sourcePath,
+              {
+                actorUserId: c.var.auth.user.localUserId,
+                externalResourceId: query.externalResourceId,
+              },
+            );
+            if (!file) {
+              return projectNotFoundResponse(c);
+            }
+
+            return c.json({ file }, 200);
+          } catch (error) {
+            return tmsProviderLiveErrorResponse(c, error);
+          }
+        }
+
+        const project = await getOwnedProject(c.var.auth, params.projectId);
+        if (!project) {
+          scheduleProjectNotFoundDiagnostics({
+            auth: c.var.auth,
+            projectId: params.projectId,
+            route: "project.files.detail",
+          });
+          return projectNotFoundResponse(c);
+        }
+
+        const adapter = options.fileStorageAdapter ?? getFileStorageAdapter();
+        const organizationSlug =
+          c.var.auth.organization.slug ?? c.var.auth.organization.localOrganizationId;
+        const file = await getProjectFileDetail({
+          organizationId: c.var.auth.organization.localOrganizationId,
+          projectId: params.projectId,
+          sourcePath: query.sourcePath,
+          organizationSlug,
+          adapter,
+        });
+
+        if (!file) {
+          return projectNotFoundResponse(c);
+        }
+
+        return c.json({ file }, 200);
+      },
+    )
+    .post(
+      "/:projectId/files/string-context",
+      validateProjectParams,
+      validateProjectFileStringContextBody,
+      async (c) => {
+        const params = c.req.valid("param");
+        const body = c.req.valid("json");
+
+        if (!isAiActionAllowed(c.var.auth.membership.role)) {
+          return projectForbiddenResponse(c);
+        }
+
+        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind === "provider_unavailable") {
+          return providerProjectUnavailableResponse(c, target);
+        }
+
+        if (body.cachedOnly) {
+          const result = await lookupCachedProjectFileStringRepositoryContext({
+            organizationId: c.var.auth.organization.localOrganizationId,
+            projectId: params.projectId,
+            repositoryFullName: body.repositoryFullName ?? null,
+            sourcePath: body.sourcePath,
+            key: body.key,
+            text: body.text,
+          });
+
+          if (isErr(result)) {
+            stringContextRouteLogger.warn(
+              {
+                organizationId: c.var.auth.organization.localOrganizationId,
+                projectId: params.projectId,
+                stringKey: body.key,
+                code: result.error.code,
+              },
+              "project file string context lookup rejected",
+            );
+            return badRequestResponse(c, result.error.code, result.error.message);
+          }
+
+          stringContextRouteLogger.debug(
+            {
+              organizationId: c.var.auth.organization.localOrganizationId,
+              projectId: params.projectId,
+              stringKey: body.key,
+              cached: result.value.cached,
+              summaryLength: result.value.summary?.length ?? 0,
+            },
+            "project file string context lookup served",
+          );
+
+          return c.json({ stringContext: result.value }, 200);
+        }
+
+        const result = await lookupProjectFileStringRepositoryContext({
+          organizationId: c.var.auth.organization.localOrganizationId,
+          projectId: params.projectId,
+          repositoryFullName: body.repositoryFullName ?? null,
+          sourcePath: body.sourcePath,
+          key: body.key,
+          text: body.text,
+          context: body.context ?? null,
+          localUserId: c.var.auth.user.localUserId,
+          membershipRole: c.var.auth.membership.role,
+          displayName: null,
+          email: c.var.auth.user.email,
+          forceRefresh: body.forceRefresh ?? false,
+        });
+
+        if (isErr(result)) {
+          stringContextRouteLogger.warn(
+            {
+              organizationId: c.var.auth.organization.localOrganizationId,
+              projectId: params.projectId,
+              stringKey: body.key,
+              code: result.error.code,
+            },
+            "project file string context lookup rejected",
+          );
+          return badRequestResponse(c, result.error.code, result.error.message);
+        }
+
+        stringContextRouteLogger.debug(
+          {
+            organizationId: c.var.auth.organization.localOrganizationId,
+            projectId: params.projectId,
+            stringKey: body.key,
+            cached: result.value.cached,
+            summaryLength: result.value.summary?.length ?? 0,
+          },
+          "project file string context lookup served",
+        );
+
+        return c.json({ stringContext: result.value }, 200);
+      },
+    )
+    .get(
+      "/:projectId/files/translations/download",
+      validateProjectParams,
+      validator("query", (value, c) => {
+        const parsed = projectFileTranslationDownloadQuerySchema.safeParse(value);
+        if (!parsed.success) {
+          return invalidProjectPayloadResponse(c);
+        }
+        return parsed.data;
+      }),
+      async (c) => {
+        const params = c.req.valid("param");
+        const query = c.req.valid("query");
+        const organizationId = c.var.auth.organization.localOrganizationId;
+        const project = await getOwnedProject(c.var.auth, params.projectId);
+
+        if (!project) {
+          return projectNotFoundResponse(c);
+        }
+
+        const sourceFile = await getRepositorySourceFileByPath({
+          organizationId,
+          projectId: params.projectId,
+          sourcePath: query.sourcePath,
+        });
+        if (!sourceFile) {
+          return notFoundResponse(c, "source_file_not_found", "Source file not found");
+        }
+
+        const result = await loadProjectTranslationsAsPrefilledEntries({
+          organizationId,
+          projectId: params.projectId,
+          sourcePath: query.sourcePath,
+          targetLocale: query.locale,
+          includeAllSourceKeys: true,
+        });
+
+        if (result.truncated) {
+          return badRequestResponse(
+            c,
+            "source_file_too_large",
+            `Translation export exceeds the ${result.maxKeyCount} key limit.`,
+          );
+        }
+
+        if (result.loadedKeyCount === 0) {
+          return translationsNotFoundResponse(c);
+        }
+
+        const extension = path.extname(query.sourcePath);
+        const baseName = path.basename(query.sourcePath, extension);
+        const suffix = baseName.endsWith(`-${query.locale}`)
+          ? baseName
+          : `${baseName}-${query.locale}`;
+        const filename = extension ? `${suffix}${extension}` : `${suffix}.json`;
+        const content = JSON.stringify(result.prefilled, null, 2) + "\n";
+
+        return c.body(content, 200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
+        });
+      },
+    )
+    .get("/:projectId/files/branches", validateProjectParams, async (c) => {
       const params = c.req.valid("param");
+      const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+      if (target.kind === "provider_unavailable") {
+        return providerProjectUnavailableResponse(c, target);
+      }
+
+      if (target.kind !== "provider") {
+        return c.json({ branches: [] }, 200);
+      }
+
+      try {
+        const branches = await listTmsProviderLiveProjectBranches(
+          c.var.auth.organization.localOrganizationId,
+          target.externalProjectId,
+          { actorUserId: c.var.auth.user.localUserId },
+        );
+        return c.json({ branches }, 200);
+      } catch (error) {
+        return tmsProviderLiveErrorResponse(c, error);
+      }
+    })
+    .get("/:projectId/files", validateProjectParams, validateProjectFilesQuery, async (c) => {
+      const params = c.req.valid("param");
+      const query = c.req.valid("query");
+      const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+      if (target.kind === "provider_unavailable") {
+        return providerProjectUnavailableResponse(c, target);
+      }
+
+      if (target.kind === "provider") {
+        try {
+          const files = await listTmsProviderLiveFilesForProject(
+            c.var.auth.organization.localOrganizationId,
+            target.externalProjectId,
+            { limit: query.limit, branch: query.branch, actorUserId: c.var.auth.user.localUserId },
+          );
+          return c.json({ files }, 200);
+        } catch (error) {
+          return tmsProviderLiveErrorResponse(c, error);
+        }
+      }
+
+      const project = await getOwnedProject(c.var.auth, params.projectId);
+
+      if (!project) {
+        scheduleProjectNotFoundDiagnostics({
+          auth: c.var.auth,
+          projectId: params.projectId,
+          route: "project.files.list",
+        });
+        return projectNotFoundResponse(c);
+      }
+
+      const resourceTypes =
+        query.resourceType && query.resourceType !== "all"
+          ? ([query.resourceType] as ExternalTmsFileKeyMetadata["resourceType"][])
+          : undefined;
+
+      const files = await listFilteredProjectFiles({
+        organizationId: c.var.auth.organization.localOrganizationId,
+        projectId: params.projectId,
+        query: {
+          ...query,
+          origin: query.origin ?? "all",
+          resourceType: query.resourceType ?? "all",
+          providerKind: query.providerKind ?? "all",
+          locale: query.locale ?? "all",
+          syncState: query.syncState ?? "all",
+        },
+        resourceTypes,
+      });
+
+      return c.json({ files }, 200);
+    })
+    .post(
+      "/:projectId/files",
+      validateProjectParams,
+      bodyLimit({
+        maxSize: maxProjectFileUploadBytes,
+        onError: (c) => badRequestResponse(c, "file_upload_too_large", "File upload is too large"),
+      }),
+      async (c) => {
+        if (!isProjectMutationAllowed(c.var.auth.membership.role)) {
+          return projectForbiddenResponse(c);
+        }
+
+        const params = c.req.valid("param");
+        const project = await getOwnedProject(c.var.auth, params.projectId);
+
+        if (!project) {
+          scheduleProjectNotFoundDiagnostics({
+            auth: c.var.auth,
+            projectId: params.projectId,
+            route: "project.files.upload",
+          });
+          return projectNotFoundResponse(c);
+        }
+
+        const body = await c.req.parseBody({ all: true });
+        const parsed = projectFileUploadBodySchema.safeParse({
+          sourcePath: asString(body.sourcePath),
+          sourceHash: asString(body.sourceHash),
+          commitSha: asString(body.commitSha),
+          workflowRunId: asString(body.workflowRunId),
+        });
+
+        if (!parsed.success) {
+          return invalidProjectPayloadResponse(c);
+        }
+
+        const file = asFile(body.file);
+        if (!file) {
+          return invalidProjectPayloadResponse(c);
+        }
+
+        if (!inferSupportedSourceUploadFormat(parsed.data.sourcePath)) {
+          return unsupportedProjectFileResponse(c, parsed.data.sourcePath);
+        }
+
+        const adapter = options.fileStorageAdapter ?? getFileStorageAdapter();
+        let uploadedFile: typeof schema.storedFiles.$inferSelect | null = null;
+
+        const { storedFile, version } = await db
+          .transaction(async (tx) => {
+            uploadedFile = await createStoredFile({
+              organizationId: c.var.auth.organization.localOrganizationId,
+              projectId: params.projectId,
+              createdByUserId: c.var.auth.user.localUserId,
+              role: "source",
+              sourceKind: "repository_file",
+              filename: file.name,
+              contentType: file.type || sourceContentType(parsed.data.sourcePath),
+              content: await file.arrayBuffer(),
+              metadata: {
+                sourcePath: parsed.data.sourcePath,
+                sourceHash: parsed.data.sourceHash ?? null,
+                commitSha: parsed.data.commitSha ?? null,
+                workflowRunId: parsed.data.workflowRunId ?? null,
+                uploadSurface: "files_page",
+              },
+              adapter,
+              db: tx,
+            });
+
+            const version = await createRepositorySourceFileVersion({
+              storedFile: uploadedFile,
+              sourcePath: parsed.data.sourcePath,
+              sourceHash: parsed.data.sourceHash,
+              commitSha: parsed.data.commitSha,
+              workflowRunId: parsed.data.workflowRunId,
+              uploadedByUserId: c.var.auth.user.localUserId,
+              uploadSurface: "files_page",
+              db: tx,
+            });
+
+            return { storedFile: uploadedFile, version };
+          })
+          .catch(async (error) => {
+            if (uploadedFile) {
+              await adapter.delete({ keyOrUrl: uploadedFile.storageKey }).catch(() => undefined);
+            }
+            throw error;
+          });
+
+        void enqueueSourceFileIngestAfterUpload({
+          organizationId: c.var.auth.organization.localOrganizationId,
+          projectId: params.projectId,
+          storedFileId: storedFile.id,
+          sourceFileVersionId: version.id,
+          sourcePath: parsed.data.sourcePath,
+          sourceHash: parsed.data.sourceHash ?? storedFile.sha256,
+        }).catch((error) => {
+          projectFileRouteLogger.warn(
+            {
+              projectId: params.projectId,
+              sourceFileVersionId: version.id,
+              error: error instanceof Error ? error.message : "unknown",
+            },
+            "file-upload source ingest enqueue failed",
+          );
+        });
+
+        return c.json(
+          {
+            file: {
+              id: storedFile.id,
+              sourceFileVersionId: version.id,
+              filename: storedFile.filename,
+              contentType: storedFile.contentType,
+              byteSize: storedFile.byteSize,
+              sha256: storedFile.sha256,
+            },
+          },
+          201,
+        );
+      },
+    )
+    .post(
+      "/:projectId/files/translations/import",
+      validateProjectParams,
+      bodyLimit({
+        maxSize: maxProjectFileUploadBytes,
+        onError: (c) => badRequestResponse(c, "file_upload_too_large", "File upload is too large"),
+      }),
+      async (c) => {
+        if (!isWriteBackTranslationAllowed(c.var.auth.membership.role)) {
+          return projectForbiddenResponse(c);
+        }
+
+        const params = c.req.valid("param");
+        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind === "provider_unavailable") {
+          return providerProjectUnavailableResponse(c, target);
+        }
+
+        if (target.kind === "provider") {
+          return badRequestResponse(
+            c,
+            "provider_import_unsupported",
+            "Translation imports are only available for workspace files.",
+          );
+        }
+
+        const project = await getOwnedProjectRecord(c.var.auth, params.projectId);
+        if (!project) {
+          return projectNotFoundResponse(c);
+        }
+
+        const body = await c.req.parseBody({ all: true });
+        const parsed = projectFileTranslationImportBodySchema.safeParse({
+          sourcePath: asString(body.sourcePath),
+          locale: asString(body.locale),
+        });
+
+        if (!parsed.success) {
+          return invalidProjectPayloadResponse(c);
+        }
+
+        const file = asFile(body.file);
+        if (!file) {
+          return invalidProjectPayloadResponse(c);
+        }
+
+        if (!inferSupportedFileTranslationFileFormat(parsed.data.sourcePath)) {
+          return unsupportedProjectFileResponse(c, parsed.data.sourcePath);
+        }
+
+        if (!project.targetLocales.includes(parsed.data.locale)) {
+          return badRequestResponse(
+            c,
+            "invalid_target_locale",
+            "Locale is not a target locale of this project.",
+          );
+        }
+
+        const sourceFile = await getRepositorySourceFileByPath({
+          organizationId: c.var.auth.organization.localOrganizationId,
+          projectId: params.projectId,
+          sourcePath: parsed.data.sourcePath,
+        });
+        if (!sourceFile) {
+          return notFoundResponse(c, "source_file_not_found", "Source file not found");
+        }
+
+        const adapter = options.fileStorageAdapter ?? getFileStorageAdapter();
+        const storedFile = await createStoredFile({
+          organizationId: c.var.auth.organization.localOrganizationId,
+          projectId: params.projectId,
+          createdByUserId: c.var.auth.user.localUserId,
+          role: "reference",
+          sourceKind: "tms_file",
+          filename: file.name,
+          contentType: file.type || sourceContentType(parsed.data.sourcePath),
+          content: await file.arrayBuffer(),
+          metadata: {
+            sourcePath: parsed.data.sourcePath,
+            targetLocale: parsed.data.locale,
+            uploadSurface: "files_page_translation_import",
+          },
+          adapter,
+        });
+
+        try {
+          await translationFileImportQueue.enqueue({
+            organizationId: c.var.auth.organization.localOrganizationId,
+            projectId: params.projectId,
+            storedFileId: storedFile.id,
+            sourcePath: parsed.data.sourcePath,
+            targetLocale: parsed.data.locale,
+            actorUserId: c.var.auth.user.localUserId,
+          });
+        } catch (error) {
+          await db
+            .delete(schema.storedFiles)
+            .where(eq(schema.storedFiles.id, storedFile.id))
+            .catch(() => undefined);
+          await adapter.delete({ keyOrUrl: storedFile.storageKey }).catch(() => undefined);
+          throw error;
+        }
+
+        return c.json(
+          {
+            import: {
+              status: "queued" as const,
+              sourcePath: parsed.data.sourcePath,
+              locale: parsed.data.locale,
+            },
+          },
+          200,
+        );
+      },
+    )
+    .get("/:projectId/open-job-count", validateProjectParams, async (c) => {
+      const params = c.req.valid("param");
+      const organizationId = c.var.auth.organization.localOrganizationId;
+      const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+
+      if (target.kind === "provider_unavailable") {
+        return providerProjectUnavailableResponse(c, target);
+      }
+
+      if (target.kind === "provider") {
+        try {
+          const openJobCount = await countTmsProviderLiveOpenJobsForProject(
+            organizationId,
+            target.externalProjectId,
+            { actorUserId: c.var.auth.user.localUserId },
+          );
+          return c.json({ openJobCount }, 200);
+        } catch (error) {
+          return tmsProviderLiveErrorResponse(c, error);
+        }
+      }
+
+      const project = await getOwnedProject(c.var.auth, params.projectId);
+      if (!project) {
+        scheduleProjectNotFoundDiagnostics({
+          auth: c.var.auth,
+          projectId: params.projectId,
+          route: "project.open_job_count",
+        });
+        return projectNotFoundResponse(c);
+      }
+
+      const openJobCount = await countOpenJobs(c.var.auth, project.id);
+      return c.json({ openJobCount }, 200);
+    })
+    .get("/:projectId/content-editor-behavior", validateProjectParams, async (c) => {
+      const params = c.req.valid("param");
+      const project = await getOwnedProjectRecord(c.var.auth, params.projectId);
+      if (!project) return projectNotFoundResponse(c);
+
+      return c.json(
+        {
+          contentEditorBehavior: {
+            automaticallyGroupIdenticalStrings: project.automaticallyGroupIdenticalStrings,
+            groupingRevision: project.contentEditorGroupingRevision,
+            canManage: isProjectContentEditorBehaviorMutationAllowed(c.var.auth.membership.role),
+          },
+        },
+        200,
+      );
+    })
+    .get("/:projectId/content-editor-behavior/preview", validateProjectParams, async (c) => {
+      if (!isProjectContentEditorBehaviorMutationAllowed(c.var.auth.membership.role)) {
+        return projectForbiddenResponse(c);
+      }
+
+      const params = c.req.valid("param");
+      const project = await getOwnedProjectRecord(c.var.auth, params.projectId);
+      if (!project) return projectNotFoundResponse(c);
+
+      const preview = await previewIdenticalStringGrouping(
+        c.var.auth.organization.localOrganizationId,
+        project.id,
+      );
+      return c.json({ preview }, 200);
+    })
+    .patch(
+      "/:projectId/content-editor-behavior",
+      validateProjectParams,
+      validateUpdateProjectContentEditorBehaviorBody,
+      async (c) => {
+        if (!isProjectContentEditorBehaviorMutationAllowed(c.var.auth.membership.role)) {
+          return projectForbiddenResponse(c);
+        }
+
+        const params = c.req.valid("param");
+        const project = await getOwnedProjectRecord(c.var.auth, params.projectId);
+        if (!project) return projectNotFoundResponse(c);
+
+        const payload = c.req.valid("json");
+        const contentEditorBehavior = await updateProjectContentEditorGroupingPolicy({
+          organizationId: c.var.auth.organization.localOrganizationId,
+          projectId: project.id,
+          automaticallyGroupIdenticalStrings: payload.automaticallyGroupIdenticalStrings,
+          actorUserId: c.var.auth.user.localUserId,
+        });
+        if (!contentEditorBehavior) return projectNotFoundResponse(c);
+
+        return c.json(
+          {
+            contentEditorBehavior: {
+              ...contentEditorBehavior,
+              canManage: true,
+            },
+          },
+          200,
+        );
+      },
+    )
+    .get("/:projectId", validateProjectParams, async (c) => {
+      const rawPathProjectId = c.req.param("projectId");
+      const params = c.req.valid("param");
+      const encodedProject = parseProviderProjectId(params.projectId);
+      const organizationId = c.var.auth.organization.localOrganizationId;
+
+      projectDetailRouteLogger.info(
+        {
+          route: "project.detail",
+          organizationId,
+          actorUserId: c.var.auth.user.localUserId,
+          ...projectIdEncodingDiagnostics(rawPathProjectId, params.projectId),
+          parsedProviderKind: encodedProject?.providerKind ?? null,
+          parsedExternalProjectId: encodedProject?.externalProjectId ?? null,
+        },
+        "project detail lookup started",
+      );
+
+      const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+
+      projectDetailRouteLogger.info(
+        {
+          route: "project.detail",
+          organizationId,
+          projectId: params.projectId,
+          targetKind: target.kind,
+          ...(target.kind === "provider_unavailable"
+            ? { providerUnavailableError: target.error }
+            : {}),
+          ...(target.kind === "provider"
+            ? {
+                providerKind: target.providerKind,
+                externalProjectId: target.externalProjectId,
+                externalProjectIdIsNumeric: /^\d+$/.test(target.externalProjectId),
+              }
+            : {}),
+        },
+        "project resource target resolved",
+      );
+
+      if (target.kind === "provider_unavailable") {
+        projectDetailRouteLogger.warn(
+          {
+            route: "project.detail",
+            organizationId,
+            projectId: params.projectId,
+            providerUnavailableError: target.error,
+            providerUnavailableMessage: target.message,
+          },
+          "provider project unavailable for detail lookup",
+        );
+        return providerProjectUnavailableResponse(c, target);
+      }
+
+      if (target.kind === "provider") {
+        try {
+          projectDetailRouteLogger.info(
+            {
+              route: "project.detail",
+              organizationId,
+              projectId: params.projectId,
+              providerKind: target.providerKind,
+              externalProjectId: target.externalProjectId,
+            },
+            "fetching live provider project",
+          );
+
+          const project = await getTmsProviderLiveProject(
+            organizationId,
+            target.externalProjectId,
+            { actorUserId: c.var.auth.user.localUserId },
+          );
+          if (!project) {
+            projectDetailRouteLogger.warn(
+              {
+                route: "project.detail",
+                organizationId,
+                projectId: params.projectId,
+                providerKind: target.providerKind,
+                externalProjectId: target.externalProjectId,
+                liveLookupResult: "not_found",
+              },
+              "live provider project lookup returned no match",
+            );
+
+            const materializedProject = await getOwnedProjectRecord(c.var.auth, params.projectId);
+            projectDetailRouteLogger.info(
+              {
+                route: "project.detail",
+                organizationId,
+                projectId: params.projectId,
+                materializedFallbackAttempted: true,
+                materializedFallbackResult: materializedProject ? "found" : "not_found",
+                materializedProjectId: materializedProject?.id ?? null,
+                materializedExternalProjectId: materializedProject?.externalProjectId ?? null,
+                materializedExternalProviderKind: materializedProject?.externalProviderKind ?? null,
+                paramMatchesMaterializedId: materializedProject?.id === params.projectId,
+                externalIdMatchesMaterialized:
+                  materializedProject?.externalProjectId === target.externalProjectId,
+              },
+              "materialized project fallback evaluated",
+            );
+
+            if (materializedProject?.source === "external_tms") {
+              const openJobCount = await countOpenJobs(c.var.auth, materializedProject.id);
+              return c.json({ project: { ...materializedProject, openJobCount } }, 200);
+            }
+
+            scheduleProjectNotFoundDiagnostics({
+              auth: c.var.auth,
+              projectId: params.projectId,
+              route: "project.detail.provider",
+            });
+            return projectNotFoundResponse(c);
+          }
+
+          projectDetailRouteLogger.info(
+            {
+              route: "project.detail",
+              organizationId,
+              projectId: params.projectId,
+              providerKind: target.providerKind,
+              externalProjectId: target.externalProjectId,
+              liveLookupResult: "found",
+              liveProjectId: project.id,
+              liveExternalProjectId: project.externalProjectId,
+            },
+            "live provider project lookup succeeded",
+          );
+
+          return c.json({ project: { ...project, openJobCount: 0 } }, 200);
+        } catch (error) {
+          projectDetailRouteLogger.warn(
+            {
+              route: "project.detail",
+              organizationId,
+              projectId: params.projectId,
+              providerKind: target.providerKind,
+              externalProjectId: target.externalProjectId,
+              error: error instanceof Error ? error.message : "unknown_error",
+            },
+            "live provider project lookup failed",
+          );
+          return tmsProviderLiveErrorResponse(c, error);
+        }
+      }
+
       const project = await projectStore.getById(c.var.auth, params.projectId);
 
       if (!project) {
+        scheduleProjectNotFoundDiagnostics({
+          auth: c.var.auth,
+          projectId: params.projectId,
+          route: "project.detail",
+        });
         return projectNotFoundResponse(c);
       }
 
-      return c.json({ project }, 200);
+      const openJobCount = await countOpenJobs(c.var.auth, project.id);
+      return c.json({ project: { ...project, openJobCount } }, 200);
     })
     .patch("/:projectId", validateProjectParams, validateUpdateProjectBody, async (c) => {
       if (!isProjectMutationAllowed(c.var.auth.membership.role)) {
-        return forbiddenResponse(c);
+        return projectForbiddenResponse(c);
       }
 
       const params = c.req.valid("param");
       const payload = c.req.valid("json");
-      const project = await projectStore.update(c.var.auth, params.projectId, payload);
+      const updateResult = await projectStore.update(c.var.auth, params.projectId, payload);
+      if (isErr(updateResult)) {
+        if (updateResult.error.code === "invalid_project_team") {
+          return invalidProjectPayloadResponse(c);
+        }
 
+        if (updateResult.error.code === "identifier_taken") {
+          return conflictResponse(c, "identifier_taken", updateResult.error.message);
+        }
+
+        return badRequestResponse(c, updateResult.error.code, updateResult.error.message);
+      }
+
+      const project = updateResult.value;
       if (!project) {
         return projectNotFoundResponse(c);
       }
 
-      return c.json({ project }, 200);
+      const openJobCount = await countOpenJobs(c.var.auth, project.id);
+      return c.json({ project: { ...project, openJobCount } }, 200);
     })
     .delete("/:projectId", validateProjectParams, async (c) => {
       if (!isProjectMutationAllowed(c.var.auth.membership.role)) {
-        return forbiddenResponse(c);
+        return projectForbiddenResponse(c);
       }
 
       const params = c.req.valid("param");
-      const deleted = await projectStore.delete(c.var.auth, params.projectId);
+      const deleteResult = await deleteProjectWithTeamGlossaryGuard(c.var.auth, params.projectId);
 
-      if (!deleted) {
+      if (deleteResult === "team_project_required") {
+        return glossaryTeamProjectRequiredResponse(c);
+      }
+
+      if (deleteResult === "not_found") {
         return projectNotFoundResponse(c);
       }
 

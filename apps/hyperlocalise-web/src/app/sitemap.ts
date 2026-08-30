@@ -1,0 +1,166 @@
+/*
+ * Copyright (c) 2026 Hyperlocalise Pty Ltd
+ *
+ * Use of this software is governed by the Business Source License 1.1
+ * included in this application's LICENSE file.
+ *
+ * Change Date: Four years after publication of the applicable version.
+ *
+ * On the Change Date, in accordance with the Business Source License, use
+ * of this software will be governed by the GNU General Public License
+ * Version 2.0 or later.
+ */
+import { MetadataRoute } from "next";
+
+import { productSlugs } from "@/components/marketing/product/product-page-content";
+import { useCaseSlugs } from "@/components/marketing/use-case/use-case-page-content";
+import { SUPPORTED_APP_LOCALES, type AppLocale } from "@/lib/app-i18n/locales";
+import { getAllPosts, getPostBySlug, parseBlogPostDate } from "@/lib/blog/blog-post";
+import { getBlogPostPath } from "@/lib/blog/blog-post-path";
+import { listCompletedLocalisationAuditSlugs } from "@/lib/localisation-audit/store";
+import {
+  getLocalizedAbsoluteUrl,
+  getSitemapLanguageAlternates,
+} from "@/lib/seo/localized-alternates";
+import { SITE_URL } from "@/lib/seo/site-url";
+
+function localizedSitemapEntry({
+  locale,
+  path,
+  lastModified,
+  changeFrequency,
+  priority,
+  locales = SUPPORTED_APP_LOCALES,
+}: {
+  locale: AppLocale;
+  path: string;
+  lastModified: Date;
+  changeFrequency: NonNullable<MetadataRoute.Sitemap[number]["changeFrequency"]>;
+  priority: number;
+  locales?: readonly AppLocale[];
+}): MetadataRoute.Sitemap[number] {
+  return {
+    url: getLocalizedAbsoluteUrl(locale, path),
+    lastModified,
+    changeFrequency,
+    priority,
+    alternates: {
+      languages: getSitemapLanguageAlternates(path, locales),
+    },
+  };
+}
+
+export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
+  const now = new Date();
+  const localizedStaticPaths = [
+    { path: "/", changeFrequency: "weekly" as const, priority: 1 },
+    { path: "/pricing", changeFrequency: "weekly" as const, priority: 0.9 },
+    { path: "/company", changeFrequency: "monthly" as const, priority: 0.8 },
+    { path: "/startups", changeFrequency: "monthly" as const, priority: 0.8 },
+    { path: "/localisation-audit", changeFrequency: "weekly" as const, priority: 0.85 },
+    { path: "/terms", changeFrequency: "monthly" as const, priority: 0.5 },
+    { path: "/privacy", changeFrequency: "monthly" as const, priority: 0.5 },
+  ];
+
+  const localizedStaticEntries: MetadataRoute.Sitemap = SUPPORTED_APP_LOCALES.flatMap((locale) =>
+    localizedStaticPaths.map(({ path, changeFrequency, priority }) =>
+      localizedSitemapEntry({ locale, path, lastModified: now, changeFrequency, priority }),
+    ),
+  );
+
+  const productEntries: MetadataRoute.Sitemap = SUPPORTED_APP_LOCALES.flatMap((locale) =>
+    productSlugs.map((slug) =>
+      localizedSitemapEntry({
+        locale,
+        path: `/product/${slug}`,
+        lastModified: now,
+        changeFrequency: "monthly",
+        priority: 0.8,
+      }),
+    ),
+  );
+
+  const useCaseEntries: MetadataRoute.Sitemap = SUPPORTED_APP_LOCALES.flatMap((locale) =>
+    useCaseSlugs.map((slug) =>
+      localizedSitemapEntry({
+        locale,
+        path: `/use-cases/${slug}`,
+        lastModified: now,
+        changeFrequency: "monthly",
+        priority: 0.8,
+      }),
+    ),
+  );
+
+  const blogIndexEntries: MetadataRoute.Sitemap = SUPPORTED_APP_LOCALES.map((locale) =>
+    localizedSitemapEntry({
+      locale,
+      path: "/blog",
+      lastModified: now,
+      changeFrequency: "weekly",
+      priority: 0.7,
+    }),
+  );
+
+  const blogPostEntries: MetadataRoute.Sitemap = SUPPORTED_APP_LOCALES.flatMap((locale) =>
+    getAllPosts(locale).flatMap((post) => {
+      const postPath = getBlogPostPath(locale, post.slug);
+      if (!postPath) {
+        return [];
+      }
+
+      const lastModified = parseBlogPostDate(post.date);
+      if (!lastModified) {
+        return [];
+      }
+
+      const availableLocales = SUPPORTED_APP_LOCALES.filter(
+        (candidateLocale) => getPostBySlug(post.slug, candidateLocale) != null,
+      );
+
+      return [
+        localizedSitemapEntry({
+          locale,
+          path: `/blog/${post.slug}`,
+          lastModified,
+          changeFrequency: "monthly",
+          priority: 0.7,
+          locales: availableLocales,
+        }),
+      ];
+    }),
+  );
+
+  let auditEntries: MetadataRoute.Sitemap = [];
+  try {
+    const audits = await listCompletedLocalisationAuditSlugs(200);
+    auditEntries = SUPPORTED_APP_LOCALES.flatMap((locale) =>
+      audits.map((audit) =>
+        localizedSitemapEntry({
+          locale,
+          path: `/localisation-audit/${audit.domainSlug}`,
+          lastModified: audit.completedAt ?? now,
+          changeFrequency: "monthly",
+          priority: 0.6,
+        }),
+      ),
+    );
+  } catch {
+    auditEntries = [];
+  }
+
+  return [
+    ...localizedStaticEntries,
+    {
+      url: `${SITE_URL}/install`,
+      lastModified: now,
+      changeFrequency: "weekly",
+      priority: 0.8,
+    },
+    ...productEntries,
+    ...useCaseEntries,
+    ...blogIndexEntries,
+    ...blogPostEntries,
+    ...auditEntries,
+  ];
+}

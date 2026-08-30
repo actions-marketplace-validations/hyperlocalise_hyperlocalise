@@ -1,10 +1,11 @@
 package translationfileparser
 
 import (
+	"bytes"
+	"cmp"
 	"crypto/sha256"
-	"encoding/hex"
-	"fmt"
-	"sort"
+	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -38,19 +39,22 @@ func parseMarkdownDocument(content []byte, mdx bool) (markdownDocument, map[stri
 }
 
 func parseMarkdownASTDocument(content []byte) (markdownDocument, map[string]string) {
-	content = []byte(strings.ReplaceAll(string(content), "\r\n", "\n"))
+	// BOLT OPTIMIZATION: Fast-path for strings without CRLF to avoid redundant bytes.ReplaceAll allocations.
+	if bytes.Contains(content, []byte("\r\n")) {
+		content = bytes.ReplaceAll(content, []byte("\r\n"), []byte("\n"))
+	}
 	candidates, bodyStart := collectFrontmatterCandidates(content)
 	candidates = append(candidates, collectMarkdownBodyCandidates(content[bodyStart:], bodyStart)...)
-	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].start == candidates[j].start {
-			return candidates[i].stop < candidates[j].stop
+	slices.SortFunc(candidates, func(a, b markdownSpanCandidate) int {
+		if c := cmp.Compare(a.start, b.start); c != 0 {
+			return c
 		}
-		return candidates[i].start < candidates[j].start
+		return cmp.Compare(a.stop, b.stop)
 	})
 
 	doc := markdownDocument{parts: make([]markdownPart, 0, len(candidates)*2+1)}
 	entries := map[string]string{}
-	hashOccurrences := map[string]int{}
+	pathOccurrences := map[string]int{}
 	cursor := 0
 
 	for _, candidate := range candidates {
@@ -70,12 +74,13 @@ func parseMarkdownASTDocument(content []byte) (markdownDocument, map[string]stri
 		}
 
 		part := markdownPart{
-			source:       placeholdered,
-			placeholders: placeholders,
-			path:         candidate.path,
-			yamlPlain:    candidate.yamlPlain,
+			source:            placeholdered,
+			placeholders:      placeholders,
+			path:              candidate.path,
+			yamlPlain:         candidate.yamlPlain,
+			sourceSyntaxCount: rawHTMLSyntaxStartCount(placeholdered),
 		}
-		part.key = markdownSegmentKey(part.source, hashOccurrences)
+		assignMarkdownKeyedPart(&part, pathOccurrences)
 		doc.parts = append(doc.parts, part)
 		entries[part.key] = part.source
 		cursor = candidate.stop
@@ -89,17 +94,28 @@ func parseMarkdownASTDocument(content []byte) (markdownDocument, map[string]stri
 }
 
 func collectFrontmatterCandidates(content []byte) ([]markdownSpanCandidate, int) {
-	lines := strings.SplitAfter(string(content), "\n")
-	if len(lines) == 0 || strings.TrimSpace(lines[0]) != "---" {
+	// BOLT OPTIMIZATION: Avoid strings.SplitAfter(string(content), "\n") to reduce allocations for large files.
+	s := string(content)
+	idx := strings.IndexByte(s, '\n')
+	if idx < 0 {
+		return nil, 0
+	}
+	firstLine := s[:idx+1]
+	if strings.TrimSpace(firstLine) != "---" {
 		return nil, 0
 	}
 
 	candidates := []markdownSpanCandidate{}
-	offset := 0
-	for i, line := range lines {
-		if i == 0 {
-			offset += len(line)
-			continue
+	offset := len(firstLine)
+	s = s[offset:]
+
+	for len(s) > 0 {
+		idx = strings.IndexByte(s, '\n')
+		var line string
+		if idx < 0 {
+			line = s
+		} else {
+			line = s[:idx+1]
 		}
 
 		trimmed := strings.TrimSpace(line)
@@ -112,12 +128,14 @@ func collectFrontmatterCandidates(content []byte) ([]markdownSpanCandidate, int)
 		colon := strings.IndexByte(body, ':')
 		if colon <= 0 {
 			offset += len(line)
+			s = s[len(line):]
 			continue
 		}
 
 		key := strings.TrimSpace(body[:colon])
 		if key == "" {
 			offset += len(line)
+			s = s[len(line):]
 			continue
 		}
 
@@ -125,12 +143,14 @@ func collectFrontmatterCandidates(content []byte) ([]markdownSpanCandidate, int)
 		lead := len(valuePart) - len(strings.TrimLeftFunc(valuePart, unicode.IsSpace))
 		if lead >= len(valuePart) {
 			offset += len(line)
+			s = s[len(line):]
 			continue
 		}
 
 		valueRest := valuePart[lead:]
 		if len(valueRest) < 2 {
 			offset += len(line)
+			s = s[len(line):]
 			continue
 		}
 
@@ -142,6 +162,7 @@ func collectFrontmatterCandidates(content []byte) ([]markdownSpanCandidate, int)
 				strings.HasPrefix(plainValue, "[") || strings.HasPrefix(plainValue, "{") ||
 				strings.HasPrefix(plainValue, "|") || strings.HasPrefix(plainValue, ">") {
 				offset += len(line)
+				s = s[len(line):]
 				continue
 			}
 			if isTranslatableChunk(plainValue) {
@@ -150,17 +171,19 @@ func collectFrontmatterCandidates(content []byte) ([]markdownSpanCandidate, int)
 				candidates = append(candidates, markdownSpanCandidate{
 					start:     valueStart,
 					stop:      valueEnd,
-					path:      fmt.Sprintf("frontmatter/%s", key),
+					path:      "frontmatter/" + key,
 					yamlPlain: true,
 				})
 			}
 			offset += len(line)
+			s = s[len(line):]
 			continue
 		}
 
 		end := findQuotedStringEnd(valueRest, quote)
 		if end <= 1 {
 			offset += len(line)
+			s = s[len(line):]
 			continue
 		}
 
@@ -169,9 +192,10 @@ func collectFrontmatterCandidates(content []byte) ([]markdownSpanCandidate, int)
 		candidates = append(candidates, markdownSpanCandidate{
 			start: start,
 			stop:  stop,
-			path:  fmt.Sprintf("frontmatter/%s", key),
+			path:  "frontmatter/" + key,
 		})
 		offset += len(line)
+		s = s[len(line):]
 	}
 
 	return candidates, offset
@@ -236,7 +260,7 @@ func appendTableCandidates(out *[]markdownSpanCandidate, seen map[string]struct{
 			}
 		case *extast.TableRow:
 			if start, stop, ok := markdownTableRowSpan(typed, content, baseOffset); ok {
-				appendMarkdownCandidate(out, seen, start, stop, fmt.Sprintf("%s/row[%d]", markdownNodePath(table, 0), rowIndex))
+				appendMarkdownCandidate(out, seen, start, stop, markdownNodePath(table, 0)+"/row["+strconv.Itoa(rowIndex)+"]") // BOLT OPTIMIZATION: Use string concatenation and strconv.Itoa instead of fmt.Sprintf
 			}
 			rowIndex++
 		}
@@ -274,7 +298,7 @@ func appendMarkdownCandidate(out *[]markdownSpanCandidate, seen map[string]struc
 	if stop <= start {
 		return
 	}
-	key := fmt.Sprintf("%d:%d", start, stop)
+	key := strconv.Itoa(start) + ":" + strconv.Itoa(stop) // BOLT OPTIMIZATION: Use string concatenation and strconv.Itoa instead of fmt.Sprintf
 	if _, ok := seen[key]; ok {
 		return
 	}
@@ -308,15 +332,18 @@ func findMarkdownLineStop(content []byte, idx int) int {
 }
 
 func markdownNodePath(node ast.Node, lineIndex int) string {
-	parts := []string{}
+	// BOLT OPTIMIZATION: Append to slice and reverse to avoid O(N^2) prepending allocations.
+	var parts []string
 	for current := node; current != nil; current = current.Parent() {
 		if current.Kind() == ast.KindDocument {
 			break
 		}
-		parts = append([]string{fmt.Sprintf("%s[%d]", current.Kind().String(), markdownSiblingOrdinal(current))}, parts...)
+		// BOLT OPTIMIZATION: Use string concatenation and strconv.Itoa instead of fmt.Sprintf.
+		parts = append(parts, current.Kind().String()+"["+strconv.Itoa(markdownSiblingOrdinal(current))+"]")
 	}
+	slices.Reverse(parts)
 	if lineIndex >= 0 {
-		parts = append(parts, fmt.Sprintf("line[%d]", lineIndex))
+		parts = append(parts, "line["+strconv.Itoa(lineIndex)+"]")
 	}
 	return strings.Join(parts, "/")
 }
@@ -356,6 +383,14 @@ func protectStandardMarkdownInlineSyntax(segment string) (string, map[string]str
 		}
 
 		switch {
+		case segment[idx] == '!' && idx+1 < len(segment) && startsMarkdownLinkLabel(segment, idx+1):
+			// The image marker and opening bracket form one structural opener.
+			appendPlaceholder(segment[idx : idx+2])
+			idx += 2
+		case segment[idx] == '[' && startsMarkdownLinkLabel(segment, idx):
+			// Link delimiters are structural syntax, not translatable content.
+			appendPlaceholder(segment[idx : idx+1])
+			idx++
 		case segment[idx] == '`':
 			run := 0
 			for idx+run < len(segment) && segment[idx+run] == '`' {
@@ -457,10 +492,29 @@ func isHTMLTagNameChar(ch byte) bool {
 }
 
 func markdownPlaceholderToken(idx int, literal string) string {
-	return fmt.Sprintf("\x1eHLMDPH_%s_%d\x1f", strings.ToUpper(markdownPlaceholderHash(idx, literal)), idx)
+	// BOLT OPTIMIZATION: Reduce allocations by using a stack buffer for hashing
+	// and manual hex encoding to avoid hex.EncodeToString and strings.ToUpper.
+	sum := markdownPlaceholderHash(idx, literal)
+
+	var sb strings.Builder
+	sb.Grow(32)
+	sb.WriteString("\x1eHLMDPH_")
+	for i := 0; i < 6; i++ {
+		b := sum[i]
+		sb.WriteByte(hexDigits[b>>4])
+		sb.WriteByte(hexDigits[b&0x0f])
+	}
+	sb.WriteByte('_')
+	sb.WriteString(strconv.Itoa(idx))
+	sb.WriteByte('\x1f')
+	return sb.String()
 }
 
-func markdownPlaceholderHash(idx int, literal string) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%d:%s", idx, literal)))
-	return hex.EncodeToString(sum[:])[:12]
+func markdownPlaceholderHash(idx int, literal string) [32]byte {
+	// BOLT OPTIMIZATION: Reduce allocations by using a stack buffer for hashing.
+	var buf [128]byte
+	hInput := strconv.AppendInt(buf[:0], int64(idx), 10)
+	hInput = append(hInput, ':')
+	hInput = append(hInput, literal...)
+	return sha256.Sum256(hInput)
 }

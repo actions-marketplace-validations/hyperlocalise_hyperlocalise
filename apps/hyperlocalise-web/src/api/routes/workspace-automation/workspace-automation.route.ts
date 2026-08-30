@@ -1,0 +1,906 @@
+/*
+ * Copyright (c) 2026 Hyperlocalise Pty Ltd
+ *
+ * Use of this software is governed by the Business Source License 1.1
+ * included in this application's LICENSE file.
+ *
+ * Change Date: Four years after publication of the applicable version.
+ *
+ * On the Change Date, in accordance with the Business Source License, use
+ * of this software will be governed by the GNU General Public License
+ * Version 2.0 or later.
+ */
+import { and, eq } from "drizzle-orm";
+import { Hono } from "hono";
+import { validator } from "hono/validator";
+
+import { isWorkspaceOperatorRole } from "@/api/auth/roles";
+import { workosAuthMiddleware, type AuthVariables } from "@/api/auth/workos";
+import { createRequestBodyLimitMiddleware } from "@/api/middleware/request-body-limit";
+import {
+  badRequestResponse,
+  conflictResponse,
+  forbiddenResponse,
+  notFoundResponse,
+  payloadTooLargeResponse,
+  serviceUnavailableResponse,
+} from "@/api/response.schema";
+import {
+  withWorkspaceResourceLimit,
+  workspaceResourceFeatureIds,
+  workspaceResourceLimitErrorDetails,
+  workspaceResourceLimitMessage,
+  type WorkspaceResourceLimitError,
+} from "@/lib/billing/workspace-resource-limits";
+import {
+  dispatchManualWorkspaceAutomationRun,
+  dispatchWorkspaceAutomationForSourceUpload,
+} from "@/lib/agents/workspace-automation-dispatcher";
+import {
+  createWorkspaceAutomation,
+  getWorkspaceAutomationById,
+  getWorkspaceAutomationRunById,
+  listWorkspaceAutomationRuns,
+  listWorkspaceAutomations,
+  updateWorkspaceAutomation,
+} from "@/lib/agents/workspace-automations";
+import {
+  type WorkspaceAutomationConfigValidationError,
+  type WorkspaceAutomationRepositoryTarget,
+  type WorkspaceAutomationToolConfig,
+} from "@/lib/agents/workspace-automation-types";
+import {
+  createWorkspaceAutomationKnowledgeFile,
+  deleteWorkspaceAutomationKnowledgeFile,
+  listWorkspaceAutomationKnowledgeFiles,
+  WORKSPACE_AUTOMATION_KNOWLEDGE_MAX_BYTES,
+  type CreateWorkspaceAutomationKnowledgeFileError,
+} from "@/lib/agents/workspace-automation-knowledge-files";
+import {
+  getGithubAutoReviewSettings,
+  upsertGithubAutoReviewSettings,
+} from "@/lib/agents/github/github-auto-review-settings";
+import { db, schema } from "@/lib/database/client";
+import type { FileStorageAdapter } from "@/lib/file-storage/types";
+import { getFileStorageAdapter } from "@/lib/file-storage/get-file-storage-adapter";
+import { getLatestRepositorySourceFileVersion } from "@/lib/file-storage/records";
+import { isErr } from "@/lib/primitives/result/results";
+
+import {
+  createWorkspaceAutomationBodySchema,
+  createWorkspaceAutomationRunBodySchema,
+  listWorkspaceAutomationRunsQuerySchema,
+  listWorkspaceAutomationsQuerySchema,
+  updateWorkspaceAutomationBodySchema,
+  workspaceAutomationIdParamSchema,
+  workspaceAutomationKnowledgeFileIdParamSchema,
+  workspaceAutomationSourceFileRunBodySchema,
+} from "./workspace-automation.schema";
+import { updateGithubAutoReviewSettingsBodySchema } from "./github-auto-review.schema";
+
+const validateListQuery = validator("query", (value, c) => {
+  const parsed = listWorkspaceAutomationsQuerySchema.safeParse(value);
+  if (!parsed.success) {
+    return badRequestResponse(
+      c,
+      "invalid_query_params",
+      "Query parameters are invalid.",
+      parsed.error.flatten(),
+    );
+  }
+  return parsed.data;
+});
+
+const validateAutomationParams = validator("param", (value, c) => {
+  const parsed = workspaceAutomationIdParamSchema.safeParse(value);
+  if (!parsed.success) {
+    return badRequestResponse(c, "invalid_workspace_automation_id");
+  }
+  return parsed.data;
+});
+
+const validateCreateBody = validator("json", (value, c) => {
+  const parsed = createWorkspaceAutomationBodySchema.safeParse(value);
+  if (!parsed.success) {
+    return badRequestResponse(
+      c,
+      "invalid_workspace_automation_payload",
+      "Automation payload is invalid.",
+      parsed.error.flatten(),
+    );
+  }
+  return parsed.data;
+});
+
+const validateUpdateBody = validator("json", (value, c) => {
+  const parsed = updateWorkspaceAutomationBodySchema.safeParse(value);
+  if (!parsed.success) {
+    return badRequestResponse(
+      c,
+      "invalid_workspace_automation_payload",
+      "Automation payload is invalid.",
+      parsed.error.flatten(),
+    );
+  }
+  // Config schemas apply defaults for omitted keys. Keep only fields the client sent so a
+  // model- or name-only PATCH does not rewrite trigger/tool config or bump configVersion.
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return parsed.data;
+  }
+  const raw = value as Record<string, unknown>;
+  return Object.fromEntries(
+    Object.entries(parsed.data).filter(([key]) => Object.hasOwn(raw, key)),
+  ) as typeof parsed.data;
+});
+
+const validateRunsQuery = validator("query", (value, c) => {
+  const parsed = listWorkspaceAutomationRunsQuerySchema.safeParse(value);
+  if (!parsed.success) {
+    return badRequestResponse(
+      c,
+      "invalid_query_params",
+      "Query parameters are invalid.",
+      parsed.error.flatten(),
+    );
+  }
+  return parsed.data;
+});
+
+const validateKnowledgeFileParams = validator("param", (value, c) => {
+  const parsed = workspaceAutomationKnowledgeFileIdParamSchema.safeParse(value);
+  if (!parsed.success) {
+    return badRequestResponse(c, "invalid_workspace_automation_knowledge_file_id");
+  }
+  return parsed.data;
+});
+
+const validateSourceFileRunBody = validator("json", (value, c) => {
+  const parsed = workspaceAutomationSourceFileRunBodySchema.safeParse(value);
+  if (!parsed.success) {
+    return badRequestResponse(
+      c,
+      "invalid_source_file_selection",
+      "Select at least one existing source file.",
+      parsed.error.flatten(),
+    );
+  }
+  return parsed.data;
+});
+
+const knowledgeFileUploadBodyLimit = createRequestBodyLimitMiddleware({
+  maxSize: WORKSPACE_AUTOMATION_KNOWLEDGE_MAX_BYTES + 1024 * 1024,
+  onError: (c) => payloadTooLargeResponse(c, "knowledge_file_too_large"),
+});
+
+function asUploadedFile(value: unknown) {
+  if (value instanceof File && value.size >= 0) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    const [first] = value.filter((item): item is File => item instanceof File);
+    return first ?? null;
+  }
+  return null;
+}
+
+function mapKnowledgeFileError(
+  c: Parameters<typeof badRequestResponse>[0],
+  error: CreateWorkspaceAutomationKnowledgeFileError,
+) {
+  switch (error.code) {
+    case "unsupported_knowledge_file":
+      return badRequestResponse(
+        c,
+        error.code,
+        "Upload a PDF, Word, markdown, CSV, JSON, or text file.",
+      );
+    case "empty_knowledge_file":
+      return badRequestResponse(c, error.code, "The knowledge file is empty.");
+    case "knowledge_file_too_large":
+      return payloadTooLargeResponse(c, error.code, "Knowledge files must be 25 MB or smaller.");
+    case "knowledge_file_limit_reached":
+      return conflictResponse(
+        c,
+        error.code,
+        "This automation already has the maximum number of knowledge files.",
+      );
+  }
+}
+
+const validateRunBody = validator("json", (value, c) => {
+  const parsed = createWorkspaceAutomationRunBodySchema.safeParse(value);
+  if (!parsed.success) {
+    return badRequestResponse(
+      c,
+      "invalid_workspace_automation_run_payload",
+      "Automation run payload is invalid.",
+      parsed.error.flatten(),
+    );
+  }
+  return parsed.data;
+});
+
+const validateGithubAutoReviewBody = validator("json", (value, c) => {
+  const parsed = updateGithubAutoReviewSettingsBodySchema.safeParse(value);
+  if (!parsed.success) {
+    return badRequestResponse(
+      c,
+      "invalid_github_auto_review_payload",
+      "Auto-review settings are invalid.",
+      parsed.error.flatten(),
+    );
+  }
+  return parsed.data;
+});
+
+async function getOwnedGithubRepository(input: { organizationId: string; repositoryId: string }) {
+  const [repository] = await db
+    .select()
+    .from(schema.githubInstallationRepositories)
+    .where(
+      and(
+        eq(schema.githubInstallationRepositories.organizationId, input.organizationId),
+        eq(schema.githubInstallationRepositories.id, input.repositoryId),
+      ),
+    )
+    .limit(1);
+
+  return repository ?? null;
+}
+
+async function projectExists(input: { organizationId: string; projectId: string }) {
+  const [project] = await db
+    .select({ id: schema.projects.id })
+    .from(schema.projects)
+    .where(
+      and(
+        eq(schema.projects.organizationId, input.organizationId),
+        eq(schema.projects.id, input.projectId),
+      ),
+    )
+    .limit(1);
+
+  return Boolean(project);
+}
+
+async function contentfulConnectionExists(input: { organizationId: string; connectionId: string }) {
+  const [connection] = await db
+    .select({ id: schema.contentfulConnections.id })
+    .from(schema.contentfulConnections)
+    .where(
+      and(
+        eq(schema.contentfulConnections.organizationId, input.organizationId),
+        eq(schema.contentfulConnections.id, input.connectionId),
+      ),
+    )
+    .limit(1);
+
+  return Boolean(connection);
+}
+
+async function validateAutomationReferences(input: {
+  organizationId: string;
+  projectId?: string | null;
+  repositoryTarget: WorkspaceAutomationRepositoryTarget;
+  toolConfig: WorkspaceAutomationToolConfig;
+}): Promise<
+  | "ok"
+  | "github_repository_not_found"
+  | "github_repository_not_enabled"
+  | "github_repository_archived"
+  | "project_not_found"
+  | "contentful_connection_not_found"
+> {
+  if (
+    input.repositoryTarget.kind === "github" &&
+    input.repositoryTarget.githubInstallationRepositoryId
+  ) {
+    const repository = await getOwnedGithubRepository({
+      organizationId: input.organizationId,
+      repositoryId: input.repositoryTarget.githubInstallationRepositoryId,
+    });
+
+    if (!repository) {
+      return "github_repository_not_found";
+    }
+    if (!repository.enabled) {
+      return "github_repository_not_enabled";
+    }
+    if (repository.archived) {
+      return "github_repository_archived";
+    }
+  }
+
+  const projectId = typeof input.projectId === "string" ? input.projectId.trim() : "";
+  if (projectId) {
+    const foundProject = await projectExists({
+      organizationId: input.organizationId,
+      projectId,
+    });
+    if (!foundProject) {
+      return "project_not_found";
+    }
+  }
+
+  const contentfulConnectionId = input.toolConfig.contentful?.connectionId;
+  if (contentfulConnectionId) {
+    const foundConnection = await contentfulConnectionExists({
+      organizationId: input.organizationId,
+      connectionId: contentfulConnectionId,
+    });
+    if (!foundConnection) {
+      return "contentful_connection_not_found";
+    }
+  }
+
+  return "ok";
+}
+
+function parseNextRunAt(value: string | null | undefined) {
+  return value === undefined ? undefined : value === null ? null : new Date(value);
+}
+
+function mapAutomationError(c: Parameters<typeof badRequestResponse>[0], error: unknown) {
+  if (error instanceof Error) {
+    if (error.message === "workspace_automation_not_found") {
+      return notFoundResponse(c, "workspace_automation_not_found");
+    }
+  }
+
+  throw error;
+}
+
+function mapAutomationConfigValidationError(
+  c: Parameters<typeof badRequestResponse>[0],
+  error: WorkspaceAutomationConfigValidationError,
+) {
+  return badRequestResponse(c, error.code, error.message);
+}
+
+function mapReferenceError(
+  c: Parameters<typeof badRequestResponse>[0],
+  error: Exclude<Awaited<ReturnType<typeof validateAutomationReferences>>, "ok">,
+) {
+  switch (error) {
+    case "github_repository_not_found":
+      return notFoundResponse(c, error);
+    case "github_repository_not_enabled":
+      return badRequestResponse(c, error, "Enable this repository before configuring automation.");
+    case "github_repository_archived":
+      return badRequestResponse(
+        c,
+        error,
+        "Cannot configure automation for an archived repository.",
+      );
+    case "project_not_found":
+      return notFoundResponse(c, error);
+    case "contentful_connection_not_found":
+      return notFoundResponse(c, error);
+  }
+}
+
+function mapWorkspaceResourceLimitError(
+  c: Parameters<typeof conflictResponse>[0],
+  error: WorkspaceResourceLimitError,
+) {
+  if (error.code === "workspace_resource_limit_check_failed") {
+    return serviceUnavailableResponse(
+      c,
+      error.code,
+      "Unable to verify automation limits. Try again later.",
+    );
+  }
+
+  return conflictResponse(
+    c,
+    error.code,
+    workspaceResourceLimitMessage(error.featureId),
+    workspaceResourceLimitErrorDetails(error),
+  );
+}
+
+export function createWorkspaceAutomationRoutes(
+  options: {
+    fileStorageAdapter?: FileStorageAdapter;
+  } = {},
+) {
+  return new Hono<{ Variables: AuthVariables }>()
+    .use("*", workosAuthMiddleware)
+    .use("*", async (c, next) => {
+      if (!isWorkspaceOperatorRole(c.var.auth.membership.role)) {
+        return forbiddenResponse(c);
+      }
+      return next();
+    })
+    .get("/github-auto-review", async (c) => {
+      const autoReview = await getGithubAutoReviewSettings(
+        c.var.auth.organization.localOrganizationId,
+      );
+      return c.json({ autoReview }, 200);
+    })
+    .put("/github-auto-review", validateGithubAutoReviewBody, async (c) => {
+      const payload = c.req.valid("json");
+      const result = await upsertGithubAutoReviewSettings({
+        organizationId: c.var.auth.organization.localOrganizationId,
+        enabled: payload.enabled,
+        additionalPrompt: payload.additionalPrompt,
+        githubInstallationRepositoryIds: payload.githubInstallationRepositoryIds,
+      });
+      if (isErr(result)) {
+        switch (result.error.code) {
+          case "github_repository_not_found":
+            return notFoundResponse(c, result.error.code);
+          case "github_repository_not_enabled":
+            return badRequestResponse(
+              c,
+              result.error.code,
+              "Enable this repository before selecting it for Auto-review.",
+            );
+          case "github_repository_archived":
+            return badRequestResponse(
+              c,
+              result.error.code,
+              "Cannot select an archived repository for Auto-review.",
+            );
+        }
+      }
+
+      return c.json({ autoReview: result.value }, 200);
+    })
+    .get("/", validateListQuery, async (c) => {
+      const query = c.req.valid("query");
+      const automations = await listWorkspaceAutomations({
+        organizationId: c.var.auth.organization.localOrganizationId,
+        projectId: query.projectId,
+        status: query.status,
+        limit: query.limit,
+        offset: query.offset,
+      });
+
+      return c.json({ automations }, 200);
+    })
+    .post("/", validateCreateBody, async (c) => {
+      const payload = c.req.valid("json");
+      const organizationId = c.var.auth.organization.localOrganizationId;
+
+      const referenceError = await validateAutomationReferences({
+        organizationId,
+        projectId: payload.projectId,
+        repositoryTarget: payload.repositoryTarget,
+        toolConfig: payload.toolConfig,
+      });
+      if (referenceError !== "ok") {
+        return mapReferenceError(c, referenceError);
+      }
+
+      try {
+        const createInput = {
+          organizationId,
+          authorUserId: c.var.auth.user.localUserId,
+          status: payload.status,
+          name: payload.name,
+          instructions: payload.instructions,
+          model: payload.model,
+          projectId: payload.projectId ?? null,
+          triggerConfig: payload.triggerConfig,
+          repositoryTarget: payload.repositoryTarget,
+          toolConfig: payload.toolConfig,
+          nextRunAt: parseNextRunAt(payload.nextRunAt),
+        };
+
+        let result;
+        if (payload.status !== "archived") {
+          const limitWrapped = await withWorkspaceResourceLimit(
+            {
+              organizationId,
+              featureId: workspaceResourceFeatureIds.automations,
+            },
+            (tx) => createWorkspaceAutomation({ ...createInput, db: tx }),
+          );
+          if (!limitWrapped.ok) {
+            return mapWorkspaceResourceLimitError(c, limitWrapped.error);
+          }
+          result = limitWrapped.value;
+        } else {
+          result = await createWorkspaceAutomation(createInput);
+        }
+
+        if (isErr(result)) {
+          return mapAutomationConfigValidationError(c, result.error);
+        }
+
+        return c.json({ automation: result.value, recentRuns: [] }, 201);
+      } catch (error) {
+        return mapAutomationError(c, error);
+      }
+    })
+    .get("/:automationId", validateAutomationParams, async (c) => {
+      const params = c.req.valid("param");
+      const organizationId = c.var.auth.organization.localOrganizationId;
+      const automation = await getWorkspaceAutomationById({
+        automationId: params.automationId,
+        organizationId,
+      });
+
+      if (!automation) {
+        return notFoundResponse(c, "workspace_automation_not_found");
+      }
+
+      const recentRuns = await listWorkspaceAutomationRuns({
+        automationId: automation.id,
+        organizationId,
+        limit: 10,
+      });
+
+      return c.json({ automation, recentRuns }, 200);
+    })
+    .get("/:automationId/knowledge-files", validateAutomationParams, async (c) => {
+      const params = c.req.valid("param");
+      const organizationId = c.var.auth.organization.localOrganizationId;
+      const automation = await getWorkspaceAutomationById({
+        automationId: params.automationId,
+        organizationId,
+      });
+
+      if (!automation) {
+        return notFoundResponse(c, "workspace_automation_not_found");
+      }
+
+      const knowledgeFiles = await listWorkspaceAutomationKnowledgeFiles({
+        organizationId,
+        automationId: automation.id,
+      });
+
+      return c.json({ knowledgeFiles }, 200);
+    })
+    .post(
+      "/:automationId/knowledge-files",
+      validateAutomationParams,
+      knowledgeFileUploadBodyLimit,
+      async (c) => {
+        const params = c.req.valid("param");
+        const organizationId = c.var.auth.organization.localOrganizationId;
+        const automation = await getWorkspaceAutomationById({
+          automationId: params.automationId,
+          organizationId,
+        });
+
+        if (!automation) {
+          return notFoundResponse(c, "workspace_automation_not_found");
+        }
+
+        const body = await c.req.parseBody({ all: true });
+        const file = asUploadedFile(body.file);
+        if (!file) {
+          return badRequestResponse(c, "file_required", "A knowledge file is required.");
+        }
+
+        const adapter = options.fileStorageAdapter ?? getFileStorageAdapter();
+        const result = await createWorkspaceAutomationKnowledgeFile({
+          organizationId,
+          automationId: automation.id,
+          createdByUserId: c.var.auth.user.localUserId,
+          filename: file.name,
+          contentType: file.type || "application/octet-stream",
+          content: Buffer.from(await file.arrayBuffer()),
+          adapter,
+        });
+
+        if (isErr(result)) {
+          return mapKnowledgeFileError(c, result.error);
+        }
+
+        return c.json({ knowledgeFile: result.value }, 201);
+      },
+    )
+    .delete(
+      "/:automationId/knowledge-files/:knowledgeFileId",
+      validateKnowledgeFileParams,
+      async (c) => {
+        const params = c.req.valid("param");
+        const organizationId = c.var.auth.organization.localOrganizationId;
+        const automation = await getWorkspaceAutomationById({
+          automationId: params.automationId,
+          organizationId,
+        });
+
+        if (!automation) {
+          return notFoundResponse(c, "workspace_automation_not_found");
+        }
+
+        const adapter = options.fileStorageAdapter ?? getFileStorageAdapter();
+        const deleted = await deleteWorkspaceAutomationKnowledgeFile({
+          organizationId,
+          automationId: automation.id,
+          knowledgeFileId: params.knowledgeFileId,
+          adapter,
+        });
+
+        if (!deleted) {
+          return notFoundResponse(c, "workspace_automation_knowledge_file_not_found");
+        }
+
+        return c.body(null, 204);
+      },
+    )
+    .patch("/:automationId", validateAutomationParams, validateUpdateBody, async (c) => {
+      const params = c.req.valid("param");
+      const payload = c.req.valid("json");
+      const organizationId = c.var.auth.organization.localOrganizationId;
+      const existing = await getWorkspaceAutomationById({
+        automationId: params.automationId,
+        organizationId,
+      });
+
+      if (!existing) {
+        return notFoundResponse(c, "workspace_automation_not_found");
+      }
+
+      const referenceError = await validateAutomationReferences({
+        organizationId,
+        projectId: payload.projectId !== undefined ? payload.projectId : existing.projectId,
+        repositoryTarget: payload.repositoryTarget ?? existing.repositoryTarget,
+        toolConfig: payload.toolConfig ?? existing.toolConfig,
+      });
+      if (referenceError !== "ok") {
+        return mapReferenceError(c, referenceError);
+      }
+
+      try {
+        const updateInput = {
+          automationId: params.automationId,
+          organizationId,
+          status: payload.status,
+          name: payload.name,
+          instructions: payload.instructions,
+          model: payload.model,
+          projectId: payload.projectId,
+          triggerConfig: payload.triggerConfig,
+          repositoryTarget: payload.repositoryTarget,
+          toolConfig: payload.toolConfig,
+          nextRunAt: parseNextRunAt(payload.nextRunAt),
+        };
+        const shouldEnforceAutomationLimit =
+          existing.status === "archived" && payload.status && payload.status !== "archived";
+
+        let result;
+        if (shouldEnforceAutomationLimit) {
+          const limitWrapped = await withWorkspaceResourceLimit(
+            {
+              organizationId,
+              featureId: workspaceResourceFeatureIds.automations,
+            },
+            (tx) => updateWorkspaceAutomation({ ...updateInput, db: tx }),
+          );
+          if (!limitWrapped.ok) {
+            return mapWorkspaceResourceLimitError(c, limitWrapped.error);
+          }
+          result = limitWrapped.value;
+        } else {
+          result = await updateWorkspaceAutomation(updateInput);
+        }
+        if (isErr(result)) {
+          return mapAutomationConfigValidationError(c, result.error);
+        }
+
+        if (!result.value) {
+          return notFoundResponse(c, "workspace_automation_not_found");
+        }
+
+        const recentRuns = await listWorkspaceAutomationRuns({
+          automationId: result.value.id,
+          organizationId,
+          limit: 10,
+        });
+
+        return c.json({ automation: result.value, recentRuns }, 200);
+      } catch (error) {
+        return mapAutomationError(c, error);
+      }
+    })
+    .delete("/:automationId", validateAutomationParams, async (c) => {
+      const params = c.req.valid("param");
+      const organizationId = c.var.auth.organization.localOrganizationId;
+      const result = await updateWorkspaceAutomation({
+        automationId: params.automationId,
+        organizationId,
+        status: "archived",
+        nextRunAt: null,
+      });
+
+      if (isErr(result)) {
+        return mapAutomationConfigValidationError(c, result.error);
+      }
+
+      if (!result.value) {
+        return notFoundResponse(c, "workspace_automation_not_found");
+      }
+
+      return c.body(null, 204);
+    })
+    .get("/:automationId/runs", validateAutomationParams, validateRunsQuery, async (c) => {
+      const params = c.req.valid("param");
+      const query = c.req.valid("query");
+      const organizationId = c.var.auth.organization.localOrganizationId;
+      const automation = await getWorkspaceAutomationById({
+        automationId: params.automationId,
+        organizationId,
+      });
+
+      if (!automation) {
+        return notFoundResponse(c, "workspace_automation_not_found");
+      }
+
+      const automationRuns = await listWorkspaceAutomationRuns({
+        automationId: automation.id,
+        organizationId,
+        limit: query.limit,
+        offset: query.offset,
+      });
+
+      return c.json({ automationRuns }, 200);
+    })
+    .post(
+      "/:automationId/source-files",
+      validateAutomationParams,
+      validateSourceFileRunBody,
+      async (c) => {
+        const params = c.req.valid("param");
+        const payload = c.req.valid("json");
+        const organizationId = c.var.auth.organization.localOrganizationId;
+        const automation = await getWorkspaceAutomationById({
+          automationId: params.automationId,
+          organizationId,
+        });
+
+        if (!automation) {
+          return notFoundResponse(c, "workspace_automation_not_found");
+        }
+        if (automation.status !== "active") {
+          return badRequestResponse(
+            c,
+            "workspace_automation_inactive",
+            "Only active automations can be run.",
+          );
+        }
+        if (automation.triggerConfig.mode !== "source_upload") {
+          return badRequestResponse(
+            c,
+            "source_upload_run_not_supported",
+            "Select files only for source-upload automations.",
+          );
+        }
+        if (!automation.projectId) {
+          return badRequestResponse(
+            c,
+            "workspace_automation_project_required",
+            "Choose a project before running this automation.",
+          );
+        }
+
+        const [project] = await db
+          .select()
+          .from(schema.projects)
+          .where(
+            and(
+              eq(schema.projects.id, automation.projectId),
+              eq(schema.projects.organizationId, organizationId),
+            ),
+          )
+          .limit(1);
+        if (!project) {
+          return notFoundResponse(c, "project_not_found");
+        }
+        if (project.source === "external_tms") {
+          return badRequestResponse(
+            c,
+            "source_upload_project_not_supported",
+            "Manual file runs require a native Hyperlocalise project.",
+          );
+        }
+
+        const versions = await Promise.all(
+          payload.sourcePaths.map((sourcePath) =>
+            getLatestRepositorySourceFileVersion({
+              organizationId,
+              projectId: project.id,
+              sourcePath,
+            }),
+          ),
+        );
+        const missingSourcePaths = payload.sourcePaths.filter((_, index) => !versions[index]);
+        if (missingSourcePaths.length > 0) {
+          return badRequestResponse(
+            c,
+            "source_files_not_found",
+            "One or more selected source files no longer exist.",
+            { sourcePaths: missingSourcePaths },
+          );
+        }
+
+        const results = await Promise.all(
+          versions.map(async (version, index) => {
+            if (!version) {
+              return null;
+            }
+            return dispatchWorkspaceAutomationForSourceUpload({
+              automationId: automation.id,
+              organizationId,
+              projectId: project.id,
+              // create_native_tms_job / createFileTranslationJob look up stored_files by id.
+              sourceFileId: version.storedFileId,
+              sourceFileVersionId: version.id,
+              sourcePath: payload.sourcePaths[index] ?? version.sourcePath,
+              sourceHash: version.sourceHash,
+              forceNewRun: true,
+            });
+          }),
+        );
+
+        return c.json(
+          {
+            selectedCount: payload.sourcePaths.length,
+            queuedCount: results.filter((result) => result?.outcome === "enqueued").length,
+          },
+          202,
+        );
+      },
+    )
+    .post("/:automationId/runs", validateAutomationParams, validateRunBody, async (c) => {
+      const params = c.req.valid("param");
+      const payload = c.req.valid("json");
+      const organizationId = c.var.auth.organization.localOrganizationId;
+      const automation = await getWorkspaceAutomationById({
+        automationId: params.automationId,
+        organizationId,
+      });
+
+      if (!automation) {
+        return notFoundResponse(c, "workspace_automation_not_found");
+      }
+      if (automation.status === "archived") {
+        return badRequestResponse(
+          c,
+          "workspace_automation_archived",
+          "Archived automations cannot be run.",
+        );
+      }
+
+      const referenceError = await validateAutomationReferences({
+        organizationId,
+        repositoryTarget: automation.repositoryTarget,
+        toolConfig: automation.toolConfig,
+      });
+      if (referenceError !== "ok") {
+        return mapReferenceError(c, referenceError);
+      }
+
+      try {
+        const result = await dispatchManualWorkspaceAutomationRun({
+          automation,
+          idempotencyKey: payload.idempotencyKey,
+          inputSnapshot: payload.inputSnapshot,
+        });
+
+        if (!result) {
+          return badRequestResponse(
+            c,
+            "manual_run_not_supported",
+            "Manual runs require at least one enabled workflow or notification tool.",
+          );
+        }
+
+        const automationRun = await getWorkspaceAutomationRunById({
+          runId: result.runId,
+          organizationId,
+        });
+        if (!automationRun) {
+          throw new Error("workspace_automation_run_not_found");
+        }
+
+        return c.json({ automationRun, dispatch: result }, 202);
+      } catch (error) {
+        return mapAutomationError(c, error);
+      }
+    });
+}

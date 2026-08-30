@@ -8,16 +8,18 @@ import (
 	"net"
 	"strings"
 	"time"
+	"unicode/utf8"
 
-	"github.com/hyperlocalise/hyperlocalise/internal/i18n/icuparser"
+	"github.com/hyperlocalise/hyperlocalise/internal/i18n/segmentvalidate"
 	"github.com/hyperlocalise/hyperlocalise/internal/i18n/translator"
 )
 
 const (
-	translationRetryMaxAttempts = 5
-	translationRetryBaseDelay   = 250 * time.Millisecond
-	translationRetryMaxDelay    = 5 * time.Second
-	maxSourceContextLen         = 800
+	translationAPIMaxAttempts        = 3 // initial + 2 retries
+	translationValidationMaxAttempts = 3 // initial output + 2 correction rounds
+	translationRetryBaseDelay        = 250 * time.Millisecond
+	translationRetryMaxDelay         = 5 * time.Second
+	maxSourceContextLen              = 800
 )
 
 var sleepWithContext = func(ctx context.Context, delay time.Duration) error {
@@ -47,7 +49,17 @@ func (e *invariantViolationError) Unwrap() error {
 	return e.cause
 }
 
+// postTranslateValidationError is a non-ICU validation failure (HTML, markdown tokens, etc.).
+type postTranslateValidationError struct {
+	msg string
+}
+
+func (e *postTranslateValidationError) Error() string { return e.msg }
+
+type translateValidator func(source, translated string) error
+
 func (s *Service) translateWithRetry(ctx context.Context, task Task) (string, error) {
+	materializeTaskPrompts(&task)
 	runtimeContext := buildTranslationRuntimeContext(task.EntryKey, task.SourceContext, task.ContextMemory)
 	userPrompt := strings.TrimSpace(task.UserPrompt)
 
@@ -61,7 +73,76 @@ func (s *Service) translateWithRetry(ctx context.Context, task Task) (string, er
 		RuntimeContext: runtimeContext,
 	}
 
-	return s.translateRequestWithRetry(ctx, request)
+	return s.translateWithValidationStrategy(ctx, request, func(_, translated string) error {
+		return validateTranslatedOutput(task, translated)
+	})
+}
+
+func (s *Service) translateRequestWithRetry(ctx context.Context, request translator.Request) (string, error) {
+	return s.translateWithValidationStrategy(ctx, request, validateTranslatedInvariant)
+}
+
+func (s *Service) translateWithValidationStrategy(ctx context.Context, request translator.Request, validate translateValidator) (string, error) {
+	source := request.Source
+	baseReq := request
+	baseRuntime := strings.TrimSpace(request.RuntimeContext)
+
+	var lastValErr error
+	var lastOut string
+
+	for valAttempt := 0; valAttempt < translationValidationMaxAttempts; valAttempt++ {
+		req := baseReq
+		if valAttempt == 0 {
+			req.RuntimeContext = baseRuntime
+		} else {
+			req.RuntimeContext = buildValidationFixRuntimeContext(baseRuntime, lastValErr, lastOut)
+		}
+
+		translated, err := s.translateWithAPIRetries(ctx, req)
+		if err != nil {
+			return "", err
+		}
+
+		vErr := validate(source, translated)
+		if vErr == nil {
+			return translated, nil
+		}
+		if valAttempt+1 >= translationValidationMaxAttempts {
+			return "", fmt.Errorf("translation validation failed after %d attempt(s): %w", translationValidationMaxAttempts, vErr)
+		}
+		lastValErr, lastOut = vErr, translated
+	}
+	panic("unreachable")
+}
+
+func buildValidationFixRuntimeContext(baseRuntime string, valErr error, previousOutput string) string {
+	var b strings.Builder
+	if baseRuntime != "" {
+		b.WriteString(baseRuntime)
+		b.WriteString("\n\n")
+	}
+	b.WriteString("Translation validation failed. Return only the corrected translation with no explanations.\n\nError:\n")
+	b.WriteString(valErr.Error())
+	b.WriteString("\n\nPrevious output:\n")
+	b.WriteString(segmentvalidate.ElideDebugString(previousOutput, 400))
+	return strings.TrimSpace(b.String())
+}
+
+func (s *Service) translateWithAPIRetries(ctx context.Context, request translator.Request) (string, error) {
+	for attempt := 0; attempt < translationAPIMaxAttempts; attempt++ {
+		translated, err := s.translate(ctx, request)
+		if err == nil {
+			return translated, nil
+		}
+		if !isRetryableTranslateError(err) || attempt+1 >= translationAPIMaxAttempts {
+			return "", fmt.Errorf("translation failed after %d attempts: %w", attempt+1, err)
+		}
+		delay := translationRetryDelay(attempt)
+		if waitErr := sleepWithContext(ctx, delay); waitErr != nil {
+			return "", fmt.Errorf("translation retry wait interrupted: %w", waitErr)
+		}
+	}
+	panic("unreachable")
 }
 
 func buildTranslationRuntimeContext(entryKey, sourceContext, sharedMemory string) string {
@@ -70,7 +151,7 @@ func buildTranslationRuntimeContext(entryKey, sourceContext, sharedMemory string
 		parts = append(parts, "Entry key: "+key)
 	}
 	if sanitizedContext := sanitizePromptContext(sourceContext, maxSourceContextLen); sanitizedContext != "" {
-		parts = append(parts, "Source context:\n"+sanitizedContext)
+		parts = append(parts, "String description (guidance only; do not translate or use as the translation):\n"+sanitizedContext)
 	}
 	if memory := strings.TrimSpace(sharedMemory); memory != "" {
 		parts = append(parts, "Shared memory:\n"+memory)
@@ -78,145 +159,8 @@ func buildTranslationRuntimeContext(entryKey, sourceContext, sharedMemory string
 	return strings.TrimSpace(strings.Join(parts, "\n\n"))
 }
 
-func (s *Service) translateRequestWithRetry(ctx context.Context, request translator.Request) (string, error) {
-	var lastErr error
-	attempt := 0
-	for attempt = range translationRetryMaxAttempts {
-		var attemptErr error
-		translated, err := s.translate(ctx, request)
-		if err == nil {
-			if err := validateTranslatedInvariant(request.Source, translated); err != nil {
-				attemptErr = err
-				lastErr = err
-			} else {
-				return translated, nil
-			}
-		} else {
-			attemptErr = err
-			lastErr = err
-		}
-		if !isRetryableTranslateAttemptError(attemptErr) || attempt+1 >= translationRetryMaxAttempts {
-			break
-		}
-
-		delay := translationRetryDelay(attempt)
-		if waitErr := sleepWithContext(ctx, delay); waitErr != nil {
-			return "", fmt.Errorf("translation retry wait interrupted: %w", waitErr)
-		}
-	}
-
-	if lastErr == nil {
-		return "", nil
-	}
-	return "", fmt.Errorf("translation failed after %d attempts: %w", attempt+1, lastErr)
-}
-
-func isRetryableTranslateAttemptError(err error) bool {
-	if err == nil {
-		return false
-	}
-	var invErr *invariantViolationError
-	if errors.As(err, &invErr) {
-		return true
-	}
-	return isRetryableTranslateError(err)
-}
-
 func validateTranslatedInvariant(source, translated string) error {
-	source = strings.TrimSpace(source)
-	translated = strings.TrimSpace(translated)
-
-	srcInv, srcErr := icuparser.ParseInvariant(source)
-	if srcErr != nil {
-		return nil
-	}
-	if len(srcInv.Placeholders) == 0 && len(srcInv.ICUBlocks) == 0 {
-		return nil
-	}
-
-	translatedInv, translatedErr := icuparser.ParseInvariant(translated)
-	if translatedErr != nil {
-		return &invariantViolationError{
-			msg:   fmt.Sprintf("translation invariant violation: invalid ICU/braces structure | %s", formatInvariantDebugContext(source, translated)),
-			cause: translatedErr,
-		}
-	}
-	if !icuparser.SamePlaceholderSet(srcInv.Placeholders, translatedInv.Placeholders) {
-		return &invariantViolationError{msg: fmt.Sprintf(
-			"translation invariant violation: placeholder parity mismatch (expected %v, got %v) | %s",
-			srcInv.Placeholders,
-			translatedInv.Placeholders,
-			formatInvariantDebugContext(source, translated),
-		)}
-	}
-	if !icuparser.SameICUBlocks(srcInv.ICUBlocks, translatedInv.ICUBlocks) {
-		return &invariantViolationError{msg: fmt.Sprintf(
-			"translation invariant violation: ICU parity mismatch (expected %s, got %s) | %s",
-			icuparser.FormatICUBlocks(srcInv.ICUBlocks),
-			icuparser.FormatICUBlocks(translatedInv.ICUBlocks),
-			formatInvariantDebugContext(source, translated),
-		)}
-	}
-	if icuparser.HasDuplicatePounds(translatedInv.ICUBlocks) {
-		return &invariantViolationError{msg: fmt.Sprintf(
-			"translation invariant violation: duplicate # tokens in ICU plural/selectordinal branch (got %s) | %s",
-			icuparser.FormatICUBlocks(translatedInv.ICUBlocks),
-			formatInvariantDebugContext(source, translated),
-		)}
-	}
-	return nil
-}
-
-func formatInvariantDebugContext(source, translated string) string {
-	return fmt.Sprintf(
-		`source=%q candidate=%q diff=%s`,
-		elideInvariantDebugString(source, 160),
-		elideInvariantDebugString(translated, 160),
-		firstDiffWindow(source, translated, 24),
-	)
-}
-
-func elideInvariantDebugString(s string, maxRunes int) string {
-	runes := []rune(s)
-	if len(runes) <= maxRunes {
-		return s
-	}
-	if maxRunes <= 1 {
-		return string(runes[:maxRunes])
-	}
-	return string(runes[:maxRunes-1]) + "…"
-}
-
-func firstDiffWindow(a, b string, radius int) string {
-	ar := []rune(a)
-	br := []rune(b)
-	limit := len(ar)
-	if len(br) < limit {
-		limit = len(br)
-	}
-	idx := 0
-	for idx < limit && ar[idx] == br[idx] {
-		idx++
-	}
-	if idx == len(ar) && idx == len(br) {
-		return "none"
-	}
-
-	aStart := max(0, idx-radius)
-	aEnd := min(len(ar), idx+radius)
-	bStart := max(0, idx-radius)
-	bEnd := min(len(br), idx+radius)
-
-	return fmt.Sprintf(
-		`at=%d source[%d:%d]=%q candidate[%d:%d]=%q`,
-		idx,
-		aStart,
-		aEnd,
-		string(ar[aStart:aEnd]),
-		bStart,
-		bEnd,
-		string(br[bStart:bEnd]),
-	)
+	return validationErrorFromSegment(segmentvalidate.FirstValidationError("", source, translated))
 }
 
 func isRetryableTranslateError(err error) bool {
@@ -263,31 +207,70 @@ func translationRetryDelay(attempt int) time.Duration {
 	return delay
 }
 
+// sanitizePromptContext cleans, normalizes, trims, and truncates prompt context strings.
+// It uses a single-pass string builder over line boundaries to eliminate intermediate slice allocations.
 func sanitizePromptContext(value string, maxLen int) string {
-	clean := strings.ReplaceAll(value, "\r", "\n")
-	lines := strings.Split(clean, "\n")
-	out := make([]string, 0, len(lines))
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			continue
-		}
-		out = append(out, trimmed)
-	}
-	if len(out) == 0 {
+	if value == "" {
 		return ""
 	}
-	joined := strings.Join(out, "\n")
-	if maxLen > 0 {
-		runes := []rune(joined)
-		if len(runes) > maxLen {
-			const ellipsis = "…"
-			if maxLen <= len([]rune(ellipsis)) {
-				joined = ellipsis
-			} else {
-				joined = strings.TrimSpace(string(runes[:maxLen-len([]rune(ellipsis))])) + ellipsis
-			}
+
+	if !strings.ContainsAny(value, "\r\n") {
+		trimmed := strings.TrimSpace(value)
+		if trimmed == "" {
+			return ""
+		}
+		if maxLen == 0 || utf8.RuneCountInString(trimmed) <= maxLen {
+			return trimmed
 		}
 	}
+
+	var b strings.Builder
+	b.Grow(len(value))
+	first := true
+	n := len(value)
+	start := 0
+
+	for start < n {
+		end := start
+		for end < n && value[end] != '\r' && value[end] != '\n' {
+			end++
+		}
+		line := strings.TrimSpace(value[start:end])
+		if line != "" {
+			if !first {
+				b.WriteByte('\n')
+			}
+			b.WriteString(line)
+			first = false
+		}
+		if end < n {
+			if value[end] == '\r' && end+1 < n && value[end+1] == '\n' {
+				end++
+			}
+			end++
+		}
+		start = end
+	}
+
+	if b.Len() == 0 {
+		return ""
+	}
+
+	joined := b.String()
+	if maxLen > 0 && utf8.RuneCountInString(joined) > maxLen {
+		if maxLen <= 1 {
+			return "…"
+		}
+		targetRunes := maxLen - 1
+		runeCount := 0
+		byteIdx := 0
+		for byteIdx < len(joined) && runeCount < targetRunes {
+			_, size := utf8.DecodeRuneInString(joined[byteIdx:])
+			byteIdx += size
+			runeCount++
+		}
+		return strings.TrimSpace(joined[:byteIdx]) + "…"
+	}
+
 	return joined
 }

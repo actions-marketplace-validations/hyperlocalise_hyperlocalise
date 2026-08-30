@@ -1,0 +1,31 @@
+---
+title: "Vòng lặp tuyển chọn TMS"
+description: "Thử nghiệm: Chuyển từ việc tạo bản nháp cục bộ sang bản dịch được con người biên soạn và quay lại."
+---
+
+<Note>
+Tính năng này đang ở giai đoạn thử nghiệm. Cờ, cấu trúc đầu ra và hành vi có thể thay đổi giữa các bản phát hành. Hãy sử dụng trong các quy trình làm việc được kiểm soát và cố định phiên bản trong CI.
+
+Hướng dẫn quy trình làm việc có thể thay đổi khi ngữ nghĩa đồng bộ và các chính sách xung đột tiếp tục hoàn thiện.
+</Note>
+
+## Chuỗi đầu-cuối
+
+1. tạo bản nháp cục bộ với `run`
+2. đẩy các bản nháp với `sync push`
+3. dịch giả tuyển chọn trong POEditor/Lokalise/Crowdin
+4. kéo các cập nhật được tuyển chọn với `sync pull`
+5. xác minh với `status`
+
+## Các điểm ra quyết định
+
+- Chỉ sử dụng `--force-conflicts` khi đẩy sau khi đã xem xét các xung đột.
+
+## Khả năng kiểm toán
+
+Dùng đầu ra JSON để phục vụ kiểm tra có thể đọc bằng máy:
+
+```bash
+hyperlocalise sync pull --output json
+hyperlocalise sync push --output json
+```

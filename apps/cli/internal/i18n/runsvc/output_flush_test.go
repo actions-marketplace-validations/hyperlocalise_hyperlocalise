@@ -1,6 +1,7 @@
 package runsvc
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -84,7 +85,7 @@ func TestFlushOutputsSortedUniqueTargets(t *testing.T) {
 		paths[1]: {"k": {}},
 	}
 
-	_, err := svc.flushOutputs(staged, prune, nil)
+	_, err := svc.flushOutputs(context.Background(), nil, staged, prune, nil)
 	if err != nil {
 		t.Fatalf("flush outputs: %v", err)
 	}
@@ -150,6 +151,41 @@ func TestParseExistingTargetEntriesCSV(t *testing.T) {
 	}
 }
 
+func TestFlushOutputForTargetMarkdownASTParityNoWrite(t *testing.T) {
+	source := []byte("# Welcome\n\nHello world.\n")
+	dir := t.TempDir()
+	sourcePath := filepath.Join(dir, "en", "page.md")
+	targetPath := filepath.Join(dir, "fr", "page.md")
+	if err := os.MkdirAll(filepath.Dir(sourcePath), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(sourcePath, source, 0o644); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+	key := markdownEntryKeyForValue(t, source, "Hello world.")
+
+	svc := newTestService()
+	svc.readFile = os.ReadFile
+	svc.writeFile = func(path string, _ []byte) error {
+		t.Fatalf("writeFile should not run on AST mismatch, got path %q", path)
+		return nil
+	}
+
+	_, err := svc.flushOutputForTarget(targetPath, stagedOutput{
+		entries: map[string]string{
+			key: "Bonjour monde.\n\n# Injected heading\n",
+		},
+		sourcePath:   sourcePath,
+		targetLocale: "fr",
+	}, nil)
+	if err == nil {
+		t.Fatal("expected markdown AST parity error")
+	}
+	if !strings.Contains(err.Error(), "markdown AST parity mismatch") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
 func TestFlushOutputForTargetWrapsWriteError(t *testing.T) {
 	targetPath := filepath.Join(t.TempDir(), "fr.json")
 	sourcePath := filepath.Join(t.TempDir(), "en.json")
@@ -192,7 +228,7 @@ func TestFlushOutputsPruneOnlyMissingTargetAfterScan(t *testing.T) {
 	}
 	svc.writeFile = func(_ string, _ []byte) error { return nil }
 
-	_, err := svc.flushOutputs(nil, map[string]map[string]struct{}{
+	_, err := svc.flushOutputs(context.Background(), nil, nil, map[string]map[string]struct{}{
 		targetPath: {"hello": {}},
 	}, nil)
 	if err == nil {
@@ -225,7 +261,7 @@ func TestFlushOutputsPruneOnlyUsesPlannedMetadata(t *testing.T) {
 		return nil
 	}
 
-	_, err := svc.flushOutputs(nil, map[string]map[string]struct{}{
+	_, err := svc.flushOutputs(context.Background(), nil, nil, map[string]map[string]struct{}{
 		targetPath: {"hello": {}},
 	}, map[string]stagedOutput{
 		targetPath: {entries: map[string]string{}, sourcePath: sourcePath, sourceLocale: "en", targetLocale: "fr"},

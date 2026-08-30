@@ -3,7 +3,6 @@ package translationfileparser
 import (
 	"bytes"
 	"encoding/json"
-	"regexp"
 	"strings"
 
 	"github.com/tidwall/jsonc"
@@ -12,8 +11,6 @@ import (
 // JSONCParser parses JSONC translation files by stripping comments/trailing commas
 // before delegating to the JSON parser logic.
 type JSONCParser struct{}
-
-var jsoncObjectKeyPattern = regexp.MustCompile(`^"((?:\\.|[^"\\])*)"\s*:\s*(.*)$`)
 
 func (p JSONCParser) Parse(content []byte) (map[string]string, error) {
 	values, _, err := p.ParseWithContext(content)
@@ -34,7 +31,7 @@ func (p JSONCParser) ParseWithContext(content []byte) (map[string]string, map[st
 		return values, contextByKey, nil
 	}
 	if contextByKey == nil {
-		contextByKey = map[string]string{}
+		contextByKey = make(map[string]string, len(commentContext))
 	}
 	for key, comment := range commentContext {
 		if strings.TrimSpace(contextByKey[key]) != "" {
@@ -52,27 +49,41 @@ func (p JSONCParser) ParseWithContext(content []byte) (map[string]string, map[st
 }
 
 func parseJSONCKeyComments(content []byte) map[string]string {
-	lines := bytes.Split(content, []byte("\n"))
-	stack := []string{}
-	pendingComments := []string{}
-	contexts := map[string]string{}
+	// BOLT OPTIMIZATION: Avoid bytes.Split(content, []byte("\n")) to reduce allocations for large files.
+	// Grow the comment map lazily. A ':' count is not a key count: string values
+	// and comments can contain many colons and would force a huge empty allocation.
+	stack := make([]string, 0, 16)
+	stackPrefix := ""
+	pendingComments := make([]string, 0, 8)
+	contexts := make(map[string]string)
 	inBlockComment := false
 
-	for _, rawLine := range lines {
-		line := strings.TrimSpace(string(rawLine))
-		if line == "" {
+	s := content
+	for len(s) > 0 {
+		var rawLine []byte
+		idx := bytes.IndexByte(s, '\n')
+		if idx < 0 {
+			rawLine = s
+			s = nil
+		} else {
+			rawLine = s[:idx]
+			s = s[idx+1:]
+		}
+
+		line := bytes.TrimSpace(rawLine)
+		if len(line) == 0 {
 			continue
 		}
 
 		if inBlockComment {
-			if idx := strings.Index(line, "*/"); idx >= 0 {
+			if idx := bytes.Index(line, []byte("*/")); idx >= 0 {
 				comment := cleanJSONCCommentText(line[:idx])
 				if comment != "" {
 					pendingComments = append(pendingComments, comment)
 				}
-				line = strings.TrimSpace(line[idx+2:])
+				line = bytes.TrimSpace(line[idx+2:])
 				inBlockComment = false
-				if line == "" {
+				if len(line) == 0 {
 					continue
 				}
 			} else {
@@ -84,22 +95,22 @@ func parseJSONCKeyComments(content []byte) map[string]string {
 			}
 		}
 
-		if strings.HasPrefix(line, "//") {
+		if bytes.HasPrefix(line, []byte("//")) {
 			comment := cleanJSONCCommentText(line)
 			if comment != "" {
 				pendingComments = append(pendingComments, comment)
 			}
 			continue
 		}
-		if strings.HasPrefix(line, "/*") {
-			end := strings.Index(line[2:], "*/")
+		if bytes.HasPrefix(line, []byte("/*")) {
+			end := bytes.Index(line[2:], []byte("*/"))
 			if end >= 0 {
 				comment := cleanJSONCCommentText(line[:end+4])
 				if comment != "" {
 					pendingComments = append(pendingComments, comment)
 				}
-				line = strings.TrimSpace(line[end+4:])
-				if line == "" {
+				line = bytes.TrimSpace(line[end+4:])
+				if len(line) == 0 {
 					continue
 				}
 			} else {
@@ -113,35 +124,44 @@ func parseJSONCKeyComments(content []byte) map[string]string {
 		}
 
 		inlineComment := ""
-		if idx := indexJSONCLineComment(line); idx >= 0 {
-			inlineComment = cleanJSONCCommentText(line[idx:])
-			line = strings.TrimSpace(line[:idx])
+		if bytes.IndexByte(line, '/') >= 0 {
+			if idx := indexJSONCLineComment(line); idx >= 0 {
+				inlineComment = cleanJSONCCommentText(line[idx:])
+				line = bytes.TrimSpace(line[:idx])
+			}
 		}
 
 		for len(line) > 0 && line[0] == '}' {
 			if len(stack) > 0 {
+				// BOLT OPTIMIZATION: Avoid repeated strings.Join(stack, ".") by incrementally updating stackPrefix.
+				popped := stack[len(stack)-1]
 				stack = stack[:len(stack)-1]
+				stackPrefix = stackPrefix[:len(stackPrefix)-len(popped)-1]
 				pendingComments = nil
 			}
-			line = strings.TrimSpace(line[1:])
+			line = bytes.TrimSpace(line[1:])
 		}
 
-		matches := jsoncObjectKeyPattern.FindStringSubmatch(line)
-		if len(matches) == 0 {
+		// BOLT OPTIMIZATION: Manual scan for JSON object key/value pair avoids regex overhead.
+		// Expected format: "key": value
+		key, valuePart, ok := scanJSONCKeyLine(line)
+		if !ok {
 			continue
 		}
 
-		decodedKey, err := decodeJSONKey(matches[1])
+		decodedKey, err := decodeJSONKey(key)
 		if err != nil {
 			continue
 		}
-		fullKey := decodedKey
-		if len(stack) > 0 {
-			fullKey = strings.Join(append(append([]string(nil), stack...), decodedKey), ".")
-		}
+		fullKey := stackPrefix + decodedKey
 
 		if len(pendingComments) > 0 {
-			contexts[fullKey] = strings.Join(pendingComments, "\n")
+			// BOLT OPTIMIZATION: Fast-path for single comments to avoid strings.Join.
+			if len(pendingComments) == 1 {
+				contexts[fullKey] = pendingComments[0]
+			} else {
+				contexts[fullKey] = strings.Join(pendingComments, "\n")
+			}
 			pendingComments = nil
 		}
 		if inlineComment != "" {
@@ -152,9 +172,10 @@ func parseJSONCKeyComments(content []byte) map[string]string {
 			}
 		}
 
-		valuePart := strings.TrimSpace(matches[2])
-		if strings.HasPrefix(valuePart, "{") && jsoncObjectValueSpansMultipleLines(valuePart) {
+		if bytes.HasPrefix(valuePart, []byte("{")) && jsoncObjectValueSpansMultipleLines(valuePart) {
+			// BOLT OPTIMIZATION: Avoid repeated strings.Join(stack, ".") by incrementally updating stackPrefix.
 			stack = append(stack, decodedKey)
+			stackPrefix += decodedKey + "."
 		}
 	}
 
@@ -164,7 +185,62 @@ func parseJSONCKeyComments(content []byte) map[string]string {
 	return contexts
 }
 
+func scanJSONCKeyLine(line []byte) (string, []byte, bool) {
+	if len(line) == 0 || line[0] != '"' {
+		return "", nil, false
+	}
+
+	// Find the end of the quoted key.
+	escaped := false
+	endKey := -1
+	for i := 1; i < len(line); i++ {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if line[i] == '\\' {
+			escaped = true
+			continue
+		}
+		if line[i] == '"' {
+			endKey = i
+			break
+		}
+	}
+
+	if endKey == -1 {
+		return "", nil, false
+	}
+
+	// Look for the colon.
+	remaining := line[endKey+1:]
+	colonIdx := bytes.IndexByte(remaining, ':')
+	if colonIdx == -1 {
+		return "", nil, false
+	}
+
+	// Check if only whitespace exists between end quote and colon.
+	for i := 0; i < colonIdx; i++ {
+		ch := remaining[i]
+		if ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r' {
+			return "", nil, false
+		}
+	}
+
+	// Extract the key (without surrounding quotes).
+	key := string(line[1:endKey])
+	valuePart := bytes.TrimSpace(remaining[colonIdx+1:])
+
+	return key, valuePart, true
+}
+
 func decodeJSONKey(raw string) (string, error) {
+	// BOLT OPTIMIZATION: Fast-path for simple keys without escape sequences or quotes.
+	// This avoids expensive json.Unmarshal for the majority of keys.
+	if strings.IndexByte(raw, '\\') == -1 && strings.IndexByte(raw, '"') == -1 {
+		return raw, nil
+	}
+
 	var decoded string
 	err := json.Unmarshal([]byte("\""+raw+"\""), &decoded)
 	if err != nil {
@@ -173,16 +249,27 @@ func decodeJSONKey(raw string) (string, error) {
 	return decoded, nil
 }
 
-func cleanJSONCCommentText(comment string) string {
-	comment = strings.TrimSpace(comment)
-	comment = strings.TrimPrefix(comment, "//")
-	comment = strings.TrimPrefix(comment, "/*")
-	comment = strings.TrimSuffix(comment, "*/")
-	comment = strings.TrimSpace(comment)
-	return comment
+// cleanJSONCCommentText strips comment markers (//, /*, */) and whitespace.
+// BOLT OPTIMIZATION: Replaced bytes.TrimPrefix/Suffix calls with direct byte checks
+// and slicing to eliminate slice allocations during comment cleaning.
+func cleanJSONCCommentText(comment []byte) string {
+	comment = bytes.TrimSpace(comment)
+	if len(comment) >= 2 && comment[0] == '/' && comment[1] == '/' {
+		comment = comment[2:]
+	}
+	if len(comment) >= 2 && comment[0] == '/' && comment[1] == '*' {
+		comment = comment[2:]
+	}
+	if len(comment) >= 2 {
+		if comment[len(comment)-2] == '*' && comment[len(comment)-1] == '/' {
+			comment = comment[:len(comment)-2]
+		}
+	}
+	comment = bytes.TrimSpace(comment)
+	return string(comment)
 }
 
-func indexJSONCLineComment(line string) int {
+func indexJSONCLineComment(line []byte) int {
 	inString := false
 	escaped := false
 
@@ -216,7 +303,7 @@ func indexJSONCLineComment(line string) int {
 	return -1
 }
 
-func jsoncObjectValueSpansMultipleLines(valuePart string) bool {
+func jsoncObjectValueSpansMultipleLines(valuePart []byte) bool {
 	depth := 0
 	inString := false
 	escaped := false

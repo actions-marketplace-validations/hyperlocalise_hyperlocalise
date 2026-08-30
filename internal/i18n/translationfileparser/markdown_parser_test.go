@@ -1,6 +1,7 @@
 package translationfileparser
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -184,6 +185,372 @@ func TestMarshalMarkdownPreservesLinkDestinationsWithParentheses(t *testing.T) {
 	}
 }
 
+func TestMarshalMarkdownOwnsLinkDelimiters(t *testing.T) {
+	tests := []struct {
+		name     string
+		template string
+		want     string
+	}{
+		{
+			name:     "inline link",
+			template: "Read [the docs](/docs) now.\n",
+			want:     "Lire [la documentation](/docs) maintenant.\n",
+		},
+		{
+			name:     "reference link",
+			template: "Read [the docs][docs] now.\n\n[docs]: /docs\n",
+			want:     "Lire [la documentation][docs] maintenant.\n\n[docs]: /docs\n",
+		},
+		{
+			name:     "image",
+			template: "View ![the diagram](/diagram.png) now.\n",
+			want:     "Voir ![le diagramme](/diagram.png) maintenant.\n",
+		},
+		{
+			name:     "nested label brackets",
+			template: "Read [the [draft] docs](/docs) now.\n",
+			want:     "Lire [la documentation [brouillon]](/docs) maintenant.\n",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			entries, err := (MarkdownParser{}).Parse([]byte(tt.template))
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+
+			updates := make(map[string]string, len(entries))
+			for key, value := range entries {
+				if strings.Contains(value, "Read") {
+					value = strings.Replace(value, "Read ", "Lire ", 1)
+					value = strings.Replace(value, "the [draft] docs", "la documentation [brouillon]", 1)
+					value = strings.Replace(value, "the docs", "la documentation", 1)
+					value = strings.Replace(value, " now", " maintenant", 1)
+				}
+				if strings.Contains(value, "View") {
+					value = strings.Replace(value, "View ", "Voir ", 1)
+					value = strings.Replace(value, "the diagram", "le diagramme", 1)
+					value = strings.Replace(value, " now", " maintenant", 1)
+				}
+				updates[key] = value
+			}
+
+			output := string(MarshalMarkdown([]byte(tt.template), updates, false))
+			if output != tt.want {
+				t.Fatalf("output = %q, want %q", output, tt.want)
+			}
+		})
+	}
+}
+
+func TestMarkdownParserDoesNotProtectEscapedLinkLikeBracket(t *testing.T) {
+	template := []byte("Keep \\[literal](/not-a-link) unchanged.\n")
+	entries, err := (MarkdownParser{}).Parse(template)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+
+	for _, value := range entries {
+		if len(markdownPlaceholderPattern.FindAllString(value, -1)) != 1 {
+			t.Fatalf("expected only destination-like closer protected, got %q", value)
+		}
+	}
+	if output := string(MarshalMarkdown(template, entries, false)); output != string(template) {
+		t.Fatalf("output = %q, want %q", output, template)
+	}
+}
+
+func TestMarshalMarkdownFallsBackWhenOpeningLinkDelimiterPlaceholderIsDropped(t *testing.T) {
+	template := []byte("Read [the docs](/docs) now.\n")
+	entries, err := (MarkdownParser{}).Parse(template)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+
+	updates := make(map[string]string, len(entries))
+	for key, value := range entries {
+		placeholders := markdownPlaceholderPattern.FindAllString(value, -1)
+		if len(placeholders) != 2 {
+			t.Fatalf("expected opening link delimiter placeholder in %q", value)
+		}
+		updates[key] = strings.Replace(value, placeholders[0], "", 1)
+	}
+
+	output, diags := MarshalMarkdownWithDiagnostics(template, updates, false)
+	if string(output) != string(template) {
+		t.Fatalf("expected valid source fallback, got %q", output)
+	}
+	if len(diags.SourceFallbackKeys) != 1 {
+		t.Fatalf("expected placeholder fallback diagnostic, got %+v", diags)
+	}
+}
+
+func TestMarshalMarkdownFallsBackWhenImageOpenerPlaceholderIsDropped(t *testing.T) {
+	for _, mdx := range []bool{false, true} {
+		t.Run(fmt.Sprintf("mdx=%t", mdx), func(t *testing.T) {
+			template := []byte("View ![the diagram](/diagram.png) now.\n")
+			entries, err := (MarkdownParser{MDX: mdx}).Parse(template)
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+
+			updates := make(map[string]string, len(entries))
+			for key, value := range entries {
+				placeholders := markdownPlaceholderPattern.FindAllString(value, -1)
+				if len(placeholders) != 2 {
+					t.Fatalf("expected image opener and closer placeholders in %q", value)
+				}
+				updates[key] = strings.Replace(value, placeholders[0], "", 1)
+			}
+
+			output, diags := MarshalMarkdownWithDiagnostics(template, updates, mdx)
+			if string(output) != string(template) {
+				t.Fatalf("expected valid source fallback, got %q", output)
+			}
+			if len(diags.SourceFallbackKeys) != 1 {
+				t.Fatalf("expected placeholder fallback diagnostic, got %+v", diags)
+			}
+		})
+	}
+}
+
+func TestMarkdownHasOrphanLinkClosers(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want bool
+	}{
+		{name: "balanced_inline_link", in: "See [docs](/docs) now.", want: false},
+		{name: "balanced_image", in: "View ![diagram](/d.png) now.", want: false},
+		{name: "balanced_reference_link", in: "See [docs][ref] now.", want: false},
+		{name: "missing_link_opener", in: "See docs](/docs) now.", want: true},
+		{name: "missing_image_opener", in: "View diagram](/d.png) now.", want: true},
+		{name: "missing_reference_opener", in: "See docs][ref] now.", want: true},
+		{name: "code_span_false_positive", in: "Use `label](/url)` literally.", want: false},
+		{name: "escaped_brackets", in: `Keep \[literal](/not-a-link) text.`, want: false},
+		{name: "escaped_reference", in: `Keep \[literal][ref] text.`, want: false},
+		{name: "escaped_bare_bracket", in: `Keep \[literal] text.`, want: false},
+		{name: "escaped_then_real_orphan", in: `Keep \[ok](/a) and bad two](/b).`, want: true},
+		{name: "double_escape_real_link", in: `Keep \\[literal](/is-a-link) text.`, want: false},
+		{name: "multiple_links_one_orphan", in: "Good [one](/a) and bad two](/b).", want: true},
+		{name: "blog_style_vietnamese", in: "cần một công cụ CAT thế hệ mới](/product/next-gen-cat-tool) đưa", want: true},
+		{name: "empty", in: "", want: false},
+		{name: "no_links", in: "Plain prose without markup.", want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := markdownHasOrphanLinkClosers(tc.in); got != tc.want {
+				t.Fatalf("markdownHasOrphanLinkClosers(%q) = %v, want %v", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestMarshalMarkdownWithTargetFallbackPreservesEscapedLiteralLinks(t *testing.T) {
+	source := []byte("Type \\[label](/url) to show a literal link.\n")
+	translated := []byte("Gõ \\[label](/url) để hiện liên kết chữ.\n")
+
+	out, diags := MarshalMarkdownWithTargetFallbackDiagnostics(source, translated, map[string]string{}, false)
+	if !strings.Contains(string(out), `Gõ \[label](/url)`) {
+		t.Fatalf("expected escaped literal link translation preserved, got %q", out)
+	}
+	if len(diags.SourceFallbackKeys) != 0 {
+		t.Fatalf("expected no source fallback for escaped literal link, got %+v", diags)
+	}
+}
+
+func TestMarshalMarkdownWithTargetFallbackRejectsMissingLinkOpener(t *testing.T) {
+	source := []byte("Global teams need a [next-generation CAT tool](/product/next-gen-cat-tool) that brings context.\n")
+	broken := []byte("Các nhóm toàn cầu cần một công cụ CAT thế hệ mới](/product/next-gen-cat-tool) đưa ngữ cảnh.\n")
+	good := []byte("Các nhóm toàn cầu cần một [công cụ CAT thế hệ mới](/product/next-gen-cat-tool) đưa ngữ cảnh.\n")
+
+	brokenOut, brokenDiags := MarshalMarkdownWithTargetFallbackDiagnostics(source, broken, map[string]string{}, false)
+	if strings.Contains(string(brokenOut), "thế hệ mới](/product") {
+		t.Fatalf("expected orphan closer rejected, got %q", brokenOut)
+	}
+	if !strings.Contains(string(brokenOut), "[next-generation CAT tool](/product/next-gen-cat-tool)") {
+		t.Fatalf("expected source fallback with valid link, got %q", brokenOut)
+	}
+	if len(brokenDiags.SourceFallbackKeys) == 0 {
+		t.Fatalf("expected source fallback diagnostic for orphan closer, got %+v", brokenDiags)
+	}
+
+	goodOut, goodDiags := MarshalMarkdownWithTargetFallbackDiagnostics(source, good, map[string]string{}, false)
+	if !strings.Contains(string(goodOut), "[công cụ CAT thế hệ mới](/product/next-gen-cat-tool)") {
+		t.Fatalf("expected valid translated link preserved, got %q", goodOut)
+	}
+	if len(goodDiags.SourceFallbackKeys) != 0 {
+		t.Fatalf("expected no source fallback for valid target, got %+v", goodDiags)
+	}
+}
+
+func TestMarshalMarkdownWithTargetFallbackRejectsMissingImageOpener(t *testing.T) {
+	source := []byte("See ![architecture](/images/arch.png) for details.\n")
+	broken := []byte("Xem architecture](/images/arch.png) để biết chi tiết.\n")
+
+	out, diags := MarshalMarkdownWithTargetFallbackDiagnostics(source, broken, map[string]string{}, false)
+	if strings.Contains(string(out), "Xem architecture](/images/arch.png)") {
+		t.Fatalf("expected orphan image closer rejected, got %q", out)
+	}
+	if !strings.Contains(string(out), "![architecture](/images/arch.png)") {
+		t.Fatalf("expected source image fallback, got %q", out)
+	}
+	if len(diags.SourceFallbackKeys) == 0 {
+		t.Fatalf("expected source fallback diagnostic, got %+v", diags)
+	}
+}
+
+func TestMarshalMarkdownWithTargetFallbackRejectsMissingReferenceLinkOpener(t *testing.T) {
+	source := []byte("Read [the docs][docs-ref] first.\n\n[docs-ref]: https://example.com/docs\n")
+	broken := []byte("Đọc the docs][docs-ref] trước.\n\n[docs-ref]: https://example.com/docs\n")
+
+	out, diags := MarshalMarkdownWithTargetFallbackDiagnostics(source, broken, map[string]string{}, false)
+	if strings.Contains(string(out), "Đọc the docs][docs-ref]") {
+		t.Fatalf("expected orphan reference closer rejected, got %q", out)
+	}
+	if !strings.Contains(string(out), "[the docs][docs-ref]") {
+		t.Fatalf("expected source reference link fallback, got %q", out)
+	}
+	if len(diags.SourceFallbackKeys) == 0 {
+		t.Fatalf("expected source fallback diagnostic, got %+v", diags)
+	}
+}
+
+func TestMarshalMarkdownWithTargetFallbackPreservesLinksInsideCodeSpans(t *testing.T) {
+	source := []byte("Use `[label](/url)` as an example.\n")
+	target := []byte("Dùng `[label](/url)` làm ví dụ.\n")
+
+	out, diags := MarshalMarkdownWithTargetFallbackDiagnostics(source, target, map[string]string{}, false)
+	if !strings.Contains(string(out), "`[label](/url)`") {
+		t.Fatalf("expected code-span example preserved, got %q", out)
+	}
+	if len(diags.SourceFallbackKeys) != 0 {
+		t.Fatalf("expected no source fallback for code-span content, got %+v", diags)
+	}
+}
+
+func TestMarshalMarkdownWithTargetFallbackMixedSegmentsFallsBackOnlyBrokenOnes(t *testing.T) {
+	source := []byte("Intro [one](/a).\n\nOther [two](/b).\n")
+	target := []byte("Intro traduit [un](/a).\n\nAutre two](/b).\n")
+
+	out, diags := MarshalMarkdownWithTargetFallbackDiagnostics(source, target, map[string]string{}, false)
+	if !strings.Contains(string(out), "[un](/a)") {
+		t.Fatalf("expected valid translated segment kept, got %q", out)
+	}
+	if !strings.Contains(string(out), "[two](/b)") {
+		t.Fatalf("expected broken segment to fall back to source, got %q", out)
+	}
+	if strings.Contains(string(out), "Autre two](/b)") || strings.Contains(string(out), "Autre [two]") {
+		t.Fatalf("expected broken translated segment not preserved, got %q", out)
+	}
+	if len(diags.SourceFallbackKeys) != 1 {
+		t.Fatalf("expected exactly one source fallback key, got %+v", diags)
+	}
+}
+
+func TestMarshalMarkdownFallsBackWhenLinkPlaceholdersAreInvalid(t *testing.T) {
+	template := []byte("Read [the docs](/docs) now.\n")
+	entries, err := (MarkdownParser{}).Parse(template)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+
+	for name, corrupt := range map[string]func([]string, string) string{
+		"dropped closer": func(tokens []string, value string) string {
+			return strings.Replace(value, tokens[1], "", 1)
+		},
+		"duplicated opener": func(tokens []string, value string) string {
+			return strings.Replace(value, tokens[1], tokens[0], 1)
+		},
+		"swapped tokens": func(tokens []string, value string) string {
+			value = strings.Replace(value, tokens[0], "SWAP_TOKEN", 1)
+			value = strings.Replace(value, tokens[1], tokens[0], 1)
+			return strings.Replace(value, "SWAP_TOKEN", tokens[1], 1)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			updates := make(map[string]string, len(entries))
+			for key, value := range entries {
+				tokens := markdownPlaceholderPattern.FindAllString(value, -1)
+				if len(tokens) != 2 {
+					t.Fatalf("expected two link placeholders in %q", value)
+				}
+				updates[key] = corrupt(tokens, value)
+			}
+
+			output, diags := MarshalMarkdownWithDiagnostics(template, updates, false)
+			if string(output) != string(template) {
+				t.Fatalf("expected valid source fallback, got %q", output)
+			}
+			if len(diags.SourceFallbackKeys) != 1 {
+				t.Fatalf("expected placeholder fallback diagnostic, got %+v", diags)
+			}
+		})
+	}
+}
+
+func TestMarshalMarkdownKeepsLinkPlaceholderPairsTogether(t *testing.T) {
+	template := []byte("First [A](/url-1), then [B](/url-2).\n")
+	entries, err := (MarkdownParser{}).Parse(template)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+
+	var key, value string
+	for entryKey, entryValue := range entries {
+		key, value = entryKey, entryValue
+	}
+	tokens := markdownPlaceholderPattern.FindAllString(value, -1)
+	if len(tokens) != 4 {
+		t.Fatalf("expected four link placeholders in %q", value)
+	}
+
+	t.Run("crossed destinations fall back", func(t *testing.T) {
+		crossed := "First " + tokens[0] + "A" + tokens[3] + ", then " + tokens[2] + "B" + tokens[1] + "."
+		output, diags := MarshalMarkdownWithDiagnostics(template, map[string]string{key: crossed}, false)
+		if string(output) != string(template) {
+			t.Fatalf("expected source fallback, got %q", output)
+		}
+		if len(diags.SourceFallbackKeys) != 1 {
+			t.Fatalf("expected placeholder fallback diagnostic, got %+v", diags)
+		}
+	})
+
+	t.Run("complete links may reorder", func(t *testing.T) {
+		reordered := "First " + tokens[2] + "B" + tokens[3] + ", then " + tokens[0] + "A" + tokens[1] + "."
+		output, diags := MarshalMarkdownWithDiagnostics(template, map[string]string{key: reordered}, false)
+		if got, want := string(output), "First [B](/url-2), then [A](/url-1).\n"; got != want {
+			t.Fatalf("output = %q, want %q", got, want)
+		}
+		if len(diags.SourceFallbackKeys) != 0 {
+			t.Fatalf("unexpected fallback diagnostic: %+v", diags)
+		}
+	})
+}
+
+func TestMarshalMarkdownPreservesLinkTitleWithParenthesis(t *testing.T) {
+	template := []byte("[link](/url \"title with ) paren\")\n")
+
+	entries, err := (MarkdownParser{}).Parse(template)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+
+	updates := map[string]string{}
+	for k, v := range entries {
+		updates[k] = strings.ToUpper(v)
+	}
+
+	output := string(MarshalMarkdown(template, updates, false))
+	if !strings.Contains(output, "(/url \"title with ) paren\")") {
+		t.Fatalf("expected full link destination and title preserved, got %q", output)
+	}
+	if !strings.Contains(output, "[LINK]") {
+		t.Fatalf("expected link text translated, got %q", output)
+	}
+}
+
 func TestMarshalMarkdownPreservesDoubleBacktickInlineCode(t *testing.T) {
 	template := []byte("Use ``code with ` inside`` safely.\n")
 
@@ -269,6 +636,85 @@ func TestMarshalMarkdownPreservesInlineRawHTMLTags(t *testing.T) {
 	}
 	if !strings.Contains(output, "proceed.") {
 		t.Fatalf("expected prose translated around inline raw HTML, got %q", output)
+	}
+}
+
+func TestMarshalMarkdownRejectsIntroducedRawHTML(t *testing.T) {
+	template := []byte("Translate this paragraph safely.\n")
+
+	entries, err := (MarkdownParser{}).Parse(template)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+
+	var key string
+	for k := range entries {
+		key = k
+		break
+	}
+
+	output, diags := MarshalMarkdownWithDiagnostics(template, map[string]string{
+		key: `Traduire ce paragraphe. <img src=x onerror=alert(1)>`,
+	}, false)
+	if string(output) != string(template) {
+		t.Fatalf("expected source markdown fallback for introduced raw HTML, got %q", string(output))
+	}
+	if len(diags.SourceFallbackKeys) != 1 || diags.SourceFallbackKeys[0] != key {
+		t.Fatalf("expected fallback diagnostic for key %q, got %+v", key, diags)
+	}
+}
+
+func TestMarshalMarkdownRejectsIntroducedRawHTMLWithPlaceholders(t *testing.T) {
+	template := []byte("Read [the docs](https://example.com/docs) before continuing.\n")
+
+	entries, err := (MarkdownParser{}).Parse(template)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("expected one entry, got %d", len(entries))
+	}
+
+	var key, value string
+	for k, v := range entries {
+		key, value = k, v
+	}
+
+	translated := strings.Replace(value, "before continuing", "avant de continuer", 1)
+	translated += ` <img src=x onerror=alert(1)>`
+
+	output, diags := MarshalMarkdownWithDiagnostics(template, map[string]string{key: translated}, false)
+	if string(output) != string(template) {
+		t.Fatalf("expected source markdown fallback for introduced raw HTML, got %q", string(output))
+	}
+	if len(diags.SourceFallbackKeys) != 1 || diags.SourceFallbackKeys[0] != key {
+		t.Fatalf("expected fallback diagnostic for key %q, got %+v", key, diags)
+	}
+}
+
+func TestMarshalMarkdownRejectsIntroducedIncompleteRawHTMLBeforePlaceholder(t *testing.T) {
+	template := []byte("Press <kbd>Ctrl</kbd> to continue.\n")
+
+	entries, err := (MarkdownParser{}).Parse(template)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("expected one entry, got %d", len(entries))
+	}
+
+	var key, value string
+	for k, v := range entries {
+		key, value = k, v
+	}
+
+	translated := strings.Replace(value, "Ctrl", "Ctrl <img src=x onerror=alert(1)//", 1)
+	output, diags := MarshalMarkdownWithDiagnostics(template, map[string]string{key: translated}, false)
+	if string(output) != string(template) {
+		t.Fatalf("expected source markdown fallback for introduced raw HTML fragment, got %q", string(output))
+	}
+	if len(diags.SourceFallbackKeys) != 1 || diags.SourceFallbackKeys[0] != key {
+		t.Fatalf("expected fallback diagnostic for key %q, got %+v", key, diags)
 	}
 }
 
@@ -387,28 +833,25 @@ func TestStrategyParsesMDX(t *testing.T) {
 	}
 }
 
-func TestMarkdownParserKeysAreStableAcrossInsertedSegments(t *testing.T) {
-	base := []byte("Alpha\nBeta\n")
-	withInsert := []byte("Intro\nAlpha\nBeta\n")
+func TestMarkdownParserFingerprintsAreStableAcrossInsertedSegments(t *testing.T) {
+	base := []byte("Alpha\n\nBeta\n")
+	withInsert := []byte("Intro\n\nAlpha\n\nBeta\n")
 
-	baseEntries, err := (MarkdownParser{}).Parse(base)
-	if err != nil {
-		t.Fatalf("parse base: %v", err)
-	}
-	insertedEntries, err := (MarkdownParser{}).Parse(withInsert)
-	if err != nil {
-		t.Fatalf("parse with insert: %v", err)
-	}
+	baseDoc := ParseMarkdownDocumentIR(base, false)
+	insertedDoc := ParseMarkdownDocumentIR(withInsert, false)
 
-	baseAlpha := findKeyByValue(baseEntries, "Alpha")
-	baseBeta := findKeyByValue(baseEntries, "Beta")
-	insertAlpha := findKeyByValue(insertedEntries, "Alpha")
-	insertBeta := findKeyByValue(insertedEntries, "Beta")
-	if baseAlpha == "" || baseBeta == "" || insertAlpha == "" || insertBeta == "" {
-		t.Fatalf("expected keys for shared segments")
+	baseAlpha := findDocumentBlockByText(baseDoc, "Alpha")
+	baseBeta := findDocumentBlockByText(baseDoc, "Beta")
+	insertAlpha := findDocumentBlockByText(insertedDoc, "Alpha")
+	insertBeta := findDocumentBlockByText(insertedDoc, "Beta")
+	if baseAlpha.ID == "" || baseBeta.ID == "" || insertAlpha.ID == "" || insertBeta.ID == "" {
+		t.Fatalf("expected blocks for shared segments")
 	}
-	if baseAlpha != insertAlpha || baseBeta != insertBeta {
-		t.Fatalf("expected stable hash keys, base=(%s,%s) inserted=(%s,%s)", baseAlpha, baseBeta, insertAlpha, insertBeta)
+	if baseAlpha.Fingerprint != insertAlpha.Fingerprint || baseBeta.Fingerprint != insertBeta.Fingerprint {
+		t.Fatalf("expected stable fingerprints, base=(%s,%s) inserted=(%s,%s)", baseAlpha.Fingerprint, baseBeta.Fingerprint, insertAlpha.Fingerprint, insertBeta.Fingerprint)
+	}
+	if baseAlpha.ID == insertAlpha.ID {
+		t.Fatalf("expected slot ids to shift after insert, both %s", baseAlpha.ID)
 	}
 }
 
@@ -1067,55 +1510,65 @@ func TestMarshalMarkdownWithTargetFallbackRepairsDanglingReferenceLinkCloserInMD
 	}
 }
 
-func TestMarshalMarkdownWithTargetFallbackFixturesRepairDanglingInlineLinkClosersFromZhCNDocs(t *testing.T) {
-	t.Run("workflows/local-generation", func(t *testing.T) {
-		source := readFixture(t, "docs/workflows/local-generation.mdx")
-		target := readFixture(t, "docs/zh-CN/workflows/local-generation.mdx")
+func TestMarshalMarkdownWithTargetFallbackRepairsDanglingInlineLinkClosersFromTestdata(t *testing.T) {
+	t.Run("single_inline_link", func(t *testing.T) {
+		source := readTestdata(t, "marshal_target_fallback/dangling_inline_link.source.mdx")
+		target := readTestdata(t, "marshal_target_fallback/dangling_inline_link.target.mdx")
 
 		output := string(MarshalMarkdownWithTargetFallback(source, target, map[string]string{}, true))
-		if strings.Contains(output, "[锁文件合约](/reference/lockfile-contract)]") {
-			t.Fatalf("expected dangling bracket after inline link repaired, got %q", output)
+		if strings.Contains(output, "](/reference/lockfile-contract)]") {
+			t.Fatalf("expected no dangling bracket after inline link, got %q", output)
 		}
-		if !strings.Contains(output, "[锁文件合约](/reference/lockfile-contract)") {
-			t.Fatalf("expected reconstructed inline link destination preserved, got %q", output)
+		if !strings.Contains(output, "](/reference/lockfile-contract)") {
+			t.Fatalf("expected inline link destination preserved, got %q", output)
 		}
 	})
 
-	t.Run("index/common-next-steps", func(t *testing.T) {
-		source := readFixture(t, "docs/index.mdx")
-		target := readFixture(t, "docs/zh-CN/index.mdx")
+	t.Run("multiple_inline_links", func(t *testing.T) {
+		source := readTestdata(t, "marshal_target_fallback/dangling_inline_links_multi.source.mdx")
+		target := readTestdata(t, "marshal_target_fallback/dangling_inline_links_multi.target.mdx")
 
 		output := string(MarshalMarkdownWithTargetFallback(source, target, map[string]string{}, true))
-		if strings.Contains(output, "[命令概览](/commands/overview)].") {
-			t.Fatalf("expected dangling bracket repaired for commands overview link, got %q", output)
+		for _, bad := range []string{
+			"](/commands/overview)].",
+			"](/configuration/provider-credentials)]",
+			"](/reference/stability-matrix)]",
+		} {
+			if strings.Contains(output, bad) {
+				t.Fatalf("expected dangling bracket repaired, found %q in output", bad)
+			}
 		}
-		if strings.Contains(output, "[提供商凭据](/configuration/provider-credentials)]") {
-			t.Fatalf("expected dangling bracket repaired for provider credentials link, got %q", output)
-		}
-		if strings.Contains(output, "[稳定性矩阵](/reference/stability-matrix)]") {
-			t.Fatalf("expected dangling bracket repaired for stability matrix link, got %q", output)
+		for _, path := range []string{
+			"](/commands/overview)",
+			"](/configuration/provider-credentials)",
+			"](/reference/stability-matrix)",
+		} {
+			if !strings.Contains(output, path) {
+				t.Fatalf("expected link destination %q preserved, got %q", path, output)
+			}
 		}
 	})
 }
 
-func TestMarshalMarkdownWithTargetFallbackFixturesRepairDanglingTableRowClosersFromWhyHyperlocaliseDocs(t *testing.T) {
-	source := readFixture(t, "docs/getting-started/why-hyperlocalise.mdx")
-	target := readFixture(t, "docs/zh-CN/getting-started/why-hyperlocalise.mdx")
+func TestMarshalMarkdownWithTargetFallbackRepairsDanglingTableRowClosersFromTestdata(t *testing.T) {
+	source := readTestdata(t, "marshal_target_fallback/dangling_table_rows.source.mdx")
+	target := readTestdata(t, "marshal_target_fallback/dangling_table_rows.target.mdx")
 
 	output := string(MarshalMarkdownWithTargetFallback(source, target, map[string]string{}, true))
-	if strings.Contains(output, "| 手动脚本 | 🟡 中到高（需要自行构建和维护） | 🟢 高（完全自定义） | 🟡 中（取决于脚本的质量和标准） | 🟢 低\n") {
-		t.Fatalf("expected dangling table row closer repaired, got %q", output)
+	// First data row is intentionally missing a trailing "|" in the target fixture.
+	if strings.Contains(output, "| 手动脚本 | 中 | 低\n") {
+		t.Fatalf("expected first table row to end with a closing pipe, got %q", output)
 	}
-	if !strings.Contains(output, "| 手动脚本 | 🟡 中到高（需要自行构建和维护） | 🟢 高（完全自定义） | 🟡 中（取决于脚本的质量和标准） | 🟢 低 |") {
-		t.Fatalf("expected table row with restored closing pipe, got %q", output)
+	if !strings.Contains(output, "| 手动脚本 | 中 | 低 |") {
+		t.Fatalf("expected first table row with restored closing pipe, got %q", output)
 	}
-	if !strings.Contains(output, "| 细分地域化 | 🟢 低 (使用单一 CLI，配置简单) | 🟢 高 (AI 自动生成 + 可选的人工审核流程) | 🟢 高 (显式预演、同步、状态流程) | 🟢 低 (支持多提供商和多适配器) |") {
-		t.Fatalf("expected final table row with restored closing pipe, got %q", output)
+	if !strings.Contains(output, "| 本产品 | 低 | 低 |") {
+		t.Fatalf("expected second table row preserved, got %q", output)
 	}
 }
 
 func TestMarkdownParserParseMdxFixtureQuickstartSkipsCodeGroupExports(t *testing.T) {
-	source := readFixture(t, "docs/getting-started/quickstart.mdx")
+	source := readFixture(t, "docs/cli/getting-started/quickstart.mdx")
 
 	entries, err := (MarkdownParser{MDX: true}).Parse(source)
 	if err != nil {
@@ -1315,7 +1768,7 @@ func TestMarshalMarkdownFallsBackToSourceWhenPlaceholderTokensRemainUnrecoverabl
 func TestMarshalMarkdownWithDiagnosticsReportsUnrecoverablePlaceholderFallback(t *testing.T) {
 	template := []byte("Open [docs](https://example.com/source-docs) and inspect <Badge text=\"beta\" />.\n")
 
-	entries, err := (MarkdownParser{}).Parse(template)
+	entries, err := (MarkdownParser{MDX: true}).Parse(template)
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
@@ -1338,7 +1791,7 @@ func TestMarshalMarkdownWithDiagnosticsReportsUnrecoverablePlaceholderFallback(t
 func TestMarshalMarkdownFallsBackToSourceWhenMalformedTokenTargetsWrongPlaceholderIndex(t *testing.T) {
 	template := []byte("Open [docs](https://example.com/source-docs) and inspect <Badge text=\"beta\" />.\n")
 
-	entries, err := (MarkdownParser{}).Parse(template)
+	entries, err := (MarkdownParser{MDX: true}).Parse(template)
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
@@ -1655,6 +2108,16 @@ func readFixture(t *testing.T, rel string) []byte {
 	return data
 }
 
+func readTestdata(t *testing.T, rel string) []byte {
+	t.Helper()
+	path := filepath.Join("testdata", rel)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read testdata %s: %v", rel, err)
+	}
+	return data
+}
+
 func mapValues(values map[string]string) []string {
 	out := make([]string, 0, len(values))
 	for _, value := range values {
@@ -1709,6 +2172,42 @@ func findKeyByValue(values map[string]string, needle string) string {
 		}
 	}
 	return ""
+}
+
+func TestLineForMarkdownKeyMdx(t *testing.T) {
+	content := []byte("---\ntitle: \"T\"\n---\n\n## Section\n\n- Use `bedrock` in `llm.profiles.<name>.provider`.\n")
+	entries, err := (MarkdownParser{MDX: true}).Parse(content)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	var listKey string
+	for k, v := range entries {
+		if strings.HasPrefix(strings.TrimSpace(v), "Use ") {
+			listKey = k
+			break
+		}
+	}
+	if listKey == "" {
+		t.Fatalf("expected list item key, got entries=%v", entries)
+	}
+	if got := LineForMarkdownKey(content, true, listKey); got != 7 {
+		t.Fatalf("LineForMarkdownKey: got line %d, want 7", got)
+	}
+}
+
+func TestLineForMarkdownKeyMarkdown(t *testing.T) {
+	content := []byte("# Title\n\nHello world.\n\nSecond paragraph.\n")
+	entries, err := (MarkdownParser{MDX: false}).Parse(content)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	key := findKeyByValue(entries, "Hello world.")
+	if key == "" {
+		t.Fatalf("expected hello key")
+	}
+	if got := LineForMarkdownKey(content, false, key); got != 3 {
+		t.Fatalf("LineForMarkdownKey: got line %d, want 3", got)
+	}
 }
 
 func TestMarkdownParserParsePlainFrontmatterValues(t *testing.T) {

@@ -1,6 +1,9 @@
 package translationfileparser
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestJSONCParserParseWithContextIgnoresDoubleSlashInsideStringValues(t *testing.T) {
 	messages, contextByKey, err := (JSONCParser{}).ParseWithContext([]byte(`{
@@ -35,6 +38,54 @@ func TestJSONCParserParseWithContextCombinesPendingAndInlineComments(t *testing.
 	}
 }
 
+func TestJSONCParserParseWithContextHandlesEscapedQuotedKeys(t *testing.T) {
+	messages, contextByKey, err := (JSONCParser{}).ParseWithContext([]byte(`{
+  "home": {
+    // CTA with a quoted key segment.
+    "title\"cta": "Start now"
+  }
+}`))
+	if err != nil {
+		t.Fatalf("parse with context: %v", err)
+	}
+	if messages[`home.title"cta`] != "Start now" {
+		t.Fatalf("unexpected escaped key message: %q", messages[`home.title"cta`])
+	}
+	if contextByKey[`home.title"cta`] != "CTA with a quoted key segment." {
+		t.Fatalf("unexpected escaped key context: %q", contextByKey[`home.title"cta`])
+	}
+}
+
+func TestJSONCParserParseWithContextFindsInlineCommentAfterEscapedStringValue(t *testing.T) {
+	messages, contextByKey, err := (JSONCParser{}).ParseWithContext([]byte(`{
+  "quote": "Open \"https://example.com\"" // Link copy hint.
+}`))
+	if err != nil {
+		t.Fatalf("parse with context: %v", err)
+	}
+	if messages["quote"] != `Open "https://example.com"` {
+		t.Fatalf("unexpected quote message: %q", messages["quote"])
+	}
+	if contextByKey["quote"] != "Link copy hint." {
+		t.Fatalf("unexpected quote context: %q", contextByKey["quote"])
+	}
+}
+
+func TestJSONCParserParseWithContextUsesSameLineBlockCommentBeforeKey(t *testing.T) {
+	messages, contextByKey, err := (JSONCParser{}).ParseWithContext([]byte(`{
+  /* Checkout submit button. */ "checkout_submit": "Submit"
+}`))
+	if err != nil {
+		t.Fatalf("parse with context: %v", err)
+	}
+	if messages["checkout_submit"] != "Submit" {
+		t.Fatalf("unexpected checkout_submit message: %q", messages["checkout_submit"])
+	}
+	if contextByKey["checkout_submit"] != "Checkout submit button." {
+		t.Fatalf("unexpected checkout_submit context: %q", contextByKey["checkout_submit"])
+	}
+}
+
 func TestJSONCParserParseWithContextDoesNotLeakTrailingNestedCommentsToSiblingKey(t *testing.T) {
 	messages, contextByKey, err := (JSONCParser{}).ParseWithContext([]byte(`{
   "nested": {
@@ -54,6 +105,39 @@ func TestJSONCParserParseWithContextDoesNotLeakTrailingNestedCommentsToSiblingKe
 	}
 }
 
+func TestJSONCParserParseWithContextDoesNotSizeContextMapFromColonsInValues(t *testing.T) {
+	colonHeavyValue := strings.Repeat(":", 10000)
+	content := []byte(`{
+  "clock": "` + colonHeavyValue + `"
+}`)
+
+	messages, contextByKey, err := (JSONCParser{}).ParseWithContext(content)
+	if err != nil {
+		t.Fatalf("parse with context: %v", err)
+	}
+	if messages["clock"] != colonHeavyValue {
+		t.Fatalf("unexpected clock message length: %d", len(messages["clock"]))
+	}
+	if contextByKey != nil {
+		t.Fatalf("did not expect context map for uncommented colon-heavy value: %v", contextByKey)
+	}
+
+	commented := []byte(`{
+  // timestamp format
+  "clock": "` + colonHeavyValue + `"
+}`)
+	messages, contextByKey, err = (JSONCParser{}).ParseWithContext(commented)
+	if err != nil {
+		t.Fatalf("parse commented colon-heavy value: %v", err)
+	}
+	if messages["clock"] != colonHeavyValue {
+		t.Fatalf("unexpected commented clock message length: %d", len(messages["clock"]))
+	}
+	if contextByKey["clock"] != "timestamp format" {
+		t.Fatalf("unexpected clock context: %q", contextByKey["clock"])
+	}
+}
+
 func TestJSONCParserParseWithContextDoesNotLeakSingleLineObjectScopeToSiblingKey(t *testing.T) {
 	messages, contextByKey, err := (JSONCParser{}).ParseWithContext([]byte(`{
   "opts": { "a": "b" },
@@ -70,5 +154,129 @@ func TestJSONCParserParseWithContextDoesNotLeakSingleLineObjectScopeToSiblingKey
 	}
 	if _, ok := contextByKey["opts.title"]; ok {
 		t.Fatalf("did not expect leaked opts.title context: %q", contextByKey["opts.title"])
+	}
+}
+
+func TestCleanJSONCCommentText(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "line comment",
+			in:   "// translator hint",
+			want: "translator hint",
+		},
+		{
+			name: "block comment",
+			in:   "/* translator hint */",
+			want: "translator hint",
+		},
+		{
+			name: "line comment with block markers",
+			in:   "///* translator hint */",
+			want: "translator hint",
+		},
+		{
+			name: "empty input",
+			in:   "",
+			want: "",
+		},
+		{
+			name: "whitespace only",
+			in:   "   \t  ",
+			want: "",
+		},
+		{
+			name: "line comment markers only",
+			in:   "//",
+			want: "",
+		},
+		{
+			name: "block comment markers only",
+			in:   "/* */",
+			want: "",
+		},
+		{
+			name: "padded line comment",
+			in:   "  //  padded hint  ",
+			want: "padded hint",
+		},
+		{
+			name: "padded block comment",
+			in:   "  /*  padded hint  */  ",
+			want: "padded hint",
+		},
+		{
+			name: "text containing comment markers",
+			in:   "// use /* and */ literally in hint",
+			want: "use /* and */ literally in hint",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := cleanJSONCCommentText([]byte(tt.in))
+			if got != tt.want {
+				t.Fatalf("cleanJSONCCommentText(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestJSONCParserParseWithContextHandlesMultilineBlockComment(t *testing.T) {
+	messages, contextByKey, err := (JSONCParser{}).ParseWithContext([]byte(`{
+  /*
+   Checkout submit button.
+   Shown on the payment step.
+   */
+  "checkout_submit": "Submit"
+}`))
+	if err != nil {
+		t.Fatalf("parse with context: %v", err)
+	}
+	if messages["checkout_submit"] != "Submit" {
+		t.Fatalf("unexpected checkout_submit message: %q", messages["checkout_submit"])
+	}
+
+	want := "Checkout submit button.\nShown on the payment step."
+	if contextByKey["checkout_submit"] != want {
+		t.Fatalf("unexpected checkout_submit context: %q", contextByKey["checkout_submit"])
+	}
+}
+
+func TestJSONCParserParseWithContextCombinesMultiplePendingLineComments(t *testing.T) {
+	messages, contextByKey, err := (JSONCParser{}).ParseWithContext([]byte(`{
+  // First hint about tone.
+  // Second hint about length limits.
+  "hero_title": "Welcome"
+}`))
+	if err != nil {
+		t.Fatalf("parse with context: %v", err)
+	}
+	if messages["hero_title"] != "Welcome" {
+		t.Fatalf("unexpected hero_title message: %q", messages["hero_title"])
+	}
+
+	want := "First hint about tone.\nSecond hint about length limits."
+	if contextByKey["hero_title"] != want {
+		t.Fatalf("unexpected hero_title context: %q", contextByKey["hero_title"])
+	}
+}
+
+func TestJSONCParserParseWithContextHandlesLineCommentWithBlockMarkers(t *testing.T) {
+	messages, contextByKey, err := (JSONCParser{}).ParseWithContext([]byte(`{
+  ///* translator hint */
+  "cta_label": "Get started"
+}`))
+	if err != nil {
+		t.Fatalf("parse with context: %v", err)
+	}
+	if messages["cta_label"] != "Get started" {
+		t.Fatalf("unexpected cta_label message: %q", messages["cta_label"])
+	}
+	if contextByKey["cta_label"] != "translator hint" {
+		t.Fatalf("unexpected cta_label context: %q", contextByKey["cta_label"])
 	}
 }

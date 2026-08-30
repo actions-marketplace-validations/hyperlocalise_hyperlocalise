@@ -1,0 +1,40 @@
+---
+title: "Groq"
+description: "Cấu hình Groq làm nhà cung cấp LLM để tạo bản dịch."
+---
+
+## Giá trị của nhà cung cấp
+
+Sử dụng `groq` trong `llm.profiles.<name>.provider`.
+
+## Hồ sơ ví dụ
+
+```json
+{
+  "llm": {
+    "profiles": {
+      "default": {
+        "provider": "groq",
+        "model": "llama-3.3-70b-versatile",
+        "prompt": "Translate from {{source}} to {{target}}:\n\n{{input}}"
+      }
+    }
+  }
+}
+```
+
+## Biến môi trường bắt buộc
+
+<CodeGroup>
+```bash Export
+export GROQ_API_KEY="your-groq-api-key"
+```
+
+```bash .env.local
+GROQ_API_KEY="your-groq-api-key"
+```
+</CodeGroup>
+
+## Biến môi trường tùy chọn
+
+`GROQ_BASE_URL` mặc định là `https://api.groq.com/openai/v1`.

@@ -1,7 +1,7 @@
 package translationfileparser
 
 import (
-	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -15,7 +15,11 @@ type mdxPathState struct {
 }
 
 func parseMarkdownMDXDocument(content []byte) (markdownDocument, map[string]string) {
-	source := strings.ReplaceAll(string(content), "\r\n", "\n")
+	source := string(content)
+	// BOLT OPTIMIZATION: Fast-path for strings without CRLF to avoid redundant strings.ReplaceAll allocations.
+	if strings.Contains(source, "\r\n") {
+		source = strings.ReplaceAll(source, "\r\n", "\n")
+	}
 	root := parseMDXCSTFromSource(source)
 	return extractMDXDocument(root, source)
 }
@@ -23,14 +27,14 @@ func parseMarkdownMDXDocument(content []byte) (markdownDocument, map[string]stri
 func extractMDXDocument(root *mdxNode, source string) (markdownDocument, map[string]string) {
 	doc := markdownDocument{parts: make([]markdownPart, 0, len(root.Children)*2+1)}
 	entries := map[string]string{}
-	hashOccurrences := map[string]int{}
+	pathOccurrences := map[string]int{}
 	pathState := mdxPathState{textOrdinals: map[string]int{}}
 	parserState := markdownParseState{}
 	extractState := mdxExtractState{
 		source:          source,
 		doc:             &doc,
 		entries:         entries,
-		hashOccurrences: hashOccurrences,
+		pathOccurrences: pathOccurrences,
 		pathState:       &pathState,
 		parserState:     &parserState,
 	}
@@ -43,7 +47,7 @@ type mdxExtractState struct {
 	source          string
 	doc             *markdownDocument
 	entries         map[string]string
-	hashOccurrences map[string]int
+	pathOccurrences map[string]int
 	pathState       *mdxPathState
 	parserState     *markdownParseState
 	prevTrimmed     string
@@ -93,14 +97,20 @@ func (s *mdxExtractState) walk(node *mdxNode, stack []mdxContainer) {
 
 func (s *mdxExtractState) emitFrontmatterText(text string) {
 	appendKey := func(part markdownPart) {
-		key := markdownSegmentKey(part.source, s.hashOccurrences)
-		part.key = key
+		assignMarkdownKeyedPart(&part, s.pathOccurrences)
 		s.doc.parts = append(s.doc.parts, part)
-		s.entries[key] = part.source
+		s.entries[part.key] = part.source
 	}
-	for _, line := range strings.SplitAfter(text, "\n") {
-		if line == "" {
-			continue
+	// BOLT OPTIMIZATION: Avoid strings.SplitAfter(text, "\n") to reduce allocations.
+	for len(text) > 0 {
+		var line string
+		idx := strings.IndexByte(text, '\n')
+		if idx < 0 {
+			line = text
+			text = ""
+		} else {
+			line = text[:idx+1]
+			text = text[idx+1:]
 		}
 		emitFrontmatterLineParts(line, s.doc, func(part markdownPart) {
 			appendKey(part)
@@ -111,14 +121,20 @@ func (s *mdxExtractState) emitFrontmatterText(text string) {
 
 func (s *mdxExtractState) emitMarkdownText(text string, stack []mdxContainer) {
 	appendKey := func(part markdownPart) {
-		key := markdownSegmentKey(part.source, s.hashOccurrences)
-		part.key = key
+		assignMarkdownKeyedPart(&part, s.pathOccurrences)
 		s.doc.parts = append(s.doc.parts, part)
-		s.entries[key] = part.source
+		s.entries[part.key] = part.source
 	}
-	for _, line := range strings.SplitAfter(text, "\n") {
-		if line == "" {
-			continue
+	// BOLT OPTIMIZATION: Avoid strings.SplitAfter(text, "\n") to reduce allocations.
+	for len(text) > 0 {
+		var line string
+		idx := strings.IndexByte(text, '\n')
+		if idx < 0 {
+			line = text
+			text = ""
+		} else {
+			line = text[:idx+1]
+			text = text[idx+1:]
 		}
 		trimmed := strings.TrimSpace(line)
 		if len(stack) == 0 && isIndentedCodeLine(line) && s.prevTrimmed == "" {
@@ -163,7 +179,8 @@ func (s *mdxPathState) nextTextPath(line string, stack []mdxContainer) string {
 	base += "/" + mdxLineKind(line)
 	ordinal := s.textOrdinals[base]
 	s.textOrdinals[base] = ordinal + 1
-	return fmt.Sprintf("%s/text[%d]", base, ordinal)
+	// BOLT OPTIMIZATION: Use string concatenation and strconv.Itoa instead of fmt.Sprintf
+	return base + "/text[" + strconv.Itoa(ordinal) + "]"
 }
 
 func mdxLineKind(line string) string {
@@ -211,7 +228,20 @@ func mdxParseContainerLiteral(literal string) (mdxContainer, bool, bool, bool) {
 
 	name := trimmed[start:end]
 	selfClosing := !closing && strings.HasSuffix(strings.TrimSpace(strings.TrimSuffix(trimmed, ">")), "/")
-	signature := name + "[" + markdownPlaceholderHash(0, trimmed) + "]"
+
+	sum := markdownPlaceholderHash(0, trimmed)
+	var sb strings.Builder
+	sb.Grow(len(name) + 2 + 12)
+	sb.WriteString(name)
+	sb.WriteByte('[')
+	for i := 0; i < 6; i++ {
+		b := sum[i]
+		sb.WriteByte(hexDigitsLower[b>>4])
+		sb.WriteByte(hexDigitsLower[b&0x0f])
+	}
+	sb.WriteByte(']')
+
+	signature := sb.String()
 	return mdxContainer{name: name, signature: signature}, closing, selfClosing, true
 }
 

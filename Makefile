@@ -1,6 +1,6 @@
 projectname?=hyperlocalise
 version?=$(shell git describe --abbrev=0 --tags 2>/dev/null || echo dev)
-golangci_lint_version?=v2.10.1
+golangci_lint_version?=v2.12.2
 gobin?=$(shell go env GOPATH)/bin
 golangci_lint_bin?=$(gobin)/golangci-lint
 fmt_go_files:=$(filter-out %.pb.go,$(shell git ls-files '*.go' | while read -r f; do [ -f "$$f" ] && printf '%s\n' "$$f"; done))
@@ -18,6 +18,20 @@ bump: ## update go dependencies
 .PHONY: check-build
 check-build: ## check golang build
 	@go build -ldflags "-X main.version=$(version)" -o /dev/null ./apps/cli
+
+.PHONY: check-build-go-svc
+check-build-go-svc: ## check go-svc container service build
+	@go build -o /dev/null ./apps/go-svc
+
+.PHONY: check-build-go-svc-cgo
+check-build-go-svc-cgo: ## check go-svc build+tests with the real cgo_hunspell provider (requires libhunspell-dev + pkg-config locally; matches Dockerfile.vercel)
+	CGO_ENABLED=1 go build -tags cgo_hunspell -o /dev/null ./apps/go-svc
+	CGO_ENABLED=1 go vet -tags cgo_hunspell ./apps/go-svc/...
+	CGO_ENABLED=1 go test -tags cgo_hunspell -race ./apps/go-svc/...
+
+.PHONY: docker-build-go-svc
+docker-build-go-svc: ## build go-svc container image locally
+	docker build -f Dockerfile.vercel .
 
 .PHONY: install
 install: ## install golang binary
@@ -48,7 +62,13 @@ test: test-workspace ## run workspace-wide tests
 
 .PHONY: bench-runsvc
 bench-runsvc: ## run focused runsvc benchmarks
-	go test -run '^$$' -bench 'Benchmark(PlanTasksSharedSourceMappings|ExactCacheKey|RunLargeBatch)' -benchmem -benchtime=20x ./apps/cli/internal/i18n/runsvc
+	go test -run '^$$' -bench 'Benchmark(PlanTasksSharedSourceMappings|PlanTasksLarge|RunLargeBatch)' -benchmem -benchtime=20x ./apps/cli/internal/i18n/runsvc
+
+
+.PHONY: profile-runsvc-mem
+profile-runsvc-mem: ## heap profile from runsvc benchmarks (writes mem.prof; inspect: go tool pprof -http=:0 mem.prof)
+	go test -run '^$$' -bench 'BenchmarkPlanTasksLarge' -benchmem -benchtime=5x -memprofile=mem.prof ./apps/cli/internal/i18n/runsvc
+	@echo "Profile written to mem.prof — run: go tool pprof -http=:0 mem.prof"
 
 
 .PHONY: bench-evalsvc
@@ -94,7 +114,7 @@ staticcheck: ## run staticcheck directly
 
 .PHONY: bazel-build
 bazel-build: ## build Bazel-scaffolded targets
-	bazel build //:cli //apps/translation-service:translation-service
+	bazel build //:cli
 
 .PHONY: bazel-test
 bazel-test: ## run Bazel-scaffolded tests

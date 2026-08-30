@@ -1,0 +1,204 @@
+/*
+ * Copyright (c) 2026 Hyperlocalise Pty Ltd
+ *
+ * Use of this software is governed by the Business Source License 1.1
+ * included in this application's LICENSE file.
+ *
+ * Change Date: Four years after publication of the applicable version.
+ *
+ * On the Change Date, in accordance with the Business Source License, use
+ * of this software will be governed by the GNU General Public License
+ * Version 2.0 or later.
+ */
+import {
+  hasWorkspaceAutomationGithubAgentTool,
+  hasWorkspaceAutomationGithubWorkflow,
+} from "@/lib/agents/workspace-automation-github-mapping";
+import {
+  hasWorkspaceAutomationAssignTranslateWithAgentTool,
+  hasWorkspaceAutomationContentfulWorkflow,
+  hasWorkspaceAutomationCreateIssueTool,
+  hasWorkspaceAutomationCreateNativeTmsJobTool,
+  hasWorkspaceAutomationListIssuesTool,
+  hasWorkspaceAutomationWebSearchTool,
+  type WorkspaceAutomationRecord,
+  type WorkspaceAutomationToolConfig,
+} from "@/lib/agents/workspace-automation-types";
+
+import { getTemplateExecutorAgent } from "./workspace-template-manifest";
+
+export const WORKSPACE_ORCHESTRATOR_TOOL_NAMES = [
+  "use_github_repository",
+  "run_github_workflows",
+  "run_contentful_translation",
+  "create_native_tms_job",
+  "assign_translate_with_agent",
+  "list_issues",
+  "create_issue",
+  "use_crowdin",
+  "use_semrush",
+  "use_ahrefs",
+  "use_web_search",
+  "notify_slack",
+  "notify_email",
+  "notify_github_comment",
+  "recall_memory",
+  "save_memory",
+] as const;
+
+export type WorkspaceOrchestratorToolName = (typeof WORKSPACE_ORCHESTRATOR_TOOL_NAMES)[number];
+
+export type WorkspaceOrchestratorPlan = {
+  tools: WorkspaceOrchestratorToolName[];
+};
+
+export type WorkspaceOrchestratorTriggerContext = {
+  templateSkillId?: string | null;
+};
+
+const WORKFLOW_TOOLS: WorkspaceOrchestratorToolName[] = [
+  "use_github_repository",
+  "run_github_workflows",
+  "run_contentful_translation",
+  "create_native_tms_job",
+  "assign_translate_with_agent",
+  "list_issues",
+  "create_issue",
+  "use_crowdin",
+  "use_semrush",
+  "use_ahrefs",
+  "use_web_search",
+];
+
+const NOTIFICATION_TOOLS: WorkspaceOrchestratorToolName[] = [
+  "notify_slack",
+  "notify_email",
+  "notify_github_comment",
+];
+
+// Memory tools remain in the tool-name union while the retrieval redesign is pending, but they
+// must not be added to execution plans. The orchestrator forces every planned tool, so planning
+// recall_memory/save_memory made both calls mandatory on every run. Keeping them out of plans
+// disables automation memory execution without affecting the human editor or chat memory tools.
+const MEMORY_ONLY_TOOLS: WorkspaceOrchestratorToolName[] = ["recall_memory", "save_memory"];
+
+function workflowToolEnabled(
+  tool: WorkspaceOrchestratorToolName,
+  toolConfig: WorkspaceAutomationToolConfig,
+): boolean {
+  switch (tool) {
+    case "use_github_repository":
+      return hasWorkspaceAutomationGithubAgentTool(toolConfig);
+    case "run_github_workflows":
+      return hasWorkspaceAutomationGithubWorkflow(toolConfig);
+    case "run_contentful_translation":
+      return hasWorkspaceAutomationContentfulWorkflow(toolConfig);
+    case "create_native_tms_job":
+      return hasWorkspaceAutomationCreateNativeTmsJobTool(toolConfig);
+    case "assign_translate_with_agent":
+      return hasWorkspaceAutomationAssignTranslateWithAgentTool(toolConfig);
+    case "list_issues":
+      return hasWorkspaceAutomationListIssuesTool(toolConfig);
+    case "create_issue":
+      return hasWorkspaceAutomationCreateIssueTool(toolConfig);
+    case "use_crowdin":
+      return Boolean(toolConfig.crowdin?.enabled && toolConfig.crowdin.projectId?.trim());
+    case "use_semrush":
+      return Boolean(toolConfig.semrush?.enabled && toolConfig.semrush.connectionId);
+    case "use_ahrefs":
+      return Boolean(toolConfig.ahrefs?.enabled && toolConfig.ahrefs.connectionId);
+    case "use_web_search":
+      return hasWorkspaceAutomationWebSearchTool(toolConfig);
+    default:
+      return false;
+  }
+}
+
+function notificationToolEnabled(
+  tool: WorkspaceOrchestratorToolName,
+  toolConfig: WorkspaceAutomationToolConfig,
+): boolean {
+  switch (tool) {
+    case "notify_slack":
+      return Boolean(toolConfig.slack?.enabled && toolConfig.slack.channelId);
+    case "notify_email":
+      return Boolean(
+        toolConfig.email?.enabled &&
+        toolConfig.email.recipients &&
+        toolConfig.email.recipients.length > 0,
+      );
+    case "notify_github_comment":
+      return Boolean(toolConfig.githubComment?.enabled);
+    default:
+      return false;
+  }
+}
+
+function orderWorkflowTools(input: {
+  toolConfig: WorkspaceAutomationToolConfig;
+  templateSkillId?: string | null;
+}): WorkspaceOrchestratorToolName[] {
+  const enabled = WORKFLOW_TOOLS.filter((tool) => workflowToolEnabled(tool, input.toolConfig));
+  if (enabled.length <= 1) {
+    return enabled;
+  }
+
+  const executorAgent = input.templateSkillId
+    ? getTemplateExecutorAgent(input.templateSkillId)
+    : null;
+
+  if (executorAgent === "contentful") {
+    return [
+      ...enabled.filter((tool) => tool === "run_contentful_translation"),
+      ...enabled.filter((tool) => tool === "run_github_workflows"),
+      ...enabled.filter((tool) => tool === "use_github_repository"),
+      ...enabled.filter((tool) => tool === "create_native_tms_job"),
+      ...enabled.filter((tool) => tool === "assign_translate_with_agent"),
+      ...enabled.filter((tool) => tool === "list_issues"),
+      ...enabled.filter((tool) => tool === "create_issue"),
+      ...enabled.filter((tool) => tool === "use_crowdin"),
+      ...enabled.filter((tool) => tool === "use_semrush"),
+      ...enabled.filter((tool) => tool === "use_ahrefs"),
+      ...enabled.filter((tool) => tool === "use_web_search"),
+    ];
+  }
+
+  return [
+    ...enabled.filter((tool) => tool === "use_github_repository"),
+    ...enabled.filter((tool) => tool === "run_github_workflows"),
+    ...enabled.filter((tool) => tool === "run_contentful_translation"),
+    ...enabled.filter((tool) => tool === "create_native_tms_job"),
+    ...enabled.filter((tool) => tool === "assign_translate_with_agent"),
+    ...enabled.filter((tool) => tool === "list_issues"),
+    ...enabled.filter((tool) => tool === "create_issue"),
+    ...enabled.filter((tool) => tool === "use_crowdin"),
+    ...enabled.filter((tool) => tool === "use_semrush"),
+    ...enabled.filter((tool) => tool === "use_ahrefs"),
+    ...enabled.filter((tool) => tool === "use_web_search"),
+  ];
+}
+
+export function buildWorkspaceOrchestratorPlan(
+  automation: WorkspaceAutomationRecord,
+  triggerContext?: WorkspaceOrchestratorTriggerContext,
+): WorkspaceOrchestratorPlan {
+  const workflowTools = orderWorkflowTools({
+    toolConfig: automation.toolConfig,
+    templateSkillId: triggerContext?.templateSkillId,
+  });
+  const notificationTools = NOTIFICATION_TOOLS.filter((tool) =>
+    notificationToolEnabled(tool, automation.toolConfig),
+  );
+
+  return {
+    tools: [...workflowTools, ...notificationTools],
+  };
+}
+
+/**
+ * Whether the plan includes an actionable workflow or notification tool. Memory tools are
+ * excluded defensively even though buildWorkspaceOrchestratorPlan no longer emits them.
+ */
+export function planHasActionableTool(plan: WorkspaceOrchestratorPlan): boolean {
+  return plan.tools.some((tool) => !MEMORY_ONLY_TOOLS.includes(tool));
+}

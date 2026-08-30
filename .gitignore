@@ -16,6 +16,7 @@
 coverage.*
 *.coverprofile
 profile.cov
+mem.prof
 test-report.jsonl
 
 # Dependency directories (remove the comment below to include it)
@@ -26,10 +27,28 @@ go.work.sum
 
 # env file
 .env
+.env.local
+
+# macOS
+.DS_Store
+
+# Xcode / Mac app
+apps/mac-app/Hyperlocalise.xcodeproj/
+apps/mac-app/DerivedData/
+apps/mac-app/*.xcworkspace/
+xcuserdata/
+*.xcuserstate
 
 # Editor/IDE
 .idea/
 .vscode/
+opencode.jsonc
+
+# BMAD Method
+.claude/skills/bmad*
+.agents/skills/bmad*
+_bmad/
+_bmad-output/
 
 # Release related
 manpages
@@ -39,3 +58,8 @@ completions
 bazel-*
 
 .hyperlocalise
+
+# Sparkle private keys (mac-app)
+apps/mac-app/.sparkle-keys/
+.vercel
+.env*

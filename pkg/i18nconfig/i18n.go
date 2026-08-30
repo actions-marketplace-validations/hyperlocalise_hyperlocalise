@@ -7,44 +7,45 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
+	"github.com/hyperlocalise/hyperlocalise/pkg/hyperlocaliseapi"
 	"github.com/tidwall/jsonc"
 	"gopkg.in/yaml.v3"
 )
 
 const (
-	defaultConfigYAMLPath             = "i18n.yml"
-	defaultConfigJSONCPath            = "i18n.jsonc"
-	DefaultCacheDBPath                = ".hyperlocalise/cache/cache.sqlite"
-	DefaultCacheMaxOpen               = 1
-	DefaultCacheMaxIdle               = 1
-	DefaultCacheMaxLifeSec            = 300
-	DefaultCacheL1MaxItems            = 50000
-	DefaultCacheL2AutoAcceptThreshold = 0.90
-	DefaultCacheRAGTopK               = 5
-	llmProviderOpenAI                 = "openai"
-	llmProviderAzureOpenAI            = "azure_openai"
-	llmProviderAnthropic              = "anthropic"
-	llmProviderLMStudio               = "lmstudio"
-	llmProviderGroq                   = "groq"
-	llmProviderMistral                = "mistral"
-	llmProviderOllama                 = "ollama"
-	llmProviderGemini                 = "gemini"
-	llmProviderBedrock                = "bedrock"
-	llmDefaultProfile                 = "default"
-	defaultGroupName                  = "default"
+	defaultConfigYAMLPath  = "i18n.yml"
+	defaultConfigJSONCPath = "i18n.jsonc"
+	DefaultCacheTimeoutSec = 5
+	llmProviderOpenAI      = "openai"
+	llmProviderAzureOpenAI = "azure_openai"
+	llmProviderAnthropic   = "anthropic"
+	llmProviderLMStudio    = "lmstudio"
+	llmProviderGroq        = "groq"
+	llmProviderMistral     = "mistral"
+	llmProviderOllama      = "ollama"
+	llmProviderGemini      = "gemini"
+	llmProviderBedrock     = "bedrock"
+	llmProviderOpenRouter  = "openrouter"
+	llmProviderAIGateway   = "ai_gateway"
+	llmDefaultProfile      = "default"
+	defaultGroupName       = "default"
 )
+
+var safeLocalePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
 
 // I18NConfig defines the i18n configuration file structure.
 type I18NConfig struct {
-	Locales LocaleConfig            `json:"locales" jsonschema:"required"`
-	Buckets map[string]BucketConfig `json:"buckets" jsonschema:"required"`
-	Groups  map[string]GroupConfig  `json:"groups,omitempty"`
-	LLM     LLMConfig               `json:"llm" jsonschema:"required"`
-	Storage *StorageConfig          `json:"storage,omitempty"`
-	Cache   CacheConfig             `json:"cache,omitempty"`
+	Locales       LocaleConfig            `json:"locales" jsonschema:"required"`
+	Buckets       map[string]BucketConfig `json:"buckets" jsonschema:"required"`
+	Groups        map[string]GroupConfig  `json:"groups,omitempty"`
+	LLM           LLMConfig               `json:"llm" jsonschema:"required"`
+	Hyperlocalise *HyperlocaliseConfig    `json:"hyperlocalise,omitempty"`
+	Storage       *StorageConfig          `json:"storage,omitempty"`
+	Cache         CacheConfig             `json:"cache,omitempty"`
 }
 
 // LocaleConfig configures source/target locales and fallback hierarchy.
@@ -106,40 +107,25 @@ type StorageConfig struct {
 	Config  json.RawMessage `json:"config,omitempty"`
 }
 
-// CacheConfig configures local cache foundation (L1/L2/RAG wiring + SQLite bootstrap).
+// HyperlocaliseConfig configures the public Hyperlocalise web API used by sync commands.
+type HyperlocaliseConfig struct {
+	ProjectID      string `json:"project_id,omitempty"`
+	ProjectIDEnv   string `json:"project_id_env,omitempty"`
+	APIBaseURL     string `json:"api_base_url,omitempty"`
+	APIKeyEnv      string `json:"api_key_env,omitempty"`
+	TimeoutSeconds int    `json:"timeout_seconds,omitempty"`
+}
+
+// CacheConfig configures the remote caching service client.
 type CacheConfig struct {
-	Enabled                        bool                 `json:"enabled,omitempty"`
-	DBPath                         string               `json:"db_path,omitempty"`
-	SQLite                         CacheSQLiteConfig    `json:"sqlite,omitempty"`
-	L1                             CacheTierConfig      `json:"l1,omitempty"`
-	L2                             CacheTierConfig      `json:"l2,omitempty"`
-	RAG                            CacheRetrieverConfig `json:"rag,omitempty"`
-	GlossaryTermbaseVersion        string               `json:"glossary_termbase_version,omitempty"`
-	RetrievalCorpusSnapshotVersion string               `json:"retrieval_corpus_snapshot_version,omitempty"`
-}
-
-// CacheSQLiteConfig controls sqlite connection pool tuning.
-type CacheSQLiteConfig struct {
-	MaxOpenConns    int `json:"max_open_conns,omitempty"`
-	MaxIdleConns    int `json:"max_idle_conns,omitempty"`
-	ConnMaxLifetime int `json:"conn_max_lifetime_seconds,omitempty"`
-}
-
-// CacheTierConfig configures a cache tier toggle and capacity hints.
-type CacheTierConfig struct {
-	Enabled             bool    `json:"enabled,omitempty"`
-	MaxItems            int     `json:"max_items,omitempty"`
-	AutoAcceptThreshold float64 `json:"auto_accept_threshold,omitempty"`
-}
-
-// CacheRetrieverConfig configures optional retrieval augmentation settings.
-type CacheRetrieverConfig struct {
-	Enabled bool `json:"enabled,omitempty"`
-	TopK    int  `json:"top_k,omitempty"`
+	Enabled        bool   `json:"enabled,omitempty"`
+	Endpoint       string `json:"endpoint,omitempty"`
+	ProjectKeyEnv  string `json:"project_key_env,omitempty"`
+	TimeoutSeconds int    `json:"timeout_seconds,omitempty"`
 }
 
 // Load parses and validates i18n configuration from path.
-// When path is empty, it prefers i18n.yml and falls back to i18n.jsonc in the current working directory.
+// When path is empty, it prefers i18n.yml and falls back to i18n.jsonc only when that file exists.
 func Load(path string) (*I18NConfig, error) {
 	if strings.TrimSpace(path) == "" {
 		path = resolveDefaultPath()
@@ -167,25 +153,43 @@ func Load(path string) (*I18NConfig, error) {
 		return nil, err
 	}
 
-	autoAcceptThresholdSet, err := hasExplicitCacheL2AutoAcceptThreshold(jsonContent)
-	if err != nil {
-		return nil, err
-	}
-	cfg.applyDefaults(autoAcceptThresholdSet)
+	cfg.applyDefaults()
 
 	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("validate i18n config: %w", err)
+	}
+	if err := cfg.validateProjectPaths(filepath.Dir(path)); err != nil {
 		return nil, fmt.Errorf("validate i18n config: %w", err)
 	}
 
 	return &cfg, nil
 }
 
+// ConfigDirectory returns the canonical directory containing the i18n config file.
+func ConfigDirectory(path string) (string, error) {
+	if strings.TrimSpace(path) == "" {
+		path = resolveDefaultPath()
+	}
+	dir := filepath.Dir(path)
+	if !filepath.IsAbs(dir) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", fmt.Errorf("resolve config directory: %w", err)
+		}
+		dir = filepath.Join(wd, dir)
+	}
+	return canonicalPathForContainment(dir)
+}
+
 func resolveDefaultPath() string {
 	if _, err := os.Stat(defaultConfigYAMLPath); err == nil {
 		return defaultConfigYAMLPath
 	}
+	if _, err := os.Stat(defaultConfigJSONCPath); err == nil {
+		return defaultConfigJSONCPath
+	}
 
-	return defaultConfigJSONCPath
+	return defaultConfigYAMLPath
 }
 
 func normalizeConfigContent(path string, content []byte) ([]byte, error) {
@@ -267,6 +271,9 @@ func (c I18NConfig) Validate() error {
 	if err := c.validateStorage(); err != nil {
 		return err
 	}
+	if err := c.validateHyperlocalise(); err != nil {
+		return err
+	}
 	if err := c.validateCache(); err != nil {
 		return err
 	}
@@ -274,25 +281,32 @@ func (c I18NConfig) Validate() error {
 	return nil
 }
 
-func hasExplicitCacheL2AutoAcceptThreshold(content []byte) (bool, error) {
-	type cacheL2Config struct {
-		Cache struct {
-			L2 struct {
-				AutoAcceptThreshold *float64 `json:"auto_accept_threshold"`
-			} `json:"l2"`
-		} `json:"cache"`
-	}
-
-	var cfg cacheL2Config
-	if err := json.Unmarshal(content, &cfg); err != nil {
-		return false, fmt.Errorf("decode i18n config defaults: %w", err)
-	}
-	return cfg.Cache.L2.AutoAcceptThreshold != nil, nil
+func (c *I18NConfig) applyDefaults() {
+	c.applyDefaultGroups()
+	c.applyHyperlocaliseDefaults()
+	c.Cache.applyDefaults()
 }
 
-func (c *I18NConfig) applyDefaults(autoAcceptThresholdSet bool) {
-	c.applyDefaultGroups()
-	c.Cache.applyDefaults(autoAcceptThresholdSet)
+func (c *I18NConfig) applyHyperlocaliseDefaults() {
+	if c.Hyperlocalise == nil {
+		return
+	}
+	c.Hyperlocalise.applyDefaults()
+}
+
+func (c *HyperlocaliseConfig) applyDefaults() {
+	if strings.TrimSpace(c.APIBaseURL) == "" {
+		c.APIBaseURL = "https://hyperlocalise.com/api"
+	}
+	if strings.TrimSpace(c.APIKeyEnv) == "" {
+		c.APIKeyEnv = "HYPERLOCALISE_API_KEY"
+	}
+	if strings.TrimSpace(c.ProjectIDEnv) == "" {
+		c.ProjectIDEnv = "HYPERLOCALISE_PROJECT_ID"
+	}
+	if c.TimeoutSeconds == 0 {
+		c.TimeoutSeconds = 1200
+	}
 }
 
 func (c *I18NConfig) applyDefaultGroups() {
@@ -314,27 +328,9 @@ func (c *I18NConfig) applyDefaultGroups() {
 	}
 }
 
-func (c *CacheConfig) applyDefaults(autoAcceptThresholdSet bool) {
-	if strings.TrimSpace(c.DBPath) == "" {
-		c.DBPath = DefaultCacheDBPath
-	}
-	if c.SQLite.MaxOpenConns == 0 {
-		c.SQLite.MaxOpenConns = DefaultCacheMaxOpen
-	}
-	if c.SQLite.MaxIdleConns == 0 {
-		c.SQLite.MaxIdleConns = DefaultCacheMaxIdle
-	}
-	if c.SQLite.ConnMaxLifetime == 0 {
-		c.SQLite.ConnMaxLifetime = DefaultCacheMaxLifeSec
-	}
-	if c.L1.MaxItems == 0 {
-		c.L1.MaxItems = DefaultCacheL1MaxItems
-	}
-	if c.L2.AutoAcceptThreshold < 0 || (!autoAcceptThresholdSet && c.L2.AutoAcceptThreshold == 0) {
-		c.L2.AutoAcceptThreshold = DefaultCacheL2AutoAcceptThreshold
-	}
-	if c.RAG.TopK == 0 {
-		c.RAG.TopK = DefaultCacheRAGTopK
+func (c *CacheConfig) applyDefaults() {
+	if c.Enabled && c.TimeoutSeconds == 0 {
+		c.TimeoutSeconds = DefaultCacheTimeoutSec
 	}
 }
 
@@ -355,6 +351,9 @@ func (c I18NConfig) validateLocales() (map[string]struct{}, error) {
 	if strings.TrimSpace(c.Locales.Source) == "" {
 		return nil, fmt.Errorf("locales.source: must not be empty")
 	}
+	if !safeLocalePattern.MatchString(c.Locales.Source) {
+		return nil, fmt.Errorf("locales.source: invalid locale %q", c.Locales.Source)
+	}
 
 	if len(c.Locales.Targets) == 0 {
 		return nil, fmt.Errorf("locales.targets: must not be empty")
@@ -365,6 +364,9 @@ func (c I18NConfig) validateLocales() (map[string]struct{}, error) {
 	for i, target := range c.Locales.Targets {
 		if strings.TrimSpace(target) == "" {
 			return nil, fmt.Errorf("locales.targets[%d]: must not be empty", i)
+		}
+		if !safeLocalePattern.MatchString(target) {
+			return nil, fmt.Errorf("locales.targets[%d]: invalid locale %q", i, target)
 		}
 
 		if target == c.Locales.Source {
@@ -422,6 +424,91 @@ func (c I18NConfig) validateFallbacks(targetSet map[string]struct{}) error {
 
 	if err := c.validateFallbackCycles(); err != nil {
 		return err
+	}
+
+	return nil
+}
+
+func (c I18NConfig) validateProjectPaths(configDir string) error {
+	root, err := canonicalPathForContainment(configDir)
+	if err != nil {
+		return fmt.Errorf("resolve config directory: %w", err)
+	}
+
+	for bucketName, bucket := range c.Buckets {
+		for i, file := range bucket.Files {
+			if err := validateProjectPath(root, file.From); err != nil {
+				return fmt.Errorf("buckets.%s.files[%d].from: %w", bucketName, i, err)
+			}
+			if err := validateProjectPath(root, file.To); err != nil {
+				return fmt.Errorf("buckets.%s.files[%d].to: %w", bucketName, i, err)
+			}
+		}
+	}
+
+	return nil
+}
+
+func validateProjectPath(root, value string) error {
+	trimmed := strings.TrimSpace(value)
+	normalized := filepath.ToSlash(trimmed)
+	for _, segment := range strings.Split(normalized, "/") {
+		if segment == ".." {
+			return fmt.Errorf("path must not contain parent directory traversal")
+		}
+	}
+
+	candidate := trimmed
+	if !filepath.IsAbs(candidate) {
+		candidate = filepath.Join(root, candidate)
+	}
+	cleaned, err := canonicalPathForContainment(candidate)
+	if err != nil {
+		return fmt.Errorf("resolve path: %w", err)
+	}
+	if err := ensurePathUnderRoot(root, cleaned); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func canonicalPathForContainment(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved, nil
+	}
+
+	dir := abs
+	var suffix []string
+	for {
+		resolved, err := filepath.EvalSymlinks(dir)
+		if err == nil {
+			for i := len(suffix) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, suffix[i])
+			}
+			return filepath.Clean(resolved), nil
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return filepath.Clean(abs), nil
+		}
+		suffix = append(suffix, filepath.Base(dir))
+		dir = parent
+	}
+}
+
+func ensurePathUnderRoot(root, candidate string) error {
+	rel, err := filepath.Rel(root, candidate)
+	if err != nil {
+		return fmt.Errorf("resolve relative path: %w", err)
+	}
+	rel = filepath.ToSlash(rel)
+	if rel == ".." || strings.HasPrefix(rel, "../") {
+		return fmt.Errorf("path %q escapes config directory %q", candidate, root)
 	}
 
 	return nil
@@ -508,7 +595,7 @@ func validateBucket(name string, bucket BucketConfig) error {
 
 		fromSuffix := getFileSuffix(file.From)
 		toSuffix := getFileSuffix(file.To)
-		if !containsPlaceholder(fromSuffix) && !containsPlaceholder(toSuffix) && fromSuffix != toSuffix {
+		if !containsPlaceholder(fromSuffix) && !containsPlaceholder(toSuffix) && fromSuffix != toSuffix && !isSupportedImageSuffixPair(fromSuffix, toSuffix) {
 			return fmt.Errorf("buckets.%s.files[%d]: file suffix mismatch: from=%q and to=%q must have the same extension", name, i, file.From, file.To)
 		}
 	}
@@ -525,6 +612,19 @@ func containsPlaceholder(s string) bool {
 		strings.Contains(s, "{{source}}") ||
 		strings.Contains(s, "{{target}}") ||
 		strings.Contains(s, "{{localeDir}}")
+}
+
+func isSupportedImageSuffixPair(fromSuffix, toSuffix string) bool {
+	return isSupportedImageSuffix(fromSuffix) && isSupportedImageSuffix(toSuffix)
+}
+
+func isSupportedImageSuffix(suffix string) bool {
+	switch strings.ToLower(strings.TrimSpace(suffix)) {
+	case ".png", ".jpg", ".jpeg", ".webp":
+		return true
+	default:
+		return false
+	}
 }
 
 func (c I18NConfig) validateGroups(targetSet map[string]struct{}, bucketSet map[string]struct{}) (map[string]struct{}, error) {
@@ -646,7 +746,7 @@ func validateProfile(fieldPrefix string, profile LLMProfile) error {
 	}
 
 	switch provider {
-	case llmProviderOpenAI, llmProviderAzureOpenAI, llmProviderAnthropic, llmProviderLMStudio, llmProviderGroq, llmProviderMistral, llmProviderOllama, llmProviderGemini, llmProviderBedrock:
+	case llmProviderOpenAI, llmProviderAzureOpenAI, llmProviderAnthropic, llmProviderLMStudio, llmProviderGroq, llmProviderMistral, llmProviderOllama, llmProviderGemini, llmProviderBedrock, llmProviderOpenRouter, llmProviderAIGateway:
 	default:
 		return fmt.Errorf("%s.provider: unsupported provider %q", fieldPrefix, profile.Provider)
 	}
@@ -701,27 +801,42 @@ func (c I18NConfig) validateStorage() error {
 	return nil
 }
 
+func (c I18NConfig) validateHyperlocalise() error {
+	if c.Hyperlocalise == nil {
+		return nil
+	}
+
+	if strings.TrimSpace(c.Hyperlocalise.APIBaseURL) == "" {
+		return fmt.Errorf("hyperlocalise.api_base_url: must not be empty")
+	}
+	if err := hyperlocaliseapi.ValidateAPIBaseURL(c.Hyperlocalise.APIBaseURL); err != nil {
+		return err
+	}
+	if strings.TrimSpace(c.Hyperlocalise.APIKeyEnv) == "" {
+		return fmt.Errorf("hyperlocalise.api_key_env: must not be empty")
+	}
+	if strings.TrimSpace(c.Hyperlocalise.ProjectID) == "" && strings.TrimSpace(c.Hyperlocalise.ProjectIDEnv) == "" {
+		return fmt.Errorf("hyperlocalise.project_id: must be set when hyperlocalise.project_id_env is empty")
+	}
+	if c.Hyperlocalise.TimeoutSeconds < 0 {
+		return fmt.Errorf("hyperlocalise.timeout_seconds: must be >= 0")
+	}
+
+	return nil
+}
+
 func (c I18NConfig) validateCache() error {
-	if strings.TrimSpace(c.Cache.DBPath) == "" {
-		return fmt.Errorf("cache.db_path: must not be empty")
+	if !c.Cache.Enabled {
+		return nil
 	}
-	if c.Cache.SQLite.MaxOpenConns < 0 {
-		return fmt.Errorf("cache.sqlite.max_open_conns: must be >= 0")
+	if strings.TrimSpace(c.Cache.Endpoint) == "" {
+		return fmt.Errorf("cache.endpoint: must not be empty")
 	}
-	if c.Cache.SQLite.MaxIdleConns < 0 {
-		return fmt.Errorf("cache.sqlite.max_idle_conns: must be >= 0")
+	if strings.TrimSpace(c.Cache.ProjectKeyEnv) == "" {
+		return fmt.Errorf("cache.project_key_env: must not be empty")
 	}
-	if c.Cache.SQLite.ConnMaxLifetime < 0 {
-		return fmt.Errorf("cache.sqlite.conn_max_lifetime_seconds: must be >= 0")
-	}
-	if c.Cache.L1.MaxItems < 0 {
-		return fmt.Errorf("cache.l1.max_items: must be >= 0")
-	}
-	if c.Cache.L2.AutoAcceptThreshold < 0 || c.Cache.L2.AutoAcceptThreshold > 1 {
-		return fmt.Errorf("cache.l2.auto_accept_threshold: must be between 0 and 1")
-	}
-	if c.Cache.RAG.TopK < 0 {
-		return fmt.Errorf("cache.rag.top_k: must be >= 0")
+	if c.Cache.TimeoutSeconds < 0 {
+		return fmt.Errorf("cache.timeout_seconds: must be >= 0")
 	}
 	return nil
 }

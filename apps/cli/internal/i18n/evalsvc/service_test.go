@@ -156,6 +156,35 @@ func TestRunAccountsForErrors(t *testing.T) {
 	}
 }
 
+// TestRunRoutesNewlyRegisteredProviderNameToTranslate proves the eval/translation
+// run path has no provider allowlist of its own: any provider name (including one
+// newly registered in the translator package, like "openrouter") flows straight
+// through to translator.Translate via req.ModelProvider. No eval-side code needs
+// to change to support a new translator provider.
+func TestRunRoutesNewlyRegisteredProviderNameToTranslate(t *testing.T) {
+	svc := newTestService()
+	var gotProvider string
+	svc.translate = func(_ context.Context, req translator.Request) (string, error) {
+		gotProvider = req.ModelProvider
+		return strings.ToUpper(req.Source), nil
+	}
+
+	_, err := svc.Run(context.Background(), Input{
+		EvalSetPath: "unused.json",
+		Profiles:    []string{"default"},
+		Providers:   []string{"openrouter"},
+		Models:      []string{"anthropic/claude-opus-5"},
+		Prompts:     []string{"prompt A"},
+		Seed:        1,
+	})
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if gotProvider != "openrouter" {
+		t.Fatalf("ModelProvider routed to translate = %q, want %q", gotProvider, "openrouter")
+	}
+}
+
 func TestRunWithProgressEmitsPlannedStartedAndCompletedEvents(t *testing.T) {
 	svc := newTestService()
 	events := make([]ProgressEvent, 0)
@@ -515,10 +544,11 @@ func TestAggregateLLMEvaluationIncludesOnlyConfiguredAndRequiredAssertions(t *te
 	got := aggregateLLMEvaluation(in, nil, prepareCases(cases))
 	if got == nil {
 		t.Fatalf("expected llm evaluation payload")
-	}
-	want := []string{AssertionFactuality}
-	if len(got.Assertions) != len(want) || got.Assertions[0] != want[0] {
-		t.Fatalf("expected required test-level assertions only, got %+v", got.Assertions)
+	} else {
+		want := []string{AssertionFactuality}
+		if len(got.Assertions) != len(want) || got.Assertions[0] != want[0] {
+			t.Fatalf("expected required test-level assertions only, got %+v", got.Assertions)
+		}
 	}
 }
 
@@ -527,10 +557,11 @@ func TestAggregateLLMEvaluationUsesDefaultAssertionWhenNoneConfigured(t *testing
 	got := aggregateLLMEvaluation(in, nil, nil)
 	if got == nil {
 		t.Fatalf("expected llm evaluation payload")
-	}
-	want := []string{AssertionLLMRubric}
-	if len(got.Assertions) != len(want) || got.Assertions[0] != want[0] {
-		t.Fatalf("expected default llm-rubric assertion when none configured, got %+v", got.Assertions)
+	} else {
+		want := []string{AssertionLLMRubric}
+		if len(got.Assertions) != len(want) || got.Assertions[0] != want[0] {
+			t.Fatalf("expected default llm-rubric assertion when none configured, got %+v", got.Assertions)
+		}
 	}
 }
 

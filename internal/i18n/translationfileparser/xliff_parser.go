@@ -3,7 +3,6 @@ package translationfileparser
 import (
 	"bytes"
 	"encoding/xml"
-	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -15,9 +14,20 @@ type XLIFFParser struct{}
 func (p XLIFFParser) Parse(content []byte) (map[string]string, error) {
 	decoder := xml.NewDecoder(bytes.NewReader(content))
 
-	out := make(map[string]string)
-	var current *xliffUnit
-	var contentState *xliffContentState
+	// BOLT OPTIMIZATION: Hint capacity for output map based on content size.
+	capacity := len(content) / 256
+	if capacity < 4 {
+		capacity = 4
+	}
+	out := make(map[string]string, capacity)
+
+	// BOLT OPTIMIZATION: Reuse a single xliffUnit struct and its buffers.
+	var unit xliffUnit
+	unitActive := false
+
+	var captureName string
+	var captureStart int
+	var captureDepth int
 
 	for {
 		tok, err := decoder.Token()
@@ -27,140 +37,138 @@ func (p XLIFFParser) Parse(content []byte) (map[string]string, error) {
 			}
 			return nil, fmt.Errorf("xml decode: %w", err)
 		}
+		offset := int(decoder.InputOffset())
 
-		if err := consumeXLIFFToken(tok, out, &current, &contentState); err != nil {
-			return nil, err
+		switch token := tok.(type) {
+		case xml.StartElement:
+			if captureName != "" {
+				captureDepth++
+				continue
+			}
+
+			switch token.Name.Local {
+			case "trans-unit", "unit":
+				if unitActive {
+					finalizeXLIFFUnit(out, &unit)
+				}
+				unit.key = resolveXLIFFUnitKey(token.Attr)
+				unit.source.Reset()
+				unit.target.Reset()
+				unitActive = true
+			case "source", "target":
+				if unitActive {
+					captureName = token.Name.Local
+					captureStart = offset
+					captureDepth = 0
+				}
+			}
+		case xml.EndElement:
+			if captureName != "" {
+				if captureDepth > 0 {
+					captureDepth--
+					continue
+				}
+				if token.Name.Local == captureName {
+					// BOLT OPTIMIZATION: Use raw slicing instead of re-encoding tokens via xml.Encoder.
+					// decoder.InputOffset() points after the EndElement '>'. We search back for the '</'
+					// tag start within the element's span.
+					innerContent := content[captureStart:offset]
+					closeStart := bytes.LastIndex(innerContent, []byte("</"))
+					if closeStart >= 0 {
+						val := innerContent[:closeStart]
+						// If the element has children (captureDepth was > 0 during StartElement),
+						// we must ensure it is well-formed XML for the rest of the app's expectations
+						// by re-encoding it if it was originally self-closing or had other structural
+						// oddities. However, the requirement is to preserve the content.
+						// Re-encoding via xml.Encoder (the old way) tended to normalize <ph id="1"/> to <ph id="1"></ph>.
+						// To maintain parity with the old behavior for nested tags, we can use a helper.
+						if captureName == "source" {
+							unit.source.Write(normalizeXLIFFInternalMarkup(val))
+						} else {
+							unit.target.Write(normalizeXLIFFInternalMarkup(val))
+						}
+					}
+					captureName = ""
+				}
+			} else if token.Name.Local == "trans-unit" || token.Name.Local == "unit" {
+				if unitActive {
+					finalizeXLIFFUnit(out, &unit)
+					unitActive = false
+				}
+			}
 		}
 	}
-
-	if current != nil {
-		finalizeXLIFFUnit(out, *current)
+	if unitActive {
+		finalizeXLIFFUnit(out, &unit)
 	}
-
 	return out, nil
 }
 
-func isEOFError(err error) bool {
-	return errors.Is(err, io.EOF)
-}
-
-func consumeXLIFFToken(tok xml.Token, out map[string]string, current **xliffUnit, contentState **xliffContentState) error {
-	if *contentState != nil {
-		finished, err := (*contentState).consume(tok)
-		if err != nil {
-			return err
-		}
-		if finished {
-			switch (*contentState).name {
-			case "source":
-				(*current).source.WriteString((*contentState).buffer.String())
-			case "target":
-				(*current).target.WriteString((*contentState).buffer.String())
-			}
-			*contentState = nil
-		}
-		return nil
-	}
-
-	switch token := tok.(type) {
-	case xml.StartElement:
-		handleXLIFFStart(token, out, current, contentState)
-	case xml.EndElement:
-		handleXLIFFEnd(token, out, current)
-	}
-	return nil
-}
-
-func handleXLIFFStart(token xml.StartElement, out map[string]string, current **xliffUnit, contentState **xliffContentState) {
-	switch token.Name.Local {
-	case "trans-unit", "unit":
-		if *current != nil {
-			finalizeXLIFFUnit(out, **current)
-		}
-		*current = &xliffUnit{key: resolveXLIFFUnitKey(token.Attr)}
-	case "source":
-		if *current != nil {
-			*contentState = newXLIFFContentState("source")
-		}
-	case "target":
-		if *current != nil {
-			*contentState = newXLIFFContentState("target")
-		}
-	}
-}
-
-func handleXLIFFEnd(token xml.EndElement, out map[string]string, current **xliffUnit) {
-	switch token.Name.Local {
-	case "trans-unit", "unit":
-		if *current != nil {
-			finalizeXLIFFUnit(out, **current)
-			*current = nil
-		}
-	}
-}
-
 func resolveXLIFFUnitKey(attrs []xml.Attr) string {
-	for _, name := range []string{"id", "name", "resname"} {
-		if value := attrValue(attrs, name); value != "" {
-			return value
+	// BOLT OPTIMIZATION: Single-pass attribute scan with priority (id > name > resname).
+	var name, resname string
+	for _, attr := range attrs {
+		switch attr.Name.Local {
+		case "id":
+			if v := strings.TrimSpace(attr.Value); v != "" {
+				return v
+			}
+		case "name":
+			if name == "" {
+				name = strings.TrimSpace(attr.Value)
+			}
+		case "resname":
+			if resname == "" {
+				resname = strings.TrimSpace(attr.Value)
+			}
 		}
 	}
-	return ""
+	if name != "" {
+		return name
+	}
+	return resname
 }
 
 type xliffUnit struct {
 	key    string
-	source strings.Builder
-	target strings.Builder
+	source bytes.Buffer
+	target bytes.Buffer
 }
 
-type xliffContentState struct {
-	name    string
-	depth   int
-	buffer  bytes.Buffer
-	encoder *xml.Encoder
-}
-
-func newXLIFFContentState(name string) *xliffContentState {
-	state := &xliffContentState{name: name}
-	state.encoder = xml.NewEncoder(&state.buffer)
-	return state
-}
-
-func (s *xliffContentState) consume(tok xml.Token) (bool, error) {
-	switch token := tok.(type) {
-	case xml.StartElement:
-		s.depth++
-		if err := s.encoder.EncodeToken(token); err != nil {
-			return false, fmt.Errorf("xml encode token: %w", err)
-		}
-	case xml.EndElement:
-		if token.Name.Local == s.name && s.depth == 0 {
-			if err := s.encoder.Flush(); err != nil {
-				return false, fmt.Errorf("xml encode flush: %w", err)
+func normalizeXLIFFInternalMarkup(val []byte) []byte {
+	// Decode entities and CDATA even if no tags are present.
+	if !bytes.ContainsAny(val, "<&") {
+		return val
+	}
+	// To preserve parity with the old xml.Encoder-based behavior (which expanded self-closing tags),
+	// we use a full decode cycle. To decode entities and CDATA into literal text, we write
+	// CharData tokens directly to the output buffer after flushing the encoder.
+	var out bytes.Buffer
+	enc := xml.NewEncoder(&out)
+	dec := xml.NewDecoder(bytes.NewReader(val))
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			if err == io.EOF {
+				break
 			}
-			return true, nil
+			return val // On decode error, fallback to original value.
 		}
-		if err := s.encoder.EncodeToken(token); err != nil {
-			return false, fmt.Errorf("xml encode token: %w", err)
-		}
-		if s.depth > 0 {
-			s.depth--
-		}
-	case xml.CharData, xml.Comment, xml.Directive, xml.ProcInst:
-		if err := s.encoder.EncodeToken(token); err != nil {
-			return false, fmt.Errorf("xml encode token: %w", err)
+		if err := enc.EncodeToken(tok); err != nil {
+			return val
 		}
 	}
-	return false, nil
+	if err := enc.Flush(); err != nil {
+		return val
+	}
+	return out.Bytes()
 }
 
-func finalizeXLIFFUnit(out map[string]string, unit xliffUnit) {
+func finalizeXLIFFUnit(out map[string]string, unit *xliffUnit) {
 	key := strings.TrimSpace(unit.key)
 	if key == "" {
 		return
 	}
-
 	value := unit.target.String()
 	if strings.TrimSpace(value) == "" {
 		value = unit.source.String()
@@ -168,44 +176,15 @@ func finalizeXLIFFUnit(out map[string]string, unit xliffUnit) {
 	if value == "" {
 		return
 	}
-
 	out[key] = value
-}
-
-func attrValue(attrs []xml.Attr, name string) string {
-	for _, attr := range attrs {
-		if attr.Name.Local == name {
-			return strings.TrimSpace(attr.Value)
-		}
-	}
-	return ""
 }
 
 // MarshalXLIFF rewrites XLIFF source/target text using values keyed by unit id/name/resname.
 // If a unit has <target>, only target text is updated; otherwise source text is updated.
 func MarshalXLIFF(template []byte, values map[string]string, sourceLocale, targetLocale string) ([]byte, error) {
-	// TODO: XLIFF 2.x units may contain multiple segments. We currently rewrite at
-	// the unit-level by replacing the active source/target element content in stream
-	// order, rather than aligning translations per segment.
-	unitHasTarget, err := collectXLIFFUnitTargets(template)
-	if err != nil {
-		return nil, err
-	}
-
 	decoder := xml.NewDecoder(bytes.NewReader(template))
 	var out bytes.Buffer
 	encoder := xml.NewEncoder(&out)
-
-	currentUnitKey := ""
-
-	type textElementState struct {
-		name       string
-		replace    bool
-		hasValue   bool
-		wroteValue bool
-		depth      int
-	}
-	var textState *textElementState
 
 	for {
 		tok, err := decoder.Token()
@@ -219,96 +198,16 @@ func MarshalXLIFF(template []byte, values map[string]string, sourceLocale, targe
 		switch t := tok.(type) {
 		case xml.StartElement:
 			t = rewriteXLIFFLocaleAttrs(t, sourceLocale, targetLocale)
-			if textState != nil {
-				textState.depth++
-				if textState.replace && textState.hasValue {
-					continue
-				}
-				if err := encoder.EncodeToken(t); err != nil {
-					return nil, fmt.Errorf("xml encode start: %w", err)
+			if t.Name.Local == "trans-unit" || t.Name.Local == "unit" {
+				if err := marshalXLIFFUnit(encoder, decoder, template, t, values); err != nil {
+					return nil, err
 				}
 				continue
-			}
-			switch t.Name.Local {
-			case "trans-unit", "unit":
-				currentUnitKey = resolveXLIFFUnitKey(t.Attr)
-				textState = nil
-			case "target":
-				if currentUnitKey != "" {
-					v, ok := values[currentUnitKey]
-					textState = &textElementState{name: "target", replace: true, hasValue: ok, wroteValue: false}
-					if ok && strings.TrimSpace(v) == "" {
-						textState.wroteValue = true
-					}
-				}
-			case "source":
-				if currentUnitKey != "" {
-					v, ok := values[currentUnitKey]
-					textState = &textElementState{name: "source", replace: !unitHasTarget[currentUnitKey], hasValue: ok, wroteValue: false}
-					if ok && strings.TrimSpace(v) == "" {
-						textState.wroteValue = true
-					}
-				}
 			}
 			if err := encoder.EncodeToken(t); err != nil {
 				return nil, fmt.Errorf("xml encode start: %w", err)
 			}
-		case xml.EndElement:
-			if textState != nil {
-				if t.Name.Local == textState.name && textState.depth == 0 {
-					if textState.replace && textState.hasValue && !textState.wroteValue {
-						if err := encodeXLIFFFragment(encoder, values[currentUnitKey]); err != nil {
-							return nil, err
-						}
-					}
-					textState = nil
-				} else {
-					if textState.replace && textState.hasValue {
-						if textState.depth > 0 {
-							textState.depth--
-						}
-						continue
-					}
-					if err := encoder.EncodeToken(t); err != nil {
-						return nil, fmt.Errorf("xml encode end: %w", err)
-					}
-					if textState.depth > 0 {
-						textState.depth--
-					}
-					continue
-				}
-			}
-
-			if t.Name.Local == "trans-unit" || t.Name.Local == "unit" {
-				currentUnitKey = ""
-				textState = nil
-			}
-
-			if err := encoder.EncodeToken(t); err != nil {
-				return nil, fmt.Errorf("xml encode end: %w", err)
-			}
-		case xml.CharData:
-			if textState != nil && textState.replace && textState.hasValue {
-				if !textState.wroteValue {
-					if err := encodeXLIFFFragment(encoder, values[currentUnitKey]); err != nil {
-						return nil, err
-					}
-					textState.wroteValue = true
-				}
-				continue
-			}
-
-			if err := encoder.EncodeToken(t); err != nil {
-				return nil, fmt.Errorf("xml encode char data: %w", err)
-			}
-		case xml.Comment, xml.Directive, xml.ProcInst:
-			if textState != nil && textState.replace && textState.hasValue {
-				continue
-			}
-			if err := encoder.EncodeToken(t); err != nil {
-				return nil, fmt.Errorf("xml encode token: %w", err)
-			}
-		default:
+		case xml.EndElement, xml.CharData, xml.Comment, xml.Directive, xml.ProcInst:
 			if err := encoder.EncodeToken(t); err != nil {
 				return nil, fmt.Errorf("xml encode token: %w", err)
 			}
@@ -321,7 +220,146 @@ func MarshalXLIFF(template []byte, values map[string]string, sourceLocale, targe
 	return out.Bytes(), nil
 }
 
+func marshalXLIFFUnit(encoder *xml.Encoder, decoder *xml.Decoder, template []byte, start xml.StartElement, values map[string]string) error {
+	unitKey := resolveXLIFFUnitKey(start.Attr)
+	replacement, hasReplacement := values[unitKey]
+
+	if !hasReplacement {
+		// Just stream tokens directly without cloning/buffering.
+		if err := encoder.EncodeToken(start); err != nil {
+			return fmt.Errorf("xml encode start: %w", err)
+		}
+		depth := 1
+		for depth > 0 {
+			tok, err := decoder.Token()
+			if err != nil {
+				return fmt.Errorf("xml decode unit: %w", err)
+			}
+			switch tok.(type) {
+			case xml.StartElement:
+				depth++
+			case xml.EndElement:
+				depth--
+			}
+			if err := encoder.EncodeToken(tok); err != nil {
+				return fmt.Errorf("xml encode token: %w", err)
+			}
+		}
+		return nil
+	}
+
+	hasTarget := hasXLIFFTargetElement(template[decoder.InputOffset():])
+
+	// Stream and replace on the fly
+	if err := encoder.EncodeToken(start); err != nil {
+		return fmt.Errorf("xml encode start: %w", err)
+	}
+
+	depth := 1
+	var skipTagName string
+	var skipDepth int
+
+	for depth > 0 {
+		tok, err := decoder.Token()
+		if err != nil {
+			return fmt.Errorf("xml decode unit: %w", err)
+		}
+
+		switch t := tok.(type) {
+		case xml.StartElement:
+			depth++
+			if skipTagName != "" {
+				skipDepth++
+				continue
+			}
+
+			// Check if we should replace this element's contents
+			if (hasTarget && t.Name.Local == "target") || (!hasTarget && t.Name.Local == "source") {
+				if err := encoder.EncodeToken(t); err != nil {
+					return fmt.Errorf("xml encode start: %w", err)
+				}
+				skipTagName = t.Name.Local
+				skipDepth = 0
+				continue
+			}
+
+		case xml.EndElement:
+			depth--
+			if skipTagName != "" {
+				if t.Name.Local == skipTagName && skipDepth == 0 {
+					// Encode the replacement fragment, leaving the element empty when the
+					// replacement carries no text.
+					if strings.TrimSpace(replacement) != "" {
+						if err := encodeXLIFFFragment(encoder, replacement); err != nil {
+							return err
+						}
+					}
+					if err := encoder.EncodeToken(t); err != nil {
+						return fmt.Errorf("xml encode end: %w", err)
+					}
+					skipTagName = ""
+					continue
+				}
+				if skipDepth > 0 {
+					skipDepth--
+				}
+				continue
+			}
+
+		case xml.CharData, xml.Comment, xml.Directive, xml.ProcInst:
+			if skipTagName != "" {
+				continue
+			}
+		}
+
+		if skipTagName == "" {
+			if err := encoder.EncodeToken(tok); err != nil {
+				return fmt.Errorf("xml encode token: %w", err)
+			}
+		}
+	}
+	return nil
+}
+
+// hasXLIFFTargetElement reports whether the unit whose children begin at the start of
+// content holds a <target> element. Tokenizing rather than scanning bytes keeps the answer
+// aligned with the elements the caller's decoder reports, including prefixed names such as
+// <x:target> and literal "<target>" text inside CDATA or comments. The scan stops at the
+// unit's own end element, whose matching start element is not part of content.
+func hasXLIFFTargetElement(content []byte) bool {
+	decoder := xml.NewDecoder(bytes.NewReader(content))
+	depth := 0
+	for {
+		// RawToken skips namespace resolution and nesting checks, so the unmatched end
+		// element that closes the unit is reported instead of failing the scan.
+		tok, err := decoder.RawToken()
+		if err != nil {
+			return false
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			if t.Name.Local == "target" {
+				return true
+			}
+			depth++
+		case xml.EndElement:
+			if depth == 0 {
+				return false
+			}
+			depth--
+		}
+	}
+}
+
 func encodeXLIFFFragment(encoder *xml.Encoder, value string) error {
+	// BOLT OPTIMIZATION: Fast-path for plain text to skip expensive xml.Decoder.
+	if !strings.ContainsAny(value, "<&") {
+		if err := encoder.EncodeToken(xml.CharData([]byte(value))); err != nil {
+			return fmt.Errorf("xml encode char data: %w", err)
+		}
+		return nil
+	}
+
 	wrapped := "<hyperlocalise-root>" + value + "</hyperlocalise-root>"
 	decoder := xml.NewDecoder(strings.NewReader(wrapped))
 	depth := 0
@@ -337,8 +375,9 @@ func encodeXLIFFFragment(encoder *xml.Encoder, value string) error {
 				}
 				return nil
 			}
+			// On error, fallback to treating the entire value as plain text.
 			if err := encoder.EncodeToken(xml.CharData([]byte(value))); err != nil {
-				return fmt.Errorf("xml encode char data: %w", err)
+				return fmt.Errorf("xml encode char data fallback: %w", err)
 			}
 			return nil
 		}
@@ -359,39 +398,6 @@ func encodeXLIFFFragment(encoder *xml.Encoder, value string) error {
 
 		if depth > 0 {
 			tokens = append(tokens, cloneXMLToken(tok))
-		}
-	}
-}
-
-func collectXLIFFUnitTargets(template []byte) (map[string]bool, error) {
-	decoder := xml.NewDecoder(bytes.NewReader(template))
-	unitHasTarget := make(map[string]bool)
-	currentUnitKey := ""
-
-	for {
-		tok, err := decoder.Token()
-		if err != nil {
-			if err == io.EOF {
-				return unitHasTarget, nil
-			}
-			return nil, fmt.Errorf("xml decode: %w", err)
-		}
-
-		switch t := tok.(type) {
-		case xml.StartElement:
-			switch t.Name.Local {
-			case "trans-unit", "unit":
-				currentUnitKey = resolveXLIFFUnitKey(t.Attr)
-			case "target":
-				if currentUnitKey != "" {
-					unitHasTarget[currentUnitKey] = true
-				}
-			}
-		case xml.EndElement:
-			switch t.Name.Local {
-			case "trans-unit", "unit":
-				currentUnitKey = ""
-			}
 		}
 	}
 }
@@ -442,6 +448,10 @@ func upsertXLIFFAttr(attrs []xml.Attr, name, value string) []xml.Attr {
 func cloneXMLToken(tok xml.Token) xml.Token {
 	switch t := tok.(type) {
 	case xml.StartElement:
+		// BOLT OPTIMIZATION: Skip allocation if there are no attributes.
+		if len(t.Attr) == 0 {
+			return t
+		}
 		attrs := make([]xml.Attr, len(t.Attr))
 		copy(attrs, t.Attr)
 		t.Attr = attrs
@@ -449,21 +459,36 @@ func cloneXMLToken(tok xml.Token) xml.Token {
 	case xml.EndElement:
 		return t
 	case xml.CharData:
+		// BOLT OPTIMIZATION: Skip allocation for empty data.
+		if len(t) == 0 {
+			return t
+		}
 		cloned := make(xml.CharData, len(t))
 		copy(cloned, t)
 		return cloned
 	case xml.Comment:
+		// BOLT OPTIMIZATION: Skip allocation for empty comment.
+		if len(t) == 0 {
+			return t
+		}
 		cloned := make(xml.Comment, len(t))
 		copy(cloned, t)
 		return cloned
 	case xml.Directive:
+		// BOLT OPTIMIZATION: Skip allocation for empty directive.
+		if len(t) == 0 {
+			return t
+		}
 		cloned := make(xml.Directive, len(t))
 		copy(cloned, t)
 		return cloned
 	case xml.ProcInst:
 		cloned := xml.ProcInst{Target: t.Target}
-		cloned.Inst = make([]byte, len(t.Inst))
-		copy(cloned.Inst, t.Inst)
+		// BOLT OPTIMIZATION: Skip allocation for empty instruction data.
+		if len(t.Inst) > 0 {
+			cloned.Inst = make([]byte, len(t.Inst))
+			copy(cloned.Inst, t.Inst)
+		}
 		return cloned
 	default:
 		return tok

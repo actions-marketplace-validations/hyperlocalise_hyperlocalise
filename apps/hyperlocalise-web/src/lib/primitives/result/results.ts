@@ -1,3 +1,15 @@
+/*
+ * Copyright (c) 2026 Hyperlocalise Pty Ltd
+ *
+ * Use of this software is governed by the Business Source License 1.1
+ * included in this application's LICENSE file.
+ *
+ * Change Date: Four years after publication of the applicable version.
+ *
+ * On the Change Date, in accordance with the Business Source License, use
+ * of this software will be governed by the GNU General Public License
+ * Version 2.0 or later.
+ */
 interface ResultInterface<T, E> {
   readonly ok: boolean;
 
@@ -88,14 +100,12 @@ export async function fromThrowableAsync<T>(promise: Promise<T>): Promise<Result
  * @param fn function to wrap with ok on success or err on failure
  * @param errorFn when an error is thrown, this will wrap the error result if provided
  */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export function fromThrowable<Fn extends (...args: readonly any[]) => any>(
-  fn: Fn,
+export function fromThrowable<Args extends readonly unknown[], Value>(
+  fn: (...args: Args) => Value,
   errorFn?: (e: unknown) => unknown,
-): (...args: Parameters<Fn>) => Result<ReturnType<Fn>, unknown> {
+): (...args: Args) => Result<Value, unknown> {
   return (...args) => {
     try {
-      // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
       const result = fn(...args);
       return ok(result);
     } catch (e) {

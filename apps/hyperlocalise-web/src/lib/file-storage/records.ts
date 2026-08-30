@@ -1,0 +1,430 @@
+/*
+ * Copyright (c) 2026 Hyperlocalise Pty Ltd
+ *
+ * Use of this software is governed by the Business Source License 1.1
+ * included in this application's LICENSE file.
+ *
+ * Change Date: Four years after publication of the applicable version.
+ *
+ * On the Change Date, in accordance with the Business Source License, use
+ * of this software will be governed by the GNU General Public License
+ * Version 2.0 or later.
+ */
+import { and, desc, eq, isNull, or, type SQL } from "drizzle-orm";
+
+import { db, schema } from "@/lib/database/client";
+
+import type { FileStorageAdapter } from "./types";
+import { getFileStorageAdapter } from "./get-file-storage-adapter";
+
+async function readStoredObjectBody(body: ReadableStream) {
+  const arrayBuffer = await new Response(body).arrayBuffer();
+  return Buffer.from(arrayBuffer);
+}
+
+type StoredFileRole = (typeof schema.storedFileRoleEnum.enumValues)[number];
+type StoredFileSourceKind = (typeof schema.storedFileSourceKindEnum.enumValues)[number];
+
+type CreateStoredFileInput = {
+  organizationId: string;
+  projectId?: string | null;
+  createdByUserId?: string | null;
+  role: StoredFileRole;
+  sourceKind: StoredFileSourceKind;
+  sourceInteractionId?: string | null;
+  sourceJobId?: string | null;
+  filename: string;
+  contentType: string;
+  content: Buffer | Uint8Array | ArrayBuffer;
+  metadata?: Record<string, unknown>;
+  adapter?: FileStorageAdapter;
+  db?: DbInsertClient;
+};
+
+type StoredFileScopeInput = {
+  organizationId: string;
+  projectId?: string | null;
+  fileId: string;
+  db?: DbSelectClient;
+};
+
+type RepositorySourceFileVersionInput = {
+  storedFile: typeof schema.storedFiles.$inferSelect;
+  sourcePath: string;
+  sourceHash?: string | null;
+  commitSha?: string | null;
+  workflowRunId?: string | null;
+  uploadedByUserId?: string | null;
+  uploadedByApiKeyId?: string | null;
+  uploadSurface?: string | null;
+  db?: DbInsertClient;
+};
+
+type DbInsertClient = Pick<typeof db, "insert">;
+type DbSelectClient = Pick<typeof db, "select">;
+type DbReadWriteClient = DbInsertClient & DbSelectClient;
+type DbDeleteClient = Pick<typeof db, "delete" | "select">;
+
+export function createStoredFileId() {
+  return `file_${crypto.randomUUID()}`;
+}
+
+export async function sha256Hex(content: Buffer): Promise<string> {
+  const hashBuffer = await crypto.subtle.digest(
+    "SHA-256",
+    content.buffer.slice(
+      content.byteOffset,
+      content.byteOffset + content.byteLength,
+    ) as ArrayBuffer,
+  );
+  const hashArray = Array.from(new Uint8Array(hashBuffer));
+  return hashArray.map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export function safePathPart(value: string) {
+  return value.replace(/[^a-zA-Z0-9._-]/g, "_");
+}
+
+export async function ensureRepositorySourceFile(input: {
+  organizationId: string;
+  projectId: string;
+  sourcePath: string;
+  db?: DbInsertClient;
+}) {
+  const dbClient = input.db ?? db;
+  const sourcePath = normalizeSourcePath(input.sourcePath);
+
+  const [sourceFile] = await dbClient
+    .insert(schema.repositorySourceFiles)
+    .values({
+      organizationId: input.organizationId,
+      projectId: input.projectId,
+      sourcePath,
+    })
+    .onConflictDoUpdate({
+      target: [schema.repositorySourceFiles.projectId, schema.repositorySourceFiles.sourcePath],
+      set: { updatedAt: new Date() },
+    })
+    .returning();
+
+  if (!sourceFile) {
+    throw new Error("Failed to ensure repository source file: no row returned.");
+  }
+
+  return sourceFile;
+}
+
+export function normalizeSourcePath(value: string) {
+  return value
+    .replace(/\\/g, "/")
+    .replace(/^(?:\.\/)+/, "")
+    .replace(/\/+/g, "/");
+}
+
+function bytesFromContent(content: Buffer | Uint8Array | ArrayBuffer) {
+  if (Buffer.isBuffer(content)) {
+    return content;
+  }
+
+  if (content instanceof ArrayBuffer) {
+    return Buffer.from(content);
+  }
+
+  return Buffer.from(content.buffer, content.byteOffset, content.byteLength);
+}
+
+export function storageKey(input: {
+  organizationId: string;
+  projectId?: string | null;
+  id: string;
+  filename: string;
+}) {
+  const scope = input.projectId ? `projects/${safePathPart(input.projectId)}` : "workspace";
+  return [
+    "organizations",
+    safePathPart(input.organizationId),
+    scope,
+    "files",
+    input.id,
+    safePathPart(input.filename),
+  ].join("/");
+}
+
+export async function createStoredFile(input: CreateStoredFileInput) {
+  const adapter = input.adapter ?? getFileStorageAdapter();
+  const id = createStoredFileId();
+  const content = bytesFromContent(input.content);
+  const key = storageKey({
+    organizationId: input.organizationId,
+    projectId: input.projectId,
+    id,
+    filename: input.filename,
+  });
+  const uploaded = await adapter.put({
+    key,
+    body: content,
+    contentType: input.contentType,
+  });
+
+  try {
+    const dbClient = input.db ?? db;
+    const [file] = await dbClient
+      .insert(schema.storedFiles)
+      .values({
+        id,
+        organizationId: input.organizationId,
+        projectId: input.projectId ?? null,
+        createdByUserId: input.createdByUserId ?? null,
+        role: input.role,
+        sourceKind: input.sourceKind,
+        sourceInteractionId: input.sourceInteractionId ?? null,
+        sourceJobId: input.sourceJobId ?? null,
+        storageProvider: uploaded.provider,
+        storageKey: uploaded.key,
+        storageUrl: uploaded.url,
+        downloadUrl: uploaded.downloadUrl,
+        filename: input.filename,
+        contentType: uploaded.contentType,
+        byteSize: content.byteLength,
+        sha256: await sha256Hex(content),
+        etag: uploaded.etag,
+        metadata: input.metadata ?? {},
+      })
+      .returning();
+
+    if (!file) {
+      throw new Error("Failed to create stored file: no row returned.");
+    }
+
+    return file;
+  } catch (error) {
+    await adapter.delete({ keyOrUrl: uploaded.key });
+    throw error;
+  }
+}
+
+export async function getStoredFileContent(input: StoredFileScopeInput) {
+  const file = await getStoredFileForJobScope(input);
+  if (!file) {
+    throw new Error(`Stored file ${input.fileId} not found`);
+  }
+
+  const adapter = getFileStorageAdapter();
+  const storedObject = await adapter.get({ keyOrUrl: file.storageKey });
+  if (!storedObject) {
+    throw new Error(`Stored file content for ${input.fileId} not found`);
+  }
+
+  return {
+    file,
+    content: await readStoredObjectBody(storedObject.body),
+  };
+}
+
+export async function getStoredFileForJobScope(input: StoredFileScopeInput) {
+  const dbClient = input.db ?? db;
+  const filters: SQL[] = [
+    eq(schema.storedFiles.id, input.fileId),
+    eq(schema.storedFiles.organizationId, input.organizationId),
+  ];
+
+  if (input.projectId) {
+    filters.push(
+      or(eq(schema.storedFiles.projectId, input.projectId), isNull(schema.storedFiles.projectId))!,
+    );
+  }
+
+  const [file] = await dbClient
+    .select()
+    .from(schema.storedFiles)
+    .where(and(...filters))
+    .limit(1);
+
+  return file ?? null;
+}
+
+/** Best-effort delete of a stored file row and its object storage blob. */
+export async function deleteStoredFile(input: {
+  organizationId: string;
+  projectId?: string | null;
+  fileId: string;
+  adapter?: FileStorageAdapter;
+  db?: DbDeleteClient;
+}) {
+  const file = await getStoredFileForJobScope({
+    organizationId: input.organizationId,
+    projectId: input.projectId,
+    fileId: input.fileId,
+    db: input.db,
+  });
+  if (!file) {
+    return;
+  }
+
+  const adapter = input.adapter ?? getFileStorageAdapter();
+  await adapter.delete({ keyOrUrl: file.storageKey }).catch(() => undefined);
+
+  const dbClient = input.db ?? db;
+  await dbClient
+    .delete(schema.storedFiles)
+    .where(
+      and(
+        eq(schema.storedFiles.id, file.id),
+        eq(schema.storedFiles.organizationId, input.organizationId),
+      ),
+    );
+}
+
+function stringMetadata(metadata: Record<string, unknown>, key: string) {
+  const value = metadata[key];
+  return typeof value === "string" && value.trim() !== "" ? value : null;
+}
+
+export async function createRepositorySourceFileVersion(input: RepositorySourceFileVersionInput) {
+  if (input.db) {
+    return createRepositorySourceFileVersionWithDb(input, input.db);
+  }
+
+  return db.transaction((tx) => createRepositorySourceFileVersionWithDb(input, tx));
+}
+
+async function createRepositorySourceFileVersionWithDb(
+  input: RepositorySourceFileVersionInput,
+  dbClient: DbInsertClient,
+) {
+  const projectId = input.storedFile.projectId;
+  if (!projectId) {
+    throw new Error("Repository source files must belong to a project.");
+  }
+
+  const sourcePath = normalizeSourcePath(input.sourcePath);
+
+  const [sourceFile] = await dbClient
+    .insert(schema.repositorySourceFiles)
+    .values({
+      organizationId: input.storedFile.organizationId,
+      projectId,
+      sourcePath,
+    })
+    .onConflictDoUpdate({
+      target: [schema.repositorySourceFiles.projectId, schema.repositorySourceFiles.sourcePath],
+      set: { updatedAt: new Date() },
+    })
+    .returning();
+
+  if (!sourceFile) {
+    throw new Error("Failed to create repository source file: no row returned.");
+  }
+
+  const [version] = await dbClient
+    .insert(schema.repositorySourceFileVersions)
+    .values({
+      repositorySourceFileId: sourceFile.id,
+      organizationId: input.storedFile.organizationId,
+      projectId,
+      sourcePath,
+      storedFileId: input.storedFile.id,
+      sourceHash: input.sourceHash ?? input.storedFile.sha256,
+      commitSha: input.commitSha ?? null,
+      workflowRunId: input.workflowRunId ?? null,
+      uploadedByUserId: input.uploadedByUserId ?? input.storedFile.createdByUserId,
+      uploadedByApiKeyId: input.uploadedByApiKeyId ?? null,
+      uploadSurface: input.uploadSurface ?? null,
+    })
+    .onConflictDoUpdate({
+      target: schema.repositorySourceFileVersions.storedFileId,
+      set: {
+        repositorySourceFileId: sourceFile.id,
+        organizationId: input.storedFile.organizationId,
+        projectId,
+        sourcePath,
+        sourceHash: input.sourceHash ?? input.storedFile.sha256,
+        commitSha: input.commitSha ?? null,
+        workflowRunId: input.workflowRunId ?? null,
+        uploadedByUserId: input.uploadedByUserId ?? input.storedFile.createdByUserId,
+        uploadedByApiKeyId: input.uploadedByApiKeyId ?? null,
+        uploadSurface: input.uploadSurface ?? null,
+      },
+    })
+    .returning();
+
+  if (!version) {
+    throw new Error("Failed to create repository source file version: no row returned.");
+  }
+
+  return version;
+}
+
+export async function getLatestRepositorySourceFileVersion(input: {
+  organizationId: string;
+  projectId: string;
+  sourcePath: string;
+  db?: DbSelectClient;
+}) {
+  const dbClient = input.db ?? db;
+  const sourcePath = normalizeSourcePath(input.sourcePath);
+
+  const [version] = await dbClient
+    .select()
+    .from(schema.repositorySourceFileVersions)
+    .where(
+      and(
+        eq(schema.repositorySourceFileVersions.organizationId, input.organizationId),
+        eq(schema.repositorySourceFileVersions.projectId, input.projectId),
+        eq(schema.repositorySourceFileVersions.sourcePath, sourcePath),
+      ),
+    )
+    .orderBy(
+      desc(schema.repositorySourceFileVersions.createdAt),
+      desc(schema.repositorySourceFileVersions.id),
+    )
+    .limit(1);
+
+  return version ?? null;
+}
+
+export async function getRepositorySourceFileVersionForStoredFile(input: StoredFileScopeInput) {
+  const dbClient = input.db ?? db;
+  const [version] = await dbClient
+    .select()
+    .from(schema.repositorySourceFileVersions)
+    .where(
+      and(
+        eq(schema.repositorySourceFileVersions.storedFileId, input.fileId),
+        eq(schema.repositorySourceFileVersions.organizationId, input.organizationId),
+      ),
+    )
+    .limit(1);
+
+  return version ?? null;
+}
+
+export async function ensureRepositorySourceFileVersionForStoredFile(
+  input: StoredFileScopeInput & { db: DbReadWriteClient },
+) {
+  const version = await getRepositorySourceFileVersionForStoredFile(input);
+  if (version) {
+    return version;
+  }
+
+  const file = await getStoredFileForJobScope(input);
+  if (!file || file.sourceKind !== "repository_file" || !file.projectId) {
+    return null;
+  }
+
+  const sourcePath = stringMetadata(file.metadata, "sourcePath");
+  if (!sourcePath) {
+    return null;
+  }
+
+  return createRepositorySourceFileVersion({
+    db: input.db,
+    storedFile: file,
+    sourcePath,
+    sourceHash: stringMetadata(file.metadata, "sourceHash"),
+    commitSha: stringMetadata(file.metadata, "commitSha"),
+    workflowRunId: stringMetadata(file.metadata, "workflowRunId"),
+    uploadedByUserId: file.createdByUserId,
+    uploadSurface: stringMetadata(file.metadata, "uploadSurface"),
+  });
+}

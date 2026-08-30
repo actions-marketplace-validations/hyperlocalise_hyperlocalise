@@ -1,20 +1,78 @@
 package translationfileparser
 
 import (
+	"bytes"
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
+
+const (
+	poParseMapMinCapacity = 4
+	poParseMapMaxCapacity = 1 << 16
+)
+
+var poMsgIDFieldPrefix = []byte("msgid ")
 
 // POFileParser parses GNU gettext .po translation files.
 type POFileParser struct{}
 
-func (p POFileParser) Parse(content []byte) (map[string]string, error) {
-	lines := strings.Split(string(content), "\n")
-	out := map[string]string{}
+type poValue struct {
+	first    string
+	builder  *strings.Builder
+	hasValue bool
+}
 
-	var currentMsgID strings.Builder
-	var currentMsgStr strings.Builder
+func (v *poValue) WriteString(s string) {
+	if !v.hasValue {
+		v.first = s
+		v.hasValue = true
+		return
+	}
+	if v.builder == nil {
+		v.builder = &strings.Builder{}
+		v.builder.WriteString(v.first)
+	} else if v.builder.Len() == 0 {
+		v.builder.WriteString(v.first)
+	}
+	v.builder.WriteString(s)
+}
+
+func (v *poValue) String() string {
+	if v.builder != nil && v.builder.Len() > 0 {
+		return v.builder.String()
+	}
+	return v.first
+}
+
+func (v *poValue) Reset() {
+	v.first = ""
+	v.hasValue = false
+	if v.builder != nil {
+		v.builder.Reset()
+	}
+}
+
+func poOutputMapCapacity(content []byte) int {
+	// Count msgid field markers instead of using raw byte length. Comment-heavy
+	// or long-msgstr files can be huge while containing only a few map entries.
+	n := bytes.Count(content, poMsgIDFieldPrefix)
+	switch {
+	case n < poParseMapMinCapacity:
+		return poParseMapMinCapacity
+	case n > poParseMapMaxCapacity:
+		return poParseMapMaxCapacity
+	default:
+		return n
+	}
+}
+
+func (p POFileParser) Parse(content []byte) (map[string]string, error) {
+	out := make(map[string]string, poOutputMapCapacity(content))
+
+	var currentMsgID poValue
+	var currentMsgStr poValue
 	activeField := ""
 	seenMsgID := false
 	seenMsgStr := false
@@ -23,7 +81,7 @@ func (p POFileParser) Parse(content []byte) (map[string]string, error) {
 		if !seenMsgID || !seenMsgStr {
 			return
 		}
-		key := strings.TrimSpace(currentMsgID.String())
+		key := currentMsgID.String()
 		if key == "" {
 			return // skip header entry (msgid "")
 		}
@@ -38,13 +96,29 @@ func (p POFileParser) Parse(content []byte) (map[string]string, error) {
 		seenMsgStr = false
 	}
 
-	for i, raw := range lines {
+	// BOLT OPTIMIZATION: Avoid strings.Split(string(content), "\n") to reduce allocations for large files.
+	s := string(content)
+	lineNumber := 1
+	for {
+		var raw string
+		idx := strings.IndexByte(s, '\n')
+		if idx < 0 {
+			raw = s
+		} else {
+			raw = s[:idx]
+		}
 		line := strings.TrimSpace(raw)
 
-		err := consumePOLine(i+1, line, &currentMsgID, &currentMsgStr, &activeField, &seenMsgID, &seenMsgStr, flush, reset)
+		err := consumePOLine(lineNumber, line, &currentMsgID, &currentMsgStr, &activeField, &seenMsgID, &seenMsgStr, flush, reset)
 		if err != nil {
 			return nil, err
 		}
+
+		if idx < 0 {
+			break
+		}
+		s = s[idx+1:]
+		lineNumber++
 	}
 
 	flush()
@@ -54,7 +128,7 @@ func (p POFileParser) Parse(content []byte) (map[string]string, error) {
 func consumePOLine(
 	lineNumber int,
 	line string,
-	currentMsgID, currentMsgStr *strings.Builder,
+	currentMsgID, currentMsgStr *poValue,
 	activeField *string,
 	seenMsgID, seenMsgStr *bool,
 	flush, reset func(),
@@ -64,32 +138,37 @@ func consumePOLine(
 		reset()
 		return nil
 	}
-	if strings.HasPrefix(line, "#") {
+	if line[0] == '#' {
+		*activeField = ""
 		return nil
 	}
 
 	switch {
 	case strings.HasPrefix(line, "msgid "):
-		return handlePOMsgID(lineNumber, line, currentMsgID, activeField, seenMsgID, flush, reset)
+		return handlePOMsgID(lineNumber, line[6:], currentMsgID, activeField, seenMsgID, flush, reset)
 	case strings.HasPrefix(line, "msgstr "):
-		return handlePOMsgStr(lineNumber, strings.TrimPrefix(line, "msgstr "), currentMsgStr, activeField, seenMsgStr)
+		return handlePOMsgStr(lineNumber, line[7:], currentMsgStr, activeField, seenMsgStr)
 	case strings.HasPrefix(line, "msgstr["):
 		return handlePOIndexedMsgStr(lineNumber, line, currentMsgStr, activeField, seenMsgStr)
+	case strings.HasPrefix(line, "msgid_plural "):
+		*activeField = ""
+		return nil
 	case strings.HasPrefix(line, "msgctxt "):
 		// Context is currently ignored by the map[string]string strategy output.
 		*activeField = ""
 		return nil
-	case strings.HasPrefix(line, "\""):
+	case line[0] == '"':
 		return handlePOContinuation(lineNumber, line, currentMsgID, currentMsgStr, *activeField)
 	default:
+		*activeField = ""
 		return nil
 	}
 }
 
-func handlePOMsgID(lineNumber int, line string, currentMsgID *strings.Builder, activeField *string, seenMsgID *bool, flush, reset func()) error {
+func handlePOMsgID(lineNumber int, raw string, currentMsgID *poValue, activeField *string, seenMsgID *bool, flush, reset func()) error {
 	flush()
 	reset()
-	v, err := parsePOQuoted(strings.TrimPrefix(line, "msgid "))
+	v, err := parsePOQuoted(raw)
 	if err != nil {
 		return fmt.Errorf("line %d: parse msgid: %w", lineNumber, err)
 	}
@@ -99,7 +178,7 @@ func handlePOMsgID(lineNumber int, line string, currentMsgID *strings.Builder, a
 	return nil
 }
 
-func handlePOMsgStr(lineNumber int, raw string, currentMsgStr *strings.Builder, activeField *string, seenMsgStr *bool) error {
+func handlePOMsgStr(lineNumber int, raw string, currentMsgStr *poValue, activeField *string, seenMsgStr *bool) error {
 	v, err := parsePOQuoted(raw)
 	if err != nil {
 		return fmt.Errorf("line %d: parse msgstr: %w", lineNumber, err)
@@ -110,8 +189,9 @@ func handlePOMsgStr(lineNumber int, raw string, currentMsgStr *strings.Builder, 
 	return nil
 }
 
-func handlePOIndexedMsgStr(lineNumber int, line string, currentMsgStr *strings.Builder, activeField *string, seenMsgStr *bool) error {
+func handlePOIndexedMsgStr(lineNumber int, line string, currentMsgStr *poValue, activeField *string, seenMsgStr *bool) error {
 	if !strings.HasPrefix(line, "msgstr[0]") {
+		*activeField = ""
 		return nil
 	}
 	idx := strings.Index(line, "]")
@@ -129,7 +209,7 @@ func handlePOIndexedMsgStr(lineNumber int, line string, currentMsgStr *strings.B
 	return nil
 }
 
-func handlePOContinuation(lineNumber int, line string, currentMsgID, currentMsgStr *strings.Builder, activeField string) error {
+func handlePOContinuation(lineNumber int, line string, currentMsgID, currentMsgStr *poValue, activeField string) error {
 	v, err := parsePOQuoted(line)
 	if err != nil {
 		return fmt.Errorf("line %d: parse continued string: %w", lineNumber, err)
@@ -144,12 +224,20 @@ func handlePOContinuation(lineNumber int, line string, currentMsgID, currentMsgS
 }
 
 func parsePOQuoted(raw string) (string, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return "", fmt.Errorf("expected quoted string")
-	}
-	if !strings.HasPrefix(raw, "\"") {
-		return "", fmt.Errorf("expected quoted string, got %q", raw)
+	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+		inner := raw[1 : len(raw)-1]
+		if !strings.ContainsAny(inner, "\\\"") {
+			return inner, nil
+		}
+	} else {
+		raw = strings.TrimSpace(raw)
+		if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+			return "", fmt.Errorf("expected quoted string, got %q", raw)
+		}
+		inner := raw[1 : len(raw)-1]
+		if !strings.ContainsAny(inner, "\\\"") {
+			return inner, nil
+		}
 	}
 
 	unquoted, err := strconv.Unquote(raw)
@@ -161,37 +249,50 @@ func parsePOQuoted(raw string) (string, error) {
 
 // MarshalPOFile preserves .po structure while replacing msgstr/msgstr[0] values by msgid key.
 func MarshalPOFile(template []byte, values map[string]string) ([]byte, error) {
-	lines := strings.Split(string(template), "\n")
+	// BOLT OPTIMIZATION: Avoid strings.Split(string(template), "\n") to reduce allocations for large files.
+	// We use a builder to reconstruct the file line by line.
+	var out strings.Builder
+	out.Grow(len(template))
 
+	s := string(template)
 	currentKey := ""
 	activeField := ""
-	for i, raw := range lines {
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
-			activeField = ""
-			continue
-		}
-		if strings.HasPrefix(trimmed, "#") {
-			continue
+	lineNumber := 1
+	for {
+		var raw string
+		idx := strings.IndexByte(s, '\n')
+		if idx < 0 {
+			raw = s
+		} else {
+			raw = s[:idx]
 		}
 
+		trimmed := strings.TrimSpace(raw)
+		var processed bool
+
 		switch {
+		case trimmed == "":
+			activeField = ""
+		case strings.HasPrefix(trimmed, "#"):
+			// skip
 		case strings.HasPrefix(trimmed, "msgid "):
-			v, err := parsePOQuoted(strings.TrimPrefix(trimmed, "msgid "))
+			v, err := parsePOQuoted(trimmed[6:])
 			if err != nil {
-				return nil, fmt.Errorf("line %d: parse msgid: %w", i+1, err)
+				return nil, fmt.Errorf("line %d: parse msgid: %w", lineNumber, err)
 			}
 			currentKey = v
 			activeField = "msgid"
 		case strings.HasPrefix(trimmed, "msgstr "):
 			activeField = "msgstr"
 			if replacement, ok := values[currentKey]; ok {
-				lines[i] = replacePOQuotedSuffix(raw, "msgstr", replacement)
+				writePOQuotedSuffix(&out, raw, "msgstr", replacement)
+				processed = true
 			}
 		case strings.HasPrefix(trimmed, "msgstr[0]"):
 			activeField = "msgstr0"
 			if replacement, ok := values[currentKey]; ok {
-				lines[i] = replacePOQuotedSuffix(raw, "msgstr[0]", replacement)
+				writePOQuotedSuffix(&out, raw, "msgstr[0]", replacement)
+				processed = true
 			}
 		case strings.HasPrefix(trimmed, "msgstr["):
 			activeField = "msgstrN"
@@ -200,25 +301,76 @@ func MarshalPOFile(template []byte, values map[string]string) ([]byte, error) {
 			case "msgid":
 				v, err := parsePOQuoted(trimmed)
 				if err != nil {
-					return nil, fmt.Errorf("line %d: parse continued msgid: %w", i+1, err)
+					return nil, fmt.Errorf("line %d: parse continued msgid: %w", lineNumber, err)
 				}
 				currentKey += v
 			case "msgstr", "msgstr0":
 				if _, ok := values[currentKey]; ok {
-					lines[i] = preserveIndent(raw) + `""`
+					out.WriteString(preserveIndent(raw))
+					out.WriteString(`""`)
+					processed = true
 				}
 			}
 		default:
 			activeField = ""
 		}
+
+		if !processed {
+			out.WriteString(raw)
+		}
+
+		if idx >= 0 {
+			out.WriteByte('\n')
+		}
+
+		if idx < 0 {
+			break
+		}
+		s = s[idx+1:]
+		lineNumber++
 	}
 
-	return []byte(strings.Join(lines, "\n")), nil
+	return []byte(out.String()), nil
 }
 
-func replacePOQuotedSuffix(raw, field, value string) string {
-	indent := preserveIndent(raw)
-	return indent + field + " " + strconv.Quote(value)
+func writePOQuotedSuffix(w *strings.Builder, raw, field, value string) {
+	w.WriteString(preserveIndent(raw))
+	w.WriteString(field)
+	w.WriteByte(' ')
+	if canWriteSimplePOQuoted(value) {
+		w.WriteByte('"')
+		w.WriteString(value)
+		w.WriteByte('"')
+	} else {
+		w.WriteString(strconv.Quote(value))
+	}
+}
+
+func canWriteSimplePOQuoted(value string) bool {
+	// BOLT OPTIMIZATION: Single-pass ASCII byte scanner bypasses utf8 decoding
+	// and strconv.IsPrint unicode lookups for standard printable text.
+	asciiOnly := true
+	for i := 0; i < len(value); i++ {
+		b := value[i]
+		if b < 0x20 || b == 0x7f || b == '\\' || b == '"' {
+			return false
+		}
+		if b >= 0x80 {
+			asciiOnly = false
+		}
+	}
+	if asciiOnly {
+		return true
+	}
+	if !utf8.ValidString(value) {
+		return false
+	}
+	for _, r := range value {
+		if r == '\\' || r == '"' || !strconv.IsPrint(r) {
+			return false
+		}
+	}
+	return true
 }
 
 func preserveIndent(raw string) string {

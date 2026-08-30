@@ -6,7 +6,13 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 )
+
+const otelTracerName = "github.com/hyperlocalise/hyperlocalise/internal/i18n/translator"
 
 type Tool struct {
 	mu        sync.RWMutex
@@ -29,6 +35,16 @@ func Translate(ctx context.Context, req Request) (string, error) {
 		return "", defaultToolInitErr
 	}
 	return defaultTool.Translate(ctx, req)
+}
+
+func EditImage(ctx context.Context, req ImageEditRequest) ([]byte, error) {
+	defaultToolOnce.Do(func() {
+		defaultTool, defaultToolInitErr = New()
+	})
+	if defaultToolInitErr != nil {
+		return nil, defaultToolInitErr
+	}
+	return defaultTool.EditImage(ctx, req)
 }
 
 func New() (*Tool, error) {
@@ -90,10 +106,15 @@ func (t *Tool) Translate(ctx context.Context, req Request) (string, error) {
 	req.UserPrompt = userPrompt
 	req.RuntimeContext = ""
 
+	tctx, span := otel.Tracer(otelTracerName).Start(ctx, "translate")
+	defer span.End()
+	span.SetAttributes(attribute.String("llm.provider", providerName))
+
 	start := time.Now()
-	translated, err := provider.Translate(ctx, req)
+	translated, err := provider.Translate(tctx, req)
 	duration := time.Since(start)
 	if err != nil {
+		span.SetStatus(codes.Error, "translate_failed")
 		logPromptResult(req, providerName, "", err, duration)
 		return "", fmt.Errorf("translate with provider %q: %w", providerName, err)
 	}
@@ -101,4 +122,41 @@ func (t *Tool) Translate(ctx context.Context, req Request) (string, error) {
 	translated = strings.TrimSpace(translated)
 	logPromptResult(req, providerName, translated, nil, duration)
 	return translated, nil
+}
+
+func (t *Tool) EditImage(ctx context.Context, req ImageEditRequest) ([]byte, error) {
+	if err := validateImageEditRequest(req); err != nil {
+		return nil, err
+	}
+
+	providerName := normalizeProvider(req.ModelProvider)
+	if providerName == "" {
+		providerName = ProviderOpenAI
+	}
+
+	t.mu.RLock()
+	provider, ok := t.providers[providerName]
+	t.mu.RUnlock()
+	if !ok {
+		return nil, fmt.Errorf("edit image: unknown model provider %q", providerName)
+	}
+	imageProvider, ok := provider.(ImageProvider)
+	if !ok {
+		return nil, fmt.Errorf("edit image: provider %q does not support image editing", providerName)
+	}
+
+	tctx, span := otel.Tracer(otelTracerName).Start(ctx, "edit_image")
+	defer span.End()
+	span.SetAttributes(attribute.String("llm.provider", providerName))
+
+	start := time.Now()
+	image, err := imageProvider.EditImage(tctx, req)
+	duration := time.Since(start)
+	if err != nil {
+		span.SetStatus(codes.Error, "edit_image_failed")
+		logPromptResult(Request{TargetLanguage: req.TargetLanguage, ModelProvider: providerName, Model: req.Model, UserPrompt: req.Prompt}, providerName, "", err, duration)
+		return nil, fmt.Errorf("edit image with provider %q: %w", providerName, err)
+	}
+	logPromptResult(Request{TargetLanguage: req.TargetLanguage, ModelProvider: providerName, Model: req.Model, UserPrompt: req.Prompt}, providerName, "<image>", nil, duration)
+	return image, nil
 }

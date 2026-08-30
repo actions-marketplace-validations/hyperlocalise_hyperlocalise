@@ -15,7 +15,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/antihax/optional"
 	"github.com/hyperlocalise/hyperlocalise/internal/i18n/storage"
+	phraseapi "github.com/phrase/phrase-go/v4"
 )
 
 const (
@@ -26,8 +28,22 @@ const (
 )
 
 type HTTPClient struct {
-	baseURL    string
-	httpClient *http.Client
+	baseURL      string
+	httpClient   *http.Client
+	phraseClient *phraseapi.APIClient
+}
+
+type LocaleListInput struct {
+	ProjectID string
+	APIToken  string
+	Branch    string
+}
+
+type LocaleRef struct {
+	ID      string
+	Name    string
+	Code    string
+	Default bool
 }
 
 func NewHTTPClient(cfg Config) (*HTTPClient, error) {
@@ -35,7 +51,8 @@ func NewHTTPClient(cfg Config) (*HTTPClient, error) {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
-	return &HTTPClient{baseURL: defaultBaseURL, httpClient: &http.Client{Timeout: timeout}}, nil
+	client := &http.Client{Timeout: timeout}
+	return newHTTPClient(defaultBaseURL, client), nil
 }
 
 func NewHTTPClientWithBaseURL(cfg Config, baseURL string, client *http.Client) (*HTTPClient, error) {
@@ -45,7 +62,125 @@ func NewHTTPClientWithBaseURL(cfg Config, baseURL string, client *http.Client) (
 	if strings.TrimSpace(baseURL) == "" {
 		baseURL = defaultBaseURL
 	}
-	return &HTTPClient{baseURL: strings.TrimRight(baseURL, "/"), httpClient: client}, nil
+	if err := validatePhraseBaseURL(baseURL); err != nil {
+		return nil, err
+	}
+	return newHTTPClient(baseURL, client), nil
+}
+
+func validatePhraseBaseURL(baseURL string) error {
+	parsed, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return fmt.Errorf("phrase http client: invalid base URL: %w", err)
+	}
+	if parsed.Scheme == "" || parsed.Host == "" {
+		return fmt.Errorf("phrase http client: base URL must include scheme and host")
+	}
+	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return fmt.Errorf("phrase http client: base URL must not include userinfo, query, or fragment")
+	}
+	if parsed.Scheme == "http" && isLoopbackHost(parsed.Hostname()) {
+		return nil
+	}
+	if parsed.Scheme != "https" {
+		return fmt.Errorf("phrase http client: base URL must use https")
+	}
+	if !isAllowedPhraseAPIHost(parsed.Hostname()) {
+		return fmt.Errorf("phrase http client: base URL host %q is not an allowed Phrase API host", parsed.Hostname())
+	}
+	return nil
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func isAllowedPhraseAPIHost(host string) bool {
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	switch {
+	case host == "phrase.com" || strings.HasSuffix(host, ".phrase.com"):
+		return true
+	case host == "memsource.com" || strings.HasSuffix(host, ".memsource.com"):
+		return true
+	default:
+		return false
+	}
+}
+
+func newHTTPClient(baseURL string, client *http.Client) *HTTPClient {
+	baseURL = strings.TrimRight(baseURL, "/")
+	cfg := phraseapi.NewConfiguration()
+	cfg.BasePath = baseURL
+	cfg.HTTPClient = client
+	cfg.SetUserAgent("hyperlocalise")
+	return &HTTPClient{
+		baseURL:      baseURL,
+		httpClient:   client,
+		phraseClient: phraseapi.NewAPIClient(cfg),
+	}
+}
+
+func (c *HTTPClient) ListLocales(ctx context.Context, in LocaleListInput) ([]LocaleRef, error) {
+	if strings.TrimSpace(in.ProjectID) == "" {
+		return nil, fmt.Errorf("phrase locales list: project id is required")
+	}
+	if strings.TrimSpace(in.APIToken) == "" {
+		return nil, fmt.Errorf("phrase locales list: api token is required")
+	}
+
+	authCtx := context.WithValue(ctx, phraseapi.ContextAPIKey, phraseapi.APIKey{Key: strings.TrimSpace(in.APIToken), Prefix: "token"})
+	locales := make([]LocaleRef, 0)
+	for page := int32(1); ; page++ {
+		opts := phraseapi.LocalesListOpts{
+			Page:    optional.NewInt32(page),
+			PerPage: optional.NewInt32(defaultPageSize),
+		}
+		if branch := strings.TrimSpace(in.Branch); branch != "" {
+			opts.Branch = optional.NewString(branch)
+		}
+
+		items, err := c.listLocalesPage(authCtx, strings.TrimSpace(in.ProjectID), &opts)
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range items {
+			ref := LocaleRef{
+				ID:   strings.TrimSpace(item.Id),
+				Name: strings.TrimSpace(item.Name),
+				Code: strings.TrimSpace(item.Code),
+			}
+			if item.Default != nil {
+				ref.Default = *item.Default
+			}
+			locales = append(locales, ref)
+		}
+		if len(items) < defaultPageSize {
+			break
+		}
+	}
+	return locales, nil
+}
+
+func (c *HTTPClient) listLocalesPage(ctx context.Context, projectID string, opts *phraseapi.LocalesListOpts) ([]phraseapi.Locale, error) {
+	attempt := 0
+	for {
+		locales, resp, err := c.phraseClient.LocalesApi.LocalesList(ctx, projectID, opts)
+		if err == nil {
+			return locales, nil
+		}
+		if !shouldRetry(apiResponseHTTPResponse(resp), err) || attempt >= maxRetries {
+			return nil, phraseAPIError("GET", fmt.Sprintf("/projects/%s/locales", projectID), resp, err)
+		}
+		delay := retryDelay(attempt, apiResponseHTTPResponse(resp))
+		attempt++
+		if err := sleepWithContext(ctx, delay); err != nil {
+			return nil, err
+		}
+	}
 }
 
 func (c *HTTPClient) ListStrings(ctx context.Context, in ListStringsInput) ([]StringTranslation, string, error) {
@@ -308,14 +443,20 @@ func (c *HTTPClient) downloadURL(ctx context.Context, u, token string) ([]byte, 
 
 func (c *HTTPClient) doJSON(ctx context.Context, method, path, token string, payload any, out any) error {
 	var bodyBytes []byte
+	contentType := ""
 	if payload != nil {
 		encoded, err := json.Marshal(payload)
 		if err != nil {
 			return err
 		}
 		bodyBytes = encoded
+		contentType = "application/json"
 	}
 
+	return c.doRequest(ctx, method, path, token, contentType, bodyBytes, out)
+}
+
+func (c *HTTPClient) doRequest(ctx context.Context, method, path, token, contentType string, bodyBytes []byte, out any) error {
 	attempt := 0
 	for {
 		var body io.Reader
@@ -328,8 +469,8 @@ func (c *HTTPClient) doJSON(ctx context.Context, method, path, token string, pay
 		}
 		req.Header.Set("Authorization", "token "+token)
 		req.Header.Set("Accept", "application/json")
-		if payload != nil {
-			req.Header.Set("Content-Type", "application/json")
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
 		}
 
 		resp, err := c.httpClient.Do(req)

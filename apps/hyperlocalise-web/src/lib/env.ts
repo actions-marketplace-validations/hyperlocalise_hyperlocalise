@@ -1,5 +1,19 @@
+/*
+ * Copyright (c) 2026 Hyperlocalise Pty Ltd
+ *
+ * Use of this software is governed by the Business Source License 1.1
+ * included in this application's LICENSE file.
+ *
+ * Change Date: Four years after publication of the applicable version.
+ *
+ * On the Change Date, in accordance with the Business Source License, use
+ * of this software will be governed by the GNU General Public License
+ * Version 2.0 or later.
+ */
 import { createEnv } from "@t3-oss/env-nextjs";
 import { z } from "zod";
+
+import { assertWorkosApiHostnameSafe } from "@/lib/workos/api-hostname";
 
 const isTestEnv = process.env.VITEST === "true" || process.env.NODE_ENV === "test";
 const isCI = process.env.CI === "true";
@@ -7,36 +21,341 @@ const isCI = process.env.CI === "true";
 export const env = createEnv({
   skipValidation: isCI,
   server: {
+    /** Runtime environment: development, test, or production. */
     NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
+
+    /** Postgres connection string for Drizzle ORM. */
     DATABASE_URL: z.string().min(1),
-    INNGEST_EVENT_KEY: z.string().min(1).optional(),
-    INNGEST_SIGNING_KEY: z.string().min(1).optional(),
+
+    /** OpenAI API key used for CLI sandbox translation. Optional when AI Gateway or that feature is unused. */
     OPENAI_API_KEY: z.string().min(1).optional(),
+
+    /** Vercel AI Gateway API key used for CLI sandbox translation. Optional when OpenAI is configured. */
+    AI_GATEWAY_API_KEY: z.string().min(1).optional(),
+
+    /** Optional Vercel AI Gateway base URL override for CLI sandbox translation. */
+    AI_GATEWAY_BASE_URL: z.string().min(1).optional(),
+
+    /** Master encryption key for provider credentials. Must be a high-entropy 32-byte base64 value. */
+    PROVIDER_CREDENTIALS_MASTER_KEY: z.string().min(1),
+
+    /** GitHub App ID from the GitHub App settings page. Required for GitHub bot integration. */
+    GITHUB_APP_ID: z.string().min(1).optional(),
+
+    /** GitHub App slug used in the GitHub App installation URL. Required for GitHub bot integration. */
+    GITHUB_APP_SLUG: z.string().min(1).optional(),
+
+    /** GitHub App private key (PEM format). Required for GitHub bot integration. */
+    GITHUB_APP_PRIVATE_KEY: z.string().min(1).optional(),
+
+    /** Secret used by GitHub to sign webhook payloads. Required for secure webhook handling. */
+    GITHUB_APP_WEBHOOK_SECRET: z.string().min(1).optional(),
+
+    /** Server-generated secret for signing OAuth `state` parameters during GitHub App installation. */
+    GITHUB_OAUTH_STATE_SECRET: z.string().min(1).optional(),
+
+    /** Postgres URL dedicated to chat state persistence. Optional — falls back to in-memory adapters. */
+    CHAT_STATE_DATABASE_URL: z.string().min(1).optional(),
+
+    /** WorkOS API key for authentication and organization management. */
     WORKOS_API_KEY: z.string().min(1).optional(),
+
+    /** WorkOS client ID for OAuth flows. */
     WORKOS_CLIENT_ID: z.string().min(1).optional(),
+
+    /** Redirect URI registered in WorkOS for OAuth callbacks. */
     WORKOS_REDIRECT_URI: z.url().optional(),
+
+    /** Password for encrypting WorkOS session cookies. Must be at least 32 characters. */
+    WORKOS_COOKIE_PASSWORD: z.string().min(32).optional(),
+
+    /**
+     * Comma-separated AuthKit redirect URIs allowed for native clients (Mac app).
+     * Always merged with the default `hyperlocalise://auth/callback` scheme.
+     * Example: `http://127.0.0.1:53682/callback`
+     */
+    WORKOS_NATIVE_REDIRECT_URIS: z.string().min(1).optional(),
+
+    /** Secret used by WorkOS to sign webhook payloads. Required for secure WorkOS webhook handling. */
     WORKOS_WEBHOOK_SECRET: z.string().min(1).optional(),
+
+    /**
+     * Optional WorkOS API hostname override (e.g. `localhost` for workos-emulate).
+     * AuthKit and `getWorkosServerClient` both honor this. Rejected in production.
+     */
+    WORKOS_API_HOSTNAME: z.string().min(1).optional(),
+
+    /**
+     * Whether the WorkOS API uses HTTPS. Set to `false` for workos-emulate.
+     * Defaults to HTTPS when unset (AuthKit/SDK default).
+     */
+    WORKOS_API_HTTPS: z.enum(["true", "false"]).optional(),
+
+    /** Optional WorkOS API port override (e.g. `4100` for workos-emulate). */
+    WORKOS_API_PORT: z.coerce.number().int().positive().optional(),
+
+    /** Secret used by Flags SDK for toolbar overrides and encrypted flag values. */
+    FLAGS_SECRET: z.string().min(32).optional(),
+
+    /** Resend API key for sending and receiving emails. Required for email bot integration. */
+    RESEND_API_KEY: z.string().min(1).optional(),
+
+    /** Resend webhook secret for verifying inbound email webhooks. Required for secure email handling. */
+    RESEND_WEBHOOK_SECRET: z.string().min(1).optional(),
+
+    /** From address for outbound emails sent by the email bot. */
+    RESEND_FROM_ADDRESS: z.email().optional(),
+
+    /** Display name for outbound emails sent by the email bot. */
+    RESEND_FROM_NAME: z.string().min(1).optional(),
+
+    /** Slack OAuth client ID for multi-workspace adapter. Required for Slack bot integration. */
+    SLACK_CLIENT_ID: z.string().min(1).optional(),
+
+    /** Slack OAuth client secret for multi-workspace adapter. Required for Slack bot integration. */
+    SLACK_CLIENT_SECRET: z.string().min(1).optional(),
+
+    /** Slack signing secret for webhook verification. Required for secure Slack webhook handling. */
+    SLACK_SIGNING_SECRET: z.string().min(1).optional(),
+
+    /** Secret used to sign Slack OAuth state parameters. Required for Slack workspace installation. */
+    SLACK_OAUTH_STATE_SECRET: z.string().min(1).optional(),
+
+    /** Slack OAuth redirect URI. Optional — falls back to the current request origin. */
+    SLACK_REDIRECT_URI: z.url().optional(),
+
+    /** Autumn secret key for server-side usage checks and tracking. */
+    AUTUMN_API_KEY: z.string().min(1).optional(),
+
+    /**
+     * GA4 Measurement Protocol API secret. Optional — without it, server-side
+     * custom events still go to Vercel Analytics but are skipped for Google.
+     */
+    GA_MEASUREMENT_PROTOCOL_API_SECRET: z.string().min(1).optional(),
+
+    /** Object storage adapter for durable uploaded and generated files. */
+    FILE_STORAGE_PROVIDER: z.enum(["vercel_blob"]).default("vercel_blob"),
+
+    /** Default access level used for new stored files. */
+    FILE_STORAGE_ACCESS: z.enum(["private", "public"]).default("private"),
+
+    /** Vercel Blob read/write token used by the Vercel Blob storage adapter. */
+    BLOB_READ_WRITE_TOKEN: z.string().min(1).optional(),
+
+    /** Enables MCP OAuth and transport endpoints. */
+    MCP_AUTH_ENABLED: z
+      .enum(["true", "false"])
+      .default("true")
+      .transform((value) => value === "true"),
+
+    /** Allows public dynamic MCP OAuth client registration. Opt in for development. */
+    MCP_ALLOW_DYNAMIC_REGISTRATION: z
+      .enum(["true", "false"])
+      .default("false")
+      .transform((value) => value === "true"),
+
+    /** MCP opaque access token lifetime in minutes. */
+    MCP_TOKEN_LIFETIME_MINUTES: z.coerce.number().int().positive().default(60),
+
+    /** MCP refresh token lifetime in days. */
+    MCP_REFRESH_TOKEN_LIFETIME_DAYS: z.coerce.number().int().positive().default(30),
+
+    /** AES-256-GCM key for MCP token encryption at rest. */
+    MCP_ENCRYPTION_KEY: z.string().min(1).optional(),
+
+    /**
+     * Public base URL for inbound TMS webhooks (e.g. https://app.hyperlocalise.com).
+     * When set, hosted deployments attempt automatic provider webhook registration.
+     */
+    HYPERLOCALISE_PUBLIC_APP_URL: z.url().optional(),
+
+    /**
+     * Shared secret for Vercel Cron and manual cron invocations.
+     * Vercel sends `Authorization: Bearer <CRON_SECRET>` when this env var is set.
+     */
+    CRON_SECRET: z.string().min(1).optional(),
+
+    /** Maximum repositories processed per GitHub automation dispatch cron tick. */
+    GITHUB_REPOSITORY_AUTOMATION_DISPATCH_MAX_REPOS_PER_TICK: z.coerce
+      .number()
+      .int()
+      .positive()
+      .default(100),
+
+    /** Maximum sandboxes deleted per sandbox cleanup cron tick. */
+    SANDBOX_CLEANUP_MAX_PER_TICK: z.coerce.number().int().positive().default(100),
+
+    /** Maximum snapshots deleted per snapshot cleanup cron tick. */
+    SNAPSHOT_CLEANUP_MAX_PER_TICK: z.coerce.number().int().positive().default(100),
+
+    /**
+     * OCI image ref for custom Vercel Sandboxes (VCR), e.g.
+     * `vcr.vercel.com/<team>/<project>/hyperlocalise-sandbox:latest`.
+     * Used only when release flag `release-sandbox-vcr-image` is enabled.
+     */
+    VERCEL_SANDBOX_IMAGE: z.string().min(1).optional(),
+
+    /**
+     * Env-backed decide for release flag `release-sandbox-vcr-image`.
+     * When true (and `VERCEL_SANDBOX_IMAGE` is set), sandboxes create from the
+     * custom VCR image instead of the managed `vercel/sandbox/node:26` image.
+     */
+    RELEASE_SANDBOX_VCR_IMAGE: z
+      .enum(["true", "false"])
+      .default("false")
+      .transform((value) => value === "true"),
+
+    /** Canva app ID used to verify Canva JWTs for the integration API. */
+    CANVA_APP_ID: z.string().min(1).optional(),
+
+    /** Comma-separated browser origins allowed to call the Canva integration API. */
+    CANVA_CORS_ORIGINS: z.string().min(1).optional(),
+
+    /** Canva app origin used for local development CORS. */
+    CANVA_APP_ORIGIN: z.string().url().optional(),
+
+    /** Comma-separated browser origins allowed to call the Figma plugin API. */
+    FIGMA_CORS_ORIGINS: z.string().min(1).optional(),
+
+    /** Crowdin App OAuth client id used for Crowdin Apps JWT audience checks. */
+    CROWDIN_APP_CLIENT_ID: z.string().min(1).optional(),
+
+    /** Crowdin App OAuth client secret used to verify Crowdin Apps JWTs. */
+    CROWDIN_APP_CLIENT_SECRET: z.string().min(1).optional(),
+
+    /**
+     * Secret for signing Crowdin App embed sessions. Required when the Crowdin
+     * App iframe is enabled; do not reuse WorkOS or provider credential keys.
+     */
+    CROWDIN_APP_EMBED_SESSION_SECRET: z.string().min(32).optional(),
+
+    /**
+     * Extra CSP frame-ancestors for `/crowdin-app/*`, merged with Crowdin SaaS
+     * defaults. Use for Crowdin Enterprise custom UI domains (CNAME), e.g.
+     * `https://translate.acme.com`. Applied by the Next proxy at runtime.
+     */
+    CROWDIN_APP_FRAME_ANCESTORS: z.string().min(1).optional(),
+
+    /** Base URL for browser e2e tests. Defaults to http://localhost:3000. */
+    E2E_BASE_URL: z.url().optional(),
   },
   client: {
+    /** Public URL for the waitlist/sign-up page. Required for client-side redirects. */
     NEXT_PUBLIC_WAITLIST_URL: z.url(),
+
+    /** Public runtime environment exposed to the browser. Mirrors NODE_ENV. */
     NEXT_PUBLIC_APP_ENV: z.enum(["development", "test", "production"]).default("development"),
+
+    /** Public WorkOS OAuth redirect URI exposed to the browser. Optional — falls back to WORKOS_REDIRECT_URI. */
+    NEXT_PUBLIC_WORKOS_REDIRECT_URI: z.url().optional(),
+
+    /** Crowdin Apps iframe helper script CDN URL. */
+    NEXT_PUBLIC_CROWDIN_IFRAME_SRC: z.url().optional(),
   },
   runtimeEnv: {
     NODE_ENV: process.env.NODE_ENV,
     NEXT_PUBLIC_APP_ENV: process.env.NEXT_PUBLIC_APP_ENV,
     DATABASE_URL: process.env.DATABASE_URL,
-    INNGEST_EVENT_KEY: process.env.INNGEST_EVENT_KEY ?? (isTestEnv ? "test-event-key" : undefined),
-    INNGEST_SIGNING_KEY:
-      process.env.INNGEST_SIGNING_KEY ?? (isTestEnv ? "test-signing-key" : undefined),
     OPENAI_API_KEY: process.env.OPENAI_API_KEY ?? (isTestEnv ? "test-openai-api-key" : undefined),
+    AI_GATEWAY_API_KEY: process.env.AI_GATEWAY_API_KEY,
+    AI_GATEWAY_BASE_URL: process.env.AI_GATEWAY_BASE_URL,
+    PROVIDER_CREDENTIALS_MASTER_KEY:
+      process.env.PROVIDER_CREDENTIALS_MASTER_KEY ??
+      (isTestEnv ? "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=" : undefined),
+    GITHUB_APP_ID: process.env.GITHUB_APP_ID ?? (isTestEnv ? "123" : undefined),
+    GITHUB_APP_SLUG: process.env.GITHUB_APP_SLUG ?? (isTestEnv ? "hyperlocalise" : undefined),
+    GITHUB_APP_PRIVATE_KEY:
+      process.env.GITHUB_APP_PRIVATE_KEY ?? (isTestEnv ? "test-github-app-private-key" : undefined),
+    GITHUB_APP_WEBHOOK_SECRET:
+      process.env.GITHUB_APP_WEBHOOK_SECRET ??
+      (isTestEnv ? "test-github-app-webhook-secret" : undefined),
+    GITHUB_OAUTH_STATE_SECRET:
+      process.env.GITHUB_OAUTH_STATE_SECRET ??
+      (isTestEnv ? "test-github-oauth-state-secret" : undefined),
+    CHAT_STATE_DATABASE_URL: process.env.CHAT_STATE_DATABASE_URL,
     WORKOS_API_KEY: process.env.WORKOS_API_KEY ?? (isTestEnv ? "test-workos-api-key" : undefined),
     WORKOS_CLIENT_ID: process.env.WORKOS_CLIENT_ID ?? (isTestEnv ? "client_test" : undefined),
     WORKOS_REDIRECT_URI:
       process.env.WORKOS_REDIRECT_URI ?? (isTestEnv ? "http://localhost:3000/callback" : undefined),
+    WORKOS_COOKIE_PASSWORD:
+      process.env.WORKOS_COOKIE_PASSWORD ??
+      (isTestEnv ? "test-workos-cookie-password-at-least-32-chars" : undefined),
+    WORKOS_NATIVE_REDIRECT_URIS: process.env.WORKOS_NATIVE_REDIRECT_URIS,
     WORKOS_WEBHOOK_SECRET:
       process.env.WORKOS_WEBHOOK_SECRET ?? (isTestEnv ? "test-workos-webhook-secret" : undefined),
+    WORKOS_API_HOSTNAME: process.env.WORKOS_API_HOSTNAME,
+    WORKOS_API_HTTPS: process.env.WORKOS_API_HTTPS as "true" | "false" | undefined,
+    WORKOS_API_PORT: process.env.WORKOS_API_PORT,
+    FLAGS_SECRET:
+      process.env.FLAGS_SECRET ??
+      (isTestEnv ? "test-flags-secret-at-least-32-characters-long" : undefined),
+    RESEND_API_KEY: process.env.RESEND_API_KEY ?? (isTestEnv ? "test-resend-api-key" : undefined),
+    RESEND_WEBHOOK_SECRET:
+      process.env.RESEND_WEBHOOK_SECRET ?? (isTestEnv ? "test-resend-webhook-secret" : undefined),
+    RESEND_FROM_ADDRESS:
+      process.env.RESEND_FROM_ADDRESS ?? (isTestEnv ? "bot@example.com" : undefined),
+    RESEND_FROM_NAME: process.env.RESEND_FROM_NAME ?? (isTestEnv ? "Hyperlocalise Bot" : undefined),
+    SLACK_CLIENT_ID:
+      process.env.SLACK_CLIENT_ID ?? (isTestEnv ? "test-slack-client-id" : undefined),
+    SLACK_CLIENT_SECRET:
+      process.env.SLACK_CLIENT_SECRET ?? (isTestEnv ? "test-slack-client-secret" : undefined),
+    SLACK_SIGNING_SECRET:
+      process.env.SLACK_SIGNING_SECRET ?? (isTestEnv ? "test-slack-signing-secret" : undefined),
+    SLACK_OAUTH_STATE_SECRET:
+      process.env.SLACK_OAUTH_STATE_SECRET ??
+      (isTestEnv ? "test-slack-oauth-state-secret" : undefined),
+    SLACK_REDIRECT_URI: process.env.SLACK_REDIRECT_URI,
+    AUTUMN_API_KEY: process.env.AUTUMN_API_KEY,
+    GA_MEASUREMENT_PROTOCOL_API_SECRET: process.env.GA_MEASUREMENT_PROTOCOL_API_SECRET,
+    FILE_STORAGE_PROVIDER: process.env.FILE_STORAGE_PROVIDER,
+    FILE_STORAGE_ACCESS: process.env.FILE_STORAGE_ACCESS,
+    BLOB_READ_WRITE_TOKEN:
+      process.env.BLOB_READ_WRITE_TOKEN ?? (isTestEnv ? "test-blob-read-write-token" : undefined),
+    MCP_AUTH_ENABLED: process.env.MCP_AUTH_ENABLED ?? "true",
+    MCP_ALLOW_DYNAMIC_REGISTRATION:
+      process.env.MCP_ALLOW_DYNAMIC_REGISTRATION ?? (isTestEnv ? "true" : "false"),
+    MCP_TOKEN_LIFETIME_MINUTES: process.env.MCP_TOKEN_LIFETIME_MINUTES,
+    MCP_REFRESH_TOKEN_LIFETIME_DAYS: process.env.MCP_REFRESH_TOKEN_LIFETIME_DAYS,
+    MCP_ENCRYPTION_KEY:
+      process.env.MCP_ENCRYPTION_KEY ??
+      (isTestEnv ? "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=" : undefined),
+    HYPERLOCALISE_PUBLIC_APP_URL:
+      process.env.HYPERLOCALISE_PUBLIC_APP_URL ??
+      (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : undefined) ??
+      (isTestEnv ? "https://app.example.test" : undefined),
+    CRON_SECRET: process.env.CRON_SECRET ?? (isTestEnv ? "test-cron-secret" : undefined),
+    GITHUB_REPOSITORY_AUTOMATION_DISPATCH_MAX_REPOS_PER_TICK:
+      process.env.GITHUB_REPOSITORY_AUTOMATION_DISPATCH_MAX_REPOS_PER_TICK,
+    SANDBOX_CLEANUP_MAX_PER_TICK: process.env.SANDBOX_CLEANUP_MAX_PER_TICK,
+    SNAPSHOT_CLEANUP_MAX_PER_TICK: process.env.SNAPSHOT_CLEANUP_MAX_PER_TICK,
+    VERCEL_SANDBOX_IMAGE: process.env.VERCEL_SANDBOX_IMAGE,
+    RELEASE_SANDBOX_VCR_IMAGE: process.env.RELEASE_SANDBOX_VCR_IMAGE,
+    CANVA_APP_ID: process.env.CANVA_APP_ID ?? (isTestEnv ? "test-canva-app-id" : undefined),
+    CANVA_CORS_ORIGINS: process.env.CANVA_CORS_ORIGINS,
+    CANVA_APP_ORIGIN: process.env.CANVA_APP_ORIGIN,
+    FIGMA_CORS_ORIGINS: process.env.FIGMA_CORS_ORIGINS,
+    CROWDIN_APP_CLIENT_ID:
+      process.env.CROWDIN_APP_CLIENT_ID ?? (isTestEnv ? "test-crowdin-app-client-id" : undefined),
+    CROWDIN_APP_CLIENT_SECRET:
+      process.env.CROWDIN_APP_CLIENT_SECRET ??
+      (isTestEnv ? "test-crowdin-app-client-secret" : undefined),
+    CROWDIN_APP_EMBED_SESSION_SECRET:
+      process.env.CROWDIN_APP_EMBED_SESSION_SECRET ??
+      (isTestEnv ? "test-crowdin-embed-session-secret-32chars" : undefined),
+    CROWDIN_APP_FRAME_ANCESTORS: process.env.CROWDIN_APP_FRAME_ANCESTORS,
+    E2E_BASE_URL: process.env.E2E_BASE_URL,
     NEXT_PUBLIC_WAITLIST_URL:
       process.env.NEXT_PUBLIC_WAITLIST_URL ??
       (isTestEnv ? "https://example.com/waitlist" : undefined),
+    NEXT_PUBLIC_WORKOS_REDIRECT_URI:
+      process.env.NEXT_PUBLIC_WORKOS_REDIRECT_URI ??
+      process.env.WORKOS_REDIRECT_URI ??
+      (isTestEnv ? "http://localhost:3000/auth/callback" : undefined),
+    NEXT_PUBLIC_CROWDIN_IFRAME_SRC:
+      process.env.NEXT_PUBLIC_CROWDIN_IFRAME_SRC ??
+      (isTestEnv ? "https://cdn.crowdin.com/apps/dist/iframe.js" : undefined),
   },
 });
+
+// Fail fast if a production deployment points AuthKit at a non-WorkOS host.
+assertWorkosApiHostnameSafe();

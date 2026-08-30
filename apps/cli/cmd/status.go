@@ -14,6 +14,7 @@ import (
 
 	"github.com/hyperlocalise/hyperlocalise/apps/cli/internal/i18n/pathresolver"
 	"github.com/hyperlocalise/hyperlocalise/apps/cli/internal/i18n/syncsvc"
+	"github.com/hyperlocalise/hyperlocalise/internal/csvsafe"
 	"github.com/hyperlocalise/hyperlocalise/internal/i18n/storage"
 	"github.com/hyperlocalise/hyperlocalise/internal/i18n/translationfileparser"
 	"github.com/hyperlocalise/hyperlocalise/pkg/i18nconfig"
@@ -248,7 +249,7 @@ func collectStatusEntries(_ context.Context, cfg *config.I18NConfig, req syncsvc
 					if err != nil {
 						return nil, fmt.Errorf("resolve target path for source %q: %w", sourcePath, err)
 					}
-					targetEntries, err := readTargetEntriesForStatus(parser, sourcePath, targetPath)
+					targetEntries, err := readTargetEntriesForStatus(parser, sourcePath, targetPath, locale)
 					if err != nil {
 						if !os.IsNotExist(err) {
 							return nil, err
@@ -322,7 +323,7 @@ func readSourceEntriesForStatus(parser *translationfileparser.Strategy, path str
 	return readEntriesForStatus(parser, path)
 }
 
-func readTargetEntriesForStatus(parser *translationfileparser.Strategy, sourcePath, targetPath string) (map[string]string, error) {
+func readTargetEntriesForStatus(parser *translationfileparser.Strategy, sourcePath, targetPath, locale string) (map[string]string, error) {
 	ext := strings.ToLower(filepath.Ext(targetPath))
 	if ext == ".md" || ext == ".mdx" {
 		sourceContent, err := os.ReadFile(sourcePath)
@@ -335,6 +336,17 @@ func readTargetEntriesForStatus(parser *translationfileparser.Strategy, sourcePa
 		}
 		mdx := strings.ToLower(filepath.Ext(targetPath)) == ".mdx"
 		return translationfileparser.AlignMarkdownTargetToSource(sourceContent, targetContent, mdx), nil
+	}
+	if ext == ".xcstrings" {
+		content, err := os.ReadFile(targetPath)
+		if err != nil {
+			return nil, err
+		}
+		entries, err := translationfileparser.ParseXCStringsLocale(content, locale)
+		if err != nil {
+			return nil, fmt.Errorf("parse translation file %q: %w", targetPath, err)
+		}
+		return entries, nil
 	}
 	return readEntriesForStatus(parser, targetPath)
 }
@@ -556,12 +568,12 @@ func writeStatusCSV(w io.Writer, entries []storage.Entry, _ string) error {
 		for _, locale := range sortedLocales(byLocale) {
 			entry := byLocale[locale]
 			records = append(records, []string{
-				entry.Key,
-				entry.Namespace,
-				entry.Locale,
-				computeStatus(entry),
-				entry.Provenance.Origin,
-				entry.Provenance.State,
+				csvsafe.EscapeFormula(entry.Key),
+				csvsafe.EscapeFormula(entry.Namespace),
+				csvsafe.EscapeFormula(entry.Locale),
+				csvsafe.EscapeFormula(computeStatus(entry)),
+				csvsafe.EscapeFormula(entry.Provenance.Origin),
+				csvsafe.EscapeFormula(entry.Provenance.State),
 			})
 		}
 	}

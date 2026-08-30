@@ -6,6 +6,11 @@ import (
 	"strings"
 )
 
+const (
+	hexDigits      = "0123456789ABCDEF"
+	hexDigitsLower = "0123456789abcdef"
+)
+
 // Parser parses translation file content into key/value pairs.
 type Parser interface {
 	Parse(content []byte) (map[string]string, error)
@@ -17,28 +22,73 @@ type ContextParser interface {
 	ParseWithContext(content []byte) (map[string]string, map[string]string, error)
 }
 
+type pathAwareParser interface {
+	parseWithPath(path string, content []byte) (map[string]string, map[string]string, error)
+}
+
 // Strategy selects a parser based on file extension.
 type Strategy struct {
 	parsersByExt map[string]Parser
 }
 
-// NewDefaultStrategy returns a strategy preconfigured for JSON and XLIFF files.
+// NewDefaultStrategy returns a strategy preconfigured for supported locale file formats.
 func NewDefaultStrategy() *Strategy {
-	s := &Strategy{parsersByExt: map[string]Parser{}}
-	s.Register(".json", JSONParser{})
-	s.Register(".jsonc", JSONCParser{})
-	s.Register(".arb", ARBParser{})
-	s.Register(".xlf", XLIFFParser{})
-	s.Register(".xlif", XLIFFParser{})
-	s.Register(".xliff", XLIFFParser{})
-	s.Register(".po", POFileParser{})
-	s.Register(".html", HTMLParser{})
-	s.Register(".md", MarkdownParser{MDX: false})
-	s.Register(".mdx", MarkdownParser{MDX: true})
-	s.Register(".strings", AppleStringsParser{})
-	s.Register(".stringsdict", AppleStringsdictParser{})
-	s.Register(".csv", CSVParser{})
-	return s
+	// BOLT OPTIMIZATION: Use a pre-allocated map to avoid re-allocations
+	// during initialization. We use assignments for static extensions and
+	// a loop for JSTSLocaleModuleExts to maintain correctness and DRY.
+	parsers := make(map[string]Parser, 30+len(JSTSLocaleModuleExts))
+	parsers[".json"] = JSONParser{}
+	parsers[".jsonc"] = JSONCParser{}
+	parsers[".yaml"] = YAMLParser{}
+	parsers[".yml"] = YAMLParser{}
+	parsers[".arb"] = ARBParser{}
+	parsers[".xlf"] = XLIFFParser{}
+	parsers[".xlif"] = XLIFFParser{}
+	parsers[".xliff"] = XLIFFParser{}
+	parsers[".po"] = POFileParser{}
+	parsers[".html"] = HTMLParser{}
+	parsers[".htm"] = HTMLParser{}
+	parsers[".liquid"] = LiquidParser{}
+	parsers[".md"] = MarkdownParser{MDX: false}
+	parsers[".mdx"] = MarkdownParser{MDX: true}
+	parsers[".markdown"] = MarkdownParser{MDX: false}
+	parsers[".mdown"] = MarkdownParser{MDX: false}
+	parsers[".mkdn"] = MarkdownParser{MDX: false}
+	parsers[".mdwn"] = MarkdownParser{MDX: false}
+	parsers[".mkd"] = MarkdownParser{MDX: false}
+	parsers[".strings"] = AppleStringsParser{}
+	parsers[".stringsdict"] = AppleStringsdictParser{}
+	parsers[".xcstrings"] = XCStringsParser{}
+	parsers[".csv"] = CSVParser{}
+	parsers[".php"] = PHPArrayParser{}
+	parsers[".ftl"] = FluentParser{}
+	parsers[".xml"] = XMLParser{}
+	parsers[".resx"] = GenericXMLParser{}
+	parsers[".properties"] = JavaPropertiesParser{}
+	parsers[".srt"] = SubtitleParser{Kind: SubtitleSRT}
+	parsers[".vtt"] = SubtitleParser{Kind: SubtitleVTT}
+
+	for _, ext := range JSTSLocaleModuleExts {
+		parsers[ext] = JSTSLocaleModuleParser{}
+	}
+
+	return &Strategy{parsersByExt: parsers}
+}
+
+// XMLParser routes Android string resource XML files to the Android-specific
+// parser and all other .xml files to the generic XML locale parser.
+type XMLParser struct{}
+
+func (p XMLParser) Parse(content []byte) (map[string]string, error) {
+	return GenericXMLParser{}.Parse(content)
+}
+
+func (p XMLParser) parseWithPath(path string, content []byte) (map[string]string, map[string]string, error) {
+	if IsAndroidStringResourcePath(path) {
+		return AndroidXMLResourcesParser{}.parseWithPath(path, content)
+	}
+	values, err := GenericXMLParser{}.Parse(content)
+	return values, nil, err
 }
 
 // Register binds a parser to a file extension.
@@ -68,10 +118,89 @@ func (s *Strategy) Parse(path string, content []byte) (map[string]string, error)
 	return values, nil
 }
 
+// ParseWithLocale parses content for a specific target locale when the format
+// stores multiple locales in one file (for example Apple .xcstrings catalogs or
+// multi-column CSV files). For other formats, locale is ignored and Parse is used.
+func (s *Strategy) ParseWithLocale(path string, content []byte, locale string) (map[string]string, error) {
+	locale = strings.TrimSpace(locale)
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(path)))
+	if locale == "" {
+		return s.Parse(path, content)
+	}
+	if ext == ".xcstrings" {
+		values, err := ParseXCStringsLocale(content, locale)
+		if err != nil {
+			return nil, fmt.Errorf("translation file parser: parse %q: %w", path, err)
+		}
+		return values, nil
+	}
+	if ext == ".csv" {
+		values, err := ParseCSVLocale(content, locale)
+		if err != nil {
+			return nil, fmt.Errorf("translation file parser: parse %q: %w", path, err)
+		}
+		return values, nil
+	}
+
+	return s.Parse(path, content)
+}
+
 // ParseWithContext resolves a parser from the file path extension and parses content.
 // Some parser implementations may return additional per-entry context (for example,
 // FormatJS/ARB descriptions).
 func (s *Strategy) ParseWithContext(path string, content []byte) (map[string]string, map[string]string, error) {
+	return s.parseWithContext(path, content)
+}
+
+// ParseIngestEntries resolves a parser from the file path extension and returns entries
+// enriched with optional import metadata such as max-length limits.
+func (s *Strategy) ParseIngestEntries(path string, content []byte, locale string) (map[string]IngestEntry, error) {
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(path)))
+	if ext == "" {
+		return nil, fmt.Errorf("translation file parser: file %q has no extension", path)
+	}
+
+	if IsMarkdownDocumentExtension(path) {
+		mdx := IsMarkdownDocumentMDX(path)
+		doc := ParseMarkdownDocumentIR(content, mdx)
+		entries := doc.ingestEntries()
+		if entries == nil {
+			entries = map[string]IngestEntry{}
+		}
+		return entries, nil
+	}
+
+	switch ext {
+	case ".strings":
+		parser, ok := s.parsersByExt[ext].(AppleStringsParser)
+		if !ok {
+			return nil, fmt.Errorf("translation file parser: unsupported file extension %q", ext)
+		}
+		entries, err := parser.ParseIngestEntries(content)
+		if err != nil {
+			return nil, fmt.Errorf("translation file parser: parse %q: %w", path, err)
+		}
+		return entries, nil
+	case ".xcstrings":
+		parser, ok := s.parsersByExt[ext].(XCStringsParser)
+		if !ok {
+			return nil, fmt.Errorf("translation file parser: unsupported file extension %q", ext)
+		}
+		entries, err := parser.ParseIngestEntries(content, locale)
+		if err != nil {
+			return nil, fmt.Errorf("translation file parser: parse %q: %w", path, err)
+		}
+		return entries, nil
+	}
+
+	values, err := s.ParseWithLocale(path, content, locale)
+	if err != nil {
+		return nil, err
+	}
+	return IngestEntriesFromStringMap(values), nil
+}
+
+func (s *Strategy) parseWithContext(path string, content []byte) (map[string]string, map[string]string, error) {
 	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(path)))
 	if ext == "" {
 		return nil, nil, fmt.Errorf("translation file parser: file %q has no extension", path)
@@ -80,6 +209,14 @@ func (s *Strategy) ParseWithContext(path string, content []byte) (map[string]str
 	parser, ok := s.parsersByExt[ext]
 	if !ok {
 		return nil, nil, fmt.Errorf("translation file parser: unsupported file extension %q", ext)
+	}
+
+	if pathParser, ok := parser.(pathAwareParser); ok {
+		values, entryContext, err := pathParser.parseWithPath(path, content)
+		if err != nil {
+			return nil, nil, fmt.Errorf("translation file parser: parse %q: %w", path, err)
+		}
+		return values, entryContext, nil
 	}
 
 	if contextParser, ok := parser.(ContextParser); ok {

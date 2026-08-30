@@ -1,0 +1,1279 @@
+/*
+ * Copyright (c) 2026 Hyperlocalise Pty Ltd
+ *
+ * Use of this software is governed by the Business Source License 1.1
+ * included in this application's LICENSE file.
+ *
+ * Change Date: Four years after publication of the applicable version.
+ *
+ * On the Change Date, in accordance with the Business Source License, use
+ * of this software will be governed by the GNU General Public License
+ * Version 2.0 or later.
+ */
+import { and, count, eq, ilike, inArray, or, sql } from "drizzle-orm";
+import { createHash } from "node:crypto";
+
+import type {
+  ProjectFileContentEditorQueueFilter,
+  ProjectFileContentEditorQueueSort,
+  ProjectSourceStringEntry,
+} from "@/api/routes/project/project.schema";
+import { db, schema } from "@/lib/database/client";
+import { incrementMemoryEntryVersionSql } from "@/lib/memory/memory-entry-lifecycle";
+import { ProjectServiceBase } from "@/lib/projects/project-service-base";
+import { translationKeysQueueOrderBy } from "@/lib/projects/translations/project-translation-queue-order";
+import { shouldRetrySameAsSourcePrefill } from "@/lib/projects/translations/should-retry-same-as-source-prefill";
+import { normalizeTranslationMemorySourceText } from "@/lib/translation/normalizeTranslationMemorySourceText";
+
+type ProjectKeysScopeInput = {
+  organizationId: string;
+  projectId: string;
+  sourcePaths?: readonly string[] | null;
+};
+
+const maxKeysPerImport = 5_000;
+const prefillKeysPageSize = maxKeysPerImport;
+
+function sourceTextHash(sourceText: string) {
+  return createHash("sha256").update(sourceText, "utf8").digest("hex");
+}
+
+function translationKeysFileConditions(input: {
+  organizationId: string;
+  projectId: string;
+  repositorySourceFileId: string;
+}) {
+  return and(
+    eq(schema.projectTranslationKeys.organizationId, input.organizationId),
+    eq(schema.projectTranslationKeys.projectId, input.projectId),
+    eq(schema.projectTranslationKeys.repositorySourceFileId, input.repositorySourceFileId),
+  );
+}
+
+function translationKeysProjectConditions(input: ProjectKeysScopeInput) {
+  return and(
+    eq(schema.projectTranslationKeys.organizationId, input.organizationId),
+    eq(schema.projectTranslationKeys.projectId, input.projectId),
+  );
+}
+
+function translationKeysSourcePathFilter(sourcePaths: readonly string[] | null | undefined) {
+  if (!sourcePaths || sourcePaths.length === 0) {
+    return undefined;
+  }
+
+  return inArray(schema.repositorySourceFiles.sourcePath, [...sourcePaths]);
+}
+
+function escapeIlikePattern(value: string) {
+  return value.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_");
+}
+
+function translationKeysSearchCondition(input: {
+  search?: string;
+  organizationId: string;
+  projectId: string;
+  targetLocale?: string;
+}) {
+  const query = input.search?.trim();
+  if (!query) {
+    return undefined;
+  }
+
+  const pattern = `%${escapeIlikePattern(query)}%`;
+
+  const keySourceOrContext = or(
+    ilike(schema.projectTranslationKeys.key, pattern),
+    ilike(schema.projectTranslationKeys.sourceText, pattern),
+    ilike(schema.projectTranslationKeys.context, pattern),
+  );
+
+  if (!input.targetLocale) {
+    return keySourceOrContext;
+  }
+
+  // Also match target translation text for the active CAT locale so translators
+  // can find segments by the content they see in either column.
+  const targetTextMatch = sql`exists (
+    select 1
+    from ${schema.projectTranslations}
+    where ${schema.projectTranslations.translationKeyId} = ${schema.projectTranslationKeys.id}
+      and ${schema.projectTranslations.organizationId} = ${input.organizationId}
+      and ${schema.projectTranslations.projectId} = ${input.projectId}
+      and ${schema.projectTranslations.targetLocale} = ${input.targetLocale}
+      and ${schema.projectTranslations.text} ilike ${pattern}
+  )`;
+
+  return or(keySourceOrContext, targetTextMatch);
+}
+
+function translationKeysQueueFilterCondition(input: {
+  organizationId: string;
+  projectId: string;
+  targetLocale: string;
+  queueFilter?: ProjectFileContentEditorQueueFilter;
+}) {
+  const filter = input.queueFilter;
+  if (!filter || filter === "all") {
+    return undefined;
+  }
+
+  const translationMatch = sql`
+    ${schema.projectTranslations.translationKeyId} = ${schema.projectTranslationKeys.id}
+    and ${schema.projectTranslations.organizationId} = ${input.organizationId}
+    and ${schema.projectTranslations.projectId} = ${input.projectId}
+    and ${schema.projectTranslations.targetLocale} = ${input.targetLocale}
+  `;
+
+  switch (filter) {
+    case "untranslated":
+      return sql`not exists (
+        select 1
+        from ${schema.projectTranslations}
+        where ${translationMatch}
+          and trim(${schema.projectTranslations.text}) != ''
+      )`;
+    case "reviewed":
+      return sql`exists (
+        select 1
+        from ${schema.projectTranslations}
+        where ${translationMatch}
+          and ${schema.projectTranslations.status} = 'approved'
+      )`;
+    case "needs_review":
+      return sql`exists (
+        select 1
+        from ${schema.projectTranslations}
+        where ${translationMatch}
+          and trim(${schema.projectTranslations.text}) != ''
+          and ${schema.projectTranslations.status} != 'approved'
+      )`;
+    case "has_issues":
+      // Sheet issues are the source of truth for new native CAT issues. Also keep
+      // unmirrored legacy `type='issue'` comments (pre-sheet / failed mirror) so
+      // the Has issues queue does not hide open work after the Issues migration.
+      // Mirrored comments are excluded: resolving the sheet leaves the comment
+      // unresolved, and counting those would pin segments in this filter forever.
+      return sql`(
+        exists (
+          select 1
+          from ${schema.issueSheetIssues}
+          where ${schema.issueSheetIssues.translationKeyId} = ${schema.projectTranslationKeys.id}
+            and ${schema.issueSheetIssues.organizationId} = ${input.organizationId}
+            and ${schema.issueSheetIssues.projectId} = ${input.projectId}
+            and ${schema.issueSheetIssues.targetLocale} = ${input.targetLocale}
+            and ${schema.issueSheetIssues.status} in ('open', 'in_progress')
+        )
+        or exists (
+          select 1
+          from ${schema.projectTranslationComments}
+          where ${schema.projectTranslationComments.translationKeyId} = ${schema.projectTranslationKeys.id}
+            and ${schema.projectTranslationComments.organizationId} = ${input.organizationId}
+            and ${schema.projectTranslationComments.projectId} = ${input.projectId}
+            and ${schema.projectTranslationComments.targetLocale} = ${input.targetLocale}
+            and ${schema.projectTranslationComments.type} = 'issue'
+            and ${schema.projectTranslationComments.status} = 'unresolved'
+            and not exists (
+              select 1
+              from ${schema.issueSheetIssues}
+              where ${schema.issueSheetIssues.linkedCommentId} = ${schema.projectTranslationComments.id}
+            )
+        )
+      )`;
+    case "hidden":
+      return eq(schema.projectTranslationKeys.isHidden, true);
+    default:
+      return undefined;
+  }
+}
+
+export class ProjectTranslationService extends ProjectServiceBase {
+  constructor(database: typeof db = db) {
+    super(database, "projects.translations");
+  }
+
+  async getRepositorySourceFileByPath(input: {
+    organizationId: string;
+    projectId: string;
+    sourcePath: string;
+  }) {
+    const [row] = await this.database
+      .select({
+        id: schema.repositorySourceFiles.id,
+        sourcePath: schema.repositorySourceFiles.sourcePath,
+      })
+      .from(schema.repositorySourceFiles)
+      .where(
+        and(
+          eq(schema.repositorySourceFiles.organizationId, input.organizationId),
+          eq(schema.repositorySourceFiles.projectId, input.projectId),
+          eq(schema.repositorySourceFiles.sourcePath, input.sourcePath),
+        ),
+      )
+      .limit(1);
+
+    return row ?? null;
+  }
+
+  async upsertKeysFromEntries(input: {
+    organizationId: string;
+    projectId: string;
+    repositorySourceFileId: string;
+    sourceFileVersionId?: string | null;
+    entries: ProjectSourceStringEntry[];
+  }) {
+    const entries = input.entries
+      .map((entry) => ({
+        key: entry.key.trim(),
+        sourceText: entry.text,
+        context: entry.context?.trim() || null,
+        type: entry.type?.trim() || null,
+        maxLength:
+          entry.maxLength != null && entry.maxLength > 0 ? Math.trunc(entry.maxLength) : null,
+        normalizedSourceText: normalizeTranslationMemorySourceText(entry.text),
+      }))
+      .filter((entry) => entry.key.length > 0 && entry.sourceText.trim().length > 0)
+      .slice(0, maxKeysPerImport);
+
+    if (entries.length === 0) {
+      return { imported: 0, updated: 0 };
+    }
+
+    const existing = await this.database
+      .select({
+        key: schema.projectTranslationKeys.key,
+      })
+      .from(schema.projectTranslationKeys)
+      .where(
+        and(
+          eq(schema.projectTranslationKeys.projectId, input.projectId),
+          eq(schema.projectTranslationKeys.repositorySourceFileId, input.repositorySourceFileId),
+          inArray(
+            schema.projectTranslationKeys.key,
+            entries.map((entry) => entry.key),
+          ),
+        ),
+      );
+
+    const existingKeys = new Set(existing.map((row) => row.key));
+    let updated = 0;
+    for (const entry of entries) {
+      if (existingKeys.has(entry.key)) {
+        updated += 1;
+      }
+    }
+    const imported = entries.length - updated;
+
+    await this.database
+      .insert(schema.projectTranslationKeys)
+      .values(
+        entries.map((entry) => ({
+          organizationId: input.organizationId,
+          projectId: input.projectId,
+          repositorySourceFileId: input.repositorySourceFileId,
+          key: entry.key,
+          sourceText: entry.sourceText,
+          normalizedSourceText: entry.normalizedSourceText,
+          context: entry.context,
+          type: entry.type,
+          maxLength: entry.maxLength,
+          sourceFileVersionId: input.sourceFileVersionId ?? null,
+        })),
+      )
+      .onConflictDoUpdate({
+        target: [
+          schema.projectTranslationKeys.projectId,
+          schema.projectTranslationKeys.repositorySourceFileId,
+          schema.projectTranslationKeys.key,
+        ],
+        set: {
+          sourceText: sql`excluded.source_text`,
+          normalizedSourceText: sql`excluded.normalized_source_text`,
+          context: sql`excluded.context`,
+          type: sql`excluded.type`,
+          maxLength: sql`coalesce(excluded.max_length, ${schema.projectTranslationKeys.maxLength})`,
+          sourceFileVersionId: sql`excluded.source_file_version_id`,
+          updatedAt: sql`now()`,
+        },
+      });
+
+    this.log.info(
+      {
+        organizationId: input.organizationId,
+        projectId: input.projectId,
+        repositorySourceFileId: input.repositorySourceFileId,
+        imported,
+        updated,
+        total: entries.length,
+      },
+      "upserted project translation keys",
+    );
+
+    return { imported, updated };
+  }
+
+  async setKeyMaxLength(input: {
+    organizationId: string;
+    projectId: string;
+    translationKeyId: string;
+    maxLength: number | null;
+    repositorySourceFileId?: string;
+  }): Promise<{ updated: boolean; maxLength: number | null }> {
+    const normalizedMaxLength =
+      input.maxLength != null && input.maxLength > 0 ? Math.trunc(input.maxLength) : null;
+
+    const updated = await this.database
+      .update(schema.projectTranslationKeys)
+      .set({
+        maxLength: normalizedMaxLength,
+        updatedAt: new Date(),
+      })
+      .where(
+        and(
+          eq(schema.projectTranslationKeys.organizationId, input.organizationId),
+          eq(schema.projectTranslationKeys.projectId, input.projectId),
+          eq(schema.projectTranslationKeys.id, input.translationKeyId),
+          input.repositorySourceFileId
+            ? eq(schema.projectTranslationKeys.repositorySourceFileId, input.repositorySourceFileId)
+            : undefined,
+        ),
+      )
+      .returning({ maxLength: schema.projectTranslationKeys.maxLength });
+
+    return {
+      updated: updated.length > 0,
+      maxLength: updated[0]?.maxLength ?? null,
+    };
+  }
+
+  async setKeysHidden(input: {
+    organizationId: string;
+    projectId: string;
+    translationKeyIds: string[];
+    isHidden: boolean;
+    repositorySourceFileId?: string;
+  }): Promise<{ updatedCount: number }> {
+    const translationKeyIds = [...new Set(input.translationKeyIds)];
+    if (translationKeyIds.length === 0) {
+      return { updatedCount: 0 };
+    }
+
+    const updated = await this.database
+      .update(schema.projectTranslationKeys)
+      .set({
+        isHidden: input.isHidden,
+        updatedAt: new Date(),
+      })
+      .where(
+        and(
+          eq(schema.projectTranslationKeys.organizationId, input.organizationId),
+          eq(schema.projectTranslationKeys.projectId, input.projectId),
+          inArray(schema.projectTranslationKeys.id, translationKeyIds),
+          input.repositorySourceFileId
+            ? eq(schema.projectTranslationKeys.repositorySourceFileId, input.repositorySourceFileId)
+            : undefined,
+        ),
+      )
+      .returning({ id: schema.projectTranslationKeys.id });
+
+    this.log.info(
+      {
+        organizationId: input.organizationId,
+        projectId: input.projectId,
+        requestedCount: translationKeyIds.length,
+        updatedCount: updated.length,
+        isHidden: input.isHidden,
+      },
+      "updated native translation key hidden state",
+    );
+
+    return { updatedCount: updated.length };
+  }
+
+  async isKeyHidden(input: { projectId: string; translationKeyId: string }): Promise<boolean> {
+    const [key] = await this.database
+      .select({ isHidden: schema.projectTranslationKeys.isHidden })
+      .from(schema.projectTranslationKeys)
+      .where(
+        and(
+          eq(schema.projectTranslationKeys.id, input.translationKeyId),
+          eq(schema.projectTranslationKeys.projectId, input.projectId),
+        ),
+      )
+      .limit(1);
+
+    return Boolean(key?.isHidden);
+  }
+
+  async listHiddenKeysForSourcePath(input: {
+    projectId: string;
+    sourcePath: string;
+    keys: string[];
+  }): Promise<string[]> {
+    const keys = [...new Set(input.keys.filter((key) => key.trim().length > 0))];
+    if (keys.length === 0) {
+      return [];
+    }
+
+    const [sourceFile] = await this.database
+      .select({ id: schema.repositorySourceFiles.id })
+      .from(schema.repositorySourceFiles)
+      .where(
+        and(
+          eq(schema.repositorySourceFiles.projectId, input.projectId),
+          eq(schema.repositorySourceFiles.sourcePath, input.sourcePath),
+        ),
+      )
+      .limit(1);
+
+    if (!sourceFile) {
+      return [];
+    }
+
+    const hiddenKeys = await this.database
+      .select({ key: schema.projectTranslationKeys.key })
+      .from(schema.projectTranslationKeys)
+      .where(
+        and(
+          eq(schema.projectTranslationKeys.projectId, input.projectId),
+          eq(schema.projectTranslationKeys.repositorySourceFileId, sourceFile.id),
+          eq(schema.projectTranslationKeys.isHidden, true),
+          inArray(schema.projectTranslationKeys.key, keys),
+        ),
+      );
+
+    return hiddenKeys.map((row) => row.key);
+  }
+
+  async countKeysForFile(input: {
+    organizationId: string;
+    projectId: string;
+    repositorySourceFileId: string;
+    targetLocale?: string;
+    search?: string;
+    queueFilter?: ProjectFileContentEditorQueueFilter;
+  }) {
+    const [row] = await this.database
+      .select({ total: count() })
+      .from(schema.projectTranslationKeys)
+      .where(
+        and(
+          translationKeysFileConditions(input),
+          translationKeysSearchCondition(input),
+          input.targetLocale
+            ? translationKeysQueueFilterCondition({
+                organizationId: input.organizationId,
+                projectId: input.projectId,
+                targetLocale: input.targetLocale,
+                queueFilter: input.queueFilter,
+              })
+            : undefined,
+        ),
+      );
+
+    return Number(row?.total ?? 0);
+  }
+
+  async listKeysForFile(input: {
+    organizationId: string;
+    projectId: string;
+    repositorySourceFileId: string;
+    targetLocale?: string;
+    limit?: number;
+    offset?: number;
+    search?: string;
+    queueFilter?: ProjectFileContentEditorQueueFilter;
+    queueSort?: ProjectFileContentEditorQueueSort;
+  }) {
+    const limit = input.limit ?? 2_000;
+    const offset = input.offset ?? 0;
+
+    return this.database
+      .select({
+        id: schema.projectTranslationKeys.id,
+        key: schema.projectTranslationKeys.key,
+        sourceText: schema.projectTranslationKeys.sourceText,
+        context: schema.projectTranslationKeys.context,
+        type: schema.projectTranslationKeys.type,
+        maxLength: schema.projectTranslationKeys.maxLength,
+        metadata: schema.projectTranslationKeys.metadata,
+        isHidden: schema.projectTranslationKeys.isHidden,
+      })
+      .from(schema.projectTranslationKeys)
+      .where(
+        and(
+          translationKeysFileConditions(input),
+          translationKeysSearchCondition(input),
+          input.targetLocale
+            ? translationKeysQueueFilterCondition({
+                organizationId: input.organizationId,
+                projectId: input.projectId,
+                targetLocale: input.targetLocale,
+                queueFilter: input.queueFilter,
+              })
+            : undefined,
+        ),
+      )
+      .orderBy(
+        ...translationKeysQueueOrderBy({
+          organizationId: input.organizationId,
+          projectId: input.projectId,
+          targetLocale: input.targetLocale,
+          queueSort: input.queueSort,
+        }),
+      )
+      .limit(limit)
+      .offset(offset);
+  }
+
+  async countKeysForProject(input: {
+    organizationId: string;
+    projectId: string;
+    targetLocale?: string;
+    search?: string;
+    queueFilter?: ProjectFileContentEditorQueueFilter;
+    sourcePaths?: readonly string[] | null;
+  }) {
+    const [row] = await this.database
+      .select({ total: count() })
+      .from(schema.projectTranslationKeys)
+      .innerJoin(
+        schema.repositorySourceFiles,
+        eq(schema.projectTranslationKeys.repositorySourceFileId, schema.repositorySourceFiles.id),
+      )
+      .where(
+        and(
+          translationKeysProjectConditions(input),
+          translationKeysSourcePathFilter(input.sourcePaths),
+          translationKeysSearchCondition(input),
+          input.targetLocale
+            ? translationKeysQueueFilterCondition({
+                organizationId: input.organizationId,
+                projectId: input.projectId,
+                targetLocale: input.targetLocale,
+                queueFilter: input.queueFilter,
+              })
+            : undefined,
+        ),
+      );
+
+    return Number(row?.total ?? 0);
+  }
+
+  async listKeysForProject(input: {
+    organizationId: string;
+    projectId: string;
+    targetLocale?: string;
+    limit?: number;
+    offset?: number;
+    search?: string;
+    queueFilter?: ProjectFileContentEditorQueueFilter;
+    queueSort?: ProjectFileContentEditorQueueSort;
+    sourcePaths?: readonly string[] | null;
+  }) {
+    const limit = input.limit ?? 2_000;
+    const offset = input.offset ?? 0;
+
+    return this.database
+      .select({
+        id: schema.projectTranslationKeys.id,
+        key: schema.projectTranslationKeys.key,
+        sourceText: schema.projectTranslationKeys.sourceText,
+        context: schema.projectTranslationKeys.context,
+        type: schema.projectTranslationKeys.type,
+        maxLength: schema.projectTranslationKeys.maxLength,
+        metadata: schema.projectTranslationKeys.metadata,
+        isHidden: schema.projectTranslationKeys.isHidden,
+        sourcePath: schema.repositorySourceFiles.sourcePath,
+      })
+      .from(schema.projectTranslationKeys)
+      .innerJoin(
+        schema.repositorySourceFiles,
+        eq(schema.projectTranslationKeys.repositorySourceFileId, schema.repositorySourceFiles.id),
+      )
+      .where(
+        and(
+          translationKeysProjectConditions(input),
+          translationKeysSourcePathFilter(input.sourcePaths),
+          translationKeysSearchCondition(input),
+          input.targetLocale
+            ? translationKeysQueueFilterCondition({
+                organizationId: input.organizationId,
+                projectId: input.projectId,
+                targetLocale: input.targetLocale,
+                queueFilter: input.queueFilter,
+              })
+            : undefined,
+        ),
+      )
+      .orderBy(
+        ...translationKeysQueueOrderBy({
+          organizationId: input.organizationId,
+          projectId: input.projectId,
+          targetLocale: input.targetLocale,
+          queueSort: input.queueSort,
+          includeSourcePath: true,
+        }),
+      )
+      .limit(limit)
+      .offset(offset);
+  }
+
+  async getTranslationsByKeyIds(input: {
+    organizationId: string;
+    projectId: string;
+    translationKeyIds: string[];
+    targetLocale: string;
+  }) {
+    if (input.translationKeyIds.length === 0) {
+      return [];
+    }
+
+    return this.database
+      .select({
+        id: schema.projectTranslations.id,
+        translationKeyId: schema.projectTranslations.translationKeyId,
+        text: schema.projectTranslations.text,
+        status: schema.projectTranslations.status,
+      })
+      .from(schema.projectTranslations)
+      .where(
+        and(
+          eq(schema.projectTranslations.organizationId, input.organizationId),
+          eq(schema.projectTranslations.projectId, input.projectId),
+          eq(schema.projectTranslations.targetLocale, input.targetLocale),
+          inArray(schema.projectTranslations.translationKeyId, input.translationKeyIds),
+        ),
+      );
+  }
+
+  async loadAsPrefilledEntries(input: {
+    organizationId: string;
+    projectId: string;
+    sourcePath: string;
+    targetLocale: string;
+    /** When true, export every source key (translation text or source fallback). Used by sync pull. */
+    includeAllSourceKeys?: boolean;
+  }): Promise<{
+    prefilled: Record<string, string>;
+    retryKeys: string[];
+    truncated: boolean;
+    loadedKeyCount: number;
+    maxKeyCount: number;
+    translatedKeyCount: number;
+  }> {
+    const sourceFile = await this.getRepositorySourceFileByPath({
+      organizationId: input.organizationId,
+      projectId: input.projectId,
+      sourcePath: input.sourcePath,
+    });
+
+    if (!sourceFile) {
+      return {
+        prefilled: {},
+        retryKeys: [],
+        truncated: false,
+        loadedKeyCount: 0,
+        maxKeyCount: maxKeysPerImport,
+        translatedKeyCount: 0,
+      };
+    }
+
+    const prefilled: Record<string, string> = {};
+    const retryKeys: string[] = [];
+    let loadedKeyCount = 0;
+    let translatedKeyCount = 0;
+    let offset = 0;
+
+    while (true) {
+      const keys = await this.listKeysForFile({
+        organizationId: input.organizationId,
+        projectId: input.projectId,
+        repositorySourceFileId: sourceFile.id,
+        limit: prefillKeysPageSize,
+        offset,
+      });
+
+      if (keys.length === 0) {
+        break;
+      }
+
+      const translations = await this.getTranslationsByKeyIds({
+        organizationId: input.organizationId,
+        projectId: input.projectId,
+        translationKeyIds: keys.map((key) => key.id),
+        targetLocale: input.targetLocale,
+      });
+      const translationByKeyId = new Map(
+        translations.map((translation) => [translation.translationKeyId, translation]),
+      );
+
+      for (const key of keys) {
+        const translation = translationByKeyId.get(key.id);
+        const hasValidTranslation =
+          Boolean(translation?.text?.trim()) && translation?.status !== "rejected";
+
+        if (key.isHidden) {
+          if (hasValidTranslation) {
+            prefilled[key.key] = translation!.text;
+            translatedKeyCount += 1;
+          } else {
+            prefilled[key.key] = key.sourceText;
+          }
+          continue;
+        }
+
+        // Leave multi-word needs-review copies out of prefill so a later
+        // translate-with-agent run can try them again. Single-word copies stay.
+        const retrySameAsSource =
+          hasValidTranslation &&
+          shouldRetrySameAsSourcePrefill({
+            sourceText: key.sourceText,
+            targetText: translation!.text,
+            status: translation!.status,
+          });
+
+        if (retrySameAsSource) {
+          retryKeys.push(key.key);
+        }
+
+        if (hasValidTranslation && !retrySameAsSource) {
+          prefilled[key.key] = translation!.text;
+          translatedKeyCount += 1;
+          continue;
+        }
+
+        if (input.includeAllSourceKeys) {
+          prefilled[key.key] = key.sourceText;
+        }
+      }
+
+      loadedKeyCount += keys.length;
+      offset += keys.length;
+
+      if (keys.length < prefillKeysPageSize) {
+        break;
+      }
+    }
+
+    return {
+      prefilled,
+      retryKeys,
+      truncated: false,
+      loadedKeyCount,
+      maxKeyCount: maxKeysPerImport,
+      translatedKeyCount,
+    };
+  }
+
+  async promoteApprovedToMemory(input: {
+    organizationId: string;
+    projectId: string;
+    memoryId: string;
+    sourceLocale: string;
+    targetLocale?: string;
+    sourcePath?: string;
+  }) {
+    const [memory] = await this.database
+      .select({ id: schema.memories.id })
+      .from(schema.memories)
+      .where(
+        and(
+          eq(schema.memories.id, input.memoryId),
+          eq(schema.memories.organizationId, input.organizationId),
+        ),
+      )
+      .limit(1);
+
+    if (!memory) {
+      this.log.warn(
+        { organizationId: input.organizationId, memoryId: input.memoryId },
+        "translation promotion skipped: memory not found",
+      );
+      return { promoted: 0, skipped: 0, reason: "memory_not_found" as const };
+    }
+
+    const [attachment] = await this.database
+      .select({ memoryId: schema.projectMemories.memoryId })
+      .from(schema.projectMemories)
+      .where(
+        and(
+          eq(schema.projectMemories.projectId, input.projectId),
+          eq(schema.projectMemories.memoryId, input.memoryId),
+        ),
+      )
+      .limit(1);
+
+    if (!attachment) {
+      this.log.warn(
+        {
+          organizationId: input.organizationId,
+          projectId: input.projectId,
+          memoryId: input.memoryId,
+        },
+        "translation promotion skipped: memory not attached",
+      );
+      return { promoted: 0, skipped: 0, reason: "memory_not_attached" as const };
+    }
+
+    const keyConditions = [
+      eq(schema.projectTranslationKeys.organizationId, input.organizationId),
+      eq(schema.projectTranslationKeys.projectId, input.projectId),
+    ];
+
+    if (input.sourcePath) {
+      const [sourceFile] = await this.database
+        .select({ id: schema.repositorySourceFiles.id })
+        .from(schema.repositorySourceFiles)
+        .where(
+          and(
+            eq(schema.repositorySourceFiles.organizationId, input.organizationId),
+            eq(schema.repositorySourceFiles.projectId, input.projectId),
+            eq(schema.repositorySourceFiles.sourcePath, input.sourcePath),
+          ),
+        )
+        .limit(1);
+
+      if (!sourceFile) {
+        this.log.warn(
+          { organizationId: input.organizationId, projectId: input.projectId },
+          "translation promotion skipped: source file not found",
+        );
+        return { promoted: 0, skipped: 0, reason: "source_file_not_found" as const };
+      }
+
+      keyConditions.push(eq(schema.projectTranslationKeys.repositorySourceFileId, sourceFile.id));
+    }
+
+    const translationConditions = [
+      eq(schema.projectTranslations.organizationId, input.organizationId),
+      eq(schema.projectTranslations.projectId, input.projectId),
+      eq(schema.projectTranslations.status, "approved"),
+    ];
+
+    if (input.targetLocale) {
+      translationConditions.push(eq(schema.projectTranslations.targetLocale, input.targetLocale));
+    }
+
+    const rows = await this.database
+      .select({
+        key: schema.projectTranslationKeys.key,
+        sourceText: schema.projectTranslationKeys.sourceText,
+        targetLocale: schema.projectTranslations.targetLocale,
+        targetText: schema.projectTranslations.text,
+        translationKeyId: schema.projectTranslationKeys.id,
+        translationId: schema.projectTranslations.id,
+        sourcePath: schema.repositorySourceFiles.sourcePath,
+      })
+      .from(schema.projectTranslations)
+      .innerJoin(
+        schema.projectTranslationKeys,
+        eq(schema.projectTranslations.translationKeyId, schema.projectTranslationKeys.id),
+      )
+      .leftJoin(
+        schema.repositorySourceFiles,
+        eq(schema.projectTranslationKeys.repositorySourceFileId, schema.repositorySourceFiles.id),
+      )
+      .where(and(...translationConditions, ...keyConditions));
+
+    const eligible = rows.filter((row) => row.targetText.trim().length > 0);
+    if (eligible.length === 0) {
+      this.log.debug(
+        { organizationId: input.organizationId, projectId: input.projectId },
+        "translation promotion skipped: no approved translations",
+      );
+      return { promoted: 0, skipped: 0, reason: "no_approved_translations" as const };
+    }
+
+    const values = eligible.map((row) => {
+      const normalized = normalizeTranslationMemorySourceText(row.sourceText);
+      return {
+        memoryId: input.memoryId,
+        sourceLocale: input.sourceLocale,
+        targetLocale: row.targetLocale,
+        sourceText: row.sourceText,
+        normalizedSourceText: normalized,
+        targetText: row.targetText,
+        provenance: "approved_job" as const,
+        reviewStatus: "approved",
+        externalKey: `${row.translationKeyId}:${row.targetLocale}`,
+        metadata: {
+          projectId: input.projectId,
+          sourcePath: row.sourcePath,
+          segmentKey: row.key,
+          sourceTextHash: sourceTextHash(row.sourceText),
+          translationId: row.translationId,
+        },
+      };
+    });
+
+    await this.database
+      .insert(schema.memoryEntries)
+      .values(values)
+      .onConflictDoUpdate({
+        target: [
+          schema.memoryEntries.memoryId,
+          schema.memoryEntries.sourceLocale,
+          schema.memoryEntries.targetLocale,
+          schema.memoryEntries.normalizedSourceText,
+        ],
+        set: {
+          targetText: sql`excluded.target_text`,
+          provenance: sql`excluded.provenance`,
+          reviewStatus: sql`excluded.review_status`,
+          externalKey: sql`excluded.external_key`,
+          metadata: sql`excluded.metadata`,
+          version: incrementMemoryEntryVersionSql(),
+          updatedAt: sql`now()`,
+        },
+      });
+
+    this.log.info(
+      {
+        organizationId: input.organizationId,
+        projectId: input.projectId,
+        memoryId: input.memoryId,
+        promoted: values.length,
+      },
+      "promoted approved project translations to memory",
+    );
+
+    return { promoted: values.length, skipped: 0, reason: null };
+  }
+
+  async persistStringJobTranslations(input: {
+    organizationId: string;
+    projectId: string;
+    jobId: string;
+    sourceLocale: string;
+    translations: Array<{ locale: string; text: string }>;
+    translationKeyId?: string;
+  }) {
+    if (!input.translationKeyId) {
+      return;
+    }
+
+    const [key] = await this.database
+      .select({
+        id: schema.projectTranslationKeys.id,
+        isHidden: schema.projectTranslationKeys.isHidden,
+      })
+      .from(schema.projectTranslationKeys)
+      .where(
+        and(
+          eq(schema.projectTranslationKeys.id, input.translationKeyId),
+          eq(schema.projectTranslationKeys.projectId, input.projectId),
+          eq(schema.projectTranslationKeys.organizationId, input.organizationId),
+        ),
+      )
+      .limit(1);
+
+    if (!key || key.isHidden) {
+      return;
+    }
+
+    const translationValues = input.translations.map((translation) => ({
+      organizationId: input.organizationId,
+      projectId: input.projectId,
+      translationKeyId: key.id,
+      targetLocale: translation.locale,
+      text: translation.text,
+      status: "needs_review" as const,
+      provenance: "translation_job" as const,
+      sourceJobId: input.jobId,
+    }));
+
+    if (translationValues.length === 0) {
+      return;
+    }
+
+    await this.database
+      .insert(schema.projectTranslations)
+      .values(translationValues)
+      .onConflictDoUpdate({
+        target: [
+          schema.projectTranslations.translationKeyId,
+          schema.projectTranslations.targetLocale,
+        ],
+        set: {
+          text: sql`CASE WHEN project_translations.status = 'approved' THEN project_translations.text ELSE excluded.text END`,
+          status: sql`CASE WHEN project_translations.status = 'approved' THEN project_translations.status ELSE excluded.status END`,
+          provenance: sql`CASE WHEN project_translations.status = 'approved' THEN project_translations.provenance ELSE excluded.provenance END`,
+          sourceJobId: sql`CASE WHEN project_translations.status = 'approved' THEN project_translations.source_job_id ELSE excluded.source_job_id END`,
+          reviewedAt: sql`CASE WHEN project_translations.status = 'approved' THEN project_translations.reviewed_at ELSE NULL END`,
+          reviewedByUserId: sql`CASE WHEN project_translations.status = 'approved' THEN project_translations.reviewed_by_user_id ELSE NULL END`,
+          updatedAt: sql`CASE WHEN project_translations.status = 'approved' THEN project_translations.updated_at ELSE now() END`,
+        },
+      });
+  }
+
+  async persistFileJobTranslations(input: {
+    organizationId: string;
+    projectId: string;
+    jobId: string;
+    sourcePath: string;
+    sourceLocale: string;
+    targetLocale: string;
+    sourceEntries: Record<string, string>;
+    targetEntries: Record<string, string>;
+  }) {
+    const [sourceFile] = await this.database
+      .select({ id: schema.repositorySourceFiles.id })
+      .from(schema.repositorySourceFiles)
+      .where(
+        and(
+          eq(schema.repositorySourceFiles.organizationId, input.organizationId),
+          eq(schema.repositorySourceFiles.projectId, input.projectId),
+          eq(schema.repositorySourceFiles.sourcePath, input.sourcePath),
+        ),
+      )
+      .limit(1);
+
+    if (!sourceFile) {
+      return;
+    }
+
+    const keys = await this.database
+      .select({
+        id: schema.projectTranslationKeys.id,
+        key: schema.projectTranslationKeys.key,
+        isHidden: schema.projectTranslationKeys.isHidden,
+      })
+      .from(schema.projectTranslationKeys)
+      .where(
+        and(
+          eq(schema.projectTranslationKeys.projectId, input.projectId),
+          eq(schema.projectTranslationKeys.repositorySourceFileId, sourceFile.id),
+          inArray(schema.projectTranslationKeys.key, Object.keys(input.targetEntries)),
+        ),
+      );
+
+    const translationValues = keys.flatMap((key) => {
+      if (key.isHidden) {
+        return [];
+      }
+
+      const targetText = input.targetEntries[key.key];
+      if (!targetText?.trim()) {
+        return [];
+      }
+
+      return [
+        {
+          organizationId: input.organizationId,
+          projectId: input.projectId,
+          translationKeyId: key.id,
+          targetLocale: input.targetLocale,
+          text: targetText,
+          status: "needs_review" as const,
+          provenance: "translation_job" as const,
+          sourceJobId: input.jobId,
+        },
+      ];
+    });
+
+    if (translationValues.length === 0) {
+      return;
+    }
+
+    await this.database
+      .insert(schema.projectTranslations)
+      .values(translationValues)
+      .onConflictDoUpdate({
+        target: [
+          schema.projectTranslations.translationKeyId,
+          schema.projectTranslations.targetLocale,
+        ],
+        set: {
+          text: sql`CASE WHEN project_translations.status = 'approved' THEN project_translations.text ELSE excluded.text END`,
+          status: sql`CASE WHEN project_translations.status = 'approved' THEN project_translations.status ELSE excluded.status END`,
+          provenance: sql`CASE WHEN project_translations.status = 'approved' THEN project_translations.provenance ELSE excluded.provenance END`,
+          sourceJobId: sql`CASE WHEN project_translations.status = 'approved' THEN project_translations.source_job_id ELSE excluded.source_job_id END`,
+          reviewedAt: sql`CASE WHEN project_translations.status = 'approved' THEN project_translations.reviewed_at ELSE NULL END`,
+          reviewedByUserId: sql`CASE WHEN project_translations.status = 'approved' THEN project_translations.reviewed_by_user_id ELSE NULL END`,
+          updatedAt: sql`CASE WHEN project_translations.status = 'approved' THEN project_translations.updated_at ELSE now() END`,
+        },
+      });
+  }
+
+  /**
+   * Migrates already-translated entries into a target locale, matching them to
+   * existing source keys for the given file. Imported translations are stored as
+   * approved (provenance: import) and overwrite any existing translation for the
+   * key/locale pair, since the caller is explicitly importing known-good content.
+   */
+  async importApprovedTranslationsFromEntries(input: {
+    organizationId: string;
+    projectId: string;
+    sourcePath: string;
+    targetLocale: string;
+    entries: Record<string, string>;
+    actorUserId?: string | null;
+  }): Promise<{ matched: number; imported: number; skipped: number }> {
+    const entryKeys = Object.keys(input.entries);
+    if (entryKeys.length === 0) {
+      return { matched: 0, imported: 0, skipped: 0 };
+    }
+
+    const [sourceFile] = await this.database
+      .select({ id: schema.repositorySourceFiles.id })
+      .from(schema.repositorySourceFiles)
+      .where(
+        and(
+          eq(schema.repositorySourceFiles.organizationId, input.organizationId),
+          eq(schema.repositorySourceFiles.projectId, input.projectId),
+          eq(schema.repositorySourceFiles.sourcePath, input.sourcePath),
+        ),
+      )
+      .limit(1);
+
+    if (!sourceFile) {
+      return { matched: 0, imported: 0, skipped: entryKeys.length };
+    }
+
+    const keys = await this.database
+      .select({
+        id: schema.projectTranslationKeys.id,
+        key: schema.projectTranslationKeys.key,
+      })
+      .from(schema.projectTranslationKeys)
+      .where(
+        and(
+          eq(schema.projectTranslationKeys.projectId, input.projectId),
+          eq(schema.projectTranslationKeys.repositorySourceFileId, sourceFile.id),
+          inArray(schema.projectTranslationKeys.key, entryKeys),
+        ),
+      );
+
+    const reviewedAt = new Date();
+    const reviewedByUserId = input.actorUserId ?? null;
+
+    const translationValues = keys.flatMap((key) => {
+      const text = input.entries[key.key];
+      if (!text?.trim()) {
+        return [];
+      }
+
+      return [
+        {
+          organizationId: input.organizationId,
+          projectId: input.projectId,
+          translationKeyId: key.id,
+          targetLocale: input.targetLocale,
+          text,
+          status: "approved" as const,
+          provenance: "import" as const,
+          reviewedAt,
+          reviewedByUserId,
+        },
+      ];
+    });
+
+    const matched = keys.length;
+    const imported = translationValues.length;
+    const skipped = entryKeys.length - imported;
+
+    if (translationValues.length === 0) {
+      return { matched, imported, skipped };
+    }
+
+    await this.database
+      .insert(schema.projectTranslations)
+      .values(translationValues)
+      .onConflictDoUpdate({
+        target: [
+          schema.projectTranslations.translationKeyId,
+          schema.projectTranslations.targetLocale,
+        ],
+        set: {
+          text: sql`excluded.text`,
+          status: sql`excluded.status`,
+          provenance: sql`excluded.provenance`,
+          sourceJobId: sql`NULL`,
+          reviewedAt: sql`excluded.reviewed_at`,
+          reviewedByUserId: sql`excluded.reviewed_by_user_id`,
+          updatedAt: sql`now()`,
+        },
+      });
+
+    this.log.info(
+      {
+        organizationId: input.organizationId,
+        projectId: input.projectId,
+        targetLocale: input.targetLocale,
+        matched,
+        imported,
+        skipped,
+      },
+      "imported approved project translations",
+    );
+
+    return { matched, imported, skipped };
+  }
+}
+
+export const projectTranslationService = new ProjectTranslationService();
+
+export const getRepositorySourceFileByPath = (
+  input: Parameters<ProjectTranslationService["getRepositorySourceFileByPath"]>[0],
+) => projectTranslationService.getRepositorySourceFileByPath(input);
+
+export const upsertProjectTranslationKeysFromEntries = (
+  input: Parameters<ProjectTranslationService["upsertKeysFromEntries"]>[0],
+) => projectTranslationService.upsertKeysFromEntries(input);
+
+export const setProjectTranslationKeysHidden = (
+  input: Parameters<ProjectTranslationService["setKeysHidden"]>[0],
+) => projectTranslationService.setKeysHidden(input);
+
+export const setProjectTranslationKeyMaxLength = (
+  input: Parameters<ProjectTranslationService["setKeyMaxLength"]>[0],
+) => projectTranslationService.setKeyMaxLength(input);
+
+export const isProjectTranslationKeyHidden = (
+  input: Parameters<ProjectTranslationService["isKeyHidden"]>[0],
+) => projectTranslationService.isKeyHidden(input);
+
+export const listHiddenProjectTranslationKeysForSourcePath = (
+  input: Parameters<ProjectTranslationService["listHiddenKeysForSourcePath"]>[0],
+) => projectTranslationService.listHiddenKeysForSourcePath(input);
+
+export const countProjectTranslationKeysForFile = (
+  input: Parameters<ProjectTranslationService["countKeysForFile"]>[0],
+) => projectTranslationService.countKeysForFile(input);
+
+export const listProjectTranslationKeysForFile = (
+  input: Parameters<ProjectTranslationService["listKeysForFile"]>[0],
+) => projectTranslationService.listKeysForFile(input);
+
+export const countProjectTranslationKeysForProject = (
+  input: Parameters<ProjectTranslationService["countKeysForProject"]>[0],
+) => projectTranslationService.countKeysForProject(input);
+
+export const listProjectTranslationKeysForProject = (
+  input: Parameters<ProjectTranslationService["listKeysForProject"]>[0],
+) => projectTranslationService.listKeysForProject(input);
+
+export const getProjectTranslationsByKeyIds = (
+  input: Parameters<ProjectTranslationService["getTranslationsByKeyIds"]>[0],
+) => projectTranslationService.getTranslationsByKeyIds(input);
+
+export const loadProjectTranslationsAsPrefilledEntries = (
+  input: Parameters<ProjectTranslationService["loadAsPrefilledEntries"]>[0],
+) => projectTranslationService.loadAsPrefilledEntries(input);
+
+export const promoteApprovedProjectTranslationsToMemory = (
+  input: Parameters<ProjectTranslationService["promoteApprovedToMemory"]>[0],
+) => projectTranslationService.promoteApprovedToMemory(input);
+
+export const persistStringJobTranslations = (
+  input: Parameters<ProjectTranslationService["persistStringJobTranslations"]>[0],
+) => projectTranslationService.persistStringJobTranslations(input);
+
+export const persistFileJobTranslations = (
+  input: Parameters<ProjectTranslationService["persistFileJobTranslations"]>[0],
+) => projectTranslationService.persistFileJobTranslations(input);
+
+export const importApprovedProjectTranslationsFromEntries = (
+  input: Parameters<ProjectTranslationService["importApprovedTranslationsFromEntries"]>[0],
+) => projectTranslationService.importApprovedTranslationsFromEntries(input);

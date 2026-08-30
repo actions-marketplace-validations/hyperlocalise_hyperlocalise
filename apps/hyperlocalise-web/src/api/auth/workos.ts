@@ -1,11 +1,34 @@
+/*
+ * Copyright (c) 2026 Hyperlocalise Pty Ltd
+ *
+ * Use of this software is governed by the Business Source License 1.1
+ * included in this application's LICENSE file.
+ *
+ * Change Date: Four years after publication of the applicable version.
+ *
+ * On the Change Date, in accordance with the Business Source License, use
+ * of this software will be governed by the GNU General Public License
+ * Version 2.0 or later.
+ */
 import { createMiddleware } from "hono/factory";
-import { z } from "zod";
+import type { EvlogVariables } from "evlog/hono";
 
-import * as schema from "@/lib/database/schema";
-import { syncWorkosIdentity } from "@/api/auth/workos-sync";
-import type { OrganizationMembershipRole } from "@/lib/database/types";
-
-export const AUTH_CONTEXT_HEADER = "x-hyperlocalise-auth";
+import { apiErrorResponse, forbiddenResponse, unauthorizedResponse } from "@/api/response.schema";
+import { type OrganizationCapability } from "@/api/auth/policy";
+import type { OrganizationMembershipRole, TeamMembershipRole } from "@/lib/database/types";
+import type { OrganizationMembershipAccessSource } from "@/lib/workos/membership-access";
+import {
+  resolveApiAuthContextFromSession,
+  OrganizationSlugUnresolvableError,
+  StaleOrganizationSlugError,
+} from "@/api/auth/workos-session";
+import { resolveApiAuthContextFromCrowdinEmbed } from "@/lib/crowdin-app/build-auth-context";
+import {
+  CROWDIN_EMBED_SESSION_HEADER,
+  CROWDIN_EMBED_SESSION_TOKEN_PREFIX,
+  verifyCrowdinEmbedSessionToken,
+  type CrowdinEmbedSessionPayload,
+} from "@/lib/crowdin-app/embed-session";
 
 export type WorkosUserIdentity = {
   workosUserId: string;
@@ -38,190 +61,204 @@ export type ApiAuthContext = {
     localUserId: string;
     email: string;
   };
+  organizations: Array<{
+    workosOrganizationId: string;
+    localOrganizationId: string;
+    name: string;
+    slug?: string | null;
+    membership: {
+      workosMembershipId?: string | null;
+      role: OrganizationMembershipRole;
+      accessSource: OrganizationMembershipAccessSource;
+    };
+  }>;
   organization: {
     workosOrganizationId: string;
     localOrganizationId: string;
     name: string;
     slug?: string | null;
+    membership: {
+      workosMembershipId?: string | null;
+      role: OrganizationMembershipRole;
+      accessSource: OrganizationMembershipAccessSource;
+    };
+  };
+  activeOrganization: {
+    workosOrganizationId: string;
+    localOrganizationId: string;
+    name: string;
+    slug?: string | null;
+    membership: {
+      workosMembershipId?: string | null;
+      role: OrganizationMembershipRole;
+      accessSource: OrganizationMembershipAccessSource;
+    };
   };
   membership: {
     workosMembershipId?: string | null;
     role: OrganizationMembershipRole;
+    accessSource: OrganizationMembershipAccessSource;
   };
+  activeTeam: {
+    id: string;
+    slug: string;
+    name: string;
+    role: TeamMembershipRole;
+  } | null;
+  capabilities: OrganizationCapability[];
 };
 
-export interface AuthVariables {
+export { enrichAuthContextWithCapabilities } from "@/api/auth/policy";
+
+export type AuthVariables = EvlogVariables["Variables"] & {
   auth: ApiAuthContext;
-}
+  crowdinEmbedSession?: CrowdinEmbedSessionPayload;
+};
 
-export interface IdentityResolver {
-  resolve(identity: WorkosAuthIdentity): Promise<ApiAuthContext>;
-}
-
-type DatabaseClient = (typeof import("@/lib/database"))["db"];
-
-const workosAuthIdentitySchema = z.object({
-  user: z.object({
-    workosUserId: z.string().min(1),
-    email: z.email(),
-    firstName: z.string().min(1).optional(),
-    lastName: z.string().min(1).optional(),
-    avatarUrl: z.url().optional(),
-  }),
-  organization: z.object({
-    workosOrganizationId: z.string().min(1),
-    name: z.string().min(1),
-    slug: z.string().min(1).optional(),
-  }),
-  membership: z.object({
-    workosMembershipId: z.string().min(1).optional(),
-    role: z.enum(schema.organizationMembershipRoleEnum.enumValues),
-  }),
-});
-
-const knownWorkosAuthErrors = new Set([
-  "missing_auth_context",
-  "invalid_auth_context",
-  "incomplete_workos_headers",
-  "invalid_membership_role",
-  "membership_sync_failed",
-]);
-
-function readIdentityFromJsonHeader(headers: Headers): WorkosAuthIdentity | null {
-  const raw = headers.get(AUTH_CONTEXT_HEADER);
-
-  if (!raw) {
-    return null;
+/**
+ * Explicit embed credentials only — never the Path=/ embed cookie.
+ * The cookie is shared across the whole origin and must not hijack WorkOS auth
+ * on the regular app; Crowdin App clients send the header (or Bearer) instead.
+ */
+function readExplicitCrowdinEmbedSessionToken(c: {
+  req: {
+    header(name: string): string | undefined;
+  };
+}) {
+  const headerToken = c.req.header(CROWDIN_EMBED_SESSION_HEADER)?.trim();
+  if (headerToken) {
+    return headerToken;
   }
 
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    return workosAuthIdentitySchema.parse(parsed);
-  } catch {
-    throw new Error("invalid_auth_context");
-  }
-}
-
-function readIdentityFromWorkosHeaders(headers: Headers): WorkosAuthIdentity | null {
-  const workosUserId = headers.get("x-workos-user-id");
-  const email = headers.get("x-workos-user-email");
-  const workosOrganizationId = headers.get("x-workos-organization-id");
-  const organizationName = headers.get("x-workos-organization-name");
-  const role = headers.get("x-workos-role");
-
-  if (!workosUserId && !email && !workosOrganizationId && !organizationName && !role) {
-    return null;
-  }
-
-  if (!workosUserId || !email || !workosOrganizationId || !organizationName || !role) {
-    throw new Error("incomplete_workos_headers");
-  }
-
-  if (!isOrganizationMembershipRole(role)) {
-    throw new Error("invalid_membership_role");
-  }
-
-  try {
-    return workosAuthIdentitySchema.parse({
-      user: {
-        workosUserId,
-        email,
-        firstName: headers.get("x-workos-user-first-name") ?? undefined,
-        lastName: headers.get("x-workos-user-last-name") ?? undefined,
-        avatarUrl: headers.get("x-workos-user-avatar-url") ?? undefined,
-      },
-      organization: {
-        workosOrganizationId,
-        name: organizationName,
-        slug: headers.get("x-workos-organization-slug") ?? undefined,
-      },
-      membership: {
-        workosMembershipId: headers.get("x-workos-membership-id") ?? undefined,
-        role,
-      },
-    });
-  } catch {
-    throw new Error("invalid_auth_context");
-  }
-}
-
-function isOrganizationMembershipRole(value: string): value is OrganizationMembershipRole {
-  return schema.organizationMembershipRoleEnum.enumValues.includes(
-    value as OrganizationMembershipRole,
-  );
-}
-
-export function parseWorkosIdentity(headers: Headers): WorkosAuthIdentity {
-  const fromJson = readIdentityFromJsonHeader(headers);
-
-  if (fromJson) {
-    return fromJson;
-  }
-
-  const fromHeaders = readIdentityFromWorkosHeaders(headers);
-
-  if (fromHeaders) {
-    return fromHeaders;
-  }
-
-  throw new Error("missing_auth_context");
-}
-
-export class DatabaseIdentityResolver implements IdentityResolver {
-  constructor(private readonly database?: DatabaseClient) {}
-
-  async resolve(identity: WorkosAuthIdentity): Promise<ApiAuthContext> {
-    const database = this.database ?? (await import("@/lib/database")).db;
-
-    const { user, organization, membership } = await syncWorkosIdentity(database, identity);
-
-    if (!membership) {
-      throw new Error("membership_sync_failed");
+  const authorization = c.req.header("authorization");
+  if (authorization?.toLowerCase().startsWith("bearer ")) {
+    const token = authorization.slice("bearer ".length).trim();
+    if (token.startsWith(CROWDIN_EMBED_SESSION_TOKEN_PREFIX)) {
+      return token;
     }
-
-    return {
-      user: {
-        workosUserId: user.workosUserId,
-        localUserId: user.id,
-        email: user.email,
-      },
-      organization: {
-        workosOrganizationId: organization.workosOrganizationId,
-        localOrganizationId: organization.id,
-        name: organization.name,
-        slug: organization.slug,
-      },
-      membership: {
-        workosMembershipId: membership.workosMembershipId,
-        role: membership.role,
-      },
-    };
   }
+
+  return null;
 }
 
-export function createWorkosAuthMiddleware(
-  resolver: IdentityResolver = new DatabaseIdentityResolver(),
-) {
+export function createWorkosAuthMiddleware() {
   return createMiddleware<{ Variables: AuthVariables }>(async (c, next) => {
     try {
-      const identity = parseWorkosIdentity(c.req.raw.headers);
-      const auth = await resolver.resolve(identity);
-      c.set("auth", auth);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "unauthorized";
+      const requestUrl = new URL(c.req.url);
+      const organizationSlug =
+        c.req.param("organizationSlug") ||
+        c.req.header("x-hyperlocalise-organization-slug") ||
+        requestUrl.searchParams.get("organizationSlug") ||
+        undefined;
+      const teamSlug =
+        c.req.header("x-hyperlocalise-team-slug") ||
+        requestUrl.searchParams.get("teamSlug") ||
+        undefined;
 
-      if (!knownWorkosAuthErrors.has(message)) {
-        throw error;
+      c.get("log").set({
+        auth: { organizationSlug, teamSlug },
+      });
+
+      const embedToken = readExplicitCrowdinEmbedSessionToken(c);
+      if (embedToken) {
+        const embedSession = verifyCrowdinEmbedSessionToken(embedToken);
+        if ("error" in embedSession) {
+          throw new Error("missing_auth_context");
+        }
+        if (organizationSlug && organizationSlug !== embedSession.hlOrganizationSlug) {
+          throw new Error("organization_access_denied");
+        }
+
+        const authFromEmbed = await resolveApiAuthContextFromCrowdinEmbed(embedSession);
+        if (!authFromEmbed) {
+          throw new Error("organization_access_denied");
+        }
+
+        c.set("auth", authFromEmbed);
+        c.set("crowdinEmbedSession", embedSession);
+        c.get("log").set({
+          auth: {
+            organizationSlug,
+            teamSlug,
+            localUserId: authFromEmbed.user.localUserId,
+            localOrganizationId: authFromEmbed.organization.localOrganizationId,
+            activeTeamId: authFromEmbed.activeTeam?.id,
+            channel: "crowdin_embed",
+          },
+        });
+        await next();
+        return;
       }
 
-      const status = message === "missing_auth_context" ? 401 : 400;
+      if (!c.req.raw.headers.has("cookie")) {
+        throw new Error("missing_auth_context");
+      }
 
-      return c.json(
-        {
-          error: status === 401 ? "unauthorized" : "invalid_auth_context",
+      const authFromSession = await resolveApiAuthContextFromSession({
+        cookie: c.req.header("cookie"),
+        organizationSlug,
+        teamSlug,
+      });
+      if (!authFromSession) {
+        if (organizationSlug) {
+          throw new Error("organization_access_denied");
+        }
+
+        throw new Error("missing_auth_context");
+      }
+
+      c.set("auth", authFromSession);
+      c.get("log").set({
+        auth: {
+          organizationSlug,
+          teamSlug,
+          localUserId: authFromSession.user.localUserId,
+          localOrganizationId: authFromSession.organization.localOrganizationId,
+          activeTeamId: authFromSession.activeTeam?.id,
         },
-        status,
-      );
+      });
+    } catch (error) {
+      if (error instanceof StaleOrganizationSlugError) {
+        return apiErrorResponse(c, 403, "stale_organization_slug", "Organization slug changed", {
+          requestedSlug: error.requestedSlug,
+          currentSlug: error.currentSlug,
+          redirectTo: `/org/${error.currentSlug}/dashboard`,
+        });
+      }
+
+      if (error instanceof OrganizationSlugUnresolvableError) {
+        return forbiddenResponse(
+          c,
+          "organization_slug_unresolvable",
+          "Organization slug is unavailable; choose another workspace",
+        );
+      }
+
+      const message = error instanceof Error ? error.message : "unauthorized";
+
+      if (message === "missing_auth_context") {
+        return unauthorizedResponse(c, "unauthorized", "Authentication required");
+      }
+
+      if (message === "archived_organization_access") {
+        return forbiddenResponse(c, "workspace_archived", "This workspace has been archived");
+      }
+
+      if (message === "organization_access_denied") {
+        return forbiddenResponse(c, "organization_access_denied", "Organization access denied");
+      }
+
+      if (message === "workos_membership_lookup_failed") {
+        return forbiddenResponse(
+          c,
+          "workos_membership_lookup_failed",
+          "Organization membership could not be verified",
+        );
+      }
+
+      // Re-throw genuinely unexpected errors so the centralized onError
+      // handler can log them and return a safe generic response.
+      throw error;
     }
 
     await next();

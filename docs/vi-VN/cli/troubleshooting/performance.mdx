@@ -1,0 +1,22 @@
+---
+title: "Hiệu suất"
+description: "Cải thiện hiệu suất chạy và độ ổn định trên các dự án bản địa hóa lớn."
+---
+
+## Giảm bớt công việc có thể tránh được
+
+- dựa vào việc bỏ qua tệp khóa trong `run`
+- chia các ánh xạ rất lớn thành các nhóm nhỏ hơn
+- giới hạn phạm vi ngôn ngữ với `--locale`
+
+## Cải thiện độ tin cậy của đồng bộ hóa
+
+- đặt bộ chuyển đổi `timeoutSeconds` khi làm việc với các dự án lớn
+- chạy các tác vụ đồng bộ theo từng locale thay vì fan-out toàn bộ khi cần thiết
+- sử dụng đầu ra JSON để dễ dàng tự động hóa logic thử lại
+
+## Chẩn đoán các điểm nóng
+
+- so sánh `planned_total` với `executable_total`
+- kiểm tra các lỗi lặp lại theo `target` và `key`
+- kiểm tra giới hạn tốc độ mạng/API từ nhà cung cấp của bạn

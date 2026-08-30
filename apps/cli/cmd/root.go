@@ -1,8 +1,10 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 
 	"github.com/hyperlocalise/hyperlocalise/apps/cli/internal/envloader"
@@ -40,9 +42,19 @@ func newRootCmd(version string) *cobra.Command {
 
 	cmd.AddCommand(newVersionCmd(version)) // version subcommand
 	cmd.AddCommand(newInitCmd())           // init subcommand
+	cmd.AddCommand(newCrowdinCmd())        // crowdin compatibility subcommands
+	cmd.AddCommand(newLokaliseCmd())       // Lokalise workflow subcommands
+	cmd.AddCommand(newPhraseCmd())         // Phrase file workflow subcommands
+	cmd.AddCommand(newSmartlingCmd())      // Smartling compatibility subcommands
+	cmd.AddCommand(newSyncPushCmd())       // push shorthand
+	cmd.AddCommand(newSyncPullCmd())       // pull shorthand
 	cmd.AddCommand(newSyncCmd())           // sync subcommands
 	cmd.AddCommand(newRunCmd())            // run subcommand
+	cmd.AddCommand(newExtractCmd())        // extract subcommand
+	cmd.AddCommand(newPackCmd())           // pack subcommand
+	cmd.AddCommand(newEntriesCmd())        // entries subcommand
 	cmd.AddCommand(newCheckCmd())          // check subcommand
+	cmd.AddCommand(newFixCmd())            // fix subcommand
 	cmd.AddCommand(newEvalCmd())           // eval subcommands
 	cmd.AddCommand(newStatusCmd())         // status subcommand
 	cmd.AddCommand(newUpdateCmd())         // self-update subcommand
@@ -53,7 +65,9 @@ func newRootCmd(version string) *cobra.Command {
 
 // Execute invokes the command.
 func Execute(version string) error {
-	if err := newRootCmd(version).Execute(); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	if err := newRootCmd(version).ExecuteContext(ctx); err != nil {
 		return fmt.Errorf("error executing root command: %w", err)
 	}
 

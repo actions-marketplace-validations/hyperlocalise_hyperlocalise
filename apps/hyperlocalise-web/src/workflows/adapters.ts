@@ -1,0 +1,207 @@
+/*
+ * Copyright (c) 2026 Hyperlocalise Pty Ltd
+ *
+ * Use of this software is governed by the Business Source License 1.1
+ * included in this application's LICENSE file.
+ *
+ * Change Date: Four years after publication of the applicable version.
+ *
+ * On the Change Date, in accordance with the Business Source License, use
+ * of this software will be governed by the GNU General Public License
+ * Version 2.0 or later.
+ */
+import { start } from "workflow/api";
+
+import { createLogger } from "@/lib/log";
+import { emailTranslationWorkflow } from "./email-translation";
+import { workspaceAutomationExecutionWorkflow } from "./workspace-automation-execution";
+import { githubRepositoryAutomationWorkflow } from "./github-repository-automation";
+import { providerAgentCommentWorkflow } from "./provider-agent-comment";
+import { providerAgentQaWorkflow } from "./provider-agent-qa";
+import { providerAgentTranslationWorkflow } from "./provider-agent-translation";
+import { providerAgentWritebackWorkflow } from "./provider-agent-writeback";
+import { repositoryAgentWorkflow } from "./repository-agent";
+import type {
+  EmailAgentTaskQueue,
+  JobQueue,
+  IssueNotificationEmailQueue,
+  LocalisationAuditQueue,
+  LocalisationAuditReportEmailQueue,
+  ProviderAgentCommentQueue,
+  ProviderAgentQaQueue,
+  ProviderAgentTranslationQueue,
+  ProviderAgentWritebackQueue,
+  SourceFileIngestQueue,
+  TranslationFileImportQueue,
+  WorkspaceAutomationExecutionQueue,
+  RepositoryAgentTaskQueue,
+  GithubPullRequestReviewQueue,
+} from "@/lib/workflow/types";
+
+const providerAgentTranslationQueueLogger = createLogger("provider-agent-translation-queue");
+const issueNotificationEmailQueueLogger = createLogger("issue-notification-email-queue");
+
+export { createTranslationJobEventQueue, createReviewJobEventQueue } from "@/lib/workflow/queues";
+
+function shouldRunWorkflowInlineLocally(): boolean {
+  // Vercel Workflow World is not available in local next/dev — invoke the consumer directly.
+  return process.env.VERCEL !== "1";
+}
+
+export function createEmailAgentTaskQueue(): EmailAgentTaskQueue {
+  return {
+    async enqueue(task) {
+      const run = await start(emailTranslationWorkflow, [task]);
+
+      return {
+        ids: [run.runId],
+      };
+    },
+  };
+}
+
+export function createIssueNotificationEmailQueue(): IssueNotificationEmailQueue {
+  return {
+    async enqueue(event) {
+      if (shouldRunWorkflowInlineLocally()) {
+        const { sendIssueNotificationEmailStep } =
+          await import("@/workflows/steps/issue-notification-email");
+        issueNotificationEmailQueueLogger.info(
+          { notificationCount: event.notificationIds.length },
+          "running issue notification email consumer inline (local)",
+        );
+        await sendIssueNotificationEmailStep(event);
+        return { ids: ["local_inline_issue_notification_email"] };
+      }
+
+      const { issueNotificationEmailWorkflow } =
+        await import("@/workflows/issue-notification-email");
+      const run = await start(issueNotificationEmailWorkflow, [event]);
+      return { ids: [run.runId] };
+    },
+  };
+}
+
+export function createGithubRepositoryAutomationQueue(): JobQueue<{
+  jobId: string;
+}> {
+  return {
+    async enqueue(event) {
+      const run = await start(githubRepositoryAutomationWorkflow, [event]);
+      return { ids: [run.runId] };
+    },
+  };
+}
+
+export function createRepositoryAgentTaskQueue(): RepositoryAgentTaskQueue {
+  return {
+    async enqueue(task) {
+      const run = await start(repositoryAgentWorkflow, [task]);
+      return { ids: [run.runId] };
+    },
+  };
+}
+
+export function createGithubPullRequestReviewQueue(): GithubPullRequestReviewQueue {
+  return {
+    async enqueue(task) {
+      const { githubPullRequestReviewWorkflow } = await import("./github-pull-request-review");
+      const run = await start(githubPullRequestReviewWorkflow, [task]);
+      return { ids: [run.runId] };
+    },
+  };
+}
+
+export function createProviderAgentTranslationQueue(): ProviderAgentTranslationQueue {
+  return {
+    async enqueue(event) {
+      const run = await start(providerAgentTranslationWorkflow, [event]);
+      providerAgentTranslationQueueLogger.info(
+        {
+          agentRunId: event.agentRunId,
+          organizationId: event.organizationId,
+          workflowRunId: run.runId,
+        },
+        "provider agent translation workflow enqueued",
+      );
+      return { ids: [run.runId] };
+    },
+  };
+}
+
+export function createProviderAgentQaQueue(): ProviderAgentQaQueue {
+  return {
+    async enqueue(event) {
+      const run = await start(providerAgentQaWorkflow, [event]);
+      return { ids: [run.runId] };
+    },
+  };
+}
+
+export function createProviderAgentCommentQueue(): ProviderAgentCommentQueue {
+  return {
+    async enqueue(event) {
+      const run = await start(providerAgentCommentWorkflow, [event]);
+      return { ids: [run.runId] };
+    },
+  };
+}
+
+export function createProviderAgentWritebackQueue(): ProviderAgentWritebackQueue {
+  return {
+    async enqueue(event) {
+      const run = await start(providerAgentWritebackWorkflow, [event]);
+      return { ids: [run.runId] };
+    },
+  };
+}
+
+export function createWorkspaceAutomationExecutionQueue(): WorkspaceAutomationExecutionQueue {
+  return {
+    async enqueue(event) {
+      const run = await start(workspaceAutomationExecutionWorkflow, [event]);
+      return { ids: [run.runId] };
+    },
+  };
+}
+
+export function createSourceFileIngestQueue(): SourceFileIngestQueue {
+  return {
+    async enqueue(event) {
+      const { sourceFileIngestWorkflow } = await import("@/workflows/source-file-ingest");
+      const run = await start(sourceFileIngestWorkflow, [event]);
+      return { ids: [run.runId] };
+    },
+  };
+}
+
+export function createTranslationFileImportQueue(): TranslationFileImportQueue {
+  return {
+    async enqueue(event) {
+      const { translationFileImportWorkflow } = await import("@/workflows/translation-file-import");
+      const run = await start(translationFileImportWorkflow, [event]);
+      return { ids: [run.runId] };
+    },
+  };
+}
+
+export function createLocalisationAuditQueue(): LocalisationAuditQueue {
+  return {
+    async enqueue(event) {
+      const { localisationAuditWorkflow } = await import("@/workflows/localisation-audit");
+      const run = await start(localisationAuditWorkflow, [event]);
+      return { ids: [run.runId] };
+    },
+  };
+}
+
+export function createLocalisationAuditReportEmailQueue(): LocalisationAuditReportEmailQueue {
+  return {
+    async enqueue(event) {
+      const { localisationAuditReportEmailWorkflow } =
+        await import("@/workflows/localisation-audit-report-email");
+      const run = await start(localisationAuditReportEmailWorkflow, [event]);
+      return { ids: [run.runId] };
+    },
+  };
+}

@@ -8,11 +8,12 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
-	"fmt"
 	"io"
 	"regexp"
-	"slices"
+	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/net/html"
 )
@@ -37,10 +38,14 @@ type htmlPart struct {
 	isVoidAttr    bool
 	voidTagPrefix string
 	voidTagSuffix string
+	// BOLT OPTIMIZATION: precompute raw HTML syntax count to avoid redundant scans.
+	sourceSyntaxCount int
 }
 
 type htmlDocument struct {
 	parts []htmlPart
+	// BOLT OPTIMIZATION: store original template length to hint strings.Builder capacity.
+	templateLen int
 }
 
 // HTMLRenderDiagnostics records keys that fell back to source text during render.
@@ -81,6 +86,61 @@ var htmlSkipElements = map[string]bool{
 // complete (begin with '<', end with '>') even though z.Raw() returns the
 // original unmodified bytes.
 var htmlTagPattern = regexp.MustCompile(`<(?:[^>"']*(?:"[^"]*"|'[^']*'))*[^>]*>`)
+
+// IntroducesRawHTMLSyntax reports whether translated contains more raw
+// tag-shaped syntax starts than the precomputed sourceCount. It catches
+// incomplete tag openers that complete-tag regexes intentionally cannot see.
+func IntroducesRawHTMLSyntax(sourceCount int, translated string) bool {
+	return rawHTMLSyntaxStartCount(translated) > sourceCount
+}
+
+func RawHTMLSyntaxStartCount(s string) int {
+	return rawHTMLSyntaxStartCount(s)
+}
+
+func isAllHTMLWhitespace(s string) bool {
+	for i := 0; i < len(s); {
+		if s[i] < 0x80 {
+			if s[i] != ' ' && s[i] != '\t' && s[i] != '\n' && s[i] != '\r' && s[i] != '\f' {
+				return false
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if !unicode.IsSpace(r) {
+			return false
+		}
+		i += size
+	}
+	return true
+}
+
+func rawHTMLSyntaxStartCount(s string) int {
+	count := 0
+	for i := 0; i < len(s); {
+		idx := strings.IndexByte(s[i:], '<')
+		if idx < 0 {
+			break
+		}
+		i += idx
+		if i+1 >= len(s) {
+			break
+		}
+
+		next := s[i+1]
+		switch {
+		case next == '>':
+			count++
+		case next == '/' || next == '!' || next == '?':
+			count++
+		case (next >= 'A' && next <= 'Z') || (next >= 'a' && next <= 'z'):
+			count++
+		}
+		i++
+	}
+	return count
+}
 
 // htmlStructuralElements are container tags that are always emitted as
 // literals rather than buffered as inline content. This prevents </body>,
@@ -131,9 +191,13 @@ func splitVoidAttrTag(raw, attrName string) (prefix, rawVal, suffix string, ok b
 // returning the document, a map of key → source (with placeholders), and any
 // non-EOF tokenizer error.
 func parseHTMLDocument(content []byte) (htmlDocument, map[string]string, error) {
-	var doc htmlDocument
-	entries := map[string]string{}
-	occurrences := map[string]int{}
+	// BOLT OPTIMIZATION: Heuristic capacity hints to minimize re-allocations.
+	doc := htmlDocument{
+		parts:       make([]htmlPart, 0, len(content)/128),
+		templateLen: len(content),
+	}
+	entries := make(map[string]string, len(content)/256)
+	occurrences := make(map[string]int, len(content)/256)
 
 	z := html.NewTokenizer(bytes.NewReader(content))
 
@@ -150,7 +214,8 @@ func parseHTMLDocument(content []byte) (htmlDocument, map[string]string, error) 
 		if raw == "" {
 			return
 		}
-		if strings.TrimSpace(raw) == "" {
+		// BOLT OPTIMIZATION: Use isAllHTMLWhitespace helper to avoid string allocation.
+		if isAllHTMLWhitespace(raw) {
 			appendLiteral(raw)
 			return
 		}
@@ -162,9 +227,10 @@ func parseHTMLDocument(content []byte) (htmlDocument, map[string]string, error) 
 		key := htmlSegmentKey(placeholdered, occurrences)
 		entries[key] = placeholdered
 		doc.parts = append(doc.parts, htmlPart{
-			key:          key,
-			source:       placeholdered,
-			placeholders: placeholders,
+			key:               key,
+			source:            placeholdered,
+			placeholders:      placeholders,
+			sourceSyntaxCount: rawHTMLSyntaxStartCount(placeholdered),
 		})
 	}
 
@@ -176,11 +242,12 @@ func parseHTMLDocument(content []byte) (htmlDocument, map[string]string, error) 
 			key := htmlSegmentKey(decoded, occurrences)
 			entries[key] = decoded
 			doc.parts = append(doc.parts, htmlPart{
-				key:           key,
-				source:        decoded,
-				isVoidAttr:    true,
-				voidTagPrefix: prefix,
-				voidTagSuffix: suffix,
+				key:               key,
+				source:            decoded,
+				isVoidAttr:        true,
+				voidTagPrefix:     prefix,
+				voidTagSuffix:     suffix,
+				sourceSyntaxCount: rawHTMLSyntaxStartCount(decoded),
 			})
 		} else {
 			buffer.WriteString(raw)
@@ -197,10 +264,13 @@ func parseHTMLDocument(content []byte) (htmlDocument, map[string]string, error) 
 			break
 		}
 
-		// Copy raw bytes before any TagName call which may advance internal state.
-		raw := string(z.Raw())
+		// BOLT OPTIMIZATION: Use z.Raw() directly for TextToken to avoid allocations.
+		// For tag tokens, we must copy z.Raw() before calling z.TagName() because
+		// TagName may modify the tokenizer's internal buffer.
+		rawBytes := z.Raw()
 
 		if skipDepth > 0 {
+			raw := string(rawBytes)
 			switch tt {
 			case html.EndTagToken:
 				tn, _ := z.TagName()
@@ -218,11 +288,15 @@ func parseHTMLDocument(content []byte) (htmlDocument, map[string]string, error) 
 		}
 
 		switch tt {
+		case html.TextToken:
+			buffer.Write(rawBytes)
+
 		case html.DoctypeToken, html.CommentToken:
 			flushBuffer()
-			appendLiteral(raw)
+			appendLiteral(string(rawBytes))
 
 		case html.StartTagToken:
+			raw := string(rawBytes)
 			tn, _ := z.TagName()
 			if htmlSkipElements[string(tn)] {
 				flushBuffer()
@@ -239,6 +313,7 @@ func parseHTMLDocument(content []byte) (htmlDocument, map[string]string, error) 
 			}
 
 		case html.EndTagToken:
+			raw := string(rawBytes)
 			tn, _ := z.TagName()
 			if htmlBlockElements[string(tn)] || htmlStructuralElements[string(tn)] {
 				flushBuffer()
@@ -248,6 +323,7 @@ func parseHTMLDocument(content []byte) (htmlDocument, map[string]string, error) 
 			}
 
 		case html.SelfClosingTagToken:
+			raw := string(rawBytes)
 			tn, _ := z.TagName()
 			if htmlBlockElements[string(tn)] || htmlStructuralElements[string(tn)] {
 				flushBuffer()
@@ -257,9 +333,6 @@ func parseHTMLDocument(content []byte) (htmlDocument, map[string]string, error) 
 			} else {
 				buffer.WriteString(raw)
 			}
-
-		case html.TextToken:
-			buffer.WriteString(raw)
 		}
 	}
 
@@ -276,8 +349,27 @@ func protectHTMLInlineSyntax(segment string) (string, map[string]string, string,
 	placeholderCount := 0
 
 	appendPlaceholder := func(literal string) string {
-		sum := sha256.Sum256([]byte(fmt.Sprintf("%d:%s", placeholderCount, literal)))
-		ph := fmt.Sprintf("\x1eHLHTPH_%s_%d\x1f", strings.ToUpper(hex.EncodeToString(sum[:])[:12]), placeholderCount)
+		// BOLT OPTIMIZATION: Reduce allocations by using a stack buffer for hashing
+		// and manual hex encoding to avoid hex.EncodeToString and strings.ToUpper.
+		var buf [128]byte
+		hInput := strconv.AppendInt(buf[:0], int64(placeholderCount), 10)
+		hInput = append(hInput, ':')
+		hInput = append(hInput, literal...)
+		sum := sha256.Sum256(hInput)
+
+		var sb strings.Builder
+		sb.Grow(32)
+		sb.WriteString("\x1eHLHTPH_")
+		for i := 0; i < 6; i++ {
+			b := sum[i]
+			sb.WriteByte(hexDigits[b>>4])
+			sb.WriteByte(hexDigits[b&0x0f])
+		}
+		sb.WriteByte('_')
+		sb.WriteString(strconv.Itoa(placeholderCount))
+		sb.WriteByte('\x1f')
+		ph := sb.String()
+
 		placeholderCount++
 		placeholders[ph] = literal
 		return ph
@@ -304,27 +396,44 @@ func protectHTMLInlineSyntax(segment string) (string, map[string]string, string,
 // the second gets .2, the third .3, etc. (there is no .1).
 func htmlSegmentKey(segment string, occurrences map[string]int) string {
 	sum := sha256.Sum256([]byte(segment))
-	hash := hex.EncodeToString(sum[:])[:16]
-	count := occurrences[hash]
-	occurrences[hash] = count + 1
+	// BOLT OPTIMIZATION: Format the 16-hex-char digest into a stack buffer to bypass
+	// hex.EncodeToString heap allocations.
+	var hexBuf [16]byte
+	hex.Encode(hexBuf[:], sum[:8])
+
+	count := occurrences[string(hexBuf[:])]
 	if count == 0 {
-		return fmt.Sprintf("html.%s", hash)
+		key := "html." + string(hexBuf[:])
+		// Store a sliced view of key into the map so map storage reuses key's string buffer.
+		occurrences[key[5:]] = 1
+		return key
 	}
-	return fmt.Sprintf("html.%s.%d", hash, count+1)
+	occurrences[string(hexBuf[:])] = count + 1
+	return "html." + string(hexBuf[:]) + "." + strconv.Itoa(count+1)
 }
 
 // expandHTMLPlaceholders replaces sentinel tokens in rendered with their original
-// tag bytes. Tokens are expanded longest-first to avoid partial-prefix collisions.
+// tag bytes.
 func expandHTMLPlaceholders(rendered string, placeholders map[string]string) string {
-	keys := make([]string, 0, len(placeholders))
-	for ph := range placeholders {
-		keys = append(keys, ph)
+	if len(placeholders) == 0 {
+		return rendered
 	}
-	slices.SortFunc(keys, func(a, b string) int { return len(b) - len(a) })
-	for _, ph := range keys {
-		rendered = strings.ReplaceAll(rendered, ph, placeholders[ph])
+	// BOLT OPTIMIZATION: Fast-path for single placeholder to avoid Replacer overhead (~10x faster).
+	if len(placeholders) == 1 {
+		for ph, original := range placeholders {
+			return strings.ReplaceAll(rendered, ph, original)
+		}
 	}
-	return rendered
+
+	// BOLT OPTIMIZATION: Use strings.Replacer for single-pass replacement of all placeholders.
+	// Sentinel tokens (\x1eHLHTPH_..._\x1f) have fixed length and do not collide,
+	// and strings.Replacer internally handles overlapping matches by preferring
+	// the longest match at any position, so sorting keys by length is unnecessary.
+	oldnew := make([]string, 0, len(placeholders)*2)
+	for ph, original := range placeholders {
+		oldnew = append(oldnew, ph, original)
+	}
+	return strings.NewReplacer(oldnew...).Replace(rendered)
 }
 
 // MarshalHTML reconstructs template with translated values applied.
@@ -385,6 +494,8 @@ func MarshalHTMLWithTargetFallback(sourceTemplate, targetTemplate []byte, values
 func (d htmlDocument) render(values map[string]string) ([]byte, HTMLRenderDiagnostics) {
 	var diags HTMLRenderDiagnostics
 	var b strings.Builder
+	// BOLT OPTIMIZATION: hint builder capacity to minimize re-allocations.
+	b.Grow(d.templateLen)
 	for _, part := range d.parts {
 		if part.isVoidAttr {
 			translated, ok := values[part.key]
@@ -408,6 +519,7 @@ func (d htmlDocument) render(values map[string]string) ([]byte, HTMLRenderDiagno
 		rendered := preserveChunkBoundaryWhitespace(part.source, translated)
 		// Ensure every placeholder survived translation. A dropped placeholder
 		// means source markup was lost; fall back rather than emit incomplete HTML.
+		// We also check for newly introduced raw HTML syntax to prevent XSS.
 		allPresent := true
 		for ph := range part.placeholders {
 			if !strings.Contains(rendered, ph) {
@@ -415,7 +527,7 @@ func (d htmlDocument) render(values map[string]string) ([]byte, HTMLRenderDiagno
 				break
 			}
 		}
-		if !allPresent {
+		if !allPresent || IntroducesRawHTMLSyntax(part.sourceSyntaxCount, rendered) {
 			diags.SourceFallbackKeys = append(diags.SourceFallbackKeys, part.key)
 			b.WriteString(expandHTMLPlaceholders(part.source, part.placeholders))
 			continue

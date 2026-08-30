@@ -1,0 +1,991 @@
+/*
+ * Copyright (c) 2026 Hyperlocalise Pty Ltd
+ *
+ * Use of this software is governed by the Business Source License 1.1
+ * included in this application's LICENSE file.
+ *
+ * Change Date: Four years after publication of the applicable version.
+ *
+ * On the Change Date, in accordance with the Business Source License, use
+ * of this software will be governed by the GNU General Public License
+ * Version 2.0 or later.
+ */
+import { createHash } from "node:crypto";
+
+import { and, eq } from "drizzle-orm";
+
+import type { StringTranslationJobInput } from "@/api/routes/project/job.schema";
+import { db, schema } from "@/lib/database/client";
+import { mapWithConcurrency } from "@/lib/primitives/map-with-concurrency/map-with-concurrency";
+import { err, isErr, ok, type Result } from "@/lib/primitives/result/results";
+import { assembleStringTranslationContextSnapshot } from "@/lib/translation/context";
+import { loadOrganizationTranslationGenerator } from "@/lib/translation/generation";
+import type { StringTranslationGenerator } from "@/lib/translation/domain";
+
+import { createLogger, serializeErrorForLog } from "@/lib/log";
+
+import { ContentfulManagementClient, isContentfulClientError } from "./client";
+import {
+  collectEntryLocaleKeys,
+  resolveContentfulLocaleKeys,
+  resolveContentfulSourceLocale,
+} from "./contentful-locale";
+import { loadContentfulConnectionWithToken } from "./connections";
+import {
+  detectContentfulTranslatableFields,
+  formatTranslatedValueForContentful,
+} from "./field-detector";
+import { syncContentfulWebhookEventStatus } from "./events";
+import { localizeContentfulAssetForLocale } from "./image-localization";
+import type {
+  ContentfulAutomationExecutionError,
+  ContentfulAutomationExecutionSuccess,
+  ContentfulConnectionFieldConfig,
+  ContentfulDraftTranslation,
+  ContentfulImageUnit,
+  ContentfulTranslatableFieldUnit,
+  ContentfulTranslatableUnit,
+} from "./types";
+
+const logger = createLogger("contentful-automation-executor");
+
+const MAX_CONCURRENT_CONTENTFUL_TRANSLATIONS = 3;
+const URL_REGEX = /https?:\/\/[^\s)]+/g;
+const PLACEHOLDER_REGEX = /(\{\{[^}]+\}\}|\{[A-Za-z0-9_.-]+\}|%[sdif])/g;
+
+export type ContentfulAutomationExecutionEvent = {
+  contentfulTranslationRunId: string;
+  workspaceAutomationRunId: string;
+  organizationId: string;
+};
+
+export type ExecuteContentfulAutomationOptions = {
+  manageWorkspaceRunStatus?: boolean;
+};
+
+type ContentfulAutomationFieldLogContext = ContentfulAutomationExecutionEvent & {
+  runId: string;
+  fieldId: string;
+  fieldKind: ContentfulTranslatableFieldUnit["kind"];
+};
+
+function sha256(value: string) {
+  return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+export function resolveContentfulExecutionTargetLocales(input: { runTargetLocales: string[] }) {
+  return input.runTargetLocales;
+}
+
+function extractMatches(text: string, regex: RegExp) {
+  return new Set(text.match(regex) ?? []);
+}
+
+function collectBasicQaFindings(input: {
+  unit: ContentfulTranslatableUnit;
+  locale: string;
+  translatedText: string;
+}) {
+  const findings: Array<Record<string, unknown>> = [];
+  const sourcePlaceholders = extractMatches(input.unit.sourceText, PLACEHOLDER_REGEX);
+  const targetPlaceholders = extractMatches(input.translatedText, PLACEHOLDER_REGEX);
+  for (const placeholder of sourcePlaceholders) {
+    if (!targetPlaceholders.has(placeholder)) {
+      findings.push({
+        checkType: "placeholder_mismatch",
+        severity: "error",
+        locale: input.locale,
+        fieldId: input.unit.fieldId,
+        placeholder,
+      });
+    }
+  }
+
+  const sourceLinks = extractMatches(input.unit.sourceText, URL_REGEX);
+  const targetLinks = extractMatches(input.translatedText, URL_REGEX);
+  for (const link of sourceLinks) {
+    if (!targetLinks.has(link)) {
+      findings.push({
+        checkType: "markdown_link",
+        severity: "warning",
+        locale: input.locale,
+        fieldId: input.unit.fieldId,
+        link,
+      });
+    }
+  }
+
+  return findings;
+}
+
+export function contentfulQaFindingsContainError(findings: Array<Record<string, unknown>>) {
+  return findings.some((finding) => finding.severity === "error");
+}
+
+function localizedAssetCacheKey(sourceAssetId: string, targetLocale: string) {
+  return `${sourceAssetId}:${targetLocale}`;
+}
+
+export type LocalizedAssetCache = Map<string, Promise<string>>;
+
+export function createLocalizedAssetCache(): LocalizedAssetCache {
+  return new Map();
+}
+
+async function getLocalizedAssetId(input: {
+  client: ContentfulManagementClient;
+  sourceLocale: string;
+  targetLocale: string;
+  fieldName: string;
+  assetId: string;
+  cache: LocalizedAssetCache;
+  organizationId?: string;
+  runId?: string;
+}) {
+  const cacheKey = localizedAssetCacheKey(input.assetId, input.targetLocale);
+  const cached = input.cache.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
+  const localizedAssetIdPromise = localizeContentfulAssetForLocale({
+    client: input.client,
+    assetId: input.assetId,
+    sourceLocale: input.sourceLocale,
+    targetLocale: input.targetLocale,
+    fieldName: input.fieldName,
+    organizationId: input.organizationId,
+    runId: input.runId,
+  }).then((localizedResult) => {
+    if (isErr(localizedResult)) {
+      throw localizedResult.error;
+    }
+    return localizedResult.value.localizedAssetId;
+  });
+  input.cache.set(cacheKey, localizedAssetIdPromise);
+
+  try {
+    return await localizedAssetIdPromise;
+  } catch (error) {
+    input.cache.delete(cacheKey);
+    throw error;
+  }
+}
+
+export async function ensureLocalizedAssets(input: {
+  client: ContentfulManagementClient;
+  sourceLocale: string;
+  targetLocale: string;
+  fieldName: string;
+  assetIds: string[];
+  cache: LocalizedAssetCache;
+  organizationId?: string;
+  runId?: string;
+}) {
+  const localizedBySourceId = new Map<string, string>();
+  for (const assetId of input.assetIds) {
+    const localizedAssetId = await getLocalizedAssetId({
+      client: input.client,
+      assetId,
+      sourceLocale: input.sourceLocale,
+      targetLocale: input.targetLocale,
+      fieldName: input.fieldName,
+      cache: input.cache,
+      organizationId: input.organizationId,
+      runId: input.runId,
+    });
+    localizedBySourceId.set(assetId, localizedAssetId);
+  }
+  return localizedBySourceId;
+}
+
+function getContentfulAutomationErrorMessage(error: unknown, fallback: string) {
+  return error instanceof Error ? error.message : fallback;
+}
+
+function getContentfulAutomationErrorLogDetails(error: unknown, fallback: string) {
+  const errorMessage = getContentfulAutomationErrorMessage(error, fallback);
+  if (!isContentfulClientError(error)) {
+    return { errorMessage };
+  }
+
+  return {
+    errorMessage,
+    contentfulStatus: error.status,
+    ...(error.operation ? { contentfulOperation: error.operation } : {}),
+    ...(error.contentfulErrorId ? { contentfulErrorId: error.contentfulErrorId } : {}),
+  };
+}
+
+async function createTextRunItem(input: {
+  runId: string;
+  unit: ContentfulTranslatableUnit;
+  locale: string;
+  status: string;
+  translatedText?: string;
+  qaFindings?: Array<Record<string, unknown>>;
+  error?: Record<string, unknown>;
+}) {
+  await db.insert(schema.contentfulTranslationRunItems).values({
+    runId: input.runId,
+    fieldId: input.unit.fieldId,
+    fieldName: input.unit.fieldName,
+    locale: input.locale,
+    status: input.status,
+    sourceHash: sha256(input.unit.sourceText),
+    sourcePreview: input.unit.sourceText.slice(0, 160),
+    translationPreview: input.translatedText ? input.translatedText.slice(0, 160) : null,
+    qaFindings: input.qaFindings ?? [],
+    error: input.error ?? null,
+  });
+}
+
+async function createImageRunItem(input: {
+  runId: string;
+  unit: ContentfulImageUnit;
+  locale: string;
+  status: string;
+  localizedAssetId?: string;
+  error?: Record<string, unknown>;
+}) {
+  await db.insert(schema.contentfulTranslationRunItems).values({
+    runId: input.runId,
+    fieldId: input.unit.fieldId,
+    fieldName: input.unit.fieldName,
+    locale: input.locale,
+    status: input.status,
+    sourceHash: sha256(input.unit.assetId),
+    sourcePreview: `asset:${input.unit.assetId}`.slice(0, 160),
+    translationPreview: input.localizedAssetId
+      ? `asset:${input.localizedAssetId}`.slice(0, 160)
+      : null,
+    qaFindings: [],
+    error: input.error ?? null,
+  });
+}
+
+export async function translateTextUnit(input: {
+  organizationId: string;
+  projectId: string;
+  projectName: string;
+  projectTranslationContext: string;
+  runId: string;
+  unit: ContentfulTranslatableUnit;
+  targetLocales: string[];
+  translateStringJob: StringTranslationGenerator;
+  runQa: boolean;
+  client: ContentfulManagementClient;
+  localizedAssetCache: LocalizedAssetCache;
+  logContext?: ContentfulAutomationFieldLogContext;
+}) {
+  const existingLocales = new Set(
+    input.unit.existingTranslations.map((translation) => translation.locale),
+  );
+  const targetLocales = input.targetLocales.filter((locale) => !existingLocales.has(locale));
+  if (targetLocales.length === 0) {
+    if (input.logContext) {
+      logger.warn(
+        {
+          ...input.logContext,
+          reason: "target_locales_already_populated",
+          configuredTargetLocales: input.targetLocales,
+          existingLocales: [...existingLocales],
+        },
+        "contentful automation skipped text field translation",
+      );
+    }
+    return {
+      translations: [] as ContentfulDraftTranslation[],
+      qaFindings: [] as Array<Record<string, unknown>>,
+      skipped: input.targetLocales.length,
+    };
+  }
+
+  const jobInput: StringTranslationJobInput = {
+    sourceLocale: input.unit.sourceLocale,
+    targetLocales,
+    sourceText: input.unit.sourceText,
+    context: `${input.unit.fieldName} (${input.unit.key})`,
+    metadata: {
+      providerKind: "contentful",
+      externalStringId: input.unit.externalStringId,
+      key: input.unit.key,
+      fieldId: input.unit.fieldId,
+    },
+  };
+  const contextSnapshot = await assembleStringTranslationContextSnapshot(
+    input.projectId,
+    jobInput,
+    undefined,
+    {
+      organizationId: input.organizationId,
+    },
+  );
+
+  if (!contextSnapshot.ok) {
+    if (input.logContext) {
+      logger.warn(
+        {
+          ...input.logContext,
+          reason: "translation_context_assembly_failed",
+          code: contextSnapshot.code,
+          targetLocales,
+        },
+        "contentful automation text field translation failed before model call",
+      );
+    }
+    await Promise.all(
+      targetLocales.map((locale) =>
+        createTextRunItem({
+          runId: input.runId,
+          unit: input.unit,
+          locale,
+          status: "failed",
+          error: { code: contextSnapshot.code, message: contextSnapshot.message },
+        }),
+      ),
+    );
+    return {
+      translations: [],
+      qaFindings: [],
+      skipped: 0,
+    };
+  }
+
+  const result = await input.translateStringJob({
+    projectName: input.projectName,
+    projectTranslationContext: input.projectTranslationContext,
+    jobInput,
+    contextSnapshot: {
+      glossaryTerms: contextSnapshot.snapshot.glossaryTerms,
+      translationMemoryMatches: contextSnapshot.snapshot.translationMemoryMatches,
+    },
+  });
+
+  const qaFindings: Array<Record<string, unknown>> = [];
+  const translations: ContentfulDraftTranslation[] = [];
+  for (const translation of result.translations) {
+    const findings = input.runQa
+      ? collectBasicQaFindings({
+          unit: input.unit,
+          locale: translation.locale,
+          translatedText: translation.text,
+        })
+      : [];
+    qaFindings.push(...findings);
+    const hasQaError = contentfulQaFindingsContainError(findings);
+    let embeddedAssetLocalizationFailed = false;
+    if (hasQaError) {
+      if (input.logContext) {
+        logger.warn(
+          {
+            ...input.logContext,
+            reason: "qa_blocked_writeback",
+            locale: translation.locale,
+            qaErrorCount: findings.filter((finding) => finding.severity === "error").length,
+          },
+          "contentful automation blocked draft writeback after QA failure",
+        );
+      }
+    } else {
+      let localizedAssetIdsBySourceId: Map<string, string> | undefined;
+      if (input.unit.embeddedAssetIds && input.unit.embeddedAssetIds.length > 0) {
+        try {
+          localizedAssetIdsBySourceId = await ensureLocalizedAssets({
+            client: input.client,
+            sourceLocale: input.unit.sourceLocale,
+            targetLocale: translation.locale,
+            fieldName: input.unit.fieldName,
+            assetIds: input.unit.embeddedAssetIds,
+            cache: input.localizedAssetCache,
+            organizationId: input.organizationId,
+            runId: input.runId,
+          });
+        } catch (error) {
+          embeddedAssetLocalizationFailed = true;
+          if (input.logContext) {
+            logger.warn(
+              {
+                ...input.logContext,
+                reason: "embedded_asset_localization_failed",
+                locale: translation.locale,
+                embeddedAssetCount: input.unit.embeddedAssetIds.length,
+                ...getContentfulAutomationErrorLogDetails(
+                  error,
+                  "contentful_embedded_asset_localization_failed",
+                ),
+              },
+              "contentful automation preserved embedded asset references after localization failed",
+            );
+          }
+        }
+      }
+
+      translations.push({
+        fieldId: input.unit.fieldId,
+        locale: translation.locale,
+        value: formatTranslatedValueForContentful({
+          sourceValue: input.unit.sourceValue,
+          translatedText: translation.text,
+          valueKind: input.unit.contentfulValueKind,
+          localizedAssetIdsBySourceId,
+        }),
+      });
+    }
+    await createTextRunItem({
+      runId: input.runId,
+      unit: input.unit,
+      locale: translation.locale,
+      status: hasQaError
+        ? "qa_failed"
+        : embeddedAssetLocalizationFailed
+          ? "translated_partial"
+          : "translated",
+      translatedText: translation.text,
+      qaFindings: findings,
+    });
+  }
+
+  return {
+    translations,
+    qaFindings,
+    skipped: 0,
+  };
+}
+
+async function translateImageUnit(input: {
+  organizationId: string;
+  runId: string;
+  unit: ContentfulImageUnit;
+  targetLocales: string[];
+  client: ContentfulManagementClient;
+  localizedAssetCache: LocalizedAssetCache;
+  logContext?: ContentfulAutomationFieldLogContext;
+}) {
+  const existingLocales = new Set(input.unit.existingLocales);
+  const targetLocales = input.targetLocales.filter((locale) => !existingLocales.has(locale));
+  if (targetLocales.length === 0) {
+    if (input.logContext) {
+      logger.warn(
+        {
+          ...input.logContext,
+          reason: "target_locales_already_populated",
+          configuredTargetLocales: input.targetLocales,
+          existingLocales: [...existingLocales],
+        },
+        "contentful automation skipped image field translation",
+      );
+    }
+    return {
+      translations: [] as ContentfulDraftTranslation[],
+      qaFindings: [] as Array<Record<string, unknown>>,
+      skipped: input.targetLocales.length,
+    };
+  }
+
+  const translations: ContentfulDraftTranslation[] = [];
+  for (const locale of targetLocales) {
+    try {
+      const localizedAssetId = await getLocalizedAssetId({
+        client: input.client,
+        assetId: input.unit.assetId,
+        sourceLocale: input.unit.sourceLocale,
+        targetLocale: locale,
+        fieldName: input.unit.fieldName,
+        cache: input.localizedAssetCache,
+        organizationId: input.organizationId,
+        runId: input.runId,
+      });
+      translations.push({
+        fieldId: input.unit.fieldId,
+        locale,
+        value: {
+          sys: {
+            type: "Link",
+            linkType: "Asset",
+            id: localizedAssetId,
+          },
+        },
+      });
+      await createImageRunItem({
+        runId: input.runId,
+        unit: input.unit,
+        locale,
+        status: "translated",
+        localizedAssetId,
+      });
+    } catch (error) {
+      const message = getContentfulAutomationErrorMessage(
+        error,
+        "contentful_image_localization_failed",
+      );
+      if (input.logContext) {
+        logger.warn(
+          {
+            ...input.logContext,
+            reason: "image_localization_failed",
+            locale,
+            ...getContentfulAutomationErrorLogDetails(
+              error,
+              "contentful_image_localization_failed",
+            ),
+          },
+          "contentful automation image field localization failed",
+        );
+      }
+      await createImageRunItem({
+        runId: input.runId,
+        unit: input.unit,
+        locale,
+        status: "failed",
+        error: { message },
+      });
+    }
+  }
+
+  return {
+    translations,
+    qaFindings: [] as Array<Record<string, unknown>>,
+    skipped: 0,
+  };
+}
+
+async function translateFieldUnit(input: {
+  organizationId: string;
+  projectId: string;
+  projectName: string;
+  projectTranslationContext: string;
+  runId: string;
+  unit: ContentfulTranslatableFieldUnit;
+  targetLocales: string[];
+  translateStringJob: StringTranslationGenerator;
+  runQa: boolean;
+  client: ContentfulManagementClient;
+  localizedAssetCache: LocalizedAssetCache;
+  logContext: ContentfulAutomationFieldLogContext;
+}) {
+  if (input.unit.kind === "image") {
+    return translateImageUnit({
+      organizationId: input.organizationId,
+      runId: input.runId,
+      unit: input.unit,
+      targetLocales: input.targetLocales,
+      client: input.client,
+      localizedAssetCache: input.localizedAssetCache,
+      logContext: input.logContext,
+    });
+  }
+
+  return translateTextUnit({
+    organizationId: input.organizationId,
+    projectId: input.projectId,
+    projectName: input.projectName,
+    projectTranslationContext: input.projectTranslationContext,
+    runId: input.runId,
+    unit: input.unit,
+    targetLocales: input.targetLocales,
+    translateStringJob: input.translateStringJob,
+    runQa: input.runQa,
+    client: input.client,
+    localizedAssetCache: input.localizedAssetCache,
+    logContext: input.logContext,
+  });
+}
+
+export async function createContentfulTranslationRun(input: {
+  organizationId: string;
+  connectionId: string;
+  projectId: string;
+  workspaceAutomationRunId?: string | null;
+  webhookEventId?: string | null;
+  entryId: string;
+  contentTypeId?: string | null;
+  sourceLocale: string;
+  targetLocales: string[];
+  runQa?: boolean;
+  writeDrafts?: boolean;
+  overwriteDraftLocales?: boolean;
+}) {
+  const [run] = await db
+    .insert(schema.contentfulTranslationRuns)
+    .values({
+      organizationId: input.organizationId,
+      connectionId: input.connectionId,
+      projectId: input.projectId,
+      workspaceAutomationRunId: input.workspaceAutomationRunId ?? null,
+      webhookEventId: input.webhookEventId ?? null,
+      entryId: input.entryId,
+      contentTypeId: input.contentTypeId ?? null,
+      sourceLocale: input.sourceLocale,
+      targetLocales: input.targetLocales,
+      runQa: input.runQa ?? true,
+      writeDrafts: input.writeDrafts ?? true,
+      overwriteDraftLocales: input.overwriteDraftLocales ?? false,
+      status: "queued",
+    })
+    .returning();
+
+  if (!run) {
+    throw new Error("contentful_translation_run_create_failed");
+  }
+
+  return run;
+}
+
+export async function executeContentfulAutomation(
+  input: ContentfulAutomationExecutionEvent,
+  options: ExecuteContentfulAutomationOptions = {},
+): Promise<Result<ContentfulAutomationExecutionSuccess, ContentfulAutomationExecutionError>> {
+  const manageWorkspaceRunStatus = options.manageWorkspaceRunStatus ?? true;
+  const executionContext = {
+    contentfulTranslationRunId: input.contentfulTranslationRunId,
+    workspaceAutomationRunId: input.workspaceAutomationRunId,
+    organizationId: input.organizationId,
+  };
+
+  logger.info(executionContext, "contentful automation execution started");
+
+  const [run] = await db
+    .select()
+    .from(schema.contentfulTranslationRuns)
+    .where(
+      and(
+        eq(schema.contentfulTranslationRuns.id, input.contentfulTranslationRunId),
+        eq(schema.contentfulTranslationRuns.organizationId, input.organizationId),
+      ),
+    )
+    .limit(1);
+
+  if (!run) {
+    logger.error(executionContext, "contentful translation run not found");
+    throw new Error("contentful_translation_run_not_found");
+  }
+
+  await db
+    .update(schema.contentfulTranslationRuns)
+    .set({ status: "running", startedAt: new Date(), updatedAt: new Date() })
+    .where(eq(schema.contentfulTranslationRuns.id, run.id));
+  if (manageWorkspaceRunStatus) {
+    await db
+      .update(schema.workspaceAutomationRuns)
+      .set({ status: "running", startedAt: new Date(), updatedAt: new Date() })
+      .where(
+        and(
+          eq(schema.workspaceAutomationRuns.id, input.workspaceAutomationRunId),
+          eq(schema.workspaceAutomationRuns.organizationId, input.organizationId),
+        ),
+      );
+  }
+
+  try {
+    const loaded = await loadContentfulConnectionWithToken({
+      organizationId: input.organizationId,
+      connectionId: run.connectionId,
+    });
+    if (!loaded) {
+      throw new Error("contentful_connection_not_found");
+    }
+    if (!loaded.connection.enabled) {
+      throw new Error("contentful_connection_disabled");
+    }
+
+    const generator = await loadOrganizationTranslationGenerator(run.projectId);
+    if (!generator.ok) {
+      throw new Error(generator.message);
+    }
+
+    const client = new ContentfulManagementClient({
+      accessToken: loaded.token,
+      spaceId: loaded.connection.spaceId,
+      environmentId: loaded.connection.environmentId,
+    });
+    const targetLocales = resolveContentfulExecutionTargetLocales({
+      runTargetLocales: run.targetLocales,
+    });
+    const entryResult = await client.getEntry(run.entryId);
+    if (isErr(entryResult)) {
+      throw entryResult.error;
+    }
+    const entry = entryResult.value;
+    const localesResult = await client.listLocales();
+    const spaceLocales = isErr(localesResult) ? [] : localesResult.value;
+    const defaultLocale = spaceLocales.find((locale) => locale.default)?.code ?? null;
+    const spaceLocaleCodes = spaceLocales.map((locale) => locale.code);
+    const entryLocaleKeys = collectEntryLocaleKeys(entry);
+    const sourceLocale = resolveContentfulSourceLocale({
+      preferredSourceLocale: run.sourceLocale,
+      spaceLocaleCodes,
+      entryLocaleKeys,
+      defaultLocale,
+    });
+    const resolvedTargetLocales = resolveContentfulLocaleKeys({
+      preferredLocales: targetLocales,
+      spaceLocaleCodes,
+      entryLocaleKeys,
+      defaultLocale,
+    });
+    const contentTypeId =
+      entry.sys.contentType?.sys?.id ?? run.contentTypeId ?? loaded.connection.contentTypeIds[0];
+    if (!contentTypeId) {
+      throw new Error("contentful_content_type_not_found");
+    }
+    const contentTypeResult = await client.getContentType(contentTypeId);
+    if (isErr(contentTypeResult)) {
+      throw contentTypeResult.error;
+    }
+    const contentType = contentTypeResult.value;
+    const fieldConfig = loaded.connection.fieldConfig as ContentfulConnectionFieldConfig;
+    const units = detectContentfulTranslatableFields({
+      entry,
+      contentType,
+      sourceLocale,
+      targetLocales: resolvedTargetLocales,
+      fieldConfig,
+      overwriteDraftLocales: run.overwriteDraftLocales,
+      defaultLocale,
+    });
+
+    logger.info(
+      {
+        ...executionContext,
+        runId: run.id,
+        entryId: run.entryId,
+        contentTypeId,
+        sourceLocale,
+        targetLocales: resolvedTargetLocales,
+        targetLocaleCount: resolvedTargetLocales.length,
+        overwriteDraftLocales: run.overwriteDraftLocales ?? false,
+        writeDrafts: run.writeDrafts !== false,
+        runQa: run.runQa,
+        detectedFieldCount: units.length,
+        detectedFields: units.map((unit) => ({
+          fieldId: unit.fieldId,
+          kind: unit.kind,
+          pendingTargetLocaleCount:
+            unit.kind === "text"
+              ? resolvedTargetLocales.filter(
+                  (locale) =>
+                    !unit.existingTranslations.some((translation) => translation.locale === locale),
+                ).length
+              : resolvedTargetLocales.filter((locale) => !unit.existingLocales.includes(locale))
+                  .length,
+          embeddedAssetCount: unit.kind === "text" ? (unit.embeddedAssetIds?.length ?? 0) : 0,
+        })),
+      },
+      "contentful automation detected translatable fields",
+    );
+
+    await db
+      .update(schema.contentfulTranslationRuns)
+      .set({
+        contentTypeId,
+        detectedFields: units.map((unit) => ({
+          fieldId: unit.fieldId,
+          fieldName: unit.fieldName,
+          key: unit.key,
+          kind: unit.kind,
+          sourceHash:
+            unit.kind === "text" ? sha256(unit.sourceText) : sha256(`asset:${unit.assetId}`),
+        })),
+        updatedAt: new Date(),
+      })
+      .where(eq(schema.contentfulTranslationRuns.id, run.id));
+
+    const localizedAssetCache = createLocalizedAssetCache();
+    const results = await mapWithConcurrency(
+      units,
+      MAX_CONCURRENT_CONTENTFUL_TRANSLATIONS,
+      async (unit) =>
+        translateFieldUnit({
+          organizationId: input.organizationId,
+          projectId: run.projectId,
+          projectName: generator.project.name,
+          projectTranslationContext: generator.project.translationContext,
+          runId: run.id,
+          unit,
+          targetLocales: resolvedTargetLocales,
+          translateStringJob: generator.translateStringJob,
+          runQa: run.runQa,
+          client,
+          localizedAssetCache,
+          logContext: {
+            ...executionContext,
+            runId: run.id,
+            fieldId: unit.fieldId,
+            fieldKind: unit.kind,
+          },
+        }),
+    );
+    const translations = results.flatMap((result) => result.translations);
+    const qaFindings = results.flatMap((result) => result.qaFindings);
+    const skippedLocaleCount = results.reduce((total, result) => total + result.skipped, 0);
+
+    for (const [index, unit] of units.entries()) {
+      const result = results[index];
+      if (!result) {
+        continue;
+      }
+      logger.info(
+        {
+          ...executionContext,
+          runId: run.id,
+          fieldId: unit.fieldId,
+          fieldKind: unit.kind,
+          localeValuesProduced: result.translations.length,
+          skippedLocaleCount: result.skipped,
+          qaFindingCount: result.qaFindings.length,
+        },
+        "contentful automation field translation finished",
+      );
+    }
+
+    let updatedEntry = entry;
+    if (translations.length > 0 && run.writeDrafts !== false) {
+      const updatedEntryResult = await client.updateEntryDraft({ entry, translations });
+      if (isErr(updatedEntryResult)) {
+        throw updatedEntryResult.error;
+      }
+      updatedEntry = updatedEntryResult.value;
+    } else if (units.length > 0 && run.writeDrafts !== false && translations.length === 0) {
+      logger.warn(
+        {
+          ...executionContext,
+          runId: run.id,
+          entryId: run.entryId,
+          detectedFieldCount: units.length,
+          skippedLocaleCount,
+          qaFindingCount: qaFindings.length,
+          writeDrafts: true,
+        },
+        "contentful automation produced no draft writebacks despite detected fields",
+      );
+    }
+    const completedAt = new Date();
+    const qaErrorCount = qaFindings.filter((finding) => finding.severity === "error").length;
+    const qaWarningCount = qaFindings.filter((finding) => finding.severity === "warning").length;
+    await db
+      .update(schema.contentfulTranslationRuns)
+      .set({
+        status: qaErrorCount > 0 ? "succeeded_with_warnings" : "succeeded",
+        qaSummary: {
+          total: qaFindings.length,
+          errors: qaErrorCount,
+          warnings: qaWarningCount,
+        },
+        writebackSummary: {
+          fieldsWritten:
+            run.writeDrafts !== false
+              ? new Set(translations.map((translation) => translation.fieldId)).size
+              : 0,
+          localeValuesWritten: run.writeDrafts !== false ? translations.length : 0,
+          contentfulVersion:
+            translations.length > 0 && run.writeDrafts !== false ? updatedEntry.sys.version : null,
+          blockedByQaErrors: qaErrorCount,
+        },
+        completedAt,
+        updatedAt: completedAt,
+      })
+      .where(eq(schema.contentfulTranslationRuns.id, run.id));
+    if (manageWorkspaceRunStatus) {
+      await db
+        .update(schema.workspaceAutomationRuns)
+        .set({
+          status: "succeeded",
+          outputSummary: {
+            contentfulTranslationRunId: run.id,
+            fieldsDetected: units.length,
+            localeValuesWritten: translations.length,
+            qaFindings: qaFindings.length,
+          },
+          completedAt,
+          updatedAt: completedAt,
+        })
+        .where(
+          and(
+            eq(schema.workspaceAutomationRuns.id, input.workspaceAutomationRunId),
+            eq(schema.workspaceAutomationRuns.organizationId, input.organizationId),
+          ),
+        );
+    }
+
+    if (run.webhookEventId) {
+      await syncContentfulWebhookEventStatus({
+        eventId: run.webhookEventId,
+        organizationId: input.organizationId,
+      });
+    }
+
+    logger.info(
+      {
+        ...executionContext,
+        runId: run.id,
+        localeValuesWritten: translations.length,
+        qaFindingCount: qaFindings.length,
+        qaErrorCount,
+        qaWarningCount,
+        writeDrafts: run.writeDrafts !== false,
+      },
+      "contentful automation execution succeeded",
+    );
+
+    return ok({
+      runId: run.id,
+      fieldsDetected: units.length,
+      localeValuesWritten: translations.length,
+      qaFindingCount: qaFindings.length,
+    });
+  } catch (error) {
+    const completedAt = new Date();
+    const message = isContentfulClientError(error)
+      ? error.message
+      : error instanceof Error
+        ? error.message
+        : "contentful_automation_failed";
+    logger.error(
+      {
+        ...executionContext,
+        runId: run.id,
+        message,
+        err: serializeErrorForLog(error),
+      },
+      "contentful automation execution failed",
+    );
+    await db
+      .update(schema.contentfulTranslationRuns)
+      .set({
+        status: "failed",
+        error: { message },
+        completedAt,
+        updatedAt: completedAt,
+      })
+      .where(eq(schema.contentfulTranslationRuns.id, run.id));
+    if (manageWorkspaceRunStatus) {
+      await db
+        .update(schema.workspaceAutomationRuns)
+        .set({
+          status: "failed",
+          error: { message },
+          completedAt,
+          updatedAt: completedAt,
+        })
+        .where(
+          and(
+            eq(schema.workspaceAutomationRuns.id, input.workspaceAutomationRunId),
+            eq(schema.workspaceAutomationRuns.organizationId, input.organizationId),
+          ),
+        );
+    }
+    if (run.webhookEventId) {
+      await syncContentfulWebhookEventStatus({
+        eventId: run.webhookEventId,
+        organizationId: input.organizationId,
+        error: { message },
+      });
+    }
+    return err({
+      code: "contentful_automation_failed",
+      runId: run.id,
+      message,
+    });
+  }
+}

@@ -29,46 +29,44 @@ func (p ARBParser) ParseWithContext(content []byte) (map[string]string, map[stri
 		return map[string]string{}, nil, nil
 	}
 
-	out := map[string]string{}
-	descriptions := map[string]string{}
-	for _, key := range sortedMapKeys(payload) {
+	// ARB payloads commonly pair message keys with metadata keys, so this keeps
+	// the capacity hint closer to the expected message count.
+	out := make(map[string]string, len(payload)/2+1)
+	var descriptions map[string]string
+
+	// Single-pass parsing avoids O(N log N) sorting of all keys and extra allocations.
+	for key, val := range payload {
 		if isARBMetadataKey(key) {
 			continue
 		}
 
-		value, ok := payload[key].(string)
+		value, ok := val.(string)
 		if !ok {
-			return nil, nil, fmt.Errorf("arb key %q must be string, got %T", key, payload[key])
+			return nil, nil, fmt.Errorf("arb key %q must be string, got %T", key, val)
 		}
 		out[key] = value
-		if description := parseARBDescription(payload, key); description != "" {
-			descriptions[key] = description
+
+		// Inline description extraction avoids redundant prefix checks and key concatenation.
+		if metaRaw, ok := payload["@"+key]; ok {
+			if meta, ok := metaRaw.(map[string]any); ok {
+				if descRaw, ok := meta["description"]; ok {
+					if description, ok := descRaw.(string); ok {
+						if trimmed := strings.TrimSpace(description); trimmed != "" {
+							if descriptions == nil {
+								descriptions = make(map[string]string)
+							}
+							descriptions[key] = trimmed
+						}
+					}
+				}
+			}
 		}
 	}
+
 	if len(descriptions) == 0 {
 		return out, nil, nil
 	}
 	return out, descriptions, nil
-}
-
-func parseARBDescription(payload map[string]any, key string) string {
-	raw, ok := payload["@"+key]
-	if !ok {
-		return ""
-	}
-	meta, ok := raw.(map[string]any)
-	if !ok {
-		return ""
-	}
-	descRaw, ok := meta["description"]
-	if !ok {
-		return ""
-	}
-	description, ok := descRaw.(string)
-	if !ok {
-		return ""
-	}
-	return strings.TrimSpace(description)
 }
 
 // MarshalARB preserves target-template metadata and ordering while carrying
@@ -82,55 +80,93 @@ func MarshalARB(template []byte, sourceTemplate []byte, values map[string]string
 	}
 	normalizedTargetLocale := strings.TrimSpace(targetLocale)
 
-	templateMessageKeys := make(map[string]struct{}, len(fields))
+	templateMessageKeys := make(map[string]struct{}, len(fields)/2+1)
 	hasLocaleField := false
-	for _, field := range fields {
+	metaIndices := make([]int, 0, len(fields)/2+1)
+
+	for i, field := range fields {
 		if field.Key == "@@locale" {
 			hasLocaleField = true
 		}
 		if isARBMetadataKey(field.Key) {
+			if len(field.Key) > 1 && field.Key[1] != '@' {
+				metaIndices = append(metaIndices, i)
+			}
 			continue
 		}
 		templateMessageKeys[field.Key] = struct{}{}
 	}
 
-	sourceMessageMetadata, err := arbMessageMetadataFields(sourceTemplate)
-	if err != nil {
-		return nil, fmt.Errorf("arb decode: %w", err)
+	var sourceMessageMetadata map[string]json.RawMessage
+	if bytes.Equal(template, sourceTemplate) {
+		// BOLT OPTIMIZATION: Resolve metadata in a single pass after collecting
+		// all message keys to avoid redundant passes over the fields slice.
+		sourceMessageMetadata = make(map[string]json.RawMessage, len(metaIndices))
+		for _, i := range metaIndices {
+			field := fields[i]
+			messageKey := field.Key[1:]
+			if _, ok := templateMessageKeys[messageKey]; ok {
+				sourceMessageMetadata[messageKey] = field.RawValue
+			}
+		}
+	} else {
+		var err error
+		sourceMessageMetadata, err = arbMessageMetadataFields(sourceTemplate)
+		if err != nil {
+			return nil, fmt.Errorf("arb decode: %w", err)
+		}
 	}
 
-	writtenFields := make(map[string]struct{}, len(values))
+	writtenFields := make(map[string]struct{}, len(values)*2)
 	var out bytes.Buffer
+	// Heuristic pre-allocation: template + values overhead.
+	out.Grow(len(template) + len(values)*32)
 	out.WriteString("{\n")
 
 	first := true
-	writeField := func(key string, value []byte) error {
+	writeFieldHeader := func(key string) error {
 		if !first {
 			out.WriteString(",\n")
 		}
 		first = false
 
-		encodedKey, err := json.Marshal(key)
-		if err != nil {
-			return err
-		}
-		normalizedValue, err := normalizeJSONValueIndent(value)
-		if err != nil {
-			return err
-		}
 		out.WriteString("  ")
-		out.Write(encodedKey)
+		return writeJSONString(&out, key)
+	}
+
+	writeRawField := func(key string, value []byte) error {
+		if err := writeFieldHeader(key); err != nil {
+			return err
+		}
 		out.WriteString(": ")
-		out.Write(normalizedValue)
+
+		// Fast-path: if value is a simple JSON string (starts with "), skip json.Indent
+		// as it's a heavy operation. Metadata objects still use json.Indent.
+		if len(value) > 0 && value[0] == '"' {
+			out.Write(value)
+		} else {
+			if err := json.Indent(&out, value, "  ", "  "); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	writeStringField := func(key string, value string) error {
+		if err := writeFieldHeader(key); err != nil {
+			return err
+		}
+		out.WriteString(": ")
+		// Values that fail to marshal (unlikely for strings) fallback to empty string
+		// to maintain compatibility with previous behavior.
+		if err := writeJSONString(&out, value); err != nil {
+			out.WriteString(`""`)
+		}
 		return nil
 	}
 
 	if !hasLocaleField && normalizedTargetLocale != "" {
-		encodedLocale, err := json.Marshal(normalizedTargetLocale)
-		if err != nil {
-			return nil, fmt.Errorf("arb encode: %w", err)
-		}
-		if err := writeField("@@locale", encodedLocale); err != nil {
+		if err := writeStringField("@@locale", normalizedTargetLocale); err != nil {
 			return nil, fmt.Errorf("arb encode: %w", err)
 		}
 		writtenFields["@@locale"] = struct{}{}
@@ -139,11 +175,7 @@ func MarshalARB(template []byte, sourceTemplate []byte, values map[string]string
 	for _, field := range fields {
 		if isARBMetadataKey(field.Key) {
 			if field.Key == "@@locale" && normalizedTargetLocale != "" {
-				encodedLocale, err := json.Marshal(normalizedTargetLocale)
-				if err != nil {
-					return nil, fmt.Errorf("arb encode: %w", err)
-				}
-				if err := writeField(field.Key, encodedLocale); err != nil {
+				if err := writeStringField(field.Key, normalizedTargetLocale); err != nil {
 					return nil, fmt.Errorf("arb encode: %w", err)
 				}
 				writtenFields[field.Key] = struct{}{}
@@ -154,7 +186,7 @@ func MarshalARB(template []byte, sourceTemplate []byte, values map[string]string
 					continue
 				}
 			}
-			if err := writeField(field.Key, field.RawValue); err != nil {
+			if err := writeRawField(field.Key, field.RawValue); err != nil {
 				return nil, fmt.Errorf("arb encode: %w", err)
 			}
 			writtenFields[field.Key] = struct{}{}
@@ -165,25 +197,22 @@ func MarshalARB(template []byte, sourceTemplate []byte, values map[string]string
 		if !ok {
 			continue
 		}
-		encodedValue, err := json.Marshal(value)
-		if err != nil {
-			return nil, fmt.Errorf("arb encode: %w", err)
-		}
-		if err := writeField(field.Key, encodedValue); err != nil {
+		if err := writeStringField(field.Key, value); err != nil {
 			return nil, fmt.Errorf("arb encode: %w", err)
 		}
 		writtenFields[field.Key] = struct{}{}
 	}
 
-	for _, key := range sortedMapKeys(values) {
-		if _, ok := writtenFields[key]; ok {
-			continue
+	var newKeys []string
+	for key := range values {
+		if _, ok := writtenFields[key]; !ok {
+			newKeys = append(newKeys, key)
 		}
-		encodedValue, err := json.Marshal(values[key])
-		if err != nil {
-			return nil, fmt.Errorf("arb encode: %w", err)
-		}
-		if err := writeField(key, encodedValue); err != nil {
+	}
+	slices.Sort(newKeys)
+
+	for _, key := range newKeys {
+		if err := writeStringField(key, values[key]); err != nil {
 			return nil, fmt.Errorf("arb encode: %w", err)
 		}
 		writtenFields[key] = struct{}{}
@@ -193,7 +222,7 @@ func MarshalARB(template []byte, sourceTemplate []byte, values map[string]string
 			continue
 		}
 		if rawMeta, ok := sourceMessageMetadata[key]; ok {
-			if err := writeField(metaKey, rawMeta); err != nil {
+			if err := writeRawField(metaKey, rawMeta); err != nil {
 				return nil, fmt.Errorf("arb encode: %w", err)
 			}
 			writtenFields[metaKey] = struct{}{}
@@ -221,7 +250,8 @@ func parseARBObjectFields(content []byte) ([]arbObjectField, error) {
 		return nil, fmt.Errorf("expected object")
 	}
 
-	var fields []arbObjectField
+	// Heuristic pre-allocation: approx 1 field per 64 bytes of content.
+	fields := make([]arbObjectField, 0, len(content)/64)
 	for dec.More() {
 		tok, err := dec.Token()
 		if err != nil {
@@ -260,11 +290,15 @@ func parseARBObjectFields(content []byte) ([]arbObjectField, error) {
 }
 
 func arbMessageMetadataKey(metaKey string, templateMessageKeys map[string]struct{}) (string, bool) {
-	if !strings.HasPrefix(metaKey, "@") || strings.HasPrefix(metaKey, "@@") {
+	// ARB metadata keys for messages start with a single '@'.
+	// Keys starting with '@@' are global ARB metadata (like @@locale).
+	if !isARBMetadataKey(metaKey) || (len(metaKey) > 1 && metaKey[1] == '@') {
 		return "", false
 	}
 
-	messageKey := strings.TrimPrefix(metaKey, "@")
+	// BOLT OPTIMIZATION: Use slicing instead of strings.TrimPrefix to avoid
+	// redundant string operations and potential allocations.
+	messageKey := metaKey[1:]
 	if _, ok := templateMessageKeys[messageKey]; ok {
 		return messageKey, true
 	}
@@ -277,42 +311,60 @@ func arbMessageMetadataFields(content []byte) (map[string]json.RawMessage, error
 		return nil, err
 	}
 
-	messageKeys := make(map[string]struct{}, len(fields))
-	for _, field := range fields {
+	// BOLT OPTIMIZATION: Collect message keys and record metadata indices in a
+	// single pass to reduce iteration overhead.
+	messageKeys := make(map[string]struct{}, len(fields)/2+1)
+	metaIndices := make([]int, 0, len(fields)/2+1)
+
+	for i, field := range fields {
 		if isARBMetadataKey(field.Key) {
+			if len(field.Key) > 1 && field.Key[1] != '@' {
+				metaIndices = append(metaIndices, i)
+			}
 			continue
 		}
 		messageKeys[field.Key] = struct{}{}
 	}
 
-	metadataByKey := make(map[string]json.RawMessage)
-	for _, field := range fields {
-		messageKey, isMessageMeta := arbMessageMetadataKey(field.Key, messageKeys)
-		if !isMessageMeta {
-			continue
+	metadataByKey := make(map[string]json.RawMessage, len(metaIndices))
+	for _, i := range metaIndices {
+		field := fields[i]
+		messageKey := field.Key[1:]
+		if _, ok := messageKeys[messageKey]; ok {
+			metadataByKey[messageKey] = field.RawValue
 		}
-		metadataByKey[messageKey] = field.RawValue
 	}
 	return metadataByKey, nil
 }
 
-func normalizeJSONValueIndent(value []byte) ([]byte, error) {
-	var out bytes.Buffer
-	if err := json.Indent(&out, value, "  ", "  "); err != nil {
-		return nil, err
-	}
-	return out.Bytes(), nil
-}
-
 func isARBMetadataKey(key string) bool {
-	return strings.HasPrefix(key, "@")
+	// Direct byte access is enough for ARB metadata keys.
+	return len(key) > 0 && key[0] == '@'
 }
 
-func sortedMapKeys[V any](m map[string]V) []string {
-	keys := make([]string, 0, len(m))
-	for key := range m {
-		keys = append(keys, key)
+// isSimpleJSONString reports whether s contains only characters that do not
+// require escaping in a JSON string. To maintain parity with Go's default
+// json.Marshal, we also exclude HTML-sensitive characters.
+func isSimpleJSONString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if ch < 0x20 || ch == '"' || ch == '\\' || ch == '<' || ch == '>' || ch == '&' || ch > 0x7E {
+			return false
+		}
 	}
-	slices.Sort(keys)
-	return keys
+	return true
+}
+
+func writeJSONString(w *bytes.Buffer, s string) error {
+	if isSimpleJSONString(s) {
+		_ = w.WriteByte('"')
+		_, _ = w.WriteString(s)
+		return w.WriteByte('"')
+	}
+	encoded, err := json.Marshal(s)
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(encoded)
+	return err
 }
