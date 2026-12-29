@@ -15,8 +15,11 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   canonicalizeLocale,
   COMMON_LOCALES,
+  getLocaleFlagEmoji,
   getLocaleLabel,
   isRtlLocale,
+  localeBadgeCode,
+  localeDirection,
   normalizeProjectLocalePatch,
   normalizeProjectLocales,
   normalizeTargetLocales,
@@ -24,10 +27,54 @@ import {
 
 describe("locales", () => {
   it("exposes common locales with language-only English first", () => {
-    expect(COMMON_LOCALES).toHaveLength(41);
+    expect(COMMON_LOCALES).toHaveLength(57);
     expect(COMMON_LOCALES[0]).toBe("en");
     expect(COMMON_LOCALES).toContain("en-US");
     expect(COMMON_LOCALES).toContain("zh-TW");
+  });
+
+  it("maps locales to regional flag emoji", () => {
+    expect(getLocaleFlagEmoji("en-US")).toBe("🇺🇸");
+    expect(getLocaleFlagEmoji("vi")).toBe("🇻🇳");
+    expect(getLocaleFlagEmoji("zh-CN")).toBe("🇨🇳");
+    expect(getLocaleFlagEmoji("fr-FR")).toBe("🇫🇷");
+    expect(getLocaleFlagEmoji("")).toBeNull();
+  });
+
+  it("uses the flag of the country a language without a region belongs to", () => {
+    expect(getLocaleFlagEmoji("de")).toBe("🇩🇪");
+    expect(getLocaleFlagEmoji("ja")).toBe("🇯🇵");
+    expect(getLocaleFlagEmoji("no")).toBe("🇳🇴");
+    expect(getLocaleFlagEmoji("kk")).toBe("🇰🇿");
+  });
+
+  it("has no flag when a language belongs to no single country", () => {
+    for (const locale of ["ar", "ca", "cy", "ta", "zh-Hant", "es-419", "eo"]) {
+      expect(getLocaleFlagEmoji(locale), locale).toBeNull();
+    }
+  });
+
+  it("follows a region that is written out", () => {
+    expect(getLocaleFlagEmoji("ar-EG")).toBe("🇪🇬");
+    expect(getLocaleFlagEmoji("ca-ES")).toBe("🇪🇸");
+    expect(getLocaleFlagEmoji("zh-Hant-TW")).toBe("🇹🇼");
+  });
+
+  it("has no flag for test languages", () => {
+    expect(getLocaleFlagEmoji("en-XA")).toBeNull();
+  });
+
+  it("uses the language subtag where a flag would be", () => {
+    expect(localeBadgeCode("vi-VN")).toBe("VI");
+    expect(localeBadgeCode("es-419")).toBe("ES");
+    expect(localeBadgeCode("zh-Hant-TW")).toBe("ZH");
+  });
+
+  it("names a language in the language that is asked for", () => {
+    expect(getLocaleLabel("ca")).toBe("Catalan");
+    expect(getLocaleLabel("ca", "fr")).toBe("catalan");
+    expect(getLocaleLabel("zh-Hant")).toBe("Chinese (Traditional)");
+    expect(getLocaleLabel("sr-Latn-RS")).toBe("Serbian (Latin, Serbia)");
   });
 
   it("canonicalizes BCP-47 tags", () => {
@@ -97,5 +144,7 @@ describe("locales", () => {
   it("detects rtl locales", () => {
     expect(isRtlLocale("ar-SA")).toBe(true);
     expect(isRtlLocale("en-US")).toBe(false);
+    expect(localeDirection("he-IL")).toBe("rtl");
+    expect(localeDirection("fr-FR")).toBe("ltr");
   });
 });

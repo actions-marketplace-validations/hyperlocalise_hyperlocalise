@@ -1,7 +1,7 @@
 ---
-title: "La traduction par IA ne suffit pas : pourquoi les équipes mondiales ont besoin d’une localisation contextuelle"
+title: "La traduction par IA ne suffit pas : pourquoi les équipes internationales ont besoin d’une localisation adaptée au contexte"
 date: 2026-06-18T00:00:00.000Z
-excerpt: L’IA a rendu la traduction plus rapide, mais un rendu fluide n’est pas la même chose qu’une bonne localisation. Les équipes internationales ont besoin de workflows tenant compte du contexte qui préservent le sens du produit, l’intention de la marque et l’expérience client.
+excerpt: L’IA a accéléré la traduction, mais un texte fluide n’est pas nécessairement bien localisé. Les équipes internationales ont besoin de workflows adaptés au contexte, qui préservent le sens du produit, l’intention de la marque et l’expérience client.
 category: Produit
 tags:
   - context-aware localisation
@@ -18,112 +18,112 @@ tags:
   - machine translation
 ---
 
-L’IA a rendu la traduction plus rapide. Mais pour les équipes internationales, une traduction plus rapide ne signifie pas toujours une meilleure localisation.
+L’IA a accéléré la traduction. Mais pour les équipes internationales, une traduction plus rapide ne signifie pas toujours une meilleure localisation.
 
-Le vrai problème n’est pas que l’IA ait du mal à traduire des mots. Le vrai problème est que l’IA manque souvent du contexte nécessaire pour comprendre ce que ces mots sont censés faire.
+Le vrai problème n’est pas que l’IA peine à traduire des mots. Le vrai problème, c’est qu’elle manque souvent du contexte nécessaire pour comprendre le rôle de ces mots.
 
-Un libellé de bouton, un message d’onboarding, une description de produit, un article d’aide ou un titre marketing existent rarement de manière isolée. Ils font partie d’une expérience produit. Ils ont un utilisateur, un écran, un objectif commercial, une voix de marque et, souvent, un ensemble d’attentes propres à un marché derrière eux. Lorsque ce contexte manque, même une traduction IA parfaitement fluide peut rester erronée.
+Un libellé de bouton, un message de prise en main, une description de produit, un article d’aide ou un titre marketing existe rarement de manière isolée. Il s’inscrit dans une expérience produit. Il s’adresse à un utilisateur, apparaît sur un écran, répond à un objectif commercial, reflète le ton de la marque et s’accompagne souvent d’attentes propres au marché. Lorsque ce contexte fait défaut, même une traduction fluide réalisée par l’IA peut être erronée.
 
-C’est pourquoi les équipes internationales doivent aller au-delà de la traduction automatique basique par IA et adopter une localisation contextualisée.
+C’est pourquoi les équipes internationales doivent aller au-delà de la traduction par IA de base et adopter une localisation tenant compte du contexte.
 
-## La qualité de la traduction n’est plus seulement un problème de langue
+## La qualité de la traduction n'est plus seulement une question de langue.
 
-Pour de nombreuses entreprises, la localisation est encore considérée comme une tâche de conversion linguistique. Le texte source entre. Le texte traduit sort. Le flux de travail est mesuré en termes de vitesse, de coût et de volume.
+Pour de nombreuses entreprises, la localisation est encore considérée comme une simple tâche de conversion linguistique. Le texte source entre. Le texte traduit ressort. Le flux de travail est évalué en fonction de la rapidité, du coût et du volume.
 
 Ce modèle devient obsolète.
 
-La localisation moderne ne consiste pas seulement à savoir si une phrase est grammaticalement correcte dans une autre langue. Il s’agit de savoir si le message fonctionne sur le bon marché, dans la bonne expérience produit, pour le bon public. Une traduction peut être techniquement exacte et pourtant sembler confuse, incohérente, hors marque ou inadaptée à l’interface.
+La localisation moderne ne consiste pas seulement à vérifier si une phrase est grammaticalement correcte dans une autre langue. Il s’agit de s’assurer que le message est adapté au marché cible, à l’expérience produit et au public visé. Une traduction peut être techniquement exacte tout en paraissant confuse, incohérente, contraire à l’image de marque ou inadaptée à l’interface.
 
-Prenez une chaîne produit simple comme « Create project. ». À première vue, elle semble facile à traduire. Mais quel type de projet est en cours de création ? S’agit-il d’un outil pour développeurs, d’un espace de travail marketing, d’un portail client ou d’une plateforme interne d’opérations ? L’utilisateur crée-t-il quelque chose de personnel, collaboratif, technique ou destiné à des clients ? La traduction doit-elle être formelle, conviviale, concise ou explicative ?
+Prenons une phrase simple pour un produit, comme « Créer un projet. » À première vue, sa traduction semble facile. Mais de quel type de projet s’agit-il ? Est-ce dans le cadre d’un outil de développement, d’un espace de travail marketing, d’un portail client ou d’une plateforme d’opérations internes ? L’utilisateur crée-t-il quelque chose de personnel, de collaboratif, de technique ou destiné aux clients ? La traduction doit-elle être formelle, conviviale, concise ou pédagogique ?
 
 Sans contexte, l’IA doit deviner. Parfois, elle devine juste. Mais dans la localisation professionnelle, deviner ne passe pas à l’échelle.
 
-## Le goulot d’étranglement est l’absence de contexte
+## Le principal obstacle est le manque de contexte.
 
-Les équipes internationales ne rencontrent généralement pas de difficultés parce que la traduction elle-même est impossible. Elles rencontrent des difficultés parce que les informations nécessaires pour prendre de bonnes décisions de traduction sont dispersées dans trop d’endroits.
+Les équipes internationales ne rencontrent généralement pas de difficultés parce que la traduction elle-même est impossible. Elles en rencontrent parce que les informations nécessaires pour prendre de bonnes décisions en matière de traduction sont dispersées dans trop d’endroits.
 
-Le contexte du produit peut se trouver dans la base de code ou les fichiers de conception. Les règles du glossaire peuvent figurer dans un tableur. La tonalité de la marque peut être documentée dans un guide marketing. Des captures d’écran peuvent être jointes à un ticket, si elles existent. Les retours des relecteurs peuvent être enfouis dans Slack, des fils d’e-mails ou des commentaires de localisation précédents.
+Le contexte produit peut se trouver dans le code, les fichiers de conception ou une feuille de calcul. Les règles du glossaire peuvent être consignées dans un tableur. Le ton de la marque peut être décrit dans un guide marketing. Des captures d’écran peuvent être jointes à un ticket, si tant est qu’il y en ait. Les retours des relecteurs peuvent être enfouis dans Slack, des fils de discussion par e-mail ou de précédents commentaires de localisation.
 
-Au moment où un traducteur ou un réviseur ouvre un outil CAT traditionnel, il ne voit souvent que le texte source, le texte cible et, éventuellement, une correspondance de mémoire de traduction. Le contexte le plus important manque à l’endroit même où la décision est prise.
+Lorsqu’un traducteur ou un réviseur ouvre un outil de TAO traditionnel, il ne voit souvent que le texte source, le texte cible et, éventuellement, une correspondance dans la mémoire de traduction. Le contexte le plus important manque précisément là où la décision est prise.
 
-C’est là que commencent les problèmes de qualité évitables.
+C'est là que commencent les problèmes de qualité évitables.
 
-Un traducteur peut choisir le mauvais sens pour une courte chaîne d’interface. L’IA peut ignorer un terme produit privilégié. Un réviseur peut corriger la même erreur à plusieurs reprises parce que les commentaires ne deviennent jamais des connaissances réutilisables. Une phrase marketing peut être traduite littéralement alors qu’elle doit être adaptée au marché local. Une expression peut sembler correcte dans un tableur, mais échouer une fois intégrée dans une véritable interface.
+Un traducteur peut mal interpréter une chaîne d’interface courte. L’IA peut ignorer un terme produit privilégié. Un réviseur peut corriger plusieurs fois la même erreur parce que ses commentaires ne deviennent jamais des connaissances réutilisables. Une accroche marketing peut être traduite littéralement alors qu’elle devrait être adaptée au marché local. Une expression peut sembler convenir dans un tableur, mais ne pas fonctionner une fois intégrée à une véritable interface.
 
-Le résultat est un flux de travail de localisation qui semble automatisé, mais qui dépend encore fortement de clarifications manuelles, de reprises et de relectures.
+Il en résulte un flux de travail de localisation qui semble automatisé, mais qui dépend encore largement de clarifications manuelles, de reprises et de révisions.
 
-## L’IA de traduction a besoin d’intelligence produit
+## La traduction par IA a besoin d’intelligence produit
 
 Les grands modèles de langage sont puissants, mais ils ne comprennent pas automatiquement votre produit, vos clients ou vos décisions internes.
 
-Ils peuvent générer des traductions fluides. Ils peuvent réécrire des textes. Ils peuvent adapter le ton. Mais, à moins d’être connectés au bon contexte, ils fonctionnent encore avec des informations incomplètes.
+Ils peuvent générer des traductions fluides. Réécrire des textes. Adapter le ton. Mais à moins d’être connectés au bon contexte, ils travaillent encore avec des informations incomplètes.
 
-Pour une équipe produit internationale, la question importante n’est pas simplement : « L’IA peut-elle traduire cela ? » La meilleure question est : « L’IA comprend-elle suffisamment ce produit, ce marché et ce flux de travail pour suggérer la bonne traduction ? »
+Pour une équipe produit internationale, la question importante n’est pas simplement : « L’IA peut-elle traduire ceci ? » La meilleure question est : « L’IA comprend-elle suffisamment ce produit, ce marché et ce flux de travail pour proposer la bonne traduction ? »
 
-Cela nécessite une intelligence produit — la même base qui sous-tend [l’intelligence de traduction](/blog/what-is-translation-intelligence).
+Cela nécessite une intelligence produit — le même fondement que l’[intelligence de traduction](/blog/what-is-translation-intelligence).
 
-La localisation par IA doit comprendre où une chaîne apparaît, à quelle fonctionnalité elle appartient, qui est l’utilisateur, quelles règles de glossaire s’appliquent, quel ton utilise la marque, quelles validations les réviseurs précédents ont approuvées, et quelles contraintes existent dans l’interface. Elle doit être capable d’utiliser des captures d’écran, des métadonnées produit, des fichiers source, le contexte de conception et les retours passés pour orienter de meilleures décisions de traduction.
+La localisation par l’IA devrait comprendre où apparaît un texte, à quelle fonctionnalité il est associé, qui est l’utilisateur, quelles règles du glossaire s’appliquent, quel ton adopte la marque, quelles traductions ont été approuvées par les réviseurs précédents et quelles contraintes existent dans l’interface. Elle devrait pouvoir s’appuyer sur des captures d’écran, des métadonnées produit, des fichiers source, le contexte de conception et les commentaires précédents pour guider de meilleures décisions de traduction.
 
-Ceci est la différence entre une traduction par IA et une localisation tenant compte du contexte.
+C’est la différence entre la traduction par IA et la localisation contextuelle.
 
-La traduction IA génère de la langue. La localisation contextuelle aide les équipes à préserver le sens.
+La traduction par IA génère du langage. La localisation contextuelle aide les équipes à préserver le sens.
 
-## À quoi ressemble concrètement une localisation tenant compte du contexte
+## À quoi ressemble la localisation contextuelle en pratique
 
-La localisation contextuelle apporte directement dans le flux de travail les connaissances environnantes d’une traduction.
+La localisation contextuelle intègre directement au flux de travail les connaissances nécessaires à une traduction.
 
-Lors de la traduction d’une interface produit, cela signifie voir l’écran, la fonctionnalité, l’action de l’utilisateur et les contraintes de l’interface. Un traducteur doit savoir si une chaîne est un bouton, une infobulle, un message d’erreur, un libellé de navigation ou une étape d’intégration. Chacun de ces éléments exige un jugement différent.
+Lorsqu’on traduit une interface produit, il faut comprendre l’écran, la fonctionnalité, l’action de l’utilisateur et les contraintes de l’interface. Le traducteur doit savoir si une chaîne correspond à un bouton, à une info-bulle, à un message d’erreur, à un libellé de navigation ou à une étape de prise en main. Chacun de ces éléments exige un jugement différent.
 
-Lors de la traduction de contenus marketing, la localisation contextuelle consiste à comprendre l’objectif de la campagne, le public, le ton employé et les attentes du marché. Une expression qui fonctionne en anglais peut devoir être reformulée, et non traduite littéralement, afin de produire le même effet émotionnel dans une autre langue.
+Pour traduire des contenus marketing, une localisation adaptée au contexte consiste à comprendre l’objectif de la campagne, le public visé, le ton à adopter et les attentes du marché. Une formule qui fonctionne en anglais peut nécessiter une reformulation plutôt qu’une traduction littérale pour produire le même effet émotionnel dans une autre langue.
 
-Lors de la révision des traductions, la localisation contextuelle signifie que les réviseurs n’approuvent pas simplement le texte de manière isolée. Ils peuvent voir au même endroit les règles de glossaire pertinentes, les décisions précédentes, les suggestions de l’IA, les captures d’écran et les risques potentiels.
+Lors de la révision des traductions, la localisation adaptée au contexte signifie que les réviseurs ne se contentent pas d’approuver le texte isolément. Ils peuvent consulter au même endroit les règles de glossaire pertinentes, les décisions antérieures, les suggestions de l’IA, les captures d’écran et les risques potentiels.
 
-Lorsqu’on gère la localisation à grande échelle, cela signifie que les retours ne disparaissent pas après un projet. Les corrections, les choix terminologiques, les préférences de ton et les tendances spécifiques à chaque marché deviennent des connaissances réutilisables qui améliorent les travaux futurs.
+Lorsqu’on gère la localisation à grande échelle, les retours ne disparaissent pas après un seul projet. Les corrections, les choix terminologiques, les préférences de ton et les spécificités propres à chaque marché deviennent des connaissances réutilisables qui améliorent les projets futurs.
 
-C'est ici que l'IA devient plus précieuse. Non pas comme un moteur de traduction générique, mais comme un assistant capable de recueillir du contexte, d'appliquer des règles, de faire ressortir les risques et de soutenir de meilleures décisions humaines.
+C’est là que l’IA prend davantage de valeur. Non pas comme un moteur de traduction générique, mais comme un assistant capable de recueillir du contexte, d’appliquer des règles, de mettre en évidence les risques et de favoriser de meilleures décisions humaines.
 
-## Les outils CAT traditionnels n’ont pas été conçus pour ce niveau de contexte
+## Les outils de TAO traditionnels n’ont pas été conçus pour offrir un tel niveau de contexte.
 
-Les outils de TAO traditionnels ont été conçus pour améliorer la productivité de la traduction. Ils sont utiles pour la gestion des segments, la mémoire de traduction, la terminologie et les flux de travail de révision. Mais la plupart ont été conçus autour d’une approche de la traduction centrée sur le document ou sur le segment.
+Les outils de TAO traditionnels ont été conçus pour améliorer la productivité de la traduction. Ils sont utiles pour la gestion des segments, les mémoires de traduction, la terminologie et les processus de révision. Mais la plupart ont été conçus selon une approche de la traduction centrée d’abord sur le document ou sur le segment.
 
 La localisation moderne est différente.
 
-Les équipes produit livrent en continu. Les équipes marketing lancent des campagnes dans plusieurs régions. Le contenu de support change fréquemment. Les chaînes source proviennent de dépôts, de plateformes CMS, d’outils de conception et de systèmes de ticketing. Les décisions de traduction dépendent du contexte produit, des règles de marque, des attentes des clients, des captures d’écran et des retours des réviseurs précédents.
+Les équipes produit livrent en continu. Les équipes marketing lancent des campagnes dans plusieurs régions. Le contenu d’assistance change fréquemment. Les chaînes source proviennent de dépôts, de plateformes CMS, d’outils de conception et de systèmes de gestion des tickets. Les décisions de traduction dépendent du contexte produit, des règles de marque, des attentes des clients, des captures d’écran et des commentaires précédents des réviseurs.
 
-Une interface de traduction qui n'affiche que le texte source et le texte cible ne suffit plus.
+Une interface de traduction qui n’affiche que le texte source et le texte cible ne suffit plus.
 
-Les équipes internationales ont besoin d’un [outil de TAO nouvelle génération](/product/next-gen-cat-tool) qui intègre le contexte directement dans l’expérience de traduction. Pas après coup. Pas dans un document séparé. Pas dans un fil Slack qu’il faut fouiller. Mais au sein du flux de travail où la traduction et la relecture ont réellement lieu.
+Les équipes internationales ont besoin d’un [outil de TAO de nouvelle génération](/product/next-gen-cat-tool) qui intègre le contexte directement à l’expérience de traduction. Pas comme une réflexion après coup. Pas dans un document séparé. Pas dans un fil Slack qu’il faut retrouver en faisant une recherche. Mais comme partie intégrante du flux de travail où la traduction et la révision ont réellement lieu.
 
-C’est la direction vers laquelle nous construisons chez Hyperlocalise.
+C’est dans cette direction que nous avançons chez Hyperlocalise.
 
-## La révision humaine devient plus importante, et non moins
+## La vérification humaine devient plus importante, et non moins.
 
-L’IA contextuelle ne supprime pas la nécessité d’une relecture humaine. Elle rend la relecture humaine plus ciblée et plus précieuse.
+L’IA contextuelle ne supprime pas la nécessité d’une vérification humaine. Elle la rend plus ciblée et plus précieuse.
 
-Les relecteurs humains comprennent la nuance, l’émotion, les attentes du marché et les risques culturels. Ils savent quand une phrase doit être adaptée plutôt que traduite. Ils peuvent juger si un message paraît naturel, convaincant, respectueux ou digne de confiance sur un marché spécifique.
+Les réviseurs humains comprennent les nuances, les émotions, les attentes du marché et les risques culturels. Ils savent quand il vaut mieux adapter une expression plutôt que la traduire. Ils peuvent déterminer si un message paraît naturel, convaincant, respectueux ou digne de confiance sur un marché donné.
 
-Mais les experts humains ne devraient pas avoir à perdre du temps à corriger des erreurs dues à un manque de contexte. Ils ne devraient pas avoir à expliquer à plusieurs reprises la même règle de glossaire, à réclamer des captures d’écran ou à demander où une chaîne apparaît dans le produit.
+Mais les experts humains ne devraient pas avoir à perdre du temps à corriger des erreurs dues à un manque de contexte. Ils ne devraient pas avoir à expliquer sans cesse la même règle du glossaire, à courir après des captures d’écran ou à demander où une chaîne apparaît dans le produit.
 
-L’IA devrait faire le gros du travail en matière de préparation. Elle devrait recueillir le contexte pertinent, suggérer la terminologie, identifier les incohérences, respecter la voix de la marque et mettre en évidence les points qui nécessitent un jugement humain.
+L’IA devrait prendre en charge l’essentiel du travail de préparation. Elle devrait recueillir le contexte pertinent, suggérer une terminologie, repérer les incohérences, respecter la voix de la marque et mettre en évidence les points qui nécessitent un jugement humain.
 
-Le meilleur flux de travail de localisation n’est pas uniquement basé sur l’IA. Il est assisté par l’IA et validé par des humains.
+Le meilleur processus de localisation ne repose pas uniquement sur l’IA. Il est assisté par l’IA et approuvé par des humains.
 
 ## Une meilleure localisation commence avant la traduction
 
-L’avenir de la localisation ne sera pas défini par la personne capable de traduire le plus de mots le plus vite. La vitesse compte, mais seulement lorsque la qualité, la cohérence et l’adéquation au marché sont préservées.
+L’avenir de la localisation ne se définira pas par qui peut traduire le plus de mots le plus rapidement. La rapidité compte, mais uniquement si la qualité, la cohérence et l’adéquation au marché sont préservées.
 
-Une meilleure localisation commence avant la traduction. Elle commence par donner à chaque traducteur, relecteur et assistant IA le contexte dont il a besoin pour prendre la bonne décision dès le départ.
+Une meilleure localisation commence avant la traduction. Elle commence par fournir à chaque traducteur, relecteur et assistant IA le contexte nécessaire pour prendre la bonne décision dès le départ.
 
-Cela signifie connecter la connaissance du produit, les règles du glossaire, la voix de la marque, les captures d’écran, les contraintes de l’interface utilisateur, les retours précédents et la relecture humaine dans un seul workflow. Cela signifie considérer la localisation comme une fonction produit et de croissance, et non comme une simple tâche opérationnelle à la fin du cycle de publication.
+Cela signifie relier les connaissances produit, les règles du glossaire, la voix de marque, les captures d’écran, les contraintes de l’interface, les retours précédents et la révision humaine au sein d’un même flux de travail. Cela signifie considérer la localisation comme une fonction liée au produit et à la croissance, et non comme une simple tâche opérationnelle en fin de cycle de publication.
 
-La traduction par IA est utile. Mais ce n’est qu’un élément du système de localisation global dont les équipes internationales ont réellement besoin.
+La traduction par IA est utile. Mais ce n'est qu'un élément du système de localisation dont les équipes internationales ont réellement besoin.
 
 L’IA peut traduire des mots.
 
-La localisation contextuelle aide les équipes à traduire la signification du produit, l’intention de la marque et l’expérience client.
+La localisation contextuelle aide les équipes à traduire le sens du produit, l’intention de la marque et l’expérience client.
 
-Chez Hyperlocalise, nous développons un [outil TAO de nouvelle génération](/product/next-gen-cat-tool) conçu autour de cette idée : l’assistance de l’IA, le contexte produit, les connaissances réutilisables et la révision humaine travaillant ensemble dans un même flux de travail de localisation.
+Chez Hyperlocalise, nous développons un [outil de TAO de nouvelle génération](/product/next-gen-cat-tool) conçu autour de cette idée : l’assistance par l’IA, le contexte produit, les connaissances réutilisables et la révision humaine réunis dans un même processus de localisation.
 
-[Découvrez notre outil CAT nouvelle génération](/product/next-gen-cat-tool) et voyez comment la localisation IA contextuelle peut aider votre équipe à traduire avec plus de précision, de cohérence et d’assurance.
+[Découvrez notre outil de TAO de nouvelle génération](/product/next-gen-cat-tool) et découvrez comment la localisation par IA sensible au contexte peut aider votre équipe à traduire avec plus de précision, de cohérence et d’assurance.
 
-Pour savoir comment cela s'inscrit dans une stratégie de croissance mondiale plus large, lisez [Hyperlocalisation : pourquoi la croissance mondiale exige plus que de la traduction](/blog/hyperlocalisation-why-global-growth-needs-more-than-translation).
+Pour comprendre comment cela s’inscrit dans une stratégie de croissance mondiale plus large, lisez [Hyperlocalisation : pourquoi la croissance mondiale ne se résume pas à la traduction](/blog/hyperlocalisation-why-global-growth-needs-more-than-translation).

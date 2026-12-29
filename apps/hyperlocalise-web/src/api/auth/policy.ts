@@ -26,12 +26,17 @@ const MEMBER_READ_CAPABILITIES = [
   "teams:read",
   "glossaries:read",
   "memories:read",
+  "dictionaries:read",
   "jobs:read",
+  "experiments:read",
 ] as const;
 
 const JOB_CONTRIBUTOR_CAPABILITIES = ["jobs:create", "jobs:write", "ai_actions:run"] as const;
 
 const WRITE_BACK_TRANSLATION_CAPABILITIES = ["write_back:translation"] as const;
+
+/** Importing translated or bilingual files. Translators work string by string in their tasks. */
+const TRANSLATION_IMPORT_CAPABILITIES = ["translations:import"] as const;
 
 const REVIEW_CAPABILITIES = [
   "reviews:read",
@@ -40,21 +45,27 @@ const REVIEW_CAPABILITIES = [
   "agent_write:approve",
 ] as const;
 
+const MEMORY_REVIEW_CAPABILITIES = ["memories:review"] as const;
+
 /** Technical contributors: projects, sync jobs, integrations visibility; no review or org admin. */
 const DEVELOPER_CAPABILITIES = [
   ...MEMBER_READ_CAPABILITIES,
   ...JOB_CONTRIBUTOR_CAPABILITIES,
   ...WRITE_BACK_TRANSLATION_CAPABILITIES,
+  ...TRANSLATION_IMPORT_CAPABILITIES,
   "projects:create",
   "projects:write",
   "integrations:read",
+  "experiments:write",
 ] as const;
 
 const LOCALIZATION_MANAGER_CAPABILITIES = [
   ...MEMBER_READ_CAPABILITIES,
   ...JOB_CONTRIBUTOR_CAPABILITIES,
   ...WRITE_BACK_TRANSLATION_CAPABILITIES,
+  ...TRANSLATION_IMPORT_CAPABILITIES,
   ...REVIEW_CAPABILITIES,
+  ...MEMORY_REVIEW_CAPABILITIES,
   "workspace:update",
   "members:invite",
   "teams:write",
@@ -62,16 +73,24 @@ const LOCALIZATION_MANAGER_CAPABILITIES = [
   "projects:write",
   "glossaries:write",
   "memories:write",
+  "dictionaries:write",
   "provider_credentials:read",
   "provider_credentials:write",
   "api_keys:read",
   "api_keys:write",
   "integrations:read",
   "integrations:write",
+  "experiments:write",
   "billing:read",
+  "activity_logs:read",
 ] as const;
 
-const ADMIN_CAPABILITIES_LIST = ["billing:write", ...LOCALIZATION_MANAGER_CAPABILITIES] as const;
+const ADMIN_CAPABILITIES_LIST = [
+  "billing:write",
+  // Rename, move or archive the workspace. Must match `internal/authz/authz.go`.
+  "workspace:manage",
+  ...LOCALIZATION_MANAGER_CAPABILITIES,
+] as const;
 
 export type OrganizationCapability = (typeof ADMIN_CAPABILITIES_LIST)[number];
 
@@ -93,8 +112,12 @@ const REVIEWER_CAPABILITIES = new Set<OrganizationCapability>([
   ...MEMBER_READ_CAPABILITIES,
   ...JOB_CONTRIBUTOR_CAPABILITIES,
   ...WRITE_BACK_TRANSLATION_CAPABILITIES,
+  ...TRANSLATION_IMPORT_CAPABILITIES,
   ...REVIEW_CAPABILITIES,
+  ...MEMORY_REVIEW_CAPABILITIES,
 ]);
+
+const TRANSLATOR_CAPABILITY_SET = new Set<OrganizationCapability>(TRANSLATOR_CAPABILITIES);
 
 const LOCALIZATION_MANAGER_CAPABILITY_SET = new Set<OrganizationCapability>(
   LOCALIZATION_MANAGER_CAPABILITIES,
@@ -107,7 +130,7 @@ const ROLE_CAPABILITIES: Record<OrganizationMembershipRole, ReadonlySet<Organiza
   localization_manager: LOCALIZATION_MANAGER_CAPABILITY_SET,
   developer: DEVELOPER_CAPABILITY_SET,
   reviewer: REVIEWER_CAPABILITIES,
-  translator: TRANSLATOR_CAPABILITIES,
+  translator: TRANSLATOR_CAPABILITY_SET,
   member: MEMBER_CAPABILITIES,
 };
 

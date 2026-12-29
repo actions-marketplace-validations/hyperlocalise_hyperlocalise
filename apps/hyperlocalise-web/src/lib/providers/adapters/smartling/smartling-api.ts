@@ -13,8 +13,9 @@
 /**
  * Smartling API client for authentication and project discovery.
  *
- * This module intentionally implements only the endpoints required for
- * credential validation, TMS connector scans, terminology resources, and job-scoped content pull/write-back.
+ * This module implements the endpoints required for credential validation,
+ * TMS connector scans, terminology resources, official glossary/TM admin,
+ * and job-scoped content pull/write-back.
  */
 
 import { requireProviderBaseUrl } from "@/lib/providers/shared/provider-url-safety";
@@ -129,22 +130,114 @@ export function uniqueLocales(locales: string[]) {
 
   return result;
 }
+
+function toArrayBuffer(content: Uint8Array): ArrayBuffer {
+  return content.buffer.slice(
+    content.byteOffset,
+    content.byteOffset + content.byteLength,
+  ) as ArrayBuffer;
+}
+
+function fileExtension(filename: string) {
+  const trimmed = filename.trim();
+  const separator = trimmed.lastIndexOf(".");
+  return separator >= 0 ? trimmed.slice(separator).toLowerCase() : "";
+}
+
+export function normalizeSmartlingGlossaryExportFormat(
+  format: string,
+): SmartlingGlossaryExportFormat {
+  const normalized = format.trim().toLowerCase();
+  if (normalized === "csv" || normalized === "xlsx" || normalized === "tbx") {
+    return normalized;
+  }
+  throw new Error("smartling_glossary_export_format_invalid");
+}
+
+export function normalizeSmartlingGlossaryExportTbxVersion(
+  format: SmartlingGlossaryExportFormat,
+  version?: string,
+) {
+  const trimmed = version?.trim().toLowerCase() ?? "";
+  if (format !== "tbx") {
+    if (trimmed) {
+      throw new Error("smartling_glossary_tbx_version_invalid");
+    }
+    return "";
+  }
+  if (!trimmed || trimmed === "v3" || trimmed === "tbxcorestructv03") {
+    return "TBXcoreStructV03";
+  }
+  if (trimmed === "v2" || trimmed === "tbxcorestructv02") {
+    return "TBXcoreStructV02";
+  }
+  throw new Error("smartling_glossary_tbx_version_invalid");
+}
+
+export function glossaryImportMediaType(filename: string, override?: string) {
+  const mediaType = override?.trim();
+  if (mediaType) {
+    return mediaType;
+  }
+  switch (fileExtension(filename)) {
+    case ".csv":
+      return "text/csv";
+    case ".tbx":
+    case ".xml":
+      return "text/xml";
+    case ".xlsx":
+      return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+    default:
+      throw new Error("smartling_glossary_import_file_type_invalid");
+  }
+}
+
+function waitForSmartlingPoll(ms: number) {
+  return new Promise<void>((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
 const DEFAULT_AUTH_BASE_URL = "https://api.smartling.com/auth-api/v2";
+
+/**
+ * Returns the host root shared by all Smartling APIs. Stored credentials hold the auth API path
+ * (`/auth-api/v2`), which this removes.
+ */
+export function resolveSmartlingApiRoot(baseUrl: string | null | undefined): string {
+  return requireProviderBaseUrl(
+    baseUrl?.trim() || undefined,
+    DEFAULT_AUTH_BASE_URL,
+    "Smartling",
+  ).replace(/\/auth-api\/v2$/, "");
+}
 const DEFAULT_ACCOUNTS_BASE_URL = "https://api.smartling.com/accounts-api/v2";
 const DEFAULT_PROJECTS_BASE_URL = "https://api.smartling.com/projects-api/v2";
 const DEFAULT_FILES_BASE_URL = "https://api.smartling.com/files-api/v2";
 const DEFAULT_STRINGS_BASE_URL = "https://api.smartling.com/strings-api/v2";
 const DEFAULT_JOBS_BASE_URL = "https://api.smartling.com/jobs-api/v3";
-const DEFAULT_GLOSSARY_BASE_URL = "https://api.smartling.com/glossary-api/v2";
 const DEFAULT_GLOSSARY_V3_BASE_URL = "https://api.smartling.com/glossary-api/v3";
-const DEFAULT_TM_BASE_URL = "https://api.smartling.com/translation-memory-api/v2";
+const DEFAULT_TM_GRAPHQL_BASE_URL = "https://api.smartling.com/tm-graphql-api/v2";
+const DEFAULT_TMX_BASE_URL = "https://api.smartling.com/tm-tmx-api/v2";
 const DEFAULT_ISSUES_BASE_URL = "https://api.smartling.com/issues-api/v2";
+const GLOSSARY_IMPORT_STATUS_PENDING = "PENDING";
+const GLOSSARY_IMPORT_STATUS_IN_PROGRESS = "IN_PROGRESS";
+const GLOSSARY_IMPORT_STATUS_SUCCESSFUL = "SUCCESSFUL";
+const GLOSSARY_IMPORT_STATUS_FAILED = "FAILED";
+const GLOSSARY_IMPORT_MAX_POLLS = 120;
+const GLOSSARY_IMPORT_POLL_INTERVAL_MS = 1_000;
+const CREATE_TM_GRAPHQL_QUERY = `mutation createTm($createTm: CreateTm!) {
+  createTm(createTm: $createTm) {
+    tmUid
+    name
+    description
+    sourceLocaleId
+  }
+}`;
 const DEFAULT_CONTEXT_BASE_URL = "https://api.smartling.com/context-api/v2";
 const DEFAULT_WEBHOOKS_BASE_URL = "https://api.smartling.com/webhooks-api/v2";
 const TOKEN_REFRESH_SKEW_MS = 60_000;
 const DEFAULT_PAGE_SIZE = 500;
-
-export const SMARTLING_TM_SYNC_MAX_ENTRIES = 2_000;
 
 export interface SmartlingApiClientOptions {
   credentials: SmartlingCredentials | string;
@@ -154,9 +247,9 @@ export interface SmartlingApiClientOptions {
   filesBaseUrl?: string;
   stringsBaseUrl?: string;
   jobsBaseUrl?: string;
-  glossaryBaseUrl?: string;
   glossaryV3BaseUrl?: string;
-  tmBaseUrl?: string;
+  tmGraphQLBaseUrl?: string;
+  tmxBaseUrl?: string;
   issuesBaseUrl?: string;
   contextBaseUrl?: string;
   webhooksBaseUrl?: string;
@@ -204,39 +297,70 @@ export interface SmartlingGlossarySummary {
   localeIds: string[];
 }
 
-export interface SmartlingGlossaryEntry {
-  entryUid: string;
-  term: string;
-  definition: string | null;
-  partOfSpeech: string | null;
-  translations: SmartlingGlossaryTranslation[];
+export type SmartlingGlossaryExportFormat = "csv" | "xlsx" | "tbx";
+
+export interface SmartlingGlossaryCreateInput {
+  accountUid: string;
+  name: string;
+  localeIds: string[];
+  description?: string;
 }
 
-export interface SmartlingGlossaryTranslation {
-  localeId: string;
-  term: string;
-  notes: string | null;
-  definition: string | null;
+export interface SmartlingGlossaryExportInput {
+  accountUid: string;
+  glossaryUid: string;
+  format: SmartlingGlossaryExportFormat;
+  localeIds?: string[];
+  tbxVersion?: string;
 }
 
-export interface SmartlingTranslationMemorySummary {
+export interface SmartlingGlossaryExportResult {
+  content: Uint8Array;
+  contentType: string;
+  bytes: number;
+}
+
+export interface SmartlingGlossaryImportInput {
+  accountUid: string;
+  glossaryUid: string;
+  filename: string;
+  content: Uint8Array;
+  contentType?: string;
+  archiveMode?: boolean;
+}
+
+export interface SmartlingGlossaryImportResult {
+  importUid: string;
+  importStatus: string;
+}
+
+export interface SmartlingTranslationMemoryCreateInput {
+  accountUid: string;
+  name: string;
+  sourceLocaleId: string;
+  description?: string;
+}
+
+export interface SmartlingTranslationMemoryCreateResult {
   translationMemoryUid: string;
   name: string;
   description: string | null;
   sourceLocaleId: string | null;
-  localeIds: string[];
 }
 
-export interface SmartlingTranslationMemoryEntry {
-  entryUid: string;
-  sourceText: string;
-  sourceLocaleId: string;
-  translations: SmartlingTranslationMemoryTranslation[];
+export interface SmartlingTranslationMemoryImportInput {
+  accountUid: string;
+  translationMemoryUid: string;
+  filename: string;
+  content: Uint8Array;
+  fileUri?: string;
 }
 
-export interface SmartlingTranslationMemoryTranslation {
-  targetLocaleId: string;
-  translationText: string;
+export interface SmartlingTranslationMemoryImportResult {
+  jobUid: string;
+  tmxUid: string;
+  stringCount: number;
+  wordCount: number;
 }
 
 export interface SmartlingAuthTokens {
@@ -281,7 +405,10 @@ export interface SmartlingFileSummary {
 export interface SmartlingFileLocaleStatus {
   localeId: string;
   completedStringCount?: number;
+  /** Strings authorized for translation and still in progress. Completed strings are not included. */
   authorizedStringCount?: number;
+  /** Strings of the file that this locale needs, which leaves out the excluded ones. */
+  totalStringCount?: number;
   lastCompleted?: string | null;
   lastAuthorized?: string | null;
 }
@@ -312,6 +439,26 @@ export interface SmartlingJobSummary {
 
 export type SmartlingJobDetails = SmartlingJobSummary;
 
+export type SmartlingJobCreateInput = {
+  jobName: string;
+  targetLocaleIds: string[];
+  description?: string;
+  /** ISO date and time. */
+  dueDate?: string;
+};
+
+export type SmartlingAddFileResult = {
+  /** Set when Smartling adds the file in the background. */
+  processUid: string | null;
+  failCount: number;
+};
+
+export type SmartlingJobProgress = {
+  percentComplete: number;
+  totalWordCount: number;
+  locales: Array<{ localeId: string; percentComplete: number; totalWordCount: number }>;
+};
+
 export interface SmartlingContextCoordinates {
   left: number;
   top: number;
@@ -337,39 +484,6 @@ export interface SmartlingContextInfo {
 export interface SmartlingJobFile {
   fileUri: string;
   fileName?: string | null;
-}
-
-export interface SmartlingLocaleTranslation {
-  hashcode?: string | null;
-  stringText?: string | null;
-  parsedStringText?: string | null;
-  translation?: string | null;
-  instruction?: string | null;
-  fileUri?: string | null;
-  targetLocaleId?: string | null;
-  authorized?: boolean | null;
-  published?: boolean | null;
-  publishStatus?: string | null;
-}
-
-export interface SmartlingUpsertTranslationItem {
-  hashcode: string;
-  translation: string;
-  stringText?: string | null;
-  instruction?: string | null;
-}
-
-export interface SmartlingJobProgress {
-  totalWordCount?: number;
-  completedWordCount?: number;
-  percentComplete?: number;
-}
-
-export interface SmartlingAsyncProcessStatus {
-  processUid?: string;
-  processState?: string;
-  processStatus?: string;
-  percentComplete?: number;
 }
 
 export interface SmartlingSourceUploadResult {
@@ -460,9 +574,9 @@ export class SmartlingApiClient {
   private readonly filesBaseUrl: string;
   private readonly stringsBaseUrl: string;
   private readonly jobsBaseUrl: string;
-  private readonly glossaryBaseUrl: string;
   private readonly glossaryV3BaseUrl: string;
-  private readonly tmBaseUrl: string;
+  private readonly tmGraphQLBaseUrl: string;
+  private readonly tmxBaseUrl: string;
   private readonly issuesBaseUrl: string;
   private readonly contextBaseUrl: string;
   private readonly webhooksBaseUrl: string;
@@ -495,17 +609,17 @@ export class SmartlingApiClient {
       options.jobsBaseUrl ?? deriveServiceBaseUrl(this.authBaseUrl, "jobs"),
       DEFAULT_JOBS_BASE_URL,
     );
-    this.glossaryBaseUrl = normalizeServiceBaseUrl(
-      options.glossaryBaseUrl ?? deriveServiceBaseUrl(this.authBaseUrl, "glossary"),
-      DEFAULT_GLOSSARY_BASE_URL,
-    );
     this.glossaryV3BaseUrl = normalizeServiceBaseUrl(
       options.glossaryV3BaseUrl ?? deriveServiceBaseUrl(this.authBaseUrl, "glossary-v3"),
       DEFAULT_GLOSSARY_V3_BASE_URL,
     );
-    this.tmBaseUrl = normalizeServiceBaseUrl(
-      options.tmBaseUrl ?? deriveServiceBaseUrl(this.authBaseUrl, "translation-memory"),
-      DEFAULT_TM_BASE_URL,
+    this.tmGraphQLBaseUrl = normalizeServiceBaseUrl(
+      options.tmGraphQLBaseUrl ?? deriveServiceBaseUrl(this.authBaseUrl, "tm-graphql"),
+      DEFAULT_TM_GRAPHQL_BASE_URL,
+    );
+    this.tmxBaseUrl = normalizeServiceBaseUrl(
+      options.tmxBaseUrl ?? deriveServiceBaseUrl(this.authBaseUrl, "tm-tmx"),
+      DEFAULT_TMX_BASE_URL,
     );
     this.issuesBaseUrl = normalizeServiceBaseUrl(
       options.issuesBaseUrl ?? deriveServiceBaseUrl(this.authBaseUrl, "issues"),
@@ -730,7 +844,10 @@ export class SmartlingApiClient {
   ): Promise<SmartlingFileLocaleStatus[]> {
     const token = await this.getAccessToken();
     const params = new URLSearchParams({ fileUri });
-    const data = await this.get<{ items?: SmartlingFileLocaleStatus[] }>(
+    const data = await this.get<{
+      totalStringCount?: number;
+      items?: Array<SmartlingFileLocaleStatus & { excludedStringCount?: number }>;
+    }>(
       `${this.filesBaseUrl}/projects/${encodeURIComponent(projectId)}/file/status?${params.toString()}`,
       token,
     );
@@ -739,6 +856,10 @@ export class SmartlingApiClient {
       localeId: item.localeId,
       completedStringCount: item.completedStringCount,
       authorizedStringCount: item.authorizedStringCount,
+      totalStringCount: Math.max(
+        (data.totalStringCount ?? 0) - (item.excludedStringCount ?? 0),
+        (item.completedStringCount ?? 0) + (item.authorizedStringCount ?? 0),
+      ),
       lastCompleted: item.lastCompleted ?? null,
       lastAuthorized: item.lastAuthorized ?? null,
     }));
@@ -803,16 +924,10 @@ export class SmartlingApiClient {
     return { strings, hasMore, totalCount };
   }
 
-  async downloadSourceFile(projectId: string, fileUri: string): Promise<Uint8Array> {
-    const token = await this.getAccessToken();
-    const params = new URLSearchParams({ fileUri });
-    return this.downloadBinary(
-      `${this.filesBaseUrl}/projects/${encodeURIComponent(projectId)}/file?${params.toString()}`,
-      token,
-    );
-  }
-
-  async listJobs(projectId: string): Promise<SmartlingJobSummary[]> {
+  async listJobs(
+    projectId: string,
+    options?: { statuses?: readonly string[]; jobName?: string },
+  ): Promise<SmartlingJobSummary[]> {
     const jobs: SmartlingJobSummary[] = [];
 
     await paginateSmartlingList({
@@ -822,6 +937,10 @@ export class SmartlingApiClient {
           limit: String(limit),
           offset: String(offset),
         });
+        if (options?.jobName) params.set("jobName", options.jobName);
+        for (const status of options?.statuses ?? []) {
+          params.append("translationJobStatus", status);
+        }
         const data = await this.get<{ items?: SmartlingJobSummary[]; totalCount?: number }>(
           `${this.jobsBaseUrl}/projects/${encodeURIComponent(projectId)}/jobs?${params.toString()}`,
           token,
@@ -846,36 +965,100 @@ export class SmartlingApiClient {
     return normalizeSmartlingJobSummary(data);
   }
 
-  async updateJob(
-    projectId: string,
-    translationJobUid: string,
-    fields: {
-      jobName?: string;
-      description?: string | null;
-    },
-  ): Promise<SmartlingJobDetails> {
+  async createJob(projectId: string, input: SmartlingJobCreateInput): Promise<SmartlingJobDetails> {
     const token = await this.getAccessToken();
-    const body: Record<string, string> = {};
-    if (fields.jobName !== undefined) {
-      body.jobName = fields.jobName;
-    }
-    if (fields.description !== undefined) {
-      body.description = fields.description ?? "";
-    }
-    const data = await this.put<SmartlingJobDetails>(
-      `${this.jobsBaseUrl}/projects/${encodeURIComponent(projectId)}/jobs/${encodeURIComponent(translationJobUid)}`,
+    const data = await this.post<SmartlingJobDetails>(
+      `${this.jobsBaseUrl}/projects/${encodeURIComponent(projectId)}/jobs`,
       token,
-      body,
+      input,
     );
     return normalizeSmartlingJobSummary(data);
   }
 
-  async updateJobDescription(
+  async addFileToJob(
     projectId: string,
     translationJobUid: string,
-    description: string,
-  ): Promise<SmartlingJobDetails> {
-    return this.updateJob(projectId, translationJobUid, { description });
+    input: { fileUri: string; targetLocaleIds: string[] },
+  ): Promise<SmartlingAddFileResult> {
+    const token = await this.getAccessToken();
+    const data = await this.post<{ failCount?: number; processUid?: string | null } | null>(
+      `${this.jobUrl(projectId, translationJobUid)}/file/add`,
+      token,
+      { ...input, moveEnabled: false },
+    );
+    return { processUid: data?.processUid ?? null, failCount: data?.failCount ?? 0 };
+  }
+
+  /** The state of work Smartling does in the background: IN_PROGRESS, COMPLETED or FAILED. */
+  async getJobProcessState(
+    projectId: string,
+    translationJobUid: string,
+    processUid: string,
+  ): Promise<string> {
+    const token = await this.getAccessToken();
+    const data = await this.get<{ processState?: string }>(
+      `${this.jobUrl(projectId, translationJobUid)}/processes/${encodeURIComponent(processUid)}`,
+      token,
+    );
+    return data.processState ?? "IN_PROGRESS";
+  }
+
+  /** Starts the job in each language's default workflow. */
+  async authorizeJob(projectId: string, translationJobUid: string): Promise<void> {
+    const token = await this.getAccessToken();
+    await this.post<unknown>(`${this.jobUrl(projectId, translationJobUid)}/authorize`, token);
+  }
+
+  async getJobProgress(
+    projectId: string,
+    translationJobUid: string,
+  ): Promise<SmartlingJobProgress> {
+    type Progress = { percentComplete?: number; totalWordCount?: number } | null;
+    const token = await this.getAccessToken();
+    const data = await this.get<{
+      progress?: Progress;
+      contentProgressReport?: Array<{ targetLocaleId: string; progress?: Progress }>;
+    }>(`${this.jobUrl(projectId, translationJobUid)}/progress`, token);
+    const read = (progress: Progress | undefined) => ({
+      percentComplete: progress?.percentComplete ?? 0,
+      totalWordCount: progress?.totalWordCount ?? 0,
+    });
+    return {
+      ...read(data.progress),
+      locales: (data.contentProgressReport ?? []).map((item) => ({
+        localeId: item.targetLocaleId,
+        ...read(item.progress),
+      })),
+    };
+  }
+
+  /** Downloads a file with its published translations. Strings without one are left out. */
+  async downloadTranslatedFile(
+    projectId: string,
+    input: { fileUri: string; localeId: string },
+  ): Promise<Uint8Array> {
+    const token = await this.getAccessToken();
+    const params = new URLSearchParams({
+      fileUri: input.fileUri,
+      retrievalType: "published",
+      includeOriginalStrings: "false",
+    });
+    const url = `${this.filesBaseUrl}/projects/${encodeURIComponent(projectId)}/locales/${encodeURIComponent(input.localeId)}/file?${params.toString()}`;
+    const response = await this.fetchFn(url, {
+      method: "GET",
+      redirect: "error",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!response.ok) {
+      const body: unknown = await response.json().catch(() => null);
+      const classified = classifySmartlingHttpError(response.status, body);
+      throw new SmartlingApiError(classified.message, response.status, classified.errorCode, body);
+    }
+    return new Uint8Array(await response.arrayBuffer());
+  }
+
+  private jobUrl(projectId: string, translationJobUid: string) {
+    return `${this.jobsBaseUrl}/projects/${encodeURIComponent(projectId)}/jobs/${encodeURIComponent(translationJobUid)}`;
   }
 
   async listContextBindings(
@@ -990,126 +1173,26 @@ export class SmartlingApiClient {
     return files;
   }
 
-  async listLocaleTranslations(
-    projectId: string,
-    localeId: string,
-    options?: { fileUri?: string },
-  ): Promise<SmartlingLocaleTranslation[]> {
-    const translations: SmartlingLocaleTranslation[] = [];
-
-    await paginateSmartlingList({
-      fetchPage: async (offset, limit) => {
-        const token = await this.getAccessToken();
-        const params = new URLSearchParams({
-          targetLocaleId: localeId,
-          limit: String(limit),
-          offset: String(offset),
-        });
-        if (options?.fileUri) {
-          params.set("fileUri", options.fileUri);
-        }
-        const data = await this.get<{ items?: SmartlingLocaleTranslation[]; totalCount?: number }>(
-          `${this.stringsBaseUrl}/projects/${encodeURIComponent(projectId)}/translations?${params.toString()}`,
-          token,
-        );
-        return {
-          items: (data.items ?? []).map(normalizeSmartlingLocaleTranslation),
-          totalCount: data.totalCount,
-        };
-      },
-      onPage: (page) => translations.push(...page),
-    });
-
-    return translations;
-  }
-
-  async upsertLocaleTranslations(
-    projectId: string,
-    localeId: string,
-    items: SmartlingUpsertTranslationItem[],
-  ): Promise<void> {
-    if (items.length === 0) {
-      return;
-    }
-
-    const token = await this.getAccessToken();
-    await this.put(
-      `${this.stringsBaseUrl}/projects/${encodeURIComponent(projectId)}/locales/${encodeURIComponent(localeId)}/translations`,
-      token,
-      { items },
-    );
-  }
-
-  async authorizeJob(
-    projectId: string,
-    translationJobUid: string,
-    targetLocaleIds: string[],
-  ): Promise<Record<string, unknown>> {
-    const token = await this.getAccessToken();
-    return this.post<Record<string, unknown>>(
-      `${this.jobsBaseUrl}/projects/${encodeURIComponent(projectId)}/jobs/${encodeURIComponent(translationJobUid)}/authorize`,
-      token,
-      { targetLocaleIds },
-    );
-  }
-
-  async getJobProgress(
-    projectId: string,
-    translationJobUid: string,
-    targetLocaleId?: string,
-  ): Promise<SmartlingJobProgress> {
-    const token = await this.getAccessToken();
-    const params = new URLSearchParams();
-    if (targetLocaleId) {
-      params.set("targetLocaleId", targetLocaleId);
-    }
-    const query = params.toString();
-    const url = `${this.jobsBaseUrl}/projects/${encodeURIComponent(projectId)}/jobs/${encodeURIComponent(translationJobUid)}/progress${query ? `?${query}` : ""}`;
-    const data = await this.get<{
-      progress?: SmartlingJobProgress;
-      totalWordCount?: number;
-      completedWordCount?: number;
-      percentComplete?: number;
-    }>(url, token);
-
-    if (data.progress) {
-      return data.progress;
-    }
-
-    return {
-      totalWordCount: data.totalWordCount,
-      completedWordCount: data.completedWordCount,
-      percentComplete: data.percentComplete,
-    };
-  }
-
-  async getAsyncProcessStatus(
-    projectId: string,
-    processUid: string,
-  ): Promise<SmartlingAsyncProcessStatus> {
-    const token = await this.getAccessToken();
-    return this.get<SmartlingAsyncProcessStatus>(
-      `${this.filesBaseUrl}/projects/${encodeURIComponent(projectId)}/processes/${encodeURIComponent(processUid)}`,
-      token,
-    );
-  }
-
-  async listAccountGlossaries(accountUid: string): Promise<SmartlingGlossarySummary[]> {
+  async searchAccountGlossaries(
+    accountUid: string,
+    query = "",
+  ): Promise<SmartlingGlossarySummary[]> {
     const glossaries: SmartlingGlossarySummary[] = [];
+    const trimmedQuery = query.trim();
 
     await paginateSmartlingList({
       fetchPage: async (offset, limit) => {
         const token = await this.getAccessToken();
-        const params = new URLSearchParams({
-          limit: String(limit),
-          offset: String(offset),
-        });
-        const data = await this.get<{
+        const data = await this.post<{
           items?: Array<Record<string, unknown>>;
           totalCount?: number;
         }>(
-          `${this.glossaryBaseUrl}/accounts/${encodeURIComponent(accountUid)}/glossaries?${params.toString()}`,
+          `${this.glossaryV3BaseUrl}/accounts/${encodeURIComponent(accountUid)}/glossaries/search`,
           token,
+          {
+            query: trimmedQuery,
+            paging: { offset, limit },
+          },
         );
         return {
           items: (data.items ?? []).map(normalizeSmartlingGlossarySummary),
@@ -1122,141 +1205,309 @@ export class SmartlingApiClient {
     return glossaries;
   }
 
-  async listGlossaryEntries(
-    accountUid: string,
-    glossaryUid: string,
-  ): Promise<SmartlingGlossaryEntry[]> {
-    const entries: SmartlingGlossaryEntry[] = [];
-
-    await paginateSmartlingList({
-      fetchPage: async (offset, limit) => {
-        const token = await this.getAccessToken();
-        const params = new URLSearchParams({
-          limit: String(limit),
-          offset: String(offset),
-        });
-        const data = await this.get<{
-          items?: Array<Record<string, unknown>>;
-          totalCount?: number;
-        }>(
-          `${this.glossaryBaseUrl}/accounts/${encodeURIComponent(accountUid)}/glossaries/${encodeURIComponent(glossaryUid)}/entries?${params.toString()}`,
-          token,
-        );
-        return {
-          items: (data.items ?? []).map(normalizeSmartlingGlossaryEntry),
-          totalCount: data.totalCount,
-        };
-      },
-      onPage: (page) => entries.push(...page),
-    });
-
-    return entries;
+  async getGlossary(accountUid: string, glossaryUid: string): Promise<SmartlingGlossarySummary> {
+    const token = await this.getAccessToken();
+    const data = await this.get<Record<string, unknown>>(
+      `${this.glossaryV3BaseUrl}/accounts/${encodeURIComponent(accountUid)}/glossaries/${encodeURIComponent(glossaryUid)}`,
+      token,
+    );
+    const glossary = normalizeSmartlingGlossarySummary(data);
+    if (!glossary.glossaryUid) {
+      throw new SmartlingApiError(
+        "Smartling glossary get returned no glossary uid.",
+        200,
+        "smartling_response_invalid",
+        data,
+      );
+    }
+    return glossary;
   }
 
-  async searchGlossaryEntries(input: {
-    accountUid: string;
-    glossaryUid: string;
-    query: string;
-  }): Promise<SmartlingGlossaryEntry[]> {
-    const query = input.query.trim();
-    if (!query) {
-      return [];
+  async createGlossary(input: SmartlingGlossaryCreateInput): Promise<SmartlingGlossarySummary> {
+    const accountUid = input.accountUid.trim();
+    const name = input.name.trim();
+    const localeIds = uniqueLocales(input.localeIds);
+    if (!accountUid) {
+      throw new Error("smartling_account_uid_required");
+    }
+    if (!name) {
+      throw new Error("smartling_glossary_name_required");
+    }
+    if (localeIds.length === 0) {
+      throw new Error("smartling_glossary_locale_required");
     }
 
     const token = await this.getAccessToken();
-    try {
-      const data = await this.post<{ items?: Array<Record<string, unknown>> }>(
-        `${this.glossaryV3BaseUrl}/accounts/${encodeURIComponent(input.accountUid)}/glossaries/${encodeURIComponent(input.glossaryUid)}/entries/search`,
-        token,
-        { query },
-      );
-      return (data.items ?? []).map(normalizeSmartlingGlossaryEntry);
-    } catch (error) {
-      if (!(error instanceof SmartlingApiError) || (error.status !== 404 && error.status !== 405)) {
-        throw error;
-      }
+    const payload: Record<string, unknown> = { glossaryName: name, localeIds };
+    const description = input.description?.trim();
+    if (description) {
+      payload.description = description;
     }
 
-    const entries = await this.listGlossaryEntries(input.accountUid, input.glossaryUid);
-    return entries.filter((entry) => matchesSmartlingGlossaryQuery(query, entry));
+    const data = await this.post<Record<string, unknown>>(
+      `${this.glossaryV3BaseUrl}/accounts/${encodeURIComponent(accountUid)}/glossaries`,
+      token,
+      payload,
+    );
+    const glossary = normalizeSmartlingGlossarySummary(data);
+    if (!glossary.glossaryUid) {
+      throw new SmartlingApiError(
+        "Smartling glossary create returned no glossary uid.",
+        200,
+        "smartling_response_invalid",
+        data,
+      );
+    }
+    return glossary;
   }
 
-  async listAccountTranslationMemories(
-    accountUid: string,
-  ): Promise<SmartlingTranslationMemorySummary[]> {
-    const memories: SmartlingTranslationMemorySummary[] = [];
+  async exportGlossary(
+    input: SmartlingGlossaryExportInput,
+  ): Promise<SmartlingGlossaryExportResult> {
+    const accountUid = input.accountUid.trim();
+    const glossaryUid = input.glossaryUid.trim();
+    if (!accountUid) {
+      throw new Error("smartling_account_uid_required");
+    }
+    if (!glossaryUid) {
+      throw new Error("smartling_glossary_uid_required");
+    }
 
-    await paginateSmartlingList({
-      fetchPage: async (offset, limit) => {
-        const token = await this.getAccessToken();
-        const params = new URLSearchParams({
-          limit: String(limit),
-          offset: String(offset),
-        });
-        const data = await this.get<{
-          items?: Array<Record<string, unknown>>;
-          totalCount?: number;
-        }>(
-          `${this.tmBaseUrl}/accounts/${encodeURIComponent(accountUid)}/translation-memories?${params.toString()}`,
-          token,
-        );
-        return {
-          items: (data.items ?? []).map(normalizeSmartlingTranslationMemorySummary),
-          totalCount: data.totalCount,
-        };
+    const format = normalizeSmartlingGlossaryExportFormat(input.format);
+    let localeIds = uniqueLocales(input.localeIds ?? []);
+    if (localeIds.length === 0) {
+      const glossary = await this.getGlossary(accountUid, glossaryUid);
+      localeIds = glossary.localeIds;
+    }
+    if (localeIds.length === 0) {
+      throw new Error("smartling_glossary_locale_required");
+    }
+    const tbxVersion = normalizeSmartlingGlossaryExportTbxVersion(format, input.tbxVersion);
+
+    const token = await this.getAccessToken();
+    const payload: Record<string, unknown> = {
+      format: format.toUpperCase(),
+      localeIds,
+      filter: {
+        paging: { offset: 0, limit: 5000 },
       },
-      onPage: (page) => memories.push(...page),
-    });
+    };
+    if (tbxVersion) {
+      payload.tbxVersion = tbxVersion;
+    }
 
-    return memories;
+    const { content, contentType } = await this.postDownload(
+      `${this.glossaryV3BaseUrl}/accounts/${encodeURIComponent(accountUid)}/glossaries/${encodeURIComponent(glossaryUid)}/entries/download`,
+      token,
+      payload,
+    );
+    return { content, contentType, bytes: content.byteLength };
   }
 
-  async listTranslationMemoryEntries(
-    accountUid: string,
-    translationMemoryUid: string,
-    options: {
-      sourceLocaleId: string;
-      targetLocaleIds: string[];
-      shouldStop?: (page: SmartlingTranslationMemoryEntry[]) => boolean;
-    },
-  ): Promise<SmartlingTranslationMemoryEntry[]> {
-    const entries: SmartlingTranslationMemoryEntry[] = [];
-    const targetLocaleIds = uniqueLocales(options.targetLocaleIds);
-    const targetLocaleParam = targetLocaleIds.length > 0 ? targetLocaleIds.join(",") : "";
+  async importGlossary(
+    input: SmartlingGlossaryImportInput,
+  ): Promise<SmartlingGlossaryImportResult> {
+    const accountUid = input.accountUid.trim();
+    const glossaryUid = input.glossaryUid.trim();
+    const filename = input.filename.trim();
+    if (!accountUid) {
+      throw new Error("smartling_account_uid_required");
+    }
+    if (!glossaryUid) {
+      throw new Error("smartling_glossary_uid_required");
+    }
+    if (!filename) {
+      throw new Error("smartling_glossary_file_required");
+    }
 
-    await paginateSmartlingList({
-      fetchPage: async (offset, limit) => {
-        const token = await this.getAccessToken();
-        const params = new URLSearchParams({
-          sourceLocaleId: options.sourceLocaleId,
-          limit: String(limit),
-          offset: String(offset),
-        });
-        if (targetLocaleParam) {
-          params.set("targetLocaleIds", targetLocaleParam);
-        }
-        const data = await this.get<{
-          items?: Array<Record<string, unknown>>;
-          totalCount?: number;
-        }>(
-          `${this.tmBaseUrl}/accounts/${encodeURIComponent(accountUid)}/translation-memories/${encodeURIComponent(translationMemoryUid)}/entries?${params.toString()}`,
-          token,
-        );
+    const mediaType = glossaryImportMediaType(filename, input.contentType);
+    const token = await this.getAccessToken();
+    const form = new FormData();
+    form.append("importFileName", filename);
+    form.append("importFileMediaType", mediaType);
+    form.append("archiveMode", input.archiveMode ? "true" : "false");
+    form.append(
+      "importFile",
+      new Blob([toArrayBuffer(input.content)], { type: mediaType }),
+      filename,
+    );
+
+    const uploaded = await this.postMultipart<{
+      glossaryImport?: { importUid?: string; importStatus?: string };
+      importUid?: string;
+      importStatus?: string;
+    }>(
+      `${this.glossaryV3BaseUrl}/accounts/${encodeURIComponent(accountUid)}/glossaries/${encodeURIComponent(glossaryUid)}/import`,
+      token,
+      form,
+    );
+    const importUid = (uploaded.glossaryImport?.importUid ?? uploaded.importUid ?? "").trim();
+    if (!importUid) {
+      throw new SmartlingApiError(
+        "Smartling glossary import returned no import uid.",
+        200,
+        "smartling_response_invalid",
+        uploaded,
+      );
+    }
+
+    await this.post<Record<string, never>>(
+      `${this.glossaryV3BaseUrl}/accounts/${encodeURIComponent(accountUid)}/glossaries/${encodeURIComponent(glossaryUid)}/import/${encodeURIComponent(importUid)}/confirm`,
+      token,
+      {},
+    );
+
+    const statusUrl = `${this.glossaryV3BaseUrl}/accounts/${encodeURIComponent(accountUid)}/glossaries/${encodeURIComponent(glossaryUid)}/import/${encodeURIComponent(importUid)}`;
+    for (let attempt = 0; attempt < GLOSSARY_IMPORT_MAX_POLLS; attempt += 1) {
+      const statusPayload = await this.get<{
+        importUid?: string;
+        importStatus?: string;
+      }>(statusUrl, token);
+      const importStatus = (statusPayload.importStatus ?? "").trim().toUpperCase();
+      if (importStatus === GLOSSARY_IMPORT_STATUS_SUCCESSFUL) {
         return {
-          items: (data.items ?? []).map(normalizeSmartlingTranslationMemoryEntry),
-          totalCount: data.totalCount,
+          importUid,
+          importStatus: statusPayload.importStatus ?? GLOSSARY_IMPORT_STATUS_SUCCESSFUL,
         };
-      },
-      onPage: (page) => {
-        entries.push(...page);
-        if (options.shouldStop?.(page)) {
-          return true;
-        }
-        return false;
-      },
+      }
+      if (importStatus === GLOSSARY_IMPORT_STATUS_FAILED) {
+        throw new SmartlingApiError(
+          `Smartling glossary import ${importUid} failed.`,
+          200,
+          "smartling_request_failed",
+          statusPayload,
+        );
+      }
+      if (
+        importStatus === GLOSSARY_IMPORT_STATUS_PENDING ||
+        importStatus === GLOSSARY_IMPORT_STATUS_IN_PROGRESS ||
+        importStatus === ""
+      ) {
+        await waitForSmartlingPoll(GLOSSARY_IMPORT_POLL_INTERVAL_MS);
+        continue;
+      }
+      await waitForSmartlingPoll(GLOSSARY_IMPORT_POLL_INTERVAL_MS);
+    }
+
+    throw new SmartlingApiError(
+      `Smartling glossary import ${importUid} timed out.`,
+      200,
+      "smartling_request_failed",
+      { importUid },
+    );
+  }
+
+  async createTranslationMemory(
+    input: SmartlingTranslationMemoryCreateInput,
+  ): Promise<SmartlingTranslationMemoryCreateResult> {
+    const accountUid = input.accountUid.trim();
+    const name = input.name.trim();
+    const sourceLocaleIds = uniqueLocales([input.sourceLocaleId]);
+    if (!accountUid) {
+      throw new Error("smartling_account_uid_required");
+    }
+    if (!name) {
+      throw new Error("smartling_translation_memory_name_required");
+    }
+    if (sourceLocaleIds.length === 0) {
+      throw new Error("smartling_translation_memory_source_locale_required");
+    }
+
+    const createInput: Record<string, unknown> = {
+      name,
+      sourceLocaleId: sourceLocaleIds[0],
+    };
+    const description = input.description?.trim();
+    if (description) {
+      createInput.description = description;
+    }
+
+    const token = await this.getAccessToken();
+    const data = await this.postGraphQL<{
+      createTm?: {
+        tmUid?: string;
+        name?: string;
+        description?: string;
+        sourceLocaleId?: string;
+      };
+    }>(`${this.tmGraphQLBaseUrl}/accounts/${encodeURIComponent(accountUid)}/graphql`, token, {
+      query: CREATE_TM_GRAPHQL_QUERY,
+      variables: { createTm: createInput },
     });
 
-    return entries;
+    const created = data.createTm;
+    const translationMemoryUid = created?.tmUid?.trim() ?? "";
+    if (!translationMemoryUid) {
+      throw new SmartlingApiError(
+        "Smartling TM create returned no translation memory uid.",
+        200,
+        "smartling_response_invalid",
+        data,
+      );
+    }
+
+    return {
+      translationMemoryUid,
+      name: created?.name?.trim() || name,
+      description: created?.description?.trim() || null,
+      sourceLocaleId: created?.sourceLocaleId?.trim() || sourceLocaleIds[0],
+    };
+  }
+
+  async importTranslationMemory(
+    input: SmartlingTranslationMemoryImportInput,
+  ): Promise<SmartlingTranslationMemoryImportResult> {
+    const accountUid = input.accountUid.trim();
+    const translationMemoryUid = input.translationMemoryUid.trim();
+    const filename = input.filename.trim();
+    if (!accountUid) {
+      throw new Error("smartling_account_uid_required");
+    }
+    if (!translationMemoryUid) {
+      throw new Error("smartling_translation_memory_uid_required");
+    }
+    if (!filename) {
+      throw new Error("smartling_translation_memory_file_required");
+    }
+    if (!filename.toLowerCase().endsWith(".tmx")) {
+      throw new Error("smartling_translation_memory_file_must_be_tmx");
+    }
+
+    const fileUri = input.fileUri?.trim() || filename;
+    const token = await this.getAccessToken();
+    const form = new FormData();
+    form.append("tmUid", translationMemoryUid);
+    form.append("fileUri", fileUri);
+    form.append(
+      "file",
+      new Blob([toArrayBuffer(input.content)], { type: "application/xml" }),
+      filename,
+    );
+
+    const uploaded = await this.postMultipart<{
+      jobUid?: string;
+      tmxUid?: string;
+      stringCount?: number;
+      wordCount?: number;
+    }>(`${this.tmxBaseUrl}/accounts/${encodeURIComponent(accountUid)}/tmx/file`, token, form);
+
+    const jobUid = uploaded.jobUid?.trim() ?? "";
+    const tmxUid = uploaded.tmxUid?.trim() ?? "";
+    if (!jobUid && !tmxUid) {
+      throw new SmartlingApiError(
+        "Smartling TM import returned no job uid.",
+        200,
+        "smartling_response_invalid",
+        uploaded,
+      );
+    }
+
+    return {
+      jobUid,
+      tmxUid,
+      stringCount: typeof uploaded.stringCount === "number" ? uploaded.stringCount : 0,
+      wordCount: typeof uploaded.wordCount === "number" ? uploaded.wordCount : 0,
+    };
   }
 
   async listIssues(
@@ -1306,15 +1557,6 @@ export class SmartlingApiClient {
       `${this.issuesBaseUrl}/projects/${encodeURIComponent(projectId)}/issues`,
       token,
       template,
-    );
-  }
-
-  async closeIssue(projectId: string, issueUid: string): Promise<SmartlingIssue> {
-    const token = await this.getAccessToken();
-    return this.post<SmartlingIssue>(
-      `${this.issuesBaseUrl}/projects/${encodeURIComponent(projectId)}/issues/${encodeURIComponent(issueUid)}/close`,
-      token,
-      {},
     );
   }
 
@@ -1410,7 +1652,8 @@ export class SmartlingApiClient {
     return parseSmartlingResponse<T>(response, url);
   }
 
-  private async post<T>(url: string, token: string, payload: unknown): Promise<T> {
+  /** Sends no body when there is no payload, which some Smartling endpoints ask for. */
+  private async post<T>(url: string, token: string, payload?: unknown): Promise<T> {
     const response = await this.fetchFn(url, {
       method: "POST",
       redirect: "error",
@@ -1418,10 +1661,113 @@ export class SmartlingApiClient {
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
         "Content-Type": "application/json",
       },
-      body: JSON.stringify(payload),
+      ...(payload === undefined ? {} : { body: JSON.stringify(payload) }),
     });
 
     return parseSmartlingResponse<T>(response, url);
+  }
+
+  private async postMultipart<T>(url: string, token: string, form: FormData): Promise<T> {
+    const response = await this.fetchFn(url, {
+      method: "POST",
+      redirect: "error",
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+      body: form,
+    });
+
+    return parseSmartlingResponse<T>(response, url);
+  }
+
+  private async postDownload(
+    url: string,
+    token: string,
+    payload: unknown,
+  ): Promise<{ content: Uint8Array; contentType: string }> {
+    const response = await this.fetchFn(url, {
+      method: "POST",
+      redirect: "error",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payload),
+    });
+
+    const contentType = response.headers.get("content-type") ?? "";
+    if (!response.ok) {
+      let body: unknown = null;
+      try {
+        body = await response.json();
+      } catch {
+        body = await response.text().catch(() => null);
+      }
+      const classified = classifySmartlingHttpError(response.status, body);
+      throw new SmartlingApiError(classified.message, response.status, classified.errorCode, body);
+    }
+
+    if (contentType.toLowerCase().startsWith("application/json")) {
+      const body = await response.json().catch(() => null);
+      throw new SmartlingApiError(
+        "Smartling returned JSON instead of a glossary file.",
+        response.status,
+        "smartling_response_invalid",
+        body,
+      );
+    }
+
+    const buffer = await response.arrayBuffer();
+    return { content: new Uint8Array(buffer), contentType };
+  }
+
+  private async postGraphQL<T>(url: string, token: string, payload: unknown): Promise<T> {
+    const response = await this.fetchFn(url, {
+      method: "POST",
+      redirect: "error",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payload),
+    });
+
+    let body: unknown = null;
+    try {
+      body = await response.json();
+    } catch {
+      body = await response.text().catch(() => null);
+    }
+
+    if (!response.ok) {
+      const classified = classifySmartlingHttpError(response.status, body);
+      throw new SmartlingApiError(classified.message, response.status, classified.errorCode, body);
+    }
+
+    const envelope = body as {
+      data?: T | null;
+      errors?: Array<{ message?: string }>;
+    };
+    const messages = (envelope.errors ?? [])
+      .map((error) => error.message?.trim() ?? "")
+      .filter(Boolean);
+    if (messages.length > 0) {
+      throw new SmartlingApiError(
+        messages.join("; "),
+        response.status,
+        "smartling_request_failed",
+        body,
+      );
+    }
+    if (envelope.data == null) {
+      throw new SmartlingApiError(
+        `Smartling GraphQL returned no data for ${url}`,
+        response.status,
+        "smartling_response_invalid",
+        body,
+      );
+    }
+    return envelope.data;
   }
 
   private async put<T>(url: string, token: string, payload: unknown): Promise<T> {
@@ -1449,30 +1795,6 @@ export class SmartlingApiClient {
 
     await parseSmartlingResponse<Record<string, never>>(response, url);
   }
-
-  private async downloadBinary(url: string, token: string): Promise<Uint8Array> {
-    const response = await this.fetchFn(url, {
-      method: "GET",
-      redirect: "error",
-      headers: {
-        Authorization: `Bearer ${token}`,
-      },
-    });
-
-    if (!response.ok) {
-      let body: unknown = null;
-      try {
-        body = await response.json();
-      } catch {
-        body = await response.text().catch(() => null);
-      }
-      const classified = classifySmartlingHttpError(response.status, body);
-      throw new SmartlingApiError(classified.message, response.status, classified.errorCode, body);
-    }
-
-    const buffer = await response.arrayBuffer();
-    return new Uint8Array(buffer);
-  }
 }
 
 function normalizeSmartlingWebhookSubscription(
@@ -1499,9 +1821,9 @@ export function deriveServiceBaseUrl(
     | "files"
     | "strings"
     | "jobs"
-    | "glossary"
     | "glossary-v3"
-    | "translation-memory"
+    | "tm-graphql"
+    | "tm-tmx"
     | "issues"
     | "context"
     | "webhooks",
@@ -1509,14 +1831,7 @@ export function deriveServiceBaseUrl(
   const normalized = normalizeServiceBaseUrl(authBaseUrl, authBaseUrl);
   if (normalized.includes("/auth-api/")) {
     const version = service === "jobs" || service === "glossary-v3" ? "v3" : "v2";
-    const apiName =
-      service === "glossary"
-        ? "glossary"
-        : service === "glossary-v3"
-          ? "glossary"
-          : service === "translation-memory"
-            ? "translation-memory"
-            : service;
+    const apiName = service === "glossary-v3" ? "glossary" : service;
     return normalized.replace(/\/auth-api\/v\d+/, `/${apiName}-api/${version}`);
   }
 
@@ -1531,12 +1846,12 @@ export function deriveServiceBaseUrl(
       return DEFAULT_STRINGS_BASE_URL;
     case "jobs":
       return DEFAULT_JOBS_BASE_URL;
-    case "glossary":
-      return DEFAULT_GLOSSARY_BASE_URL;
     case "glossary-v3":
       return DEFAULT_GLOSSARY_V3_BASE_URL;
-    case "translation-memory":
-      return DEFAULT_TM_BASE_URL;
+    case "tm-graphql":
+      return DEFAULT_TM_GRAPHQL_BASE_URL;
+    case "tm-tmx":
+      return DEFAULT_TMX_BASE_URL;
     case "issues":
       return DEFAULT_ISSUES_BASE_URL;
     case "context":
@@ -1626,7 +1941,8 @@ async function parseSmartlingResponse<T>(response: Response, url: string): Promi
     );
   }
 
-  if (envelope.response.code !== "SUCCESS") {
+  // Smartling answers 202 ACCEPTED when it goes on working on a request, such as a large upload.
+  if (envelope.response.code !== "SUCCESS" && envelope.response.code !== "ACCEPTED") {
     const classified = classifySmartlingHttpError(response.status, body);
     throw new SmartlingApiError(classified.message, response.status, classified.errorCode, body);
   }
@@ -1723,159 +2039,14 @@ function normalizeSmartlingGlossarySummary(
   item: Record<string, unknown>,
 ): SmartlingGlossarySummary {
   const glossaryUid = readSmartlingUid(item, "glossaryUid", "uid", "glossaryUID");
-  const name = readSmartlingString(item, "name") ?? glossaryUid;
+  const name =
+    readSmartlingString(item, "name") ?? readSmartlingString(item, "glossaryName") ?? glossaryUid;
   return {
     glossaryUid,
     name,
     description: readSmartlingString(item, "description"),
     localeIds: readSmartlingLocaleIds(item),
   };
-}
-
-function normalizeSmartlingGlossaryEntry(item: Record<string, unknown>): SmartlingGlossaryEntry {
-  const translationsRaw = item.translations;
-  const translations = Array.isArray(translationsRaw)
-    ? translationsRaw
-        .filter(
-          (translation): translation is Record<string, unknown> =>
-            typeof translation === "object" && translation !== null,
-        )
-        .map(normalizeSmartlingGlossaryTranslation)
-    : [];
-
-  return {
-    entryUid: readSmartlingUid(item, "entryUid", "entryUID", "uid"),
-    term: readSmartlingString(item, "term") ?? "",
-    definition: readSmartlingString(item, "definition"),
-    partOfSpeech: readSmartlingString(item, "partOfSpeech"),
-    translations,
-  };
-}
-
-function normalizeSmartlingGlossaryTranslation(
-  item: Record<string, unknown>,
-): SmartlingGlossaryTranslation {
-  return {
-    localeId: readSmartlingString(item, "localeId") ?? "",
-    term: readSmartlingString(item, "term") ?? "",
-    notes: readSmartlingString(item, "notes"),
-    definition: readSmartlingString(item, "definition"),
-  };
-}
-
-function normalizeSmartlingTranslationMemorySummary(
-  item: Record<string, unknown>,
-): SmartlingTranslationMemorySummary {
-  const translationMemoryUid = readSmartlingUid(
-    item,
-    "translationMemoryUid",
-    "uid",
-    "translationMemoryUID",
-  );
-  const name = readSmartlingString(item, "name") ?? translationMemoryUid;
-  return {
-    translationMemoryUid,
-    name,
-    description: readSmartlingString(item, "description"),
-    sourceLocaleId: readSmartlingString(item, "sourceLocaleId"),
-    localeIds: readSmartlingLocaleIds(item),
-  };
-}
-
-function normalizeSmartlingTranslationMemoryEntry(
-  item: Record<string, unknown>,
-): SmartlingTranslationMemoryEntry {
-  const translationsRaw = item.translations;
-  const translations = Array.isArray(translationsRaw)
-    ? translationsRaw
-        .filter(
-          (translation): translation is Record<string, unknown> =>
-            typeof translation === "object" && translation !== null,
-        )
-        .map(normalizeSmartlingTranslationMemoryTranslation)
-    : [];
-
-  return {
-    entryUid: readSmartlingUid(item, "entryUid", "entryUID", "uid"),
-    sourceText: readSmartlingString(item, "sourceText") ?? "",
-    sourceLocaleId: readSmartlingString(item, "sourceLocaleId") ?? "",
-    translations,
-  };
-}
-
-function normalizeSmartlingTranslationMemoryTranslation(
-  item: Record<string, unknown>,
-): SmartlingTranslationMemoryTranslation {
-  return {
-    targetLocaleId:
-      readSmartlingString(item, "targetLocaleId") ?? readSmartlingString(item, "localeId") ?? "",
-    translationText: readSmartlingString(item, "translationText") ?? "",
-  };
-}
-
-export function scoreSmartlingTextMatch(sourceText: string, candidateText: string) {
-  const source = sourceText.trim();
-  const candidate = candidateText.trim();
-  if (!source || !candidate) {
-    return 0;
-  }
-
-  if (source === candidate) {
-    return 100;
-  }
-
-  const sourceLower = source.toLowerCase();
-  const candidateLower = candidate.toLowerCase();
-  if (sourceLower === candidateLower) {
-    return 98;
-  }
-
-  if (candidateLower.includes(sourceLower) || sourceLower.includes(candidateLower)) {
-    const ratio =
-      Math.min(source.length, candidate.length) / Math.max(source.length, candidate.length);
-    return Math.round(70 + ratio * 25);
-  }
-
-  const sourceTokens = tokenizeSmartlingText(sourceLower);
-  const candidateTokens = tokenizeSmartlingText(candidateLower);
-  if (sourceTokens.length === 0 || candidateTokens.length === 0) {
-    return 0;
-  }
-
-  const overlap = sourceTokens.filter((token) => candidateTokens.includes(token)).length;
-  if (overlap === 0) {
-    return 0;
-  }
-
-  const coverage = overlap / Math.max(sourceTokens.length, candidateTokens.length);
-  return Math.round(50 + coverage * 40);
-}
-
-function tokenizeSmartlingText(value: string) {
-  return value.split(/\s+/).filter(Boolean);
-}
-
-function matchesSmartlingGlossaryQuery(query: string, entry: SmartlingGlossaryEntry) {
-  return scoreSmartlingTextMatch(query, entry.term) >= 55;
-}
-
-export function pickSmartlingGlossaryTranslation(
-  entry: SmartlingGlossaryEntry,
-  targetLocale: string,
-) {
-  const normalizedTarget = targetLocale.trim().toLowerCase();
-  for (const translation of entry.translations) {
-    if (translation.localeId.trim().toLowerCase() !== normalizedTarget) {
-      continue;
-    }
-
-    const targetTerm = translation.term.trim();
-    if (targetTerm) {
-      return targetTerm;
-    }
-  }
-
-  return null;
 }
 
 function normalizeSmartlingFileSummary(item: SmartlingFileSummary): SmartlingFileSummary {
@@ -1945,22 +2116,5 @@ function normalizeSmartlingContextInfo(item: SmartlingContextInfo): SmartlingCon
     contextType: item.contextType,
     name: item.name?.trim() || null,
     created: item.created ?? null,
-  };
-}
-
-function normalizeSmartlingLocaleTranslation(
-  item: SmartlingLocaleTranslation,
-): SmartlingLocaleTranslation {
-  return {
-    hashcode: item.hashcode ?? null,
-    stringText: item.stringText ?? null,
-    parsedStringText: item.parsedStringText ?? null,
-    translation: item.translation ?? null,
-    instruction: item.instruction ?? null,
-    fileUri: item.fileUri ?? null,
-    targetLocaleId: item.targetLocaleId ?? null,
-    authorized: item.authorized ?? null,
-    published: item.published ?? null,
-    publishStatus: item.publishStatus ?? null,
   };
 }

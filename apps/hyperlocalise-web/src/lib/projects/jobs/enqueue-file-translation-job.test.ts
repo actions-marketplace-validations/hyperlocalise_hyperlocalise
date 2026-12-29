@@ -12,7 +12,19 @@
  */
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-import { ok } from "@/lib/primitives/result/results";
+const { projectIsArchivedMock } = vi.hoisted(() => ({
+  projectIsArchivedMock: vi.fn(async () => false),
+}));
+
+vi.mock("@/lib/projects/archived-project", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/projects/archived-project")>()),
+  projectIsArchived: projectIsArchivedMock,
+}));
+
+vi.mock("@/lib/job-change-events/job-writes", () => import("@/test/mocks/job-writes-passthrough"));
+
+import { err, ok } from "@/lib/primitives/result/results";
+import { AI_FEATURES_REQUIRED_CODE, AI_FEATURES_REQUIRED_MESSAGE } from "@/lib/billing/ai-features";
 
 const {
   getStoredFileForJobScopeMock,
@@ -22,7 +34,10 @@ const {
   reserveUsageEventMock,
   selectLimitMock,
   transactionMock,
+  updateSetMock,
   jobQueueEnqueueMock,
+  ensureAiFeaturesAllowedMock,
+  getRepositorySourceFileImportSettingsMock,
 } = vi.hoisted(() => ({
   getStoredFileForJobScopeMock: vi.fn(),
   ensureRepositorySourceFileVersionForStoredFileMock: vi.fn(),
@@ -31,8 +46,25 @@ const {
   reserveUsageEventMock: vi.fn(),
   selectLimitMock: vi.fn(),
   transactionMock: vi.fn(),
+  updateSetMock: vi.fn(),
   jobQueueEnqueueMock: vi.fn(),
+  ensureAiFeaturesAllowedMock: vi.fn(),
+  getRepositorySourceFileImportSettingsMock: vi.fn(),
 }));
+
+vi.mock("@/lib/projects/files/source-file-import-settings", () => ({
+  getRepositorySourceFileImportSettings: (...args: unknown[]) =>
+    getRepositorySourceFileImportSettingsMock(...args),
+}));
+
+vi.mock("@/lib/billing/ai-features", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/billing/ai-features")>();
+  return {
+    ...actual,
+    ensureAiFeaturesAllowed: ensureAiFeaturesAllowedMock,
+    ensureTranslationAiFeaturesAllowed: ensureAiFeaturesAllowedMock,
+  };
+});
 
 vi.mock("@/lib/file-storage/records", () => ({
   getStoredFileForJobScope: (...args: unknown[]) => getStoredFileForJobScopeMock(...args),
@@ -63,6 +95,12 @@ vi.mock("@/lib/billing/usage-control", () => ({
   usageFeatureIds: { translationJobs: "translation_jobs" },
 }));
 
+// source-review.test.ts runs it against the database.
+vi.mock("@/lib/projects/source-review/source-review", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  isFileAwaitingSourceReview: async () => false,
+}));
+
 vi.mock("@/lib/database/client", () => {
   const createSelectBuilder = () => {
     const builder = {
@@ -79,9 +117,10 @@ vi.mock("@/lib/database/client", () => {
       select: vi.fn(() => createSelectBuilder()),
       transaction: (...args: unknown[]) => transactionMock(...args),
       update: vi.fn(() => ({
-        set: vi.fn(() => ({
-          where: vi.fn(),
-        })),
+        set: (payload: unknown) => {
+          updateSetMock(payload);
+          return { where: vi.fn() };
+        },
       })),
     },
     schema: {
@@ -144,6 +183,8 @@ describe("mergeNativeFileTranslationJobMetadata", () => {
     ).toEqual({
       title: "messages.json · 2026-07-31 22:11",
       instructions: "Keep brand names",
+      sourceFilename: "messages.json",
+      sourcePath: "messages.json",
     });
   });
 
@@ -156,6 +197,22 @@ describe("mergeNativeFileTranslationJobMetadata", () => {
       ),
     ).toEqual({
       title: "Release notes · JP + KO",
+      sourceFilename: "messages.json",
+      sourcePath: "messages.json",
+    });
+  });
+
+  it("stores the original filename instead of a Vercel Blob storage key", () => {
+    expect(
+      mergeNativeFileTranslationJobMetadata(
+        "organizations/org_1/workspace/files/file_abc/brief.docx",
+        { sourcePath: "organizations/org_1/workspace/files/file_abc/brief.docx" },
+        new Date("2026-07-31T22:11:45.000Z"),
+      ),
+    ).toEqual({
+      title: "brief.docx · 2026-07-31 22:11",
+      sourceFilename: "brief.docx",
+      sourcePath: "brief.docx",
     });
   });
 });
@@ -166,6 +223,8 @@ describe("enqueueFileTranslationJob", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     capturedJobValues = null;
+    ensureAiFeaturesAllowedMock.mockResolvedValue(ok(undefined));
+    getRepositorySourceFileImportSettingsMock.mockResolvedValue(null);
     validateJobLocalesAgainstProjectMock.mockReturnValue(ok(undefined));
     assertOrganizationCanEnqueueTranslationJobInTransactionMock.mockResolvedValue(ok(undefined));
     reserveUsageEventMock.mockResolvedValue(ok(undefined));
@@ -203,6 +262,48 @@ describe("enqueueFileTranslationJob", () => {
     });
   });
 
+  it("refuses an archived project before writing jobs", async () => {
+    projectIsArchivedMock.mockResolvedValueOnce(true);
+
+    const result = await enqueueFileTranslationJob({
+      organizationId: "org_1",
+      projectId: "project_1",
+      sourceFileId: "file_1",
+      sourceLocale: "en-US",
+      targetLocales: ["fr-FR"],
+      jobQueue: { enqueue: jobQueueEnqueueMock } as never,
+    });
+
+    expect(result).toMatchObject({ ok: false, code: "project_archived" });
+    expect(transactionMock).not.toHaveBeenCalled();
+  });
+
+  it("accepts CLI catalog source files for file translation jobs", async () => {
+    getStoredFileForJobScopeMock.mockResolvedValue({
+      id: "file_properties",
+      filename: "messages_en.properties",
+    });
+
+    const result = await enqueueFileTranslationJob({
+      organizationId: "org_1",
+      projectId: "project_1",
+      sourceFileId: "file_properties",
+      sourceLocale: "en-US",
+      targetLocales: ["fr-FR"],
+      fileFormat: "properties",
+      jobQueue: { enqueue: jobQueueEnqueueMock } as never,
+    });
+
+    expect(result).toEqual({ ok: true, jobId: "job_test" });
+    expect(jobQueueEnqueueMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "translation",
+        type: "file",
+        jobId: "job_test",
+      }),
+    );
+  });
+
   it("accepts png source files for image translation jobs", async () => {
     getStoredFileForJobScopeMock.mockResolvedValue({
       id: "file_png",
@@ -227,6 +328,33 @@ describe("enqueueFileTranslationJob", () => {
         jobId: "job_test",
       }),
     );
+  });
+
+  it("rejects another user's unscoped workspace file as a job source", async () => {
+    getStoredFileForJobScopeMock.mockResolvedValue({
+      id: "file_png",
+      filename: "banner.png",
+      projectId: null,
+      createdByUserId: "user_uploader",
+    });
+
+    const result = await enqueueFileTranslationJob({
+      organizationId: "org_1",
+      projectId: "project_1",
+      createdByUserId: "user_translator",
+      sourceFileId: "file_png",
+      sourceLocale: "en-US",
+      targetLocales: ["fr-FR"],
+      fileFormat: "png",
+      jobQueue: { enqueue: jobQueueEnqueueMock } as never,
+    });
+
+    expect(result).toEqual({
+      ok: false,
+      code: "source_file_not_found",
+      message: "Source file not found.",
+    });
+    expect(jobQueueEnqueueMock).not.toHaveBeenCalled();
   });
 
   it("sets a human-readable metadata title from filename and UTC time", async () => {
@@ -260,11 +388,72 @@ describe("enqueueFileTranslationJob", () => {
         targetLocales: ["fr-FR"],
         metadata: {
           title: "messages.json · 2026-07-31 22:11",
+          sourceFilename: "messages.json",
+          sourcePath: "messages.json",
         },
       });
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("stores ignoreTranslationMemory on the job payload when requested", async () => {
+    getStoredFileForJobScopeMock.mockResolvedValue({
+      id: "file_json",
+      filename: "messages.json",
+    });
+
+    const result = await createFileTranslationJob({
+      organizationId: "org_1",
+      projectId: "project_1",
+      sourceFileId: "file_json",
+      sourceLocale: "en-US",
+      targetLocales: ["fr-FR"],
+      fileFormat: "json",
+      ignoreTranslationMemory: true,
+    });
+
+    expect(result).toEqual({
+      ok: true,
+      jobId: "job_test",
+      projectId: "project_1",
+      sourceFileVersionId: "version_1",
+    });
+    expect(capturedJobValues?.inputPayload).toEqual(
+      expect.objectContaining({
+        ignoreTranslationMemory: true,
+      }),
+    );
+  });
+
+  it("binds the stored file version on the requested branch", async () => {
+    getStoredFileForJobScopeMock.mockResolvedValue({
+      id: "file_json",
+      filename: "messages.json",
+    });
+
+    const result = await createFileTranslationJob({
+      organizationId: "org_1",
+      projectId: "project_1",
+      sourceFileId: "file_json",
+      sourceLocale: "en-US",
+      targetLocales: ["fr-FR"],
+      fileFormat: "json",
+      branchName: "feature-checkout",
+    });
+
+    expect(result).toMatchObject({ ok: true });
+    expect(ensureRepositorySourceFileVersionForStoredFileMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        fileId: "file_json",
+        branchName: "feature-checkout",
+      }),
+    );
+    expect(capturedJobValues?.inputPayload).toEqual(
+      expect.objectContaining({
+        branch: "feature-checkout",
+      }),
+    );
   });
 
   it("keeps a caller-supplied metadata title", async () => {
@@ -289,7 +478,30 @@ describe("enqueueFileTranslationJob", () => {
     });
   });
 
-  it("rejects unsupported source file formats", async () => {
+  it("preserves an agent assignee when no human owner is set", async () => {
+    getStoredFileForJobScopeMock.mockResolvedValue({
+      id: "file_json",
+      filename: "messages.json",
+    });
+
+    const result = await createFileTranslationJob({
+      organizationId: "org_1",
+      projectId: "project_1",
+      sourceFileId: "file_json",
+      sourceLocale: "en-US",
+      targetLocales: ["fr-FR"],
+      fileFormat: "json",
+      assigneeType: "agent",
+    });
+
+    expect(result).toMatchObject({ ok: true });
+    expect(capturedJobValues).toMatchObject({
+      assigneeType: "agent",
+      ownerUserId: null,
+    });
+  });
+
+  it("accepts PDF source files for file translation jobs", async () => {
     getStoredFileForJobScopeMock.mockResolvedValue({
       id: "file_pdf",
       filename: "brief.pdf",
@@ -304,6 +516,24 @@ describe("enqueueFileTranslationJob", () => {
       jobQueue: { enqueue: jobQueueEnqueueMock } as never,
     });
 
+    expect(result).toMatchObject({ ok: true });
+  });
+
+  it("rejects unsupported source file formats", async () => {
+    getStoredFileForJobScopeMock.mockResolvedValue({
+      id: "file_rtf",
+      filename: "brief.rtf",
+    });
+
+    const result = await enqueueFileTranslationJob({
+      organizationId: "org_1",
+      projectId: "project_1",
+      sourceFileId: "file_rtf",
+      sourceLocale: "en-US",
+      targetLocales: ["fr-FR"],
+      jobQueue: { enqueue: jobQueueEnqueueMock } as never,
+    });
+
     expect(result).toEqual({
       ok: false,
       code: "unsupported_source_file_format",
@@ -311,12 +541,144 @@ describe("enqueueFileTranslationJob", () => {
     });
     expect(jobQueueEnqueueMock).not.toHaveBeenCalled();
   });
+
+  it("rejects a workbook with no header row and no target column for a locale", async () => {
+    getStoredFileForJobScopeMock.mockResolvedValue({
+      id: "file_xlsx",
+      filename: "book.xlsx",
+      metadata: { sourcePath: "content/book.xlsx" },
+    });
+    getRepositorySourceFileImportSettingsMock.mockResolvedValue({
+      importSettings: {
+        excel: { firstLineContainsHeader: false, columns: { source: 0, context: 1 } },
+      },
+    });
+
+    const result = await enqueueFileTranslationJob({
+      organizationId: "org_1",
+      projectId: "project_1",
+      sourceFileId: "file_xlsx",
+      sourceLocale: "en-US",
+      targetLocales: ["fr-FR"],
+      branchName: "release",
+      jobQueue: { enqueue: jobQueueEnqueueMock } as never,
+    });
+
+    expect(result).toEqual({
+      ok: false,
+      code: "excel_target_column_missing",
+      message:
+        "Set a target column for fr-FR in the file's Import filters, then run the job again.",
+    });
+    expect(getRepositorySourceFileImportSettingsMock).toHaveBeenCalledWith({
+      organizationId: "org_1",
+      projectId: "project_1",
+      sourcePath: "content/book.xlsx",
+      branchName: "release",
+    });
+    expect(transactionMock).not.toHaveBeenCalled();
+    expect(jobQueueEnqueueMock).not.toHaveBeenCalled();
+  });
+
+  it("accepts a headerless workbook with a target column for each locale", async () => {
+    getStoredFileForJobScopeMock.mockResolvedValue({ id: "file_xlsx", filename: "book.xlsx" });
+    getRepositorySourceFileImportSettingsMock.mockResolvedValue({
+      importSettings: {
+        excel: { firstLineContainsHeader: false, columns: { source: 0, targets: { fr: 2 } } },
+      },
+    });
+
+    const result = await enqueueFileTranslationJob({
+      organizationId: "org_1",
+      projectId: "project_1",
+      sourceFileId: "file_xlsx",
+      sourceLocale: "en-US",
+      targetLocales: ["fr-FR"],
+      jobQueue: { enqueue: jobQueueEnqueueMock } as never,
+    });
+
+    expect(result).toEqual({ ok: true, jobId: "job_test" });
+  });
+
+  it("rejects create when AI features are not allowed before writing jobs", async () => {
+    ensureAiFeaturesAllowedMock.mockResolvedValue(
+      err({
+        code: AI_FEATURES_REQUIRED_CODE,
+        message: AI_FEATURES_REQUIRED_MESSAGE,
+      }),
+    );
+
+    const result = await createFileTranslationJob({
+      organizationId: "org_1",
+      projectId: "project_1",
+      sourceFileId: "file_json",
+      sourceLocale: "en-US",
+      targetLocales: ["fr-FR"],
+      fileFormat: "json",
+    });
+
+    expect(result).toEqual({
+      ok: false,
+      code: AI_FEATURES_REQUIRED_CODE,
+      message: AI_FEATURES_REQUIRED_MESSAGE,
+    });
+    expect(ensureAiFeaturesAllowedMock).toHaveBeenCalledWith({
+      organizationId: "org_1",
+      projectId: "project_1",
+      targetLocales: ["fr-FR"],
+      metadata: undefined,
+    });
+    expect(getStoredFileForJobScopeMock).not.toHaveBeenCalled();
+    expect(transactionMock).not.toHaveBeenCalled();
+  });
 });
 
 describe("enqueueExistingFileTranslationJob", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    ensureAiFeaturesAllowedMock.mockResolvedValue(ok(undefined));
     jobQueueEnqueueMock.mockResolvedValue(undefined);
+  });
+
+  it("rejects enqueue when AI features are not allowed for the job's pinned model", async () => {
+    const metadata = { modelSource: "byok", modelProvider: "openai", modelId: "gpt-6-luna" };
+    selectLimitMock.mockResolvedValue([
+      {
+        id: "job_queued",
+        projectId: "project_1",
+        kind: "translation",
+        status: "queued",
+        type: "file",
+        externalProviderKind: null,
+        inputPayload: { metadata },
+      },
+    ]);
+    ensureAiFeaturesAllowedMock.mockResolvedValue(
+      err({
+        code: AI_FEATURES_REQUIRED_CODE,
+        message: AI_FEATURES_REQUIRED_MESSAGE,
+      }),
+    );
+
+    const result = await enqueueExistingFileTranslationJob({
+      organizationId: "org_1",
+      jobId: "job_queued",
+      jobQueue: { enqueue: jobQueueEnqueueMock } as never,
+    });
+
+    expect(result).toEqual({
+      ok: false,
+      code: AI_FEATURES_REQUIRED_CODE,
+      message: AI_FEATURES_REQUIRED_MESSAGE,
+    });
+    expect(ensureAiFeaturesAllowedMock).toHaveBeenCalledWith({
+      organizationId: "org_1",
+      projectId: "project_1",
+      targetLocales: [],
+      metadata,
+    });
+    expect(updateSetMock).not.toHaveBeenCalled();
+    expect(jobQueueEnqueueMock).not.toHaveBeenCalled();
   });
 
   it("rejects non-queued terminal job statuses", async () => {
@@ -373,6 +735,46 @@ describe("enqueueExistingFileTranslationJob", () => {
         kind: "translation",
         type: "file",
         jobId: "job_queued",
+      }),
+    );
+  });
+
+  it("records an automation trigger on the job before enqueue", async () => {
+    selectLimitMock.mockResolvedValue([
+      {
+        id: "job_queued",
+        projectId: "project_1",
+        kind: "translation",
+        status: "queued",
+        type: "file",
+        externalProviderKind: null,
+      },
+    ]);
+    const trigger = {
+      kind: "automation" as const,
+      automationId: "auto-1",
+      runId: "run-1",
+      name: "Nightly Drive",
+    };
+
+    await expect(
+      enqueueExistingFileTranslationJob({
+        organizationId: "org_1",
+        jobId: "job_queued",
+        trigger,
+        jobQueue: { enqueue: jobQueueEnqueueMock } as never,
+      }),
+    ).resolves.toEqual({
+      ok: true,
+      jobId: "job_queued",
+      projectId: "project_1",
+    });
+
+    expect(updateSetMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        assigneeType: "agent",
+        ownerUserId: null,
+        generationProvenance: { trigger },
       }),
     );
   });

@@ -16,19 +16,9 @@ import { defineMessages } from "react-intl";
 
 export const issueSheetPageContentMessages = defineMessages({
   sectionTitle: {
-    defaultMessage: "Issues",
-    id: "BeXUx2ytXa",
-    description: "Section title for the project Issue Sheet page",
-  },
-  sectionDescription: {
-    defaultMessage: "Triage localization issues for this project.",
-    id: "4UoHK4nCgZ",
-    description: "Short section description for the project Issue Sheet page",
-  },
-  importCsv: {
-    defaultMessage: "Import CSV",
-    id: "g3WGoqC7FR",
-    description: "Button to open the Issue Sheet CSV import dialog",
+    defaultMessage: "Queries",
+    id: "xotII997CO",
+    description: "Section title for the project Queries page",
   },
   column: {
     defaultMessage: "Column",
@@ -36,8 +26,8 @@ export const issueSheetPageContentMessages = defineMessages({
     description: "Button to open the add column dialog on the Issue Sheet page",
   },
   issue: {
-    defaultMessage: "Issue",
-    id: "JKZvTllRbs",
+    defaultMessage: "Query",
+    id: "9pcRPLhFH3",
     description: "Button to open the create issue dialog on the Issue Sheet page",
   },
   summaryTotal: {
@@ -66,8 +56,8 @@ export const issueSheetPageContentMessages = defineMessages({
     description: "Badge showing filtered matching issue count on the Issue Sheet page",
   },
   columnIssue: {
-    defaultMessage: "Issue",
-    id: "eKSgKws5Qq",
+    defaultMessage: "Query",
+    id: "OWQnve7kJj",
     description: "Table column header for the issue title and details",
   },
   columnStatus: {
@@ -81,8 +71,8 @@ export const issueSheetPageContentMessages = defineMessages({
     description: "Table column header for issue type",
   },
   columnLocale: {
-    defaultMessage: "Locale",
-    id: "ou63JKkZ6w",
+    defaultMessage: "Language",
+    id: "ONYdOkNhwb",
     description: "Table column header for target locale",
   },
   columnLink: {
@@ -96,25 +86,14 @@ export const issueSheetPageContentMessages = defineMessages({
     description: "Table column header for issue assignee",
   },
   loadingIssues: {
-    defaultMessage: "Loading issues…",
-    id: "NpTAZ+fM1z",
+    defaultMessage: "Loading queries…",
+    id: "mfTJtv++51",
     description: "Loading state shown while Issue Sheet rows are fetching",
   },
   loadIssuesError: {
-    defaultMessage: "Issues could not be loaded.",
-    id: "dj9zRisspO",
-    description: "Error state when Issue Sheet rows fail to load",
-  },
-  emptyTitle: {
-    defaultMessage: "No issues in this view.",
-    id: "mjQruHO/On",
-    description: "Empty-state title when the filtered Issue Sheet has no rows",
-  },
-  emptyDescription: {
-    defaultMessage:
-      "Add an issue manually or from the Content Editor to start tracking team context.",
-    id: "nUgKkvDPwN",
-    description: "Empty-state description when the filtered Issue Sheet has no rows",
+    defaultMessage: "Couldn't load queries.",
+    id: "sPGd7YAya9",
+    description: "Error state when Queries rows fail to load",
   },
   openInContentEditor: {
     defaultMessage: "Open in Content Editor",
@@ -150,60 +129,5 @@ export const issueSheetPageContentMessages = defineMessages({
     defaultMessage: "Request failed",
     id: "v5cHP+g65A",
     description: "Fallback error when an Issue Sheet API request fails",
-  },
-  addColumnTitle: {
-    defaultMessage: "Add column",
-    id: "R68TUJrkVn",
-    description: "Title of the dialog to add a custom Issue Sheet column",
-  },
-  addColumnDescription: {
-    defaultMessage: "Add a project-specific workflow column to the Issue Sheet.",
-    id: "8Wv1MRwzXX",
-    description: "Description of the dialog to add a custom Issue Sheet column",
-  },
-  columnIconLabel: {
-    defaultMessage: "Icon",
-    id: "u7sdfAXaot",
-    description: "Icon field label in the add Issue Sheet column dialog",
-  },
-  columnLabelField: {
-    defaultMessage: "Label",
-    id: "L0cbBkfUu2",
-    description: "Label field in the add Issue Sheet column dialog",
-  },
-  columnLabelPlaceholder: {
-    defaultMessage: "Column label, e.g. Sprint",
-    id: "7zCB6p8hxw",
-    description: "Placeholder for the custom column label input",
-  },
-  columnKeyPlaceholder: {
-    defaultMessage: "column_key",
-    id: "a6hpjYmFM1",
-    description: "Placeholder for the custom column key input",
-  },
-  columnTypePlaceholder: {
-    defaultMessage: "Column type",
-    id: "duqEj6Omtc",
-    description: "Placeholder for the custom column type select",
-  },
-  columnOptionsPlaceholder: {
-    defaultMessage: "For select: Backlog, Sprint 24, Blocked",
-    id: "e1VRshKvtz",
-    description: "Placeholder for optional select values when creating a custom column",
-  },
-  addColumnSubmit: {
-    defaultMessage: "Add column",
-    id: "vcWkRHmX1+",
-    description: "Submit button in the add column dialog",
-  },
-  columnAdded: {
-    defaultMessage: "Column added",
-    id: "NO+1ZaqMKM",
-    description: "Toast when a custom Issue Sheet column is created successfully",
-  },
-  columnCreateFailed: {
-    defaultMessage: "Column create failed",
-    id: "EAE54Sl6XL",
-    description: "Fallback toast when creating a custom Issue Sheet column fails",
   },
 });

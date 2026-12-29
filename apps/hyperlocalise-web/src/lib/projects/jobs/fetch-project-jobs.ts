@@ -16,9 +16,9 @@ import {
   openJobStatusValues,
   overviewTriageJobStatusValues,
 } from "@/api/routes/project/job.schema";
-import { parseApiJsonResponse, readApiResponseError } from "@/lib/api-error";
-import { apiClient } from "@/lib/api-client-instance";
-import { readTmsProviderListResponse } from "@/lib/providers/jobs/tms-provider-list-fetch";
+import type { GoSvcJobApi } from "@/lib/go-svc/go-svc-job-api";
+import type { GoSvcTmsApi } from "@/lib/go-svc/go-svc-tms-api";
+import { loadTmsLiveList } from "@/lib/providers/jobs/tms-provider-list-fetch";
 
 const openJobStatuses = new Set<string>(openJobStatusValues);
 const overviewTriageJobStatuses = new Set<string>(overviewTriageJobStatusValues);
@@ -44,44 +44,40 @@ function overviewTriageStatusRank(status: string) {
 }
 
 export async function fetchNativeProjectJobs(
+  jobApi: GoSvcJobApi,
   organizationSlug: string,
   projectId: string,
-  options?: { open?: boolean; triage?: boolean; limit?: number },
+  options?: { open?: boolean; triage?: boolean; status?: "failed"; limit?: number },
 ) {
-  const response = await apiClient.api.orgs[":organizationSlug"].projects[":projectId"].jobs.$get({
-    param: { organizationSlug, projectId },
-    query: {
-      limit: String(options?.limit ?? 50),
-      ...(options?.triage ? { triage: true } : options?.open ? { open: true } : {}),
-    },
+  const { jobs } = await jobApi.listProject(organizationSlug, projectId, {
+    limit: options?.limit ?? 50,
+    ...(options?.triage
+      ? { triage: true }
+      : options?.open
+        ? { open: true }
+        : options?.status
+          ? { status: options.status }
+          : {}),
   });
-
-  if (!response.ok) {
-    throw await readApiResponseError(response, "Failed to load project jobs");
-  }
-
-  const { jobs } = await parseApiJsonResponse(
-    response,
-    jobsResponseSchema,
-    "Invalid project jobs response",
-  );
-
-  return jobs;
+  return jobsResponseSchema.parse({ jobs }).jobs;
 }
 
 export async function fetchTmsProjectJobs(
+  tmsApi: GoSvcTmsApi,
   organizationSlug: string,
-  externalProjectId: string,
-  options?: { mine?: boolean },
+  projectId: string,
+  options?: { mine?: boolean; recent?: boolean },
 ) {
-  const response = await apiClient.api.orgs[":organizationSlug"]["tms-provider"].projects[
-    ":externalProjectId"
-  ].jobs.$get({
-    param: { organizationSlug, externalProjectId },
-    query: { mine: options?.mine ? "true" : "false" },
-  });
-
-  return readTmsProviderListResponse<ProjectJobRecord>(response, "jobs", "Failed to load TMS jobs");
+  return loadTmsLiveList(
+    async () =>
+      (
+        await tmsApi.listProjectJobs<ProjectJobRecord>(organizationSlug, projectId, {
+          mine: options?.mine ?? false,
+          recent: options?.recent ?? false,
+        })
+      ).jobs,
+    "Failed to load TMS jobs",
+  );
 }
 
 export function filterOpenProjectJobs<T extends ProjectJobRecord>(jobs: readonly T[]): T[] {
@@ -116,5 +112,15 @@ export function selectOverviewTriageProjectJobs<T extends ProjectJobRecord>(
 
       return right.updatedAt.localeCompare(left.updatedAt);
     })
+    .slice(0, limit);
+}
+
+/** Keeps the most recently updated jobs for project Overview. */
+export function selectRecentProjectJobs<T extends ProjectJobRecord>(
+  jobs: readonly T[],
+  limit: number,
+): T[] {
+  return jobs
+    .toSorted((left, right) => right.updatedAt.localeCompare(left.updatedAt))
     .slice(0, limit);
 }

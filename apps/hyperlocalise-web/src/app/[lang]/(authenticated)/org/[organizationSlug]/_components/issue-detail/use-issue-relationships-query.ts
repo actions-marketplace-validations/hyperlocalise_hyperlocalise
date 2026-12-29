@@ -14,22 +14,9 @@
  */
 import { useQuery } from "@tanstack/react-query";
 
-import { apiClient } from "@/lib/api-client-instance";
-import { readApiResponseError } from "@/lib/api-error";
-
-export type IssueRelationshipPresentedKind =
-  | "related"
-  | "blocks"
-  | "blocked_by"
-  | "duplicate_of"
-  | "duplicate";
-
-export type IssueRelationship = {
-  id: string;
-  presentedKind: IssueRelationshipPresentedKind;
-  otherIssue: { issueId: string; projectId: string; title: string; status: string };
-  createdAt: string;
-};
+import { goSvcErrorMessage } from "@/lib/go-svc/go-svc-error";
+import { useGoSvcClient } from "@/lib/go-svc/use-go-svc-client";
+import type { IssueRelationship } from "@/packages/queries/answering-queries/issue-relationship";
 
 export const ISSUE_RELATIONSHIPS_QUERY_PREFIX = "issue-relationships";
 
@@ -50,20 +37,22 @@ export function useIssueRelationshipsQuery({
   projectId: string | undefined;
   issueId: string | undefined;
 }) {
+  const { client: goSvcClient } = useGoSvcClient();
+
   return useQuery({
     queryKey: issueRelationshipsQueryKey(organizationSlug, projectId ?? "", issueId ?? ""),
     enabled: Boolean(projectId && issueId),
     queryFn: async () => {
-      const response = await apiClient.api.orgs[":organizationSlug"].projects[":projectId"][
-        "issue-sheet"
-      ][":issueId"].relationships.$get({
-        param: { organizationSlug, projectId: projectId!, issueId: issueId! },
-      } as never);
-      if (response.status !== 200) {
-        throw await readApiResponseError(response, "Failed to load relationships");
+      try {
+        const body = (await goSvcClient.issueSheet.relationships.list(
+          organizationSlug,
+          projectId!,
+          issueId!,
+        )) as { relationships: IssueRelationship[] };
+        return body.relationships;
+      } catch (error) {
+        throw new Error(goSvcErrorMessage(error, "Couldn't load relationships"), { cause: error });
       }
-      const body = await response.json();
-      return body.relationships;
     },
   });
 }

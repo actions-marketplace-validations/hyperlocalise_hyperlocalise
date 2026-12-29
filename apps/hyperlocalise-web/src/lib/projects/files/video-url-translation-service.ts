@@ -10,17 +10,24 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { and, eq } from "drizzle-orm";
+import { and, eq, ne } from "drizzle-orm";
 
 import {
   VideoLocalizationError,
   regenerateVideoFromAttachment,
 } from "@/lib/agents/video-generation";
+import { mediaLocalizationOperationKey } from "@/lib/billing/media-localization-operation-key";
+import { ManagedAiCreditAccessError } from "@/lib/billing/managed-ai-credit";
 import {
   buildVideoLocalizationPrompt,
   localizedVideoOutputFilename,
 } from "@/lib/agents/video-localization";
 import { db, schema } from "@/lib/database/client";
+import {
+  recordProjectTranslationRevisions,
+  revisionActorForProvenance,
+  writeProjectTranslations,
+} from "@/lib/projects/translations/project-translation-revisions";
 import { createStoredFile } from "@/lib/file-storage/records";
 import { publicMediaAssetUrl, publicMediaMetadata } from "@/lib/projects/files/public-media";
 import {
@@ -29,6 +36,7 @@ import {
 } from "@/lib/projects/files/video-variant-service";
 import { err, ok, type Result } from "@/lib/primitives/result/results";
 import { assertMp4DurationSupported } from "@/lib/translation/mp4-duration";
+import { tagSyncChanges, userOrSystemSyncActor } from "@/lib/sync/sync-changes";
 
 export const VIDEO_URL_CONTENT_KIND = "video_url" as const;
 
@@ -41,6 +49,12 @@ export type VideoUrlContentKindError =
   | { code: "video_duration_unsupported" }
   | { code: "video_model_unavailable" }
   | { code: "video_edit_region_blocked" }
+  | {
+      code: "ai_credit_insufficient";
+      requiredAmountUsd: number;
+      remainingAmountUsd: number;
+    }
+  | { code: "ai_credit_unavailable"; message: string }
   | { code: "video_localization_failed"; message: string }
   | { code: "approved_locked" };
 
@@ -77,6 +91,8 @@ export async function setTranslationKeyTreatAsVideo(input: {
   projectId: string;
   translationKeyId: string;
   treatAsVideo: boolean;
+  /** The person changing the key. */
+  actorUserId: string;
 }): Promise<Result<typeof schema.projectTranslationKeys.$inferSelect, VideoUrlContentKindError>> {
   const [key] = await db
     .select()
@@ -94,17 +110,20 @@ export async function setTranslationKeyTreatAsVideo(input: {
     return err({ code: "key_not_found" });
   }
 
-  const [updated] = await db
-    .update(schema.projectTranslationKeys)
-    .set({
-      metadata: contentKindMetadata(
-        key.metadata,
-        input.treatAsVideo ? VIDEO_URL_CONTENT_KIND : null,
-      ),
-      updatedAt: new Date(),
-    })
-    .where(eq(schema.projectTranslationKeys.id, key.id))
-    .returning();
+  const [updated] = await db.transaction(async (tx) => {
+    await tagSyncChanges(tx, { actor: { actorKind: "user", actorUserId: input.actorUserId } });
+    return tx
+      .update(schema.projectTranslationKeys)
+      .set({
+        metadata: contentKindMetadata(
+          key.metadata,
+          input.treatAsVideo ? VIDEO_URL_CONTENT_KIND : null,
+        ),
+        updatedAt: new Date(),
+      })
+      .where(eq(schema.projectTranslationKeys.id, key.id))
+      .returning();
+  });
 
   if (!updated) {
     return err({ code: "key_not_found" });
@@ -114,6 +133,9 @@ export async function setTranslationKeyTreatAsVideo(input: {
 }
 
 function mapGenerationError(error: unknown): VideoUrlContentKindError {
+  if (error instanceof ManagedAiCreditAccessError) {
+    return { code: "ai_credit_unavailable", message: error.message };
+  }
   if (error instanceof VideoLocalizationError) {
     if (error.code === "video_localization_failed") {
       return { code: "video_localization_failed", message: error.message };
@@ -202,7 +224,10 @@ export async function localizeVideoUrlTranslation(input: {
       prompt,
       {
         organizationId: input.organizationId,
-        operationKey: `video-localization:url:${input.projectId}:${input.translationKeyId}:${input.targetLocale}`,
+        projectId: input.projectId,
+        operationKey: mediaLocalizationOperationKey(
+          `video-localization:url:${input.projectId}:${input.translationKeyId}:${input.targetLocale}`,
+        ),
         source: "project_video_url_translation",
         dimensions: {
           channel: "project",
@@ -241,51 +266,76 @@ export async function localizeVideoUrlTranslation(input: {
     origin: input.origin,
   });
 
-  await db
-    .update(schema.projectTranslationKeys)
-    .set({
-      metadata: contentKindMetadata(key.metadata, VIDEO_URL_CONTENT_KIND),
-      updatedAt: new Date(),
-    })
-    .where(eq(schema.projectTranslationKeys.id, key.id));
-
-  const [translation] = await db
-    .insert(schema.projectTranslations)
-    .values({
+  const translation = await writeProjectTranslations(
+    db,
+    {
       organizationId: input.organizationId,
-      projectId: input.projectId,
-      translationKeyId: key.id,
-      targetLocale: input.targetLocale,
-      text: assetUrl,
-      status: "needs_review",
-      provenance: "agent",
-      metadata: {
-        contentKind: VIDEO_URL_CONTENT_KIND,
-        storedFileId: stored.id,
-      },
-    })
-    .onConflictDoUpdate({
-      target: [
-        schema.projectTranslations.translationKeyId,
-        schema.projectTranslations.targetLocale,
-      ],
-      set: {
-        text: assetUrl,
-        status: "needs_review",
-        provenance: "agent",
-        reviewedByUserId: null,
-        reviewedAt: null,
-        metadata: {
-          contentKind: VIDEO_URL_CONTENT_KIND,
-          storedFileId: stored.id,
-        },
-        updatedAt: new Date(),
-      },
-    })
-    .returning();
+      translationKeyIds: [key.id],
+      targetLocales: [input.targetLocale],
+      actor: { actorKind: "agent", actorUserId: input.actorUserId ?? null },
+    },
+    async (tx, before) => {
+      await tx
+        .update(schema.projectTranslationKeys)
+        .set({
+          metadata: contentKindMetadata(key.metadata, VIDEO_URL_CONTENT_KIND),
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.projectTranslationKeys.id, key.id));
+      const [translation] = await tx
+        .insert(schema.projectTranslations)
+        .values({
+          organizationId: input.organizationId,
+          projectId: input.projectId,
+          translationKeyId: key.id,
+          targetLocale: input.targetLocale,
+          text: assetUrl,
+          status: "needs_review",
+          provenance: "agent",
+          origin: "machine",
+          metadata: {
+            contentKind: VIDEO_URL_CONTENT_KIND,
+            storedFileId: stored.id,
+          },
+        })
+        .onConflictDoUpdate({
+          target: [
+            schema.projectTranslations.translationKeyId,
+            schema.projectTranslations.targetLocale,
+          ],
+          set: {
+            text: assetUrl,
+            status: "needs_review",
+            provenance: "agent",
+            origin: "machine",
+            reviewedByUserId: null,
+            reviewedAt: null,
+            metadata: {
+              contentKind: VIDEO_URL_CONTENT_KIND,
+              storedFileId: stored.id,
+            },
+            updatedAt: new Date(),
+          },
+          // An approval that landed since the check above stays.
+          setWhere: input.force ? undefined : ne(schema.projectTranslations.status, "approved"),
+        })
+        .returning();
+      if (translation) {
+        await recordProjectTranslationRevisions(tx, {
+          before,
+          saved: [translation],
+          actor: {
+            actorKind: revisionActorForProvenance(translation.provenance).actorKind,
+            actorUserId: input.actorUserId ?? null,
+          },
+        });
+      }
+      return translation;
+    },
+  );
 
   if (!translation) {
-    return err({ code: "key_not_found" });
+    return err({ code: input.force ? "key_not_found" : "approved_locked" });
   }
 
   return ok({ translation, assetUrl, storedFileId: stored.id });
@@ -371,51 +421,78 @@ export async function replaceVideoUrlTranslationBytes(input: {
     origin: input.origin,
   });
 
-  await db
-    .update(schema.projectTranslationKeys)
-    .set({
-      metadata: contentKindMetadata(key.metadata, VIDEO_URL_CONTENT_KIND),
-      updatedAt: new Date(),
-    })
-    .where(eq(schema.projectTranslationKeys.id, key.id));
-
-  const [translation] = await db
-    .insert(schema.projectTranslations)
-    .values({
+  const translation = await writeProjectTranslations(
+    db,
+    {
       organizationId: input.organizationId,
-      projectId: input.projectId,
-      translationKeyId: key.id,
-      targetLocale: input.targetLocale,
-      text: assetUrl,
-      status: "needs_review",
-      provenance: "manual",
-      metadata: {
-        contentKind: VIDEO_URL_CONTENT_KIND,
-        storedFileId: stored.id,
-      },
-    })
-    .onConflictDoUpdate({
-      target: [
-        schema.projectTranslations.translationKeyId,
-        schema.projectTranslations.targetLocale,
-      ],
-      set: {
-        text: assetUrl,
-        status: "needs_review",
-        provenance: "manual",
-        reviewedByUserId: null,
-        reviewedAt: null,
-        metadata: {
-          contentKind: VIDEO_URL_CONTENT_KIND,
-          storedFileId: stored.id,
-        },
-        updatedAt: new Date(),
-      },
-    })
-    .returning();
+      translationKeyIds: [key.id],
+      targetLocales: [input.targetLocale],
+      actor: userOrSystemSyncActor(input.actorUserId),
+    },
+    async (tx, before) => {
+      await tx
+        .update(schema.projectTranslationKeys)
+        .set({
+          metadata: contentKindMetadata(key.metadata, VIDEO_URL_CONTENT_KIND),
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.projectTranslationKeys.id, key.id));
+      const [translation] = await tx
+        .insert(schema.projectTranslations)
+        .values({
+          organizationId: input.organizationId,
+          projectId: input.projectId,
+          translationKeyId: key.id,
+          targetLocale: input.targetLocale,
+          text: assetUrl,
+          status: "needs_review",
+          provenance: "manual",
+          // A person's own asset: always new text, so human.
+          origin: "human",
+          metadata: {
+            contentKind: VIDEO_URL_CONTENT_KIND,
+            storedFileId: stored.id,
+          },
+        })
+        .onConflictDoUpdate({
+          target: [
+            schema.projectTranslations.translationKeyId,
+            schema.projectTranslations.targetLocale,
+          ],
+          set: {
+            text: assetUrl,
+            status: "needs_review",
+            provenance: "manual",
+            // A person's own asset: always new text, so human.
+            origin: "human",
+            reviewedByUserId: null,
+            reviewedAt: null,
+            metadata: {
+              contentKind: VIDEO_URL_CONTENT_KIND,
+              storedFileId: stored.id,
+            },
+            updatedAt: new Date(),
+          },
+          // An approval that landed since the check above stays.
+          setWhere: input.force ? undefined : ne(schema.projectTranslations.status, "approved"),
+        })
+        .returning();
+      if (translation) {
+        await recordProjectTranslationRevisions(tx, {
+          before,
+          saved: [translation],
+          actor: {
+            actorKind: revisionActorForProvenance(translation.provenance).actorKind,
+            actorUserId: input.actorUserId ?? null,
+          },
+        });
+      }
+      return translation;
+    },
+  );
 
   if (!translation) {
-    return err({ code: "key_not_found" });
+    return err({ code: input.force ? "key_not_found" : "approved_locked" });
   }
 
   return ok({ translation, assetUrl, storedFileId: stored.id });

@@ -36,9 +36,12 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
+import { signOutIfLeadsThere } from "@/lib/navigation/sign-out";
+import { getInternalNavigationHrefFromClick } from "@/lib/navigation/use-leave-attempt-guard";
 
-import { issueDetailPanelMessages as messages } from "./issue-detail-panel.messages";
+import { issueDetailPanelMessages as messages } from "@/packages/queries/answering-queries/issue-detail-panel.messages";
 import type { IssueDetailPanelHandle } from "./issue-detail-panel";
+import { ArrowCounterClockwiseIcon, FloppyDiskIcon } from "@phosphor-icons/react";
 
 type IssueDetailLeaveGuardContextValue = {
   requestNavigate: (href: string) => void;
@@ -61,47 +64,6 @@ export function useIssueDetailGuardedNavigate() {
     },
     [guard, router],
   );
-}
-
-export function getInternalNavigationHrefFromClick(
-  target: EventTarget | null,
-  currentHref: string,
-): string | null {
-  if (!(target instanceof Element)) {
-    return null;
-  }
-
-  const anchor = target.closest("a[href]");
-  if (!(anchor instanceof HTMLAnchorElement)) {
-    return null;
-  }
-
-  if (anchor.target === "_blank" || anchor.hasAttribute("download")) {
-    return null;
-  }
-
-  const href = anchor.getAttribute("href");
-  if (!href || href.startsWith("#") || href.startsWith("mailto:") || href.startsWith("tel:")) {
-    return null;
-  }
-
-  try {
-    const url = new URL(href, currentHref);
-    if (url.origin !== new URL(currentHref).origin) {
-      return null;
-    }
-
-    const next = `${url.pathname}${url.search}${url.hash}`;
-    const current = new URL(currentHref);
-    const currentPath = `${current.pathname}${current.search}${current.hash}`;
-    if (next === currentPath) {
-      return null;
-    }
-
-    return next;
-  } catch {
-    return null;
-  }
 }
 
 export function IssueDetailNavigationGuard({
@@ -170,7 +132,7 @@ export function IssueDetailNavigationGuard({
   const requestNavigate = useCallback(
     (href: string) => {
       requestLeave(() => {
-        router.push(href);
+        if (!signOutIfLeadsThere(href)) router.push(href);
       });
     },
     [requestLeave, router],
@@ -286,6 +248,8 @@ export function IssueDetailNavigationGuard({
           setConfirmOpen(true);
         }}
       >
+        {/* Three answers, and Discard and Save act on the press, before the field below is left. */}
+        {/* oxlint-disable-next-line hyperlocalise/dialog-shape */}
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>
@@ -305,6 +269,7 @@ export function IssueDetailNavigationGuard({
               onPointerDown={() => panelRef.current?.beginCloseConfirm()}
               onClick={handleDiscard}
             >
+              <ArrowCounterClockwiseIcon data-icon="inline-start" />
               <FormattedMessage {...messages.unsavedChangesDiscard} />
             </Button>
             <Button
@@ -312,6 +277,7 @@ export function IssueDetailNavigationGuard({
               onPointerDown={() => panelRef.current?.beginCloseConfirm()}
               onClick={() => void handleSaveAndLeave()}
             >
+              <FloppyDiskIcon data-icon="inline-start" />
               <FormattedMessage {...messages.unsavedChangesSave} />
             </Button>
           </AlertDialogFooter>

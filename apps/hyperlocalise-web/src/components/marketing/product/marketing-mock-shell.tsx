@@ -16,6 +16,7 @@ import type { ReactNode } from "react";
 import Image from "next/image";
 
 import { cn } from "@/lib/primitives/cn";
+import { Box } from "@/components/ui/layout/box";
 
 export type MarketingMockVariant = "full" | "embedded";
 export type MarketingMockMeshPosition = "left" | "right";
@@ -28,6 +29,7 @@ export function MarketingMockShell({
   priority = false,
   variant = "full",
   meshPosition = "left",
+  showMesh = true,
   className,
 }: {
   visual: ReactNode;
@@ -37,6 +39,7 @@ export function MarketingMockShell({
   priority?: boolean;
   variant?: MarketingMockVariant;
   meshPosition?: MarketingMockMeshPosition;
+  showMesh?: boolean;
   className?: string;
 }) {
   const showSidebar = variant === "full" && sidebar && !aside;
@@ -49,28 +52,37 @@ export function MarketingMockShell({
       className={cn(
         "relative min-h-[20rem] overflow-hidden",
         isSplit ? "border-b border-border md:min-h-[24rem] md:border-b-0" : "min-h-[22rem]",
-        meshOnRight && isSplit && "md:border-l md:border-border",
+        meshOnRight && isSplit && "md:border-s md:border-border",
       )}
     >
-      <Image
-        src={meshSrc}
-        alt=""
-        aria-hidden
-        fill
-        priority={priority}
-        sizes={isSplit ? "(min-width: 768px) 36rem, 100vw" : "100vw"}
-        className="pointer-events-none object-cover object-center"
-      />
-      {isSplit ? (
+      {showMesh ? (
+        <Image
+          src={meshSrc}
+          alt=""
+          aria-hidden
+          fill
+          priority={priority}
+          sizes={isSplit ? "(min-width: 768px) 36rem, 100vw" : "100vw"}
+          className="pointer-events-none object-cover object-center"
+        />
+      ) : (
+        <div aria-hidden className="absolute inset-0 bg-muted-faint" />
+      )}
+      {showMesh && isSplit ? (
         <div
           aria-hidden
           className={cn(
-            "pointer-events-none absolute inset-y-0 bg-gradient-to-r from-transparent to-background",
-            meshOnRight ? "left-0 w-16 md:w-24" : "right-0 w-16 md:w-24",
+            "pointer-events-none absolute inset-y-0 bg-gradient-to-r from-transparent to-background rtl:bg-gradient-to-l",
+            meshOnRight ? "start-0 w-16 md:w-24" : "end-0 w-16 md:w-24",
           )}
         />
       ) : null}
-      <div className="relative flex h-full items-center p-5 sm:p-7 lg:p-8">{visual}</div>
+      <div
+        data-slot="marketing-mock-visual"
+        className="relative flex h-full items-center p-5 sm:p-7 lg:p-8"
+      >
+        {visual}
+      </div>
     </div>
   );
 
@@ -79,13 +91,15 @@ export function MarketingMockShell({
       {aside}
     </div>
   ) : showSidebar ? (
-    <div className="relative bg-background">{sidebar}</div>
+    <Box position="relative" background="canvas">
+      {sidebar}
+    </Box>
   ) : null;
 
   return (
     <div
       className={cn(
-        "overflow-hidden rounded-xl border border-border bg-background shadow-2xl shadow-gray-alpha-100",
+        "overflow-hidden rounded-xl border border-border bg-background shadow-floating",
         className,
       )}
     >

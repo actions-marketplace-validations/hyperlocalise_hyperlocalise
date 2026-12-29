@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/antihax/optional"
+	"github.com/hyperlocalise/hyperlocalise/internal/tmsapi"
 	phraseapi "github.com/phrase/phrase-go/v4"
 )
 
@@ -125,12 +126,12 @@ func (c *HTTPClient) uploadSourceFile(ctx context.Context, token, projectID, fil
 		if upload, ok := successfulUploadFromError(resp, err); ok {
 			return upload, nil
 		}
-		if !shouldRetry(apiResponseHTTPResponse(resp), err) || attempt >= maxRetries {
+		if !tmsapi.ShouldRetry(apiResponseHTTPResponse(resp), err) || attempt >= maxRetries {
 			return phraseapi.Upload{}, phraseAPIError("POST", fmt.Sprintf("/projects/%s/uploads", projectID), resp, err)
 		}
-		delay := retryDelay(attempt, apiResponseHTTPResponse(resp))
+		delay := tmsapi.RetryDelay(attempt, apiResponseHTTPResponse(resp))
 		attempt++
-		if err := sleepWithContext(ctx, delay); err != nil {
+		if err := tmsapi.Sleep(ctx, delay); err != nil {
 			return phraseapi.Upload{}, err
 		}
 	}
@@ -149,18 +150,23 @@ func (c *HTTPClient) uploadSourceFileAttempt(ctx context.Context, projectID, fil
 }
 
 func successfulUploadFromError(resp *phraseapi.APIResponse, err error) (phraseapi.Upload, bool) {
+	return decodeSuccessfulAPIBody[phraseapi.Upload](resp, err)
+}
+
+func decodeSuccessfulAPIBody[T any](resp *phraseapi.APIResponse, err error) (T, bool) {
+	var zero T
 	if resp == nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return phraseapi.Upload{}, false
+		return zero, false
 	}
 	bodyErr, ok := err.(interface{ Body() []byte })
 	if !ok || len(bodyErr.Body()) == 0 {
-		return phraseapi.Upload{}, false
+		return zero, false
 	}
-	var upload phraseapi.Upload
-	if err := json.Unmarshal(bodyErr.Body(), &upload); err != nil {
-		return phraseapi.Upload{}, false
+	var value T
+	if json.Unmarshal(bodyErr.Body(), &value) != nil {
+		return zero, false
 	}
-	return upload, true
+	return value, true
 }
 
 func apiResponseHTTPResponse(resp *phraseapi.APIResponse) *http.Response {
@@ -201,7 +207,7 @@ func sourceUploadResultFromPhrase(upload phraseapi.Upload) SourceUploadResult {
 func joinTrimmed(values []string) string {
 	trimmed := make([]string, 0, len(values))
 	for _, value := range values {
-		for _, part := range strings.Split(value, ",") {
+		for part := range strings.SplitSeq(value, ",") {
 			if s := strings.TrimSpace(part); s != "" {
 				trimmed = append(trimmed, s)
 			}

@@ -10,7 +10,7 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { makeAutoObservable } from "mobx";
+import { makeAutoObservable, observableRef } from "mobx";
 
 import type { NavigationGroup } from "@/components/app-shell/navigation-config";
 
@@ -20,17 +20,36 @@ export type NavigationProjectContext = {
   projectName?: string;
 };
 
+export type NavigationDomainContext = {
+  organizationSlug: string;
+  linkedDomainId: string;
+  domainName?: string;
+};
+
+export type NavigationCustomOptions = {
+  projectContext?: NavigationProjectContext;
+  domainContext?: NavigationDomainContext;
+};
+
 export type NavigationCustomState = {
   groups: readonly NavigationGroup[];
   projectContext?: NavigationProjectContext;
+  domainContext?: NavigationDomainContext;
 };
 
 export class NavigationStore {
   mode: "route" | "custom" = "route";
   customState: NavigationCustomState | null = null;
 
-  constructor(private readonly defaultGroups: readonly NavigationGroup[]) {
-    makeAutoObservable(this, {}, { autoBind: true });
+  constructor(readonly defaultGroups: readonly NavigationGroup[]) {
+    makeAutoObservable(
+      this,
+      {
+        defaultGroups: false,
+        customState: observableRef,
+      },
+      { autoBind: true },
+    );
   }
 
   get defaultNavigationGroups(): readonly NavigationGroup[] {
@@ -49,12 +68,17 @@ export class NavigationStore {
     return this.customState?.projectContext ?? null;
   }
 
-  setCustomNavigation(
-    groups: readonly NavigationGroup[],
-    projectContext?: NavigationProjectContext,
-  ) {
+  get activeDomainContext(): NavigationDomainContext | null {
+    return this.customState?.domainContext ?? null;
+  }
+
+  setCustomNavigation(groups: readonly NavigationGroup[], options?: NavigationCustomOptions) {
     this.mode = "custom";
-    this.customState = { groups, projectContext };
+    this.customState = {
+      groups,
+      projectContext: options?.projectContext,
+      domainContext: options?.domainContext,
+    };
   }
 
   clearCustomMode() {

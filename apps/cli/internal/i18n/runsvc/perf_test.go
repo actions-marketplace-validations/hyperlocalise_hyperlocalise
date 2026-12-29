@@ -125,8 +125,7 @@ func BenchmarkRunLargeBatch(b *testing.B) {
 		b.Run(bm.name, func(b *testing.B) {
 			svc := benchmarkRunService(150, 2)
 			b.ReportAllocs()
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				_, err := svc.Run(context.Background(), Input{
 					Force:                     true,
 					Workers:                   4,
@@ -239,7 +238,7 @@ func benchmarkRunService(entryCount, localeCount int) *Service {
 			return nil, filepath.ErrBadPattern
 		}
 	}
-	svc.writeFile = func(_ string, _ []byte) error { return nil }
+	svc.writeFile = serialWriteFile(func(_ string, _ []byte) error { return nil })
 	svc.saveLock = func(_ string, _ lockfile.File) error { return nil }
 	svc.translate = func(_ context.Context, req translator.Request) (string, error) {
 		if req.TargetLanguage == "en" && strings.Contains(req.SystemPrompt, "translation memory notes") {

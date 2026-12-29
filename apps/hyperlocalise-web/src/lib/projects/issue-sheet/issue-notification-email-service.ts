@@ -10,14 +10,18 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { and, asc, eq, inArray, isNull, lte } from "drizzle-orm";
-import { alias } from "drizzle-orm/pg-core";
+import { and, asc, eq, inArray, isNull, lte, min } from "drizzle-orm";
 import { render } from "@react-email/render";
 
+import { VENDOR_TASK_UPDATES_HASH } from "@/api/auth/vendor-access";
+import { EMAIL_IMAGES_PATH } from "@/lib/brand/brand-assets";
 import { db, schema, type DatabaseClient } from "@/lib/database/client";
-import type { IssueNotificationType } from "@/lib/database/schema/issue-sheet";
+import type { UserNotificationEmailFormat } from "@/lib/database/schema/issue-sheet";
 import { env } from "@/lib/env";
 import { createLogger } from "@/lib/log";
+import { lastDailyDigestAt, NOTIFICATIONS_SENT_AT_ONCE } from "@/lib/notifications/daily-digest";
+import { emailTextFor } from "@/lib/notifications/notification-email-texts";
+import { loadNotificationEmailTexts } from "@/lib/notifications/load-notification-email-texts";
 import { userNotificationPreferencesService } from "@/lib/notifications/user-notification-preferences-service";
 import { mapWithConcurrency } from "@/lib/primitives/map-with-concurrency/map-with-concurrency";
 import { err, ok, type Result } from "@/lib/primitives/result/results";
@@ -28,19 +32,36 @@ import type {
 import {
   IssueInboxNotificationsEmail,
   issueInboxNotificationsPlainText,
-  issueInboxNotificationsSubject,
-  type EmailNotificationItem,
 } from "@/emails/issue-inbox-notifications-email";
+import {
+  createEmailCopy,
+  openInboxLabel,
+  openMyJobsLabel,
+} from "@/emails/issue-inbox-notifications-copy";
+import { withOwnText } from "@/emails/own-email-text";
+import { getIntlShape } from "@/lib/app-i18n/intl";
 import { createIssueNotificationEmailQueue } from "@/workflows/adapters";
 
-import { userHasIssueProjectAccess } from "./issue-sheet-assignee";
+import {
+  emailReader,
+  inboxUrl,
+  knownTimeZone,
+  loadNotificationRows,
+  partitionByChoice,
+  partitionByProjectAccess,
+  publicAppOrigin,
+  toEmailItem,
+  vendorHomeUrl,
+  type NotificationRow,
+} from "./issue-notification-rows";
+import { issueNotificationSlackService } from "./issue-notification-slack-service";
 
 const logger = createLogger("issue-notification-email-service");
-const recipientUsers = alias(schema.users, "issue_notification_recipient_users");
-const actorUsers = alias(schema.users, "issue_notification_actor_users");
 
 const DIGEST_MIN_AGE_MS = 5 * 60 * 1000;
 const DIGEST_BATCH_CAP = 50;
+/** More than this in one day goes out with the next run of the cron. */
+const DAILY_DIGEST_CAP = 200;
 const DIGEST_USER_CONCURRENCY = 5;
 
 type EmailEnqueueError = {
@@ -48,84 +69,12 @@ type EmailEnqueueError = {
   message: string;
 };
 
-type NotificationEmailRow = {
-  id: string;
-  organizationId: string;
-  organizationSlug: string | null;
-  projectId: string;
-  issueId: string;
-  type: IssueNotificationType;
-  payload: {
-    issueTitle: string;
-    projectId: string;
-    commentExcerpt?: string;
-  };
-  recipientUserId: string;
-  recipientEmail: string;
-  readAt: Date | null;
-  emailedAt: Date | null;
-  createdAt: Date;
-  actorFirstName: string | null;
-  actorLastName: string | null;
-  actorEmail: string | null;
-  actorAvatarUrl: string | null;
-};
-
-function publicAppOrigin(): string {
-  return env.HYPERLOCALISE_PUBLIC_APP_URL ?? "http://localhost:3000";
+export function emailImagesUrl(): string {
+  return `${publicAppOrigin()}${EMAIL_IMAGES_PATH}`;
 }
 
-function brandLogoUrl(): string {
-  return `${publicAppOrigin()}/images/logo.png`;
-}
-
-function inboxUrl(organizationSlug: string): string {
-  return `${publicAppOrigin()}/org/${encodeURIComponent(organizationSlug)}/inbox`;
-}
-
-function notificationUrl(organizationSlug: string, notificationId: string): string {
-  return `${inboxUrl(organizationSlug)}/notifications/${encodeURIComponent(notificationId)}`;
-}
-
-function unsubscribeUrl(organizationSlug: string): string {
+export function unsubscribeUrl(organizationSlug: string): string {
   return `${publicAppOrigin()}/org/${encodeURIComponent(organizationSlug)}/settings/account#notifications`;
-}
-
-function formatActorName(row: {
-  actorFirstName: string | null;
-  actorLastName: string | null;
-  actorEmail: string | null;
-}): string {
-  const name = [row.actorFirstName, row.actorLastName].filter(Boolean).join(" ");
-  return name || row.actorEmail || "Someone";
-}
-
-function actorInitials(name: string): string {
-  const parts = name.trim().split(/\s+/).filter(Boolean);
-  if (parts.length >= 2) {
-    return `${parts[0]![0] ?? ""}${parts[1]![0] ?? ""}`.toUpperCase();
-  }
-  return name.slice(0, 2).toUpperCase() || "?";
-}
-
-function issueLabel(issueId: string): string {
-  return issueId.replaceAll("-", "").slice(0, 8).toUpperCase();
-}
-
-function toEmailItem(row: NotificationEmailRow, organizationSlug: string): EmailNotificationItem {
-  const actorName = formatActorName(row);
-  return {
-    id: row.id,
-    type: row.type,
-    issueId: row.issueId,
-    issueTitle: row.payload.issueTitle,
-    issueLabel: issueLabel(row.issueId),
-    actorName,
-    actorAvatarUrl: row.actorAvatarUrl,
-    actorInitials: actorInitials(actorName),
-    actionHref: notificationUrl(organizationSlug, row.id),
-    excerpt: row.payload.commentExcerpt ?? null,
-  };
 }
 
 export class IssueNotificationEmailService {
@@ -135,14 +84,21 @@ export class IssueNotificationEmailService {
   ) {}
 
   /**
-   * Prepare immediate emails and push them onto the Vercel Workflow queue.
-   * Awaited so serverless requests do not finish before enqueue completes.
+   * Sends the Slack messages, prepares immediate emails and pushes them onto the Vercel Workflow
+   * queue. Awaited so serverless requests do not finish before enqueue completes.
    */
   async scheduleImmediateDelivery(notificationIds: string[]): Promise<void> {
     if (notificationIds.length === 0) {
       return;
     }
 
+    await Promise.all([
+      this.scheduleImmediateEmail(notificationIds),
+      issueNotificationSlackService.scheduleDelivery(notificationIds),
+    ]);
+  }
+
+  private async scheduleImmediateEmail(notificationIds: string[]): Promise<void> {
     try {
       await this.deliverImmediate(notificationIds);
     } catch (error) {
@@ -161,22 +117,56 @@ export class IssueNotificationEmailService {
     notificationIds: string[],
     database: DatabaseClient = this.database,
   ): Promise<void> {
-    const rows = await this.loadNotificationRows(notificationIds, database);
+    const rows = await loadNotificationRows(notificationIds, database);
     const open = rows.filter((row) => row.readAt == null && row.emailedAt == null);
     if (open.length === 0) {
       return;
     }
 
-    const { accessible, inaccessible } = await this.partitionByProjectAccess(open, database);
-    await this.suppressEmailForInaccessible(
+    // Preferences first: most people do not want immediate email, and their rows should not
+    // cost a project access check each (the digest tick handles them).
+    const openByRecipient = new Map<string, NotificationRow[]>();
+    for (const row of open) {
+      const list = openByRecipient.get(row.recipientUserId) ?? [];
+      list.push(row);
+      openByRecipient.set(row.recipientUserId, list);
+    }
+    const wanted: NotificationRow[] = [];
+    const formats = new Map<string, UserNotificationEmailFormat>();
+    await mapWithConcurrency(
+      [...openByRecipient.entries()],
+      DIGEST_USER_CONCURRENCY,
+      async ([recipientUserId, recipientRows]) => {
+        const prefs = await userNotificationPreferencesService.getForUser(
+          recipientUserId,
+          database,
+        );
+        if (!prefs.emailEnabled) return;
+        const now = recipientRows.filter(
+          ({ type }) =>
+            prefs.emailFormat === "immediate" ||
+            (prefs.emailFormat === "daily" && NOTIFICATIONS_SENT_AT_ONCE.has(type)),
+        );
+        wanted.push(...now);
+        formats.set(recipientUserId, prefs.emailFormat);
+      },
+    );
+    const chosen = await this.keepChosen(wanted, database);
+    if (chosen.length === 0) {
+      return;
+    }
+
+    const { accessible, inaccessible } = await partitionByProjectAccess(chosen, database);
+    await this.suppressEmail(
       inaccessible.map((row) => row.id),
+      "without project access",
       database,
     );
     if (accessible.length === 0) {
       return;
     }
 
-    const byRecipient = new Map<string, NotificationEmailRow[]>();
+    const byRecipient = new Map<string, NotificationRow[]>();
     for (const row of accessible) {
       const list = byRecipient.get(row.recipientUserId) ?? [];
       list.push(row);
@@ -187,16 +177,9 @@ export class IssueNotificationEmailService {
       [...byRecipient.entries()],
       DIGEST_USER_CONCURRENCY,
       async ([recipientUserId, recipientRows]) => {
-        const prefs = await userNotificationPreferencesService.getForUser(
-          recipientUserId,
-          database,
-        );
-        if (!prefs.emailEnabled || prefs.emailFormat !== "immediate") {
-          return;
-        }
-
         for (const row of recipientRows) {
-          const result = await this.enqueueEmailForRows([row], "immediate", database);
+          const format = formats.get(recipientUserId) ?? "immediate";
+          const result = await this.enqueueEmailForRows([row], format, database);
           if (!result.ok) {
             logger.warn(
               {
@@ -213,12 +196,72 @@ export class IssueNotificationEmailService {
     );
   }
 
-  async runDigestTick(database: DatabaseClient = this.database): Promise<{
+  /** What the daily emails that are due now hold, by reader. */
+  private async findDailyDigests(
+    now: Date,
+    database: DatabaseClient,
+  ): Promise<Map<string, string[]>> {
+    const notifications = schema.issueNotifications;
+    const open = and(isNull(notifications.readAt), isNull(notifications.emailedAt));
+    const readers = await database
+      .select({
+        userId: notifications.recipientUserId,
+        timeZone: schema.userPreferences.timezone,
+        oldest: min(notifications.createdAt),
+      })
+      .from(notifications)
+      .innerJoin(
+        schema.userNotificationPreferences,
+        eq(schema.userNotificationPreferences.userId, notifications.recipientUserId),
+      )
+      .leftJoin(
+        schema.userPreferences,
+        eq(schema.userPreferences.userId, notifications.recipientUserId),
+      )
+      .where(
+        and(
+          open,
+          eq(schema.userNotificationPreferences.emailEnabled, true),
+          eq(schema.userNotificationPreferences.emailFormat, "daily"),
+        ),
+      )
+      .groupBy(notifications.recipientUserId, schema.userPreferences.timezone);
+
+    const digests = new Map<string, string[]>();
+    await mapWithConcurrency(readers, DIGEST_USER_CONCURRENCY, async (reader) => {
+      const until = lastDailyDigestAt(now, knownTimeZone(reader.timeZone));
+      if (!reader.oldest || reader.oldest > until) return;
+      const rows = await database
+        .select({ id: notifications.id })
+        .from(notifications)
+        .where(
+          and(
+            open,
+            eq(notifications.recipientUserId, reader.userId),
+            lte(notifications.createdAt, until),
+          ),
+        )
+        .orderBy(asc(notifications.createdAt))
+        .limit(DAILY_DIGEST_CAP);
+      digests.set(
+        reader.userId,
+        rows.map(({ id }) => id),
+      );
+    });
+    return digests;
+  }
+
+  async runDigestTick(
+    database: DatabaseClient = this.database,
+    now = new Date(),
+  ): Promise<{
     recipientsProcessed: number;
+    /** People whose digest hit an error. Their notifications wait for the next run. */
+    recipientsFailed: number;
     emailsEnqueued: number;
     notificationsQueued: number;
   }> {
-    const cutoff = new Date(Date.now() - DIGEST_MIN_AGE_MS);
+    const cutoff = new Date(now.getTime() - DIGEST_MIN_AGE_MS);
     const candidateRows = await database
       .select({
         id: schema.issueNotifications.id,
@@ -241,10 +284,6 @@ export class IssueNotificationEmailService {
       .orderBy(asc(schema.issueNotifications.createdAt))
       .limit(500);
 
-    if (candidateRows.length === 0) {
-      return { recipientsProcessed: 0, emailsEnqueued: 0, notificationsQueued: 0 };
-    }
-
     const byRecipient = new Map<string, string[]>();
     for (const row of candidateRows) {
       const list = byRecipient.get(row.recipientUserId) ?? [];
@@ -254,106 +293,118 @@ export class IssueNotificationEmailService {
       byRecipient.set(row.recipientUserId, list);
     }
 
+    // Each person has one format, so nobody is in both lists.
+    const daily = await this.findDailyDigests(now, database);
+    const digests = [
+      ...[...byRecipient].map(([userId, ids]) => ({ userId, ids, format: "digest" as const })),
+      ...[...daily].map(([userId, ids]) => ({ userId, ids, format: "daily" as const })),
+    ];
+
+    let recipientsFailed = 0;
     let emailsEnqueued = 0;
     let notificationsQueued = 0;
 
-    await mapWithConcurrency(
-      [...byRecipient.entries()],
-      DIGEST_USER_CONCURRENCY,
-      async ([recipientUserId, notificationIds]) => {
-        const prefs = await userNotificationPreferencesService.getForUser(
-          recipientUserId,
-          database,
+    const sendDigest = async ({ userId, ids, format }: (typeof digests)[number]) => {
+      const prefs = await userNotificationPreferencesService.getForUser(userId, database);
+      if (!prefs.emailEnabled || prefs.emailFormat !== format) {
+        return;
+      }
+
+      const rows = await loadNotificationRows(ids, database);
+      const open = await this.keepChosen(
+        rows.filter((row) => row.readAt == null && row.emailedAt == null),
+        database,
+      );
+      if (open.length === 0) {
+        return;
+      }
+
+      const { accessible, inaccessible } = await partitionByProjectAccess(open, database);
+      await this.suppressEmail(
+        inaccessible.map((row) => row.id),
+        "without project access",
+        database,
+      );
+      if (accessible.length === 0) {
+        return;
+      }
+
+      // One digest email per organization — never mix tenant content or inbox URLs.
+      const byOrganization = new Map<string, NotificationRow[]>();
+      for (const row of accessible) {
+        const list = byOrganization.get(row.organizationId) ?? [];
+        list.push(row);
+        byOrganization.set(row.organizationId, list);
+      }
+
+      for (const orgRows of byOrganization.values()) {
+        const result = await this.enqueueEmailForRows(orgRows, format, database);
+        if (result.ok) {
+          emailsEnqueued += 1;
+          notificationsQueued += orgRows.length;
+        } else {
+          logger.warn(
+            {
+              notificationCount: orgRows.length,
+              code: result.error.code,
+              message: result.error.message,
+            },
+            "digest issue notification email enqueue skipped",
+          );
+        }
+      }
+    };
+
+    // An error for one person does not stop the digests of the others.
+    await mapWithConcurrency(digests, DIGEST_USER_CONCURRENCY, async (digest) => {
+      try {
+        await sendDigest(digest);
+      } catch (error) {
+        recipientsFailed += 1;
+        logger.error(
+          {
+            recipientUserId: digest.userId,
+            errorName: error instanceof Error ? error.name : "unknown",
+          },
+          "digest for one recipient failed",
         );
-        if (!prefs.emailEnabled || prefs.emailFormat !== "digest") {
-          return;
-        }
-
-        const rows = await this.loadNotificationRows(notificationIds, database);
-        const open = rows.filter((row) => row.readAt == null && row.emailedAt == null);
-        if (open.length === 0) {
-          return;
-        }
-
-        const { accessible, inaccessible } = await this.partitionByProjectAccess(open, database);
-        await this.suppressEmailForInaccessible(
-          inaccessible.map((row) => row.id),
-          database,
-        );
-        if (accessible.length === 0) {
-          return;
-        }
-
-        // One digest email per organization — never mix tenant content or inbox URLs.
-        const byOrganization = new Map<string, NotificationEmailRow[]>();
-        for (const row of accessible) {
-          const list = byOrganization.get(row.organizationId) ?? [];
-          list.push(row);
-          byOrganization.set(row.organizationId, list);
-        }
-
-        for (const orgRows of byOrganization.values()) {
-          const result = await this.enqueueEmailForRows(orgRows, "digest", database);
-          if (result.ok) {
-            emailsEnqueued += 1;
-            notificationsQueued += orgRows.length;
-          } else {
-            logger.warn(
-              {
-                notificationCount: orgRows.length,
-                code: result.error.code,
-                message: result.error.message,
-              },
-              "digest issue notification email enqueue skipped",
-            );
-          }
-        }
-      },
-    );
+      }
+    });
 
     return {
-      recipientsProcessed: byRecipient.size,
+      recipientsProcessed: digests.length,
+      recipientsFailed,
       emailsEnqueued,
       notificationsQueued,
     };
   }
 
   /**
-   * Inbox list/get hide notifications for projects the recipient cannot access.
-   * Email must apply the same gate — otherwise mention/watch rows leak issue titles
-   * and comment excerpts across team boundaries, and inaccessible rows can stall digest.
+   * The notifications whose reader wants them by email, by group and by project. The others are
+   * marked as emailed: they don't fill the next digests, and don't all arrive once someone turns
+   * their group on again.
    */
-  private async partitionByProjectAccess(
-    rows: NotificationEmailRow[],
+  private async keepChosen(
+    rows: NotificationRow[],
     database: DatabaseClient,
-  ): Promise<{ accessible: NotificationEmailRow[]; inaccessible: NotificationEmailRow[] }> {
-    const accessible: NotificationEmailRow[] = [];
-    const inaccessible: NotificationEmailRow[] = [];
-
-    await mapWithConcurrency(rows, DIGEST_USER_CONCURRENCY, async (row) => {
-      const hasAccess = await userHasIssueProjectAccess({
-        organizationId: row.organizationId,
-        projectId: row.projectId,
-        userId: row.recipientUserId,
-        database,
-      });
-      if (hasAccess) {
-        accessible.push(row);
-      } else {
-        inaccessible.push(row);
-      }
-    });
-
-    return { accessible, inaccessible };
+  ): Promise<NotificationRow[]> {
+    const { chosen, unwantedIds } = await partitionByChoice(
+      rows,
+      ({ emailOff = [] }) => emailOff,
+      database,
+    );
+    await this.suppressEmail(unwantedIds, "turned off by their readers", database);
+    return chosen;
   }
 
   /**
-   * Mark inaccessible rows emailed so digest candidates advance. Without this, up to
-   * DIGEST_BATCH_CAP inaccessible rows can occupy every tick forever and starve
+   * Mark rows that must not be emailed as emailed so digest candidates advance. Without this, up to
+   * DIGEST_BATCH_CAP of them can occupy every tick forever and starve
    * deliverable notifications for that user.
    */
-  private async suppressEmailForInaccessible(
+  private async suppressEmail(
     notificationIds: string[],
+    reason: string,
     database: DatabaseClient,
   ): Promise<void> {
     if (notificationIds.length === 0) {
@@ -371,61 +422,12 @@ export class IssueNotificationEmailService {
         ),
       );
 
-    logger.info(
-      { count: notificationIds.length },
-      "suppressed issue notification email for recipients without project access",
-    );
-  }
-
-  private async loadNotificationRows(
-    notificationIds: string[],
-    database: DatabaseClient,
-  ): Promise<NotificationEmailRow[]> {
-    if (notificationIds.length === 0) {
-      return [];
-    }
-
-    const rows = await database
-      .select({
-        id: schema.issueNotifications.id,
-        organizationId: schema.issueNotifications.organizationId,
-        organizationSlug: schema.organizations.slug,
-        projectId: schema.issueNotifications.projectId,
-        issueId: schema.issueNotifications.issueId,
-        type: schema.issueNotifications.type,
-        payload: schema.issueNotifications.payload,
-        recipientUserId: schema.issueNotifications.recipientUserId,
-        recipientEmail: recipientUsers.email,
-        readAt: schema.issueNotifications.readAt,
-        emailedAt: schema.issueNotifications.emailedAt,
-        createdAt: schema.issueNotifications.createdAt,
-        actorFirstName: actorUsers.firstName,
-        actorLastName: actorUsers.lastName,
-        actorEmail: actorUsers.email,
-        actorAvatarUrl: actorUsers.avatarUrl,
-      })
-      .from(schema.issueNotifications)
-      .innerJoin(
-        schema.organizations,
-        eq(schema.issueNotifications.organizationId, schema.organizations.id),
-      )
-      .innerJoin(recipientUsers, eq(schema.issueNotifications.recipientUserId, recipientUsers.id))
-      .leftJoin(actorUsers, eq(schema.issueNotifications.actorUserId, actorUsers.id))
-      .where(inArray(schema.issueNotifications.id, notificationIds));
-
-    return rows.map((row) => ({
-      ...row,
-      type: row.type,
-      actorFirstName: row.actorFirstName ?? null,
-      actorLastName: row.actorLastName ?? null,
-      actorEmail: row.actorEmail ?? null,
-      actorAvatarUrl: row.actorAvatarUrl ?? null,
-    }));
+    logger.info({ count: notificationIds.length, reason }, "suppressed issue notification email");
   }
 
   private async enqueueEmailForRows(
-    rows: NotificationEmailRow[],
-    emailFormat: "digest" | "immediate",
+    rows: NotificationRow[],
+    emailFormat: UserNotificationEmailFormat,
     database: DatabaseClient,
   ): Promise<Result<{ ids: string[] }, EmailEnqueueError>> {
     if (rows.length === 0) {
@@ -483,13 +485,40 @@ export class IssueNotificationEmailService {
       return err({ code: "skipped", message: "Notifications already read or emailed." });
     }
 
-    const items = sendable.map((row) => toEmailItem(row, organizationSlug));
+    const reader = emailReader(sendable[0]!);
+    const intl = getIntlShape(reader.locale);
+    const copy = createEmailCopy(reader);
+    const ownTexts = await loadNotificationEmailTexts(
+      {
+        organizationId: rows[0]!.organizationId,
+        types: [...new Set(sendable.map((row) => row.type))],
+        locale: reader.locale,
+      },
+      database,
+    );
+    const items = sendable.map((row) =>
+      withOwnText(toEmailItem(row, organizationSlug, intl), {
+        text: emailTextFor(ownTexts, row.type, reader.locale),
+        copy,
+        recipient: row.recipientFirstName?.trim() || row.recipientEmail,
+        project: row.projectName,
+        workspace: row.organizationName,
+      }),
+    );
+    const isVendor = sendable[0]!.recipientIsVendor;
+    const now = new Date();
     const emailProps = {
-      unreadCount: items.length,
       notifications: items,
-      inboxUrl: inboxUrl(organizationSlug),
-      unsubscribeUrl: unsubscribeUrl(organizationSlug),
-      brandLogoUrl: brandLogoUrl(),
+      workspaceName: rows[0]!.organizationName,
+      daily: emailFormat === "daily" && items.length > 1,
+      now,
+      reader,
+      inboxUrl: isVendor ? vendorHomeUrl(organizationSlug) : inboxUrl(organizationSlug),
+      inboxLabel: isVendor ? openMyJobsLabel(intl) : openInboxLabel(intl),
+      unsubscribeUrl: isVendor
+        ? `${vendorHomeUrl(organizationSlug)}${VENDOR_TASK_UPDATES_HASH}`
+        : unsubscribeUrl(organizationSlug),
+      imagesUrl: emailImagesUrl(),
     };
 
     try {
@@ -500,7 +529,7 @@ export class IssueNotificationEmailService {
         recipientUserId: rows[0]!.recipientUserId,
         emailFormat,
         to: recipientEmail,
-        subject: issueInboxNotificationsSubject(items.length),
+        subject: copy.subject(items, now),
         html,
         text,
         notificationIds: sendable.map((row) => row.id),

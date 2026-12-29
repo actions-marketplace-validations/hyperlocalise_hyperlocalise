@@ -36,8 +36,8 @@ export const navbarMessages = defineMessages({
     description: "Category heading above use-case links in the marketing navbar mega-menu",
   },
   navResourcesHeading: {
-    defaultMessage: "Resources",
-    id: "xEVW32kNCM",
+    defaultMessage: "Explore",
+    id: "pgDkQXMb01",
     description: "Category heading above resource links in the marketing navbar mega-menu",
   },
   navLegalHeading: {
@@ -49,6 +49,11 @@ export const navbarMessages = defineMessages({
     defaultMessage: "Blog",
     id: "Qmtq3rDIqg",
     description: "Marketing navbar link to the blog",
+  },
+  navIntegrations: {
+    defaultMessage: "Integrations",
+    id: "jyBKcmaw9B",
+    description: "Marketing navbar link to the integrations marketplace",
   },
   navPricing: {
     defaultMessage: "Pricing",
@@ -75,16 +80,6 @@ export const navbarMessages = defineMessages({
     id: "zuCO/3GiEh",
     description: "Marketing navbar link to product documentation",
   },
-  navCliDocs: {
-    defaultMessage: "CLI docs",
-    id: "PACHUU2LVi",
-    description: "Marketing navbar link to CLI documentation",
-  },
-  navGitHubAction: {
-    defaultMessage: "GitHub Action",
-    id: "siHRtHWO8x",
-    description: "Marketing navbar link to the Hyperlocalise GitHub Action",
-  },
   navGitHub: {
     defaultMessage: "GitHub",
     id: "H5oPOOVIIl",
@@ -92,8 +87,8 @@ export const navbarMessages = defineMessages({
   },
   navContact: {
     defaultMessage: "Contact",
-    id: "zstI+O20TZ",
-    description: "Marketing navbar link to contact email",
+    id: "IG9QdvGos0",
+    description: "Marketing navbar link to the contact page",
   },
   navTrustCenter: {
     defaultMessage: "Trust Center",
@@ -144,11 +139,6 @@ export const navbarMessages = defineMessages({
     defaultMessage: "Sign in",
     id: "mGCNboJK+t",
     description: "Marketing navbar button to sign in",
-  },
-  joinWaitlist: {
-    defaultMessage: "Request a Demo",
-    id: "w7U8I+r5dS",
-    description: "Marketing navbar call-to-action to request a demo",
   },
   dashboard: {
     defaultMessage: "Dashboard",

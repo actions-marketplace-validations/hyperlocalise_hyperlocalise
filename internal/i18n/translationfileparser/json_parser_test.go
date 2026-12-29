@@ -1,6 +1,7 @@
 package translationfileparser
 
 import (
+	"maps"
 	"strings"
 	"testing"
 )
@@ -127,62 +128,26 @@ func TestJSONParserFlattensObjectArraysToIndexedKeys(t *testing.T) {
 	}
 }
 
-func TestJSONParserRejectsUnsupportedArrayElements(t *testing.T) {
-	_, err := (JSONParser{}).Parse([]byte(`{
+func TestJSONParserSkipsNonTextArrayElements(t *testing.T) {
+	// Numbers, booleans and null in an array hold no text. As in objects, they
+	// are skipped, not a reason to refuse the file.
+	got, err := (JSONParser{}).Parse([]byte(`{
   "home": {
-    "steps": ["One", 2]
+    "steps": ["One", 2, true, null, "Three"]
   }
 }`))
-	if err == nil {
-		t.Fatalf("expected invalid array element error")
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	want := map[string]string{"home.steps[0]": "One", "home.steps[4]": "Three"}
+	if !maps.Equal(got, want) {
+		t.Fatalf("got %q, want %q", got, want)
 	}
 }
 
-func TestMarshalJSONRewritesNestedObjectArrays(t *testing.T) {
-	template := []byte(`{
-  "home": {
-    "steps": [
-      {"title": "One", "description": "First"},
-      {"title": "Two", "description": "Second"}
-    ]
-  }
-}`)
-
-	got, err := MarshalJSON(template, map[string]string{
-		"home.steps[0].title":       "Uno",
-		"home.steps[1].description": "Segundo",
-	})
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-
-	parsed, err := (JSONParser{}).Parse(got)
-	if err != nil {
-		t.Fatalf("parse marshaled output: %v", err)
-	}
-	if parsed["home.steps[0].title"] != "Uno" {
-		t.Fatalf("unexpected rewritten home.steps[0].title: %q", parsed["home.steps[0].title"])
-	}
-	if parsed["home.steps[0].description"] != "First" {
-		t.Fatalf("unexpected unchanged home.steps[0].description: %q", parsed["home.steps[0].description"])
-	}
-	if parsed["home.steps[1].title"] != "Two" {
-		t.Fatalf("unexpected unchanged home.steps[1].title: %q", parsed["home.steps[1].title"])
-	}
-	if parsed["home.steps[1].description"] != "Segundo" {
-		t.Fatalf("unexpected rewritten home.steps[1].description: %q", parsed["home.steps[1].description"])
-	}
-}
-
-func TestMarshalJSONPreservesHTMLSensitiveCharacters(t *testing.T) {
-	template := []byte(`{
-  "rich.example": {
-    "defaultMessage": "Use <tag>main</tag> or Review & approval"
-  }
-}`)
-
-	got, err := MarshalJSON(template, map[string]string{
-		"rich.example": "Use <tag>main</tag> or Review & approval",
+func TestMarshalJSONIndentPreservesHTMLSensitiveCharacters(t *testing.T) {
+	got, err := MarshalJSONIndent(map[string]any{
+		"rich.example": map[string]any{"defaultMessage": "Use <tag>main</tag> or Review & approval"},
 	})
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
@@ -191,6 +156,9 @@ func TestMarshalJSONPreservesHTMLSensitiveCharacters(t *testing.T) {
 	text := string(got)
 	if strings.Contains(text, `\u003`) || strings.Contains(text, `\u0026`) {
 		t.Fatalf("expected literal <, >, and &, got escaped output:\n%s", text)
+	}
+	if !strings.Contains(text, "Use <tag>main</tag> or Review & approval") {
+		t.Fatalf("expected literal message, got:\n%s", text)
 	}
 }
 

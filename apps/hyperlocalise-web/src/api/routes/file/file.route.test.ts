@@ -15,15 +15,14 @@ import "dotenv/config";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 
 import { eq } from "drizzle-orm";
-import { testClient } from "hono/testing";
 
 import { createApp } from "@/api/app";
 import { db, schema } from "@/lib/database/client";
 import { createStoredFile } from "@/lib/file-storage/records";
 import { createProjectTestFixture } from "../project/project.fixture";
 import type { ProjectResponse } from "../project/project.schema";
-import { createTeamTestFixture } from "../team/team.fixture";
-import type { TeamResponse } from "../team/team.schema";
+import { createTeamTestFixture } from "@/lib/teams/team.fixture";
+import type { TeamResponse } from "@/lib/teams/team.schema";
 import { createMemoryFileStorageAdapter } from "./file.fixture";
 import { maxEditorImageUploadBytes, maxEditorImageUploadRequestBytes } from "./file.schema";
 
@@ -46,9 +45,8 @@ vi.mock("@/api/auth/workos-session", async (importOriginal) => {
 
 const fileStorageAdapter = createMemoryFileStorageAdapter();
 const app = createApp({ fileStorageAdapter });
-const client = testClient(app);
-const projectFixture = createProjectTestFixture(client);
-const teamFixture = createTeamTestFixture(client);
+const projectFixture = createProjectTestFixture();
+const teamFixture = createTeamTestFixture();
 const {
   authHeadersFor,
   cleanup,
@@ -190,6 +188,37 @@ describe("file download route", () => {
     expect(response.status).toBe(404);
   });
 
+  it("rejects a request made through another organization's slug", async () => {
+    const identityA = createWorkosIdentity();
+    const identityB = createWorkosIdentity();
+    const headersA = await authHeadersFor(identityA);
+    const authContextA = globalThis.__testApiAuthContext!;
+
+    await authHeadersFor(identityB);
+    const orgIdB = globalThis.__testApiAuthContext!.activeOrganization.localOrganizationId;
+    const file = await createStoredFile({
+      organizationId: orgIdB,
+      role: "source",
+      sourceKind: "chat_upload",
+      filename: "source.json",
+      contentType: "application/json",
+      content: Buffer.from("secret"),
+      adapter: fileStorageAdapter,
+    });
+
+    globalThis.__testApiAuthContext = authContextA;
+    const response = await app.request(
+      `/api/orgs/${identityB.organization.slug}/files/${file.id}`,
+      {
+        method: "GET",
+        headers: headersA,
+      },
+    );
+
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ error: "organization_slug_unresolvable" });
+  });
+
   it("returns 404 when a member downloads another user's workspace file", async () => {
     const uploader = createWorkosIdentityWithRole("member");
     const requester = createWorkosIdentityForOrganization(uploader.organization, "member");
@@ -262,18 +291,12 @@ describe("file download route", () => {
     expect(teamBetaResponse.status).toBe(201);
     const teamBetaBody = (await teamBetaResponse.json()) as TeamResponse;
 
-    const betaProjectResponse = await client.api.orgs[":organizationSlug"].projects.$post(
-      {
-        param: { organizationSlug: admin.organization.slug ?? "missing-slug" },
-        json: {
-          name: "Beta Project",
-          teamId: teamBetaBody.team.id,
-          sourceLocale: "en-US",
-          targetLocales: ["fr-FR"],
-        },
-      },
-      { headers: await authHeadersFor(admin) },
-    );
+    const betaProjectResponse = await projectFixture.createProjectViaApi(admin, {
+      name: "Beta Project",
+      teamId: teamBetaBody.team.id,
+      sourceLocale: "en-US",
+      targetLocales: ["fr-FR"],
+    });
     expect(betaProjectResponse.status).toBe(201);
     const betaProjectBody = (await betaProjectResponse.json()) as ProjectResponse;
 
@@ -327,18 +350,12 @@ describe("file download route", () => {
       role: "member",
     });
 
-    const projectResponse = await client.api.orgs[":organizationSlug"].projects.$post(
-      {
-        param: { organizationSlug: admin.organization.slug ?? "missing-slug" },
-        json: {
-          name: "Team Files Project",
-          teamId: teamBody.team.id,
-          sourceLocale: "en-US",
-          targetLocales: ["fr-FR"],
-        },
-      },
-      { headers: await authHeadersFor(admin) },
-    );
+    const projectResponse = await projectFixture.createProjectViaApi(admin, {
+      name: "Team Files Project",
+      teamId: teamBody.team.id,
+      sourceLocale: "en-US",
+      targetLocales: ["fr-FR"],
+    });
     expect(projectResponse.status).toBe(201);
     const projectBody = (await projectResponse.json()) as ProjectResponse;
 
@@ -368,6 +385,103 @@ describe("file download route", () => {
 });
 
 describe("file upload route", () => {
+  it("keeps a chat's files to the people who can open the chat", async () => {
+    const admin = createWorkosIdentityWithRole("admin");
+    const owner = createWorkosIdentityForOrganization(admin.organization, "member");
+    const teammate = createWorkosIdentityForOrganization(admin.organization, "member");
+    await authHeadersFor(admin);
+    const organizationId = globalThis.__testApiAuthContext!.activeOrganization.localOrganizationId;
+    await authHeadersFor(teammate);
+    await authHeadersFor(owner);
+    const ownerEmail = globalThis.__testApiAuthContext!.user.email;
+
+    const team = (await (
+      await teamFixture.createTeamViaApi(admin, { name: "Chat Team" })
+    ).json()) as TeamResponse;
+    const { project } = (await (
+      await projectFixture.createProjectViaApi(admin, {
+        name: "Chat Project",
+        teamId: team.team.id,
+        sourceLocale: "en-US",
+        targetLocales: ["fr-FR"],
+      })
+    ).json()) as ProjectResponse;
+    await db.insert(schema.teamMemberships).values(
+      await Promise.all(
+        [owner, teammate].map(async (identity) => ({
+          teamId: team.team.id,
+          userId: await getLocalUserId(identity.user.workosUserId),
+          role: "member" as const,
+        })),
+      ),
+    );
+
+    const createFile = async (source: "chat_ui" | "slack_agent", projectId: string | null) => {
+      const [chat] = await db
+        .insert(schema.interactions)
+        .values({ organizationId, projectId, source, title: "Chat" })
+        .returning();
+      await db.insert(schema.interactionMessages).values({
+        interactionId: chat!.id,
+        senderType: "user",
+        senderEmail: ownerEmail,
+        text: "hi",
+      });
+      return createStoredFile({
+        organizationId,
+        projectId,
+        createdByUserId: null,
+        role: "output",
+        sourceKind: "chat_upload",
+        sourceInteractionId: chat!.id,
+        filename: "answer.json",
+        contentType: "application/json",
+        content: Buffer.from("{}"),
+        adapter: fileStorageAdapter,
+      });
+    };
+    const statusFor = async (identity: typeof admin, path: string) => {
+      const response = await app.request(`/api/orgs/${admin.organization.slug}/${path}`, {
+        method: "GET",
+        headers: await authHeadersFor(identity),
+      });
+      return response.status;
+    };
+
+    const projectFile = await createFile("chat_ui", project.id);
+    const looseFile = await createFile("chat_ui", null);
+    for (const file of [projectFile, looseFile]) {
+      expect(await statusFor(owner, `files/${file.id}`)).toBe(200);
+      expect(await statusFor(admin, `files/${file.id}`)).toBe(200);
+      expect(await statusFor(teammate, `files/${file.id}`)).toBe(404);
+      // The project asset route serves the same bytes.
+      expect(await statusFor(teammate, `projects/${project.id}/assets/${file.id}`)).toBe(404);
+    }
+
+    // A Slack thread in a project is shared with the project; one outside any project is not.
+    const slackFile = await createFile("slack_agent", project.id);
+    expect(await statusFor(teammate, `files/${slackFile.id}`)).toBe(200);
+    const looseSlackFile = await createFile("slack_agent", null);
+    expect(await statusFor(teammate, `files/${looseSlackFile.id}`)).toBe(404);
+    expect(await statusFor(teammate, `projects/${project.id}/assets/${looseSlackFile.id}`)).toBe(
+      404,
+    );
+
+    // Made a source file of the project, the chat file is project content.
+    const [sourceFile] = await db
+      .insert(schema.repositorySourceFiles)
+      .values({ organizationId, projectId: project.id, sourcePath: "answer.json" })
+      .returning();
+    await db.insert(schema.repositorySourceFileVersions).values({
+      repositorySourceFileId: sourceFile!.id,
+      organizationId,
+      projectId: project.id,
+      sourcePath: "answer.json",
+      storedFileId: projectFile.id,
+    });
+    expect(await statusFor(teammate, `files/${projectFile.id}`)).toBe(200);
+  });
+
   it("allows multipart request overhead above the file byte cap", () => {
     expect(maxEditorImageUploadRequestBytes).toBeGreaterThan(maxEditorImageUploadBytes);
   });

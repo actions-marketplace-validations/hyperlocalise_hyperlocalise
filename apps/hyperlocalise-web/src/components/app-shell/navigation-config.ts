@@ -10,40 +10,62 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import type { ComponentProps } from "react";
+import {
+  AutomationsIcon,
+  BranchesIcon,
+  ChatIcon,
+  ContentEditorIcon,
+  DictionariesIcon,
+  GlossariesIcon,
+  GuidelineIcon,
+  InboxIcon,
+  JobsIcon,
+  MembersIcon,
+  OverviewIcon,
+  ProjectFilesIcon,
+  ProjectsIcon,
+  QaIcon,
+  QueriesIcon,
+  ReleasesIcon,
+  ReportsIcon,
+  ScreenshotsIcon,
+  SettingsIcon,
+  SyncIcon,
+  TranslationMemoriesIcon,
+  UxAuditIcon,
+} from "@/components/ui/app-icons";
+import type { Icon } from "@phosphor-icons/react";
+import { UnicornIcon } from "@/components/unicorn-icon/unicorn-icon";
 import type { IntlShape } from "react-intl";
 
 import { normalizeAppLocale } from "@/lib/app-i18n/locales";
+import {
+  isDomainResearchSurface,
+  type DomainResearchSurface,
+} from "@/lib/domains/research-prototype";
 import { RELEASE_CAT_ALL_FILES_FLAG } from "@/lib/flags/release-flag-keys";
 import {
   WORKSPACE_AUTOMATIONS_FLAG,
-  WORKSPACE_DOMAINS_FLAG,
+  WORKSPACE_DOMAIN_SEARCH_DATA_FLAG,
   WORKSPACE_KNOWLEDGE_FLAG,
+  WORKSPACE_QUERIES_BOARD_FLAG,
+  WORKSPACE_UX_AUDIT_FLAG,
 } from "@/lib/flags/workos-flag-entities";
 import { supportsContentEditorAllFilesProvider } from "@/lib/projects/content-editor-all-files";
 import { parseProviderProjectId } from "@/lib/providers/jobs/tms-provider-resource-id";
 import {
-  BookOpenTextIcon,
-  Bookmark01Icon,
-  CenterFocusIcon,
-  Copy01Icon,
-  CubeIcon,
-  DashboardSquare01Icon,
-  Database01Icon,
-  File01Icon,
-  FlashIcon,
-  Globe02Icon,
-  InboxIcon,
-  LanguageCircleIcon,
-  PuzzleIcon,
-  SentIcon,
-  Settings01Icon,
-  SparklesIcon,
-  UserMultiple02Icon,
-} from "@hugeicons/core-free-icons";
-import type { HugeiconsIcon } from "@hugeicons/react";
+  ClipboardTextIcon,
+  FlagIcon,
+  FlaskIcon,
+  GlobeIcon,
+  KeyIcon,
+  ListMagnifyingGlassIcon,
+  MagnifyingGlassIcon,
+  PlusCircleIcon,
+  TrendUpIcon,
+} from "@phosphor-icons/react/ssr";
 
-export type NavigationIcon = ComponentProps<typeof HugeiconsIcon>["icon"];
+export type NavigationIcon = Icon;
 
 export type NavigationItem = {
   label: string;
@@ -51,21 +73,42 @@ export type NavigationItem = {
   icon: NavigationIcon;
   description?: string;
   badge?: string;
+  /** The page's section, when it can carry a New mark (`whats-new/product-updates.ts`). */
+  newPage?: string;
+  /** Keys that open the page from anywhere: `"g>i"` is G, then I. */
+  shortcut?: string;
   /** When true, only the exact href is active (not nested paths). */
   exact?: boolean;
   featureFlagKey?:
     | typeof WORKSPACE_AUTOMATIONS_FLAG
+    | typeof WORKSPACE_DOMAIN_SEARCH_DATA_FLAG
     | typeof WORKSPACE_KNOWLEDGE_FLAG
-    | typeof WORKSPACE_DOMAINS_FLAG
+    | typeof WORKSPACE_QUERIES_BOARD_FLAG
+    | typeof WORKSPACE_UX_AUDIT_FLAG
     | typeof RELEASE_CAT_ALL_FILES_FLAG;
   /** When true, the feature flag is off and the nav item links to a teaser page. */
   preview?: boolean;
+  /** When true, the item is visible but not navigable. */
+  disabled?: boolean;
 };
 
 export type NavigationGroup = {
+  collapsible?: boolean;
   label?: string;
   items: readonly NavigationItem[];
 };
+
+/** The workspace page's item, unless this person has only a preview of it. */
+export function findNavigationPage(
+  groups: readonly NavigationGroup[],
+  organizationSlug: string,
+  page: string,
+) {
+  const href = buildOrganizationPath(organizationSlug, page);
+  return groups
+    .flatMap((group) => group.items)
+    .find((item) => item.href === href && !item.preview && !item.disabled);
+}
 
 export function buildOrganizationPath(organizationSlug: string, section: string) {
   return `/org/${organizationSlug}/${section}`;
@@ -74,6 +117,29 @@ export function buildOrganizationPath(organizationSlug: string, section: string)
 export function buildProjectPath(organizationSlug: string, projectId: string, section?: string) {
   const base = `/org/${organizationSlug}/projects/${encodeURIComponent(projectId)}`;
   return section ? `${base}/${section}` : base;
+}
+
+export function buildHyperlabPath(organizationSlug: string, section?: string) {
+  const base = `/org/${organizationSlug}/hyperlab`;
+  return section ? `${base}/${section}` : base;
+}
+
+/** Hyperlab keys sit with the workspace's other API keys. */
+export function buildHyperlabKeysPath(organizationSlug: string) {
+  return `/org/${organizationSlug}/settings/api-keys?view=hyperlab`;
+}
+
+export function buildTeamPath(organizationSlug: string, teamId: string) {
+  return `/org/${organizationSlug}/settings/teams/${encodeURIComponent(teamId)}`;
+}
+
+export function buildDomainPath(
+  organizationSlug: string,
+  linkedDomainId: string,
+  surface?: DomainResearchSurface,
+) {
+  const base = `/org/${organizationSlug}/domains/${encodeURIComponent(linkedDomainId)}`;
+  return surface && surface !== "overview" ? `${base}/${surface}` : base;
 }
 
 export function buildAutomationsPath(
@@ -96,14 +162,81 @@ export function buildAutomationsPath(
     : buildOrganizationPath(organizationSlug, "automations");
 }
 
+export type NavigationAudience = {
+  /** False for people who do not manage guidelines: the Guideline pages are closed to them. */
+  showGuideline?: boolean;
+};
+
 export function buildGlobalNavigationGroups(
   organizationSlug: string,
   intl: IntlShape,
+  options: NavigationAudience = {},
 ): readonly NavigationGroup[] {
   const org = (section: string) => buildOrganizationPath(organizationSlug, section);
+  const guideline: NavigationItem = {
+    label: intl.formatMessage({
+      defaultMessage: "Guideline",
+      id: "D6HJDahz6H",
+      description: "Sidebar navigation item for workspace guideline",
+    }),
+    href: org("knowledge"),
+    icon: GuidelineIcon,
+    description: intl.formatMessage({
+      defaultMessage: "Shared guidance for agents and teams",
+      id: "dEzuHMWHq4",
+      description: "Sidebar description for the Guideline navigation item",
+    }),
+    featureFlagKey: WORKSPACE_KNOWLEDGE_FLAG,
+  };
 
   return [
     {
+      items: [
+        {
+          label: intl.formatMessage({
+            defaultMessage: "New Request",
+            id: "VtO24sqmBM",
+            description: "Sidebar navigation item to start a new localisation request",
+          }),
+          href: org("inbox/new"),
+          shortcut: "c",
+          exact: true,
+          icon: PlusCircleIcon,
+          description: intl.formatMessage({
+            defaultMessage: "Ask the localisation agent to prepare work",
+            id: "z45OPLD254",
+            description: "Sidebar description for the New Request navigation item",
+          }),
+        },
+        {
+          label: intl.formatMessage({
+            defaultMessage: "Overview",
+            id: "M1acCMedpF",
+            description: "Sidebar navigation item for the workspace dashboard overview",
+          }),
+          href: org("dashboard"),
+          shortcut: "g>o",
+          icon: OverviewIcon,
+        },
+        {
+          label: intl.formatMessage({
+            defaultMessage: "Projects",
+            id: "WXz3UNteSC",
+            description: "Sidebar navigation item for the projects list",
+          }),
+          href: org("projects"),
+          shortcut: "g>p",
+          icon: ProjectsIcon,
+        },
+      ],
+    },
+    {
+      collapsible: false,
+      label: intl.formatMessage({
+        defaultMessage: "Workspace",
+        id: "VMLVh0fGup",
+        description: "Sidebar group label for workspace-level navigation items",
+      }),
       items: [
         {
           label: intl.formatMessage({
@@ -112,6 +245,7 @@ export function buildGlobalNavigationGroups(
             description: "Sidebar navigation item for the workspace inbox",
           }),
           href: org("inbox"),
+          shortcut: "g>i",
           icon: InboxIcon,
         },
         {
@@ -121,49 +255,50 @@ export function buildGlobalNavigationGroups(
             description: "Sidebar navigation item for the current user’s jobs",
           }),
           href: org("my-work"),
-          icon: CenterFocusIcon,
+          shortcut: "g>j",
+          icon: JobsIcon,
         },
         {
           label: intl.formatMessage({
-            defaultMessage: "Issues",
-            id: "olmZvevw/Q",
-            description: "Sidebar navigation item for workspace issues",
+            defaultMessage: "Queries",
+            id: "lo142sTjcF",
+            description: "Sidebar navigation item for workspace Queries",
           }),
           href: org("issues"),
-          icon: Copy01Icon,
+          shortcut: "g>q",
+          icon: QueriesIcon,
+          featureFlagKey: WORKSPACE_QUERIES_BOARD_FLAG,
         },
         {
           label: intl.formatMessage({
-            defaultMessage: "Overview",
-            id: "M1acCMedpF",
-            description: "Sidebar navigation item for the workspace dashboard overview",
+            defaultMessage: "Reports",
+            id: "0wXT++q3xO",
+            description: "Workspace translation reports",
           }),
-          href: org("dashboard"),
-          icon: DashboardSquare01Icon,
+          href: org("reports"),
+          shortcut: "g>r",
+          icon: ReportsIcon,
         },
-      ],
-    },
-    {
-      label: intl.formatMessage({
-        defaultMessage: "Agents",
-        id: "/EOfWYVF9T",
-        description: "Sidebar group label for agent navigation items",
-      }),
-      items: [
         {
           label: intl.formatMessage({
-            defaultMessage: "New Request",
-            id: "VtO24sqmBM",
-            description: "Sidebar navigation item to start a new localisation request",
+            defaultMessage: "QA",
+            id: "zb6LNN3XG2",
+            description: "Sidebar navigation item for workspace translation QA reports",
           }),
-          href: org("inbox/new"),
-          exact: true,
-          icon: SentIcon,
-          description: intl.formatMessage({
-            defaultMessage: "Ask the localisation agent to prepare work",
-            id: "z45OPLD254",
-            description: "Sidebar description for the New Request navigation item",
+          href: org("qa"),
+          shortcut: "g>c",
+          icon: QaIcon,
+        },
+        {
+          label: intl.formatMessage({
+            defaultMessage: "UX audit",
+            id: "AZFm+vVXA5",
+            description:
+              "Sidebar navigation item for checking a website as visitors from several markets",
           }),
+          href: org("ux-audit"),
+          icon: UxAuditIcon,
+          featureFlagKey: WORKSPACE_UX_AUDIT_FLAG,
         },
         {
           label: intl.formatMessage({
@@ -172,81 +307,20 @@ export function buildGlobalNavigationGroups(
             description: "Sidebar navigation item for workspace automations",
           }),
           href: org("automations"),
-          icon: FlashIcon,
-          description: intl.formatMessage({
-            defaultMessage: "Scheduled and GitHub-triggered deterministic workflows",
-            id: "TBagRGINiT",
-            description: "Sidebar description for the Automations navigation item",
-          }),
-          badge: intl.formatMessage({
-            defaultMessage: "Beta",
-            id: "+WwLLR9+vz",
-            description: "Badge shown next to the Automations navigation item",
-          }),
+          shortcut: "g>a",
+          icon: AutomationsIcon,
           featureFlagKey: WORKSPACE_AUTOMATIONS_FLAG,
-        },
-        {
-          label: intl.formatMessage({
-            defaultMessage: "AI Engine",
-            id: "Q8QL+zifeT",
-            description: "Sidebar navigation item for workspace AI model providers",
-          }),
-          href: org("ai-engine"),
-          icon: SparklesIcon,
-          description: intl.formatMessage({
-            defaultMessage: "Choose the model provider agents use",
-            id: "ZnnVLUSfjR",
-            description: "Sidebar description for the AI Engine navigation item",
-          }),
         },
       ],
     },
     {
+      collapsible: false,
       label: intl.formatMessage({
-        defaultMessage: "Workspace",
-        id: "VMLVh0fGup",
-        description: "Sidebar group label for workspace-level navigation items",
+        defaultMessage: "Content Intelligence",
+        id: "x4rENGJxzk",
+        description: "Sidebar group label for content intelligence navigation items",
       }),
       items: [
-        {
-          label: intl.formatMessage({
-            defaultMessage: "Projects",
-            id: "WXz3UNteSC",
-            description: "Sidebar navigation item for the projects list",
-          }),
-          href: org("projects"),
-          icon: CubeIcon,
-        },
-        {
-          label: intl.formatMessage({
-            defaultMessage: "Domains",
-            id: "sHQ6RKFJ37",
-            description: "Sidebar navigation item for linked domains",
-          }),
-          href: org("domains"),
-          icon: Globe02Icon,
-          description: intl.formatMessage({
-            defaultMessage: "Claimed sites and localisation audit reports",
-            id: "B3yFCBQLDF",
-            description: "Sidebar description for the Domains navigation item",
-          }),
-          featureFlagKey: WORKSPACE_DOMAINS_FLAG,
-        },
-        {
-          label: intl.formatMessage({
-            defaultMessage: "Guideline",
-            id: "D6HJDahz6H",
-            description: "Sidebar navigation item for workspace guideline",
-          }),
-          href: org("knowledge"),
-          icon: Bookmark01Icon,
-          description: intl.formatMessage({
-            defaultMessage: "Shared guidance for agents and teams",
-            id: "dEzuHMWHq4",
-            description: "Sidebar description for the Guideline navigation item",
-          }),
-          featureFlagKey: WORKSPACE_KNOWLEDGE_FLAG,
-        },
         {
           label: intl.formatMessage({
             defaultMessage: "Glossaries",
@@ -254,7 +328,8 @@ export function buildGlobalNavigationGroups(
             description: "Sidebar navigation item for glossaries",
           }),
           href: org("glossaries"),
-          icon: BookOpenTextIcon,
+          shortcut: "g>g",
+          icon: GlossariesIcon,
         },
         {
           label: intl.formatMessage({
@@ -263,31 +338,24 @@ export function buildGlobalNavigationGroups(
             description: "Sidebar navigation item for translation memories",
           }),
           href: org("translation-memories"),
-          icon: Database01Icon,
+          shortcut: "g>m",
+          icon: TranslationMemoriesIcon,
         },
         {
           label: intl.formatMessage({
-            defaultMessage: "Integrations",
-            id: "lq1y6qqiDK",
-            description: "Sidebar navigation item for integrations",
+            defaultMessage: "Dictionaries",
+            id: "AHkrOWSoWW",
+            description: "Sidebar navigation item for spellcheck dictionaries",
           }),
-          href: org("integrations"),
-          icon: PuzzleIcon,
+          href: org("dictionaries"),
+          shortcut: "g>d",
+          icon: DictionariesIcon,
         },
-        {
-          label: intl.formatMessage({
-            defaultMessage: "Members",
-            id: "1/YUf106Rt",
-            description: "Sidebar navigation item for workspace members",
-          }),
-          href: org("members"),
-          icon: UserMultiple02Icon,
-          description: intl.formatMessage({
-            defaultMessage: "Invite people and manage workspace roles",
-            id: "blLcFpSkB4",
-            description: "Sidebar description for the Members navigation item",
-          }),
-        },
+        ...(options.showGuideline === false ? [] : [guideline]),
+      ],
+    },
+    {
+      items: [
         {
           label: intl.formatMessage({
             defaultMessage: "Settings",
@@ -295,11 +363,215 @@ export function buildGlobalNavigationGroups(
             description: "Sidebar navigation item for workspace settings",
           }),
           href: org("settings"),
-          icon: Settings01Icon,
+          shortcut: "g>s",
+          icon: SettingsIcon,
         },
       ],
     },
   ] as const;
+}
+
+export function buildProjectNavigationGroups(
+  organizationSlug: string,
+  projectId: string,
+  intl: IntlShape,
+  options: NavigationAudience = {},
+): readonly NavigationGroup[] {
+  const project = (section: string) => buildProjectPath(organizationSlug, projectId, section);
+  const providerKind = parseProviderProjectId(projectId)?.providerKind ?? null;
+  const showContentEditor = supportsContentEditorAllFilesProvider(providerKind);
+  // Branches, Releases, Screenshots, QA and Reports need native project data.
+  const isNative = !providerKind;
+  const native = (item: NavigationItem) => (isNative ? [item] : []);
+
+  const files: NavigationItem = {
+    label: intl.formatMessage({
+      defaultMessage: "Files",
+      id: "IMr6sfD/7/",
+      description: "Project sidebar navigation item for project files",
+    }),
+    href: project("files"),
+    icon: ProjectFilesIcon,
+  };
+  const sync: NavigationItem = {
+    label: intl.formatMessage({
+      defaultMessage: "Sync",
+      id: "g4eddfffTt",
+      description: "Project sidebar navigation item for what feeds the project",
+    }),
+    href: project("sync"),
+    newPage: "sync",
+    icon: SyncIcon,
+  };
+  const contentEditor: NavigationItem = {
+    label: intl.formatMessage({
+      defaultMessage: "Content Editor",
+      id: "1XfD1U3TWk",
+      description: "Project sidebar navigation item for the Content Editor",
+    }),
+    href: project("strings"),
+    icon: ContentEditorIcon,
+    featureFlagKey: RELEASE_CAT_ALL_FILES_FLAG,
+  };
+  const branches: NavigationItem = {
+    label: intl.formatMessage({
+      defaultMessage: "Branches",
+      id: "u/XC3md7V9",
+      description: "Project sidebar navigation item for native version branches",
+    }),
+    href: project("branches"),
+    icon: BranchesIcon,
+  };
+  const releases: NavigationItem = {
+    label: intl.formatMessage({
+      defaultMessage: "Releases",
+      id: "2+azzvwwBt",
+      description:
+        "Project sidebar navigation item for over-the-air distributions, experiments and release activity",
+    }),
+    href: project("releases"),
+    icon: ReleasesIcon,
+  };
+  const automations: NavigationItem = {
+    label: intl.formatMessage({
+      defaultMessage: "Automations",
+      id: "Weqt7PXrnL",
+      description: "Project sidebar navigation item for project automations",
+    }),
+    href: project("automations"),
+    icon: AutomationsIcon,
+    featureFlagKey: WORKSPACE_AUTOMATIONS_FLAG,
+  };
+  const qa: NavigationItem = {
+    label: intl.formatMessage({
+      defaultMessage: "QA",
+      id: "jDgpB2Pv9x",
+      description: "Project sidebar navigation item for translation QA reports",
+    }),
+    href: project("qa"),
+    icon: QaIcon,
+  };
+  const screenshots: NavigationItem = {
+    label: intl.formatMessage({
+      defaultMessage: "Screenshots",
+      id: "MIqkWiDFln",
+      description: "Project sidebar navigation item for project screenshots",
+    }),
+    href: project("screenshots"),
+    icon: ScreenshotsIcon,
+  };
+  const guideline: NavigationItem = {
+    label: intl.formatMessage({
+      defaultMessage: "Guideline",
+      id: "6dq9jGfioL",
+      description: "Project sidebar navigation item for project guideline",
+    }),
+    href: project("knowledge"),
+    icon: GuidelineIcon,
+    description: intl.formatMessage({
+      defaultMessage: "Project guidance for agents and teams",
+      id: "+RGsVNsQWz",
+      description: "Sidebar description for the project Guideline navigation item",
+    }),
+    featureFlagKey: WORKSPACE_KNOWLEDGE_FLAG,
+  };
+  const jobs: NavigationItem = {
+    label: intl.formatMessage({
+      defaultMessage: "Jobs",
+      id: "8HNfmSDv7C",
+      description: "Project sidebar navigation item for project jobs",
+    }),
+    href: project("jobs"),
+    icon: JobsIcon,
+  };
+  const queries: NavigationItem = {
+    label: intl.formatMessage({
+      defaultMessage: "Queries",
+      id: "j3S46APZAg",
+      description: "Project sidebar navigation item for project Queries",
+    }),
+    href: project("issue-sheet"),
+    icon: QueriesIcon,
+    featureFlagKey: WORKSPACE_QUERIES_BOARD_FLAG,
+  };
+  const reports: NavigationItem = {
+    label: intl.formatMessage({
+      defaultMessage: "Reports",
+      id: "/IWIHpUnhW",
+      description: "Project sidebar navigation item for the project's Reports page",
+    }),
+    href: project("reports"),
+    icon: ReportsIcon,
+  };
+
+  const groups: NavigationGroup[] = [
+    {
+      items: [
+        {
+          label: intl.formatMessage({
+            defaultMessage: "Overview",
+            id: "w6stmLL+C3",
+            description: "Project sidebar navigation item for the project overview",
+          }),
+          href: buildProjectPath(organizationSlug, projectId),
+          icon: OverviewIcon,
+        },
+      ],
+    },
+    {
+      collapsible: false,
+      label: intl.formatMessage({
+        defaultMessage: "Content Studio",
+        id: "GCOyt/P/VO",
+        description: "Sidebar group label for content studio navigation items",
+      }),
+      items: [files, ...native(sync), ...(showContentEditor ? [contentEditor] : [])],
+    },
+    {
+      label: intl.formatMessage({
+        defaultMessage: "Delivery",
+        id: "ARyrFhIF9K",
+        description:
+          "Project sidebar group label for branches, releases and automations that deliver translations",
+      }),
+      items: [...native(branches), ...native(releases), automations],
+    },
+    {
+      label: intl.formatMessage({
+        defaultMessage: "Review",
+        id: "/iuxI1vy1W",
+        description: "Project sidebar group label for QA, screenshots and guideline",
+      }),
+      items: [
+        ...native(qa),
+        ...native(screenshots),
+        ...(options.showGuideline === false ? [] : [guideline]),
+      ],
+    },
+    {
+      label: intl.formatMessage({
+        defaultMessage: "Management",
+        id: "/REDiqG6z7",
+        description: "Project sidebar group label for jobs, queries and reports",
+      }),
+      items: [jobs, queries, ...native(reports)],
+    },
+    {
+      items: [
+        {
+          label: intl.formatMessage({
+            defaultMessage: "Settings",
+            id: "Ly3jSjXVvC",
+            description: "Project sidebar navigation item for project settings",
+          }),
+          href: project("settings"),
+          icon: SettingsIcon,
+        },
+      ],
+    },
+  ];
+
+  return groups.filter((group) => group.items.length > 0);
 }
 
 export function buildProjectNavigationItems(
@@ -307,100 +579,140 @@ export function buildProjectNavigationItems(
   projectId: string,
   intl: IntlShape,
 ): readonly NavigationItem[] {
-  const project = (section: string) => buildProjectPath(organizationSlug, projectId, section);
-  const providerKind = parseProviderProjectId(projectId)?.providerKind ?? null;
-  const showContentEditor = supportsContentEditorAllFilesProvider(providerKind);
+  return buildProjectNavigationGroups(organizationSlug, projectId, intl).flatMap(
+    (group) => group.items,
+  );
+}
 
-  const items: NavigationItem[] = [
+export function buildDomainNavigationItems(
+  organizationSlug: string,
+  linkedDomainId: string,
+  intl: IntlShape,
+): readonly NavigationItem[] {
+  return [
     {
       label: intl.formatMessage({
         defaultMessage: "Overview",
-        id: "w6stmLL+C3",
-        description: "Project sidebar navigation item for the project overview",
+        id: "anZA7El/dn",
+        description: "Domain sidebar navigation item for domain overview",
       }),
-      href: buildProjectPath(organizationSlug, projectId),
-      icon: CubeIcon,
+      href: buildDomainPath(organizationSlug, linkedDomainId),
+      icon: GlobeIcon,
+      featureFlagKey: WORKSPACE_DOMAIN_SEARCH_DATA_FLAG,
     },
     {
       label: intl.formatMessage({
-        defaultMessage: "Files",
-        id: "IMr6sfD/7/",
-        description: "Project sidebar navigation item for project files",
+        defaultMessage: "Keyword research",
+        id: "nTrVg4wzwz",
+        description: "Domain sidebar navigation item for keyword research",
       }),
-      href: project("files"),
-      icon: File01Icon,
+      href: buildDomainPath(organizationSlug, linkedDomainId, "keywords"),
+      icon: MagnifyingGlassIcon,
+      featureFlagKey: WORKSPACE_DOMAIN_SEARCH_DATA_FLAG,
+    },
+    {
+      label: intl.formatMessage({
+        defaultMessage: "Rank tracking",
+        id: "Msc3y2PRr9",
+        description: "Domain sidebar navigation item for rank tracking",
+      }),
+      href: buildDomainPath(organizationSlug, linkedDomainId, "ranks"),
+      icon: TrendUpIcon,
+      featureFlagKey: WORKSPACE_DOMAIN_SEARCH_DATA_FLAG,
+    },
+    {
+      label: intl.formatMessage({
+        defaultMessage: "AI visibility",
+        id: "5/dmhZm327",
+        description: "Domain sidebar navigation item for AI visibility",
+      }),
+      href: buildDomainPath(organizationSlug, linkedDomainId, "brand"),
+      icon: UnicornIcon,
+    },
+    {
+      label: intl.formatMessage({
+        defaultMessage: "Prompt explorer",
+        id: "qLDfc32277",
+        description: "Domain sidebar navigation item for prompt explorer",
+      }),
+      href: buildDomainPath(organizationSlug, linkedDomainId, "prompts"),
+      icon: ChatIcon,
+    },
+    {
+      label: intl.formatMessage({
+        defaultMessage: "Search Console",
+        id: "HOp+NlewtC",
+        description: "Domain sidebar navigation item for Google Search Console",
+      }),
+      href: buildDomainPath(organizationSlug, linkedDomainId, "search-console"),
+      icon: ListMagnifyingGlassIcon,
+    },
+    {
+      label: intl.formatMessage({
+        defaultMessage: "Localisation audit",
+        id: "2rdPBn+ho/",
+        description: "Domain sidebar navigation item for the deep localisation audit",
+      }),
+      href: buildDomainPath(organizationSlug, linkedDomainId, "audit"),
+      icon: ClipboardTextIcon,
     },
   ];
+}
 
-  if (showContentEditor) {
-    items.push({
-      label: intl.formatMessage({
-        defaultMessage: "Content Editor",
-        id: "1XfD1U3TWk",
-        description: "Project sidebar navigation item for the Content Editor",
-      }),
-      href: project("strings"),
-      icon: LanguageCircleIcon,
-      featureFlagKey: RELEASE_CAT_ALL_FILES_FLAG,
-    });
-  }
+export function buildHyperlabNavigationItems(
+  organizationSlug: string,
+  intl: IntlShape,
+): readonly NavigationItem[] {
+  const hyperlab = (section?: string) => buildHyperlabPath(organizationSlug, section);
 
-  items.push(
+  return [
     {
       label: intl.formatMessage({
-        defaultMessage: "Jobs",
-        id: "8HNfmSDv7C",
-        description: "Project sidebar navigation item for project jobs",
+        defaultMessage: "Home",
+        id: "lrOpO6sjSs",
+        description: "Hyperlab sub-navigation item for the home page",
       }),
-      href: project("jobs"),
-      icon: CenterFocusIcon,
+      href: hyperlab(),
+      icon: OverviewIcon,
+      exact: true,
     },
     {
       label: intl.formatMessage({
-        defaultMessage: "Issues",
-        id: "enrIL8oTbj",
-        description: "Project sidebar navigation item for the project issue sheet",
+        defaultMessage: "Experiments",
+        id: "A6hxrVxwgZ",
+        description: "Hyperlab sub-navigation item for experiments",
       }),
-      href: project("issue-sheet"),
-      icon: Copy01Icon,
+      href: hyperlab("experiments"),
+      icon: FlaskIcon,
     },
     {
       label: intl.formatMessage({
-        defaultMessage: "Automations",
-        id: "Weqt7PXrnL",
-        description: "Project sidebar navigation item for project automations",
+        defaultMessage: "Audiences",
+        id: "ZJI5SD947D",
+        description: "Hyperlab sub-navigation item for audiences",
       }),
-      href: project("automations"),
-      icon: FlashIcon,
-      featureFlagKey: WORKSPACE_AUTOMATIONS_FLAG,
+      href: hyperlab("audiences"),
+      icon: MembersIcon,
     },
     {
       label: intl.formatMessage({
-        defaultMessage: "Guideline",
-        id: "6dq9jGfioL",
-        description: "Project sidebar navigation item for project guideline",
+        defaultMessage: "Flags",
+        id: "IpQ4vzh2L9",
+        description: "Hyperlab sub-navigation item for flags",
       }),
-      href: project("knowledge"),
-      icon: Bookmark01Icon,
-      description: intl.formatMessage({
-        defaultMessage: "Project-specific guidance for agents and teams",
-        id: "tMOiEvbyBd",
-        description: "Sidebar description for the project Guideline navigation item",
-      }),
-      featureFlagKey: WORKSPACE_KNOWLEDGE_FLAG,
+      href: hyperlab("flags"),
+      icon: FlagIcon,
     },
     {
       label: intl.formatMessage({
-        defaultMessage: "Settings",
-        id: "Ly3jSjXVvC",
-        description: "Project sidebar navigation item for project settings",
+        defaultMessage: "API keys",
+        id: "AyY17qkMp3",
+        description: "Hyperlab sub-navigation item for API keys",
       }),
-      href: project("settings"),
-      icon: Settings01Icon,
+      href: hyperlab("keys"),
+      icon: KeyIcon,
     },
-  );
-
-  return items;
+  ];
 }
 
 export function stripAppLocalePrefix(pathname: string | null | undefined) {
@@ -418,6 +730,10 @@ export function stripAppLocalePrefix(pathname: string | null | undefined) {
   return `/${rest.join("/")}`.replace(/\/+$/, "") || "/";
 }
 
+export function isOrganizationSettingsPath(pathname: string | null | undefined) {
+  return /^\/org\/[^/]+\/settings(?:\/|$)/.test(stripAppLocalePrefix(pathname));
+}
+
 export function parseProjectRoute(pathname: string | null) {
   if (!pathname) return null;
 
@@ -432,6 +748,142 @@ export function parseProjectRoute(pathname: string | null) {
   return {
     organizationSlug,
     projectId: decodePathSegment(projectIdSegment),
+    section,
+  };
+}
+
+/** Content Editor workspaces use breadcrumbs in place of the desktop project menu. */
+export function parseContentEditorRoute(pathname: string | null) {
+  const project = parseProjectRoute(pathname);
+  if (!project) return null;
+
+  const match = stripAppLocalePrefix(pathname).match(
+    /^\/org\/[^/]+\/projects\/[^/]+\/(?:strings|files\/content-editor|jobs\/([^/]+)\/strings)\/?$/,
+  );
+  if (!match) return null;
+
+  return { ...project, jobId: match[1] ? decodePathSegment(match[1]) : null };
+}
+
+export function parseTeamRoute(pathname: string | null) {
+  if (!pathname) return null;
+
+  const match = stripAppLocalePrefix(pathname).match(/^\/org\/([^/]+)\/settings\/teams\/([^/]+)$/);
+  if (!match) return null;
+
+  const [, organizationSlug, teamIdSegment] = match;
+
+  return {
+    organizationSlug,
+    teamId: decodePathSegment(teamIdSegment),
+  };
+}
+
+export function parseDomainRoute(pathname: string | null) {
+  if (!pathname) return null;
+
+  const match = stripAppLocalePrefix(pathname).match(
+    /^\/org\/([^/]+)\/domains\/([^/]+)(?:\/([^/]+))?\/?$/,
+  );
+  if (!match) return null;
+
+  const [, organizationSlug, linkedDomainIdSegment, surfaceSegment] = match;
+  const surface =
+    surfaceSegment && isDomainResearchSurface(surfaceSegment) ? surfaceSegment : undefined;
+
+  return {
+    organizationSlug,
+    linkedDomainId: decodePathSegment(linkedDomainIdSegment),
+    ...(surface ? { surface } : {}),
+  };
+}
+
+export function parseGlossaryRoute(pathname: string | null) {
+  if (!pathname) return null;
+
+  const match = stripAppLocalePrefix(pathname).match(
+    /^\/org\/([^/]+)\/glossaries\/([^/]+)(?:\/(.*))?\/?$/,
+  );
+  if (!match) return null;
+
+  const [, organizationSlug, glossaryIdSegment, remainder] = match;
+  const subSegments = remainder?.split("/").filter(Boolean) ?? [];
+
+  return {
+    organizationSlug,
+    glossaryId: decodePathSegment(glossaryIdSegment),
+    subSection: subSegments[0] ?? null,
+    subResourceId: subSegments[1] ?? null,
+  };
+}
+
+export function parseGuidelineRoute(pathname: string | null) {
+  if (!pathname) return null;
+
+  const path = stripAppLocalePrefix(pathname);
+  const projectMatch = path.match(
+    /^\/org\/([^/]+)\/projects\/([^/]+)\/knowledge(?:\/([^/]+))?\/?$/,
+  );
+  if (projectMatch) {
+    const [, organizationSlug, projectIdSegment, detailSegment] = projectMatch;
+    return {
+      organizationSlug,
+      projectId: decodePathSegment(projectIdSegment),
+      ...guidelineRouteDetail(detailSegment),
+    };
+  }
+
+  const orgMatch = path.match(/^\/org\/([^/]+)\/knowledge(?:\/([^/]+))?\/?$/);
+  if (!orgMatch) return null;
+
+  const [, organizationSlug, detailSegment] = orgMatch;
+  return {
+    organizationSlug,
+    projectId: undefined,
+    ...guidelineRouteDetail(detailSegment),
+  };
+}
+
+function guidelineRouteDetail(detailSegment: string | undefined) {
+  if (!detailSegment) {
+    return { documentId: null as string | null, page: "list" as const };
+  }
+  if (detailSegment === "upload") {
+    return { documentId: null as string | null, page: "upload" as const };
+  }
+  return { documentId: decodePathSegment(detailSegment), page: "document" as const };
+}
+
+export function parseTranslationMemoryRoute(pathname: string | null) {
+  if (!pathname) return null;
+
+  const match = stripAppLocalePrefix(pathname).match(
+    /^\/org\/([^/]+)\/translation-memories\/([^/]+)(?:\/(.*))?\/?$/,
+  );
+  if (!match) return null;
+
+  const [, organizationSlug, memoryIdSegment, remainder] = match;
+  const subSegments = remainder?.split("/").filter(Boolean) ?? [];
+
+  return {
+    organizationSlug,
+    memoryId: decodePathSegment(memoryIdSegment),
+    subSection: subSegments[0] ?? null,
+    subResourceId: subSegments[1] ?? null,
+  };
+}
+
+export function parseHyperlabRoute(pathname: string | null) {
+  if (!pathname) return null;
+
+  const match = stripAppLocalePrefix(pathname).match(/^\/org\/([^/]+)\/hyperlab(?:\/(.*))?$/);
+  if (!match) return null;
+
+  const [, organizationSlug, remainder] = match;
+  const section = remainder?.split("/").filter(Boolean)[0] ?? null;
+
+  return {
+    organizationSlug,
     section,
   };
 }
@@ -460,6 +912,7 @@ export function isNavigationItemActive(
   options?: {
     exact?: boolean;
     projectId?: string;
+    linkedDomainId?: string;
     organizationSlug?: string;
   },
 ) {
@@ -468,16 +921,25 @@ export function isNavigationItemActive(
   }
 
   const normalizedPathname = stripAppLocalePrefix(pathname);
-  const itemPathname = href.split("#", 1)[0];
+  const itemPathname = href.split("#", 1)[0].split("?", 1)[0];
 
   if (options?.exact) {
     return normalizedPathname === itemPathname;
   }
 
-  if (options?.projectId && options.organizationSlug) {
-    const overviewHref = buildProjectPath(options.organizationSlug, options.projectId);
-    if (itemPathname === overviewHref) {
-      return normalizedPathname === overviewHref;
+  if (options?.organizationSlug) {
+    if (options.projectId) {
+      const overviewHref = buildProjectPath(options.organizationSlug, options.projectId);
+      if (itemPathname === overviewHref) {
+        return normalizedPathname === overviewHref;
+      }
+    }
+
+    if (options.linkedDomainId) {
+      const overviewHref = buildDomainPath(options.organizationSlug, options.linkedDomainId);
+      if (itemPathname === overviewHref) {
+        return normalizedPathname === overviewHref;
+      }
     }
   }
 
@@ -488,10 +950,6 @@ export function isNavigationItemActive(
   // New Request lives under /inbox/new; keep the Inbox item inactive there.
   if (itemPathname.endsWith("/inbox") && isInboxNewRequestPath(normalizedPathname, itemPathname)) {
     return false;
-  }
-
-  if (itemPathname.endsWith("/projects")) {
-    return normalizedPathname === itemPathname;
   }
 
   if (normalizedPathname.startsWith(`${itemPathname}/`)) {

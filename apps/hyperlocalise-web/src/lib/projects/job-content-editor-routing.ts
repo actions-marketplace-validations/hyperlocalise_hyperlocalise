@@ -10,12 +10,18 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import type { ProjectFileContentEditorQueueFilter } from "@/api/routes/project/project.schema";
-import { projectFileCatQueueFilterSchema } from "@/api/routes/project/project.schema";
+import type { ProjectFileContentEditorQueueFilter } from "@/lib/projects/content-editor/queue-filter-schema";
+import { projectFileCatQueueFilterSchema } from "@/lib/projects/content-editor/queue-filter-schema";
 import {
   canOpenNativeJobContentEditor,
   canOpenProviderJobContentEditor,
 } from "@/lib/projects/workspace-resource-capabilities";
+import {
+  contentEditorWorkspaceQueueAdvancedParam,
+  serializeAdvancedQueueFilter,
+} from "@/lib/projects/content-editor/content-editor-advanced-queue-filter";
+import { DEFAULT_PROJECT_BRANCH_NAME } from "@/lib/projects/branches/project-branch-name";
+import { isWaitingTask, readWorkflowTaskStep } from "@/lib/projects/jobs/person-task";
 import { resolveJobProjectId } from "@/lib/providers/jobs/tms-provider-resource-id";
 
 export const jobContentEditorQueueFilterParam = "queueFilter";
@@ -24,8 +30,9 @@ export const jobCatSearchParam = "search";
 export type JobContentEditorTarget = {
   id: string;
   kind: "translation" | "research" | "review" | "proofread" | "sync" | "asset_management";
-  type: "string" | "file" | null;
+  type: "string" | "file" | "keys" | null;
   status?: "queued" | "running" | "succeeded" | "failed" | "waiting_for_review" | "cancelled";
+  afterJobId?: string | null;
   externalProviderKind: string | null;
   externalTargetLocales: string[] | null;
   reviewTargetLocale: string | null;
@@ -35,11 +42,22 @@ export type JobContentEditorTarget = {
 export type JobContentEditorQueueFilterContext = {
   kind?: JobContentEditorTarget["kind"];
   status?: JobContentEditorTarget["status"];
+  /** The job's saved input, to tell a person's translate task from other jobs. */
+  inputPayload?: unknown;
 };
 
+/**
+ * The queue a job's editor opens on. A translate task a person holds waits for review like a
+ * post-edit or proofread task, but its strings have no text yet, so it opens on the untranslated
+ * strings rather than on those waiting for review.
+ */
 export function resolveDefaultJobContentEditorQueueFilter(
   job: JobContentEditorQueueFilterContext,
 ): ProjectFileContentEditorQueueFilter {
+  if (job.kind === "translation" && readWorkflowTaskStep(job.inputPayload) === "translate") {
+    return "untranslated";
+  }
+
   if (job.kind === "review" || job.kind === "proofread" || job.status === "waiting_for_review") {
     return "needs_review";
   }
@@ -85,6 +103,10 @@ function getInputPayloadStringArray(job: JobContentEditorTarget, key: string) {
 }
 
 export function canOpenJobContentEditor(job: JobContentEditorTarget) {
+  // A waiting task's work has not started: its owner opens the editor once the task opens.
+  if (isWaitingTask(job)) {
+    return false;
+  }
   return canOpenProviderJobContentEditor(job) || canOpenNativeJobContentEditor(job);
 }
 
@@ -100,6 +122,24 @@ export function buildJobContentEditorHref(
 
   const params = new URLSearchParams();
   const isProviderJob = canOpenProviderJobContentEditor(job);
+
+  if (!isProviderJob && job.type === "keys") {
+    const targetLocale = getInputPayloadStringArray(job, "targetLocales")[0];
+    if (targetLocale) {
+      params.set("locale", targetLocale);
+    }
+    // The job's strings are on one branch; the editor shows the default branch without this.
+    const branch = getInputPayloadString(job, "branch");
+    if (branch && branch !== DEFAULT_PROJECT_BRANCH_NAME) {
+      params.set("branch", branch);
+    }
+    // Every string of the job, so people can translate as well as review.
+    params.set(
+      contentEditorWorkspaceQueueAdvancedParam,
+      serializeAdvancedQueueFilter({ jobId: job.id })!,
+    );
+    return `/org/${organizationSlug}/projects/${encodeURIComponent(resolvedProjectId)}/strings?${params.toString()}`;
+  }
 
   if (isProviderJob) {
     const targetLocale = job.externalTargetLocales?.[0] ?? job.reviewTargetLocale;

@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
+	"unsafe"
 
 	"github.com/gobwas/glob"
 	"github.com/spf13/cobra"
@@ -291,12 +293,16 @@ func appendExtractFile(files *[]string, seen map[string]struct{}, path string, i
 }
 
 func isExtractSourceFile(path string) bool {
-	ext := strings.ToLower(filepath.Ext(path))
-	if ext != ".ts" && ext != ".tsx" {
+	ext := filepath.Ext(path)
+	if !strings.EqualFold(ext, ".ts") && !strings.EqualFold(ext, ".tsx") {
 		return false
 	}
 
-	return !strings.HasSuffix(strings.ToLower(path), ".d.ts")
+	if len(path) >= 5 && strings.EqualFold(path[len(path)-5:], ".d.ts") {
+		return false
+	}
+
+	return true
 }
 
 func shouldSkipExtractDir(name string) bool {
@@ -314,7 +320,7 @@ func hasGlobMeta(path string) bool {
 
 type extractGlobPattern struct {
 	raw      string
-	matchers []glob.Glob
+	matchers []*glob.Pattern
 }
 
 func compileExtractGlobPatterns(patterns []string) ([]extractGlobPattern, error) {
@@ -337,7 +343,7 @@ func compileExtractGlobPattern(raw string) (extractGlobPattern, error) {
 	}
 
 	alternates := extractGlobAlternates(pattern)
-	matchers := make([]glob.Glob, 0, len(alternates))
+	matchers := make([]*glob.Pattern, 0, len(alternates))
 	for _, alternate := range alternates {
 		matcher, err := glob.Compile(alternate, '/')
 		if err != nil {
@@ -405,8 +411,12 @@ func extractGlobWalkRoot(pattern string) string {
 }
 
 func matchesExtractGlobPatterns(patterns []extractGlobPattern, path string, includeBase bool) bool {
+	if len(patterns) == 0 {
+		return false
+	}
+	candidates := extractGlobMatchCandidates(path, includeBase)
 	for _, pattern := range patterns {
-		if pattern.matchesPath(path, includeBase) {
+		if pattern.matchesCandidates(candidates) {
 			return true
 		}
 	}
@@ -414,8 +424,8 @@ func matchesExtractGlobPatterns(patterns []extractGlobPattern, path string, incl
 	return false
 }
 
-func (p extractGlobPattern) matchesPath(path string, includeBase bool) bool {
-	for _, candidate := range extractGlobMatchCandidates(path, includeBase) {
+func (p extractGlobPattern) matchesCandidates(candidates []string) bool {
+	for _, candidate := range candidates {
 		for _, matcher := range p.matchers {
 			if matcher.Match(candidate) {
 				return true
@@ -426,23 +436,38 @@ func (p extractGlobPattern) matchesPath(path string, includeBase bool) bool {
 	return false
 }
 
+func (p extractGlobPattern) matchesPath(path string, includeBase bool) bool {
+	return p.matchesCandidates(extractGlobMatchCandidates(path, includeBase))
+}
+
 func extractGlobMatchCandidates(path string, includeBase bool) []string {
 	clean := filepath.ToSlash(filepath.Clean(path))
-	candidates := []string{clean}
+	candidates := make([]string, 0, 4)
+	candidates = append(candidates, clean)
 	if rel, err := filepath.Rel(".", path); err == nil {
-		candidates = append(candidates, filepath.ToSlash(filepath.Clean(rel)))
+		relClean := filepath.ToSlash(filepath.Clean(rel))
+		if relClean != clean {
+			candidates = append(candidates, relClean)
+		}
 	}
 	if strings.HasPrefix(clean, "./") {
-		candidates = append(candidates, strings.TrimPrefix(clean, "./"))
+		candidates = append(candidates, clean[2:])
 	}
 	if includeBase {
-		candidates = append(candidates, filepath.Base(path))
+		base := filepath.Base(path)
+		if base != clean {
+			candidates = append(candidates, base)
+		}
 	}
 
 	return candidates
 }
 
 func extractMessagesFromReactIntlSource(src, file string) ([]extractMessage, error) {
+	if !strings.Contains(src, "Message") && !strings.Contains(src, "$t") {
+		return nil, nil
+	}
+
 	messages, err := extractReactIntlCallMessages(src, file)
 	if err != nil {
 		return nil, err
@@ -454,13 +479,22 @@ func extractMessagesFromReactIntlSource(src, file string) ([]extractMessage, err
 	}
 	messages = append(messages, jsxMessages...)
 
-	for i := range messages {
-		messages[i].sourceLine = sourceLine(src, messages[i].sourcePos)
-	}
-
 	slices.SortStableFunc(messages, func(a, b extractMessage) int {
 		return a.sourcePos - b.sourcePos
 	})
+
+	currentLine := 1
+	currentPos := 0
+	for i := range messages {
+		if pos := messages[i].sourcePos; pos > currentPos {
+			if pos > len(src) {
+				pos = len(src)
+			}
+			currentLine += strings.Count(src[currentPos:pos], "\n")
+			currentPos = pos
+		}
+		messages[i].sourceLine = currentLine
+	}
 
 	return messages, nil
 }
@@ -479,6 +513,12 @@ func extractReactIntlCallMessagesRange(src, file string, start, end int) ([]extr
 
 	messages := make([]extractMessage, 0)
 	for i := start; i < end; {
+		pos := strings.IndexAny(src[i:end], "\"'`/df$")
+		if pos < 0 {
+			break
+		}
+		i += pos
+
 		if src[i] == '`' {
 			next, expressions, ok := scanTemplateLiteral(src, i)
 			if !ok {
@@ -506,6 +546,16 @@ func extractReactIntlCallMessagesRange(src, file string, start, end int) ([]extr
 		}
 		if !isIdentifierStart(src[i]) {
 			i++
+			continue
+		}
+
+		// IndexAny can land on 'd'/'f'/'$' inside a longer identifier
+		// (myformatMessage, _defineMessage, a$t). Only treat a token as a
+		// call name when it starts at an identifier boundary.
+		if !startsAtIdentifierBoundary(src, i) {
+			for i < end && isIdentifierPart(src[i]) {
+				i++
+			}
 			continue
 		}
 
@@ -558,7 +608,8 @@ func extractMessagesFromCallObject(src, file, name string, objectStart, objectEn
 
 func isReactIntlCallName(name string) bool {
 	switch name {
-	case "defineMessage", "defineMessages", "formatMessage":
+	// $t is the react-intl v12 alias for formatMessage on IntlShape.
+	case "defineMessage", "defineMessages", "formatMessage", "$t":
 		return true
 	default:
 		return false
@@ -566,16 +617,33 @@ func isReactIntlCallName(name string) bool {
 }
 
 func findCallOpenAfterIdentifier(src string, index int) int {
-	i := skipWhitespaceAndComments(src, index)
-	if i < len(src) && src[i] == '<' {
-		typeEnd, ok := findTypeArgumentEnd(src, i)
-		if !ok {
+	i := index
+	for i < len(src) {
+		i = skipWhitespaceAndComments(src, i)
+		if i >= len(src) {
 			return -1
 		}
-		i = skipWhitespaceAndComments(src, typeEnd+1)
-	}
-	if i < len(src) && src[i] == '(' {
-		return i
+		if src[i] == '!' {
+			i++
+			continue
+		}
+		if i+1 < len(src) && src[i] == '?' && src[i+1] == '.' {
+			i += 2
+			continue
+		}
+		if src[i] == '<' {
+			typeEnd, ok := findTypeArgumentEnd(src, i)
+			if !ok {
+				return -1
+			}
+			i = typeEnd + 1
+			continue
+		}
+		if src[i] == '(' {
+			return i
+		}
+
+		return -1
 	}
 
 	return -1
@@ -583,6 +651,9 @@ func findCallOpenAfterIdentifier(src string, index int) int {
 
 func firstObjectArgument(src string, callOpen int) int {
 	i := skipWhitespaceAndComments(src, callOpen+1)
+	for i < len(src) && src[i] == '(' {
+		i = skipWhitespaceAndComments(src, i+1)
+	}
 	if i < len(src) && src[i] == '{' {
 		return i
 	}
@@ -591,18 +662,13 @@ func firstObjectArgument(src string, callOpen int) int {
 }
 
 func collectNestedMessageDescriptors(src, file string, objectStart, objectEnd int) ([]extractMessage, error) {
-	message, ok, err := extractMessageDescriptor(src, file, objectStart, objectEnd)
-	if err != nil || ok {
-		if !ok {
-			return nil, err
-		}
-
-		return []extractMessage{message}, nil
-	}
-
 	properties, err := parseObjectProperties(src, objectStart, objectEnd)
 	if err != nil {
 		return nil, err
+	}
+
+	if message, ok := extractMessageDescriptorFromProperties(properties, file, objectStart); ok {
+		return []extractMessage{message}, nil
 	}
 
 	messages := make([]extractMessage, 0)
@@ -627,37 +693,47 @@ func extractMessageDescriptor(src, file string, objectStart, objectEnd int) (ext
 		return extractMessage{}, false, err
 	}
 
-	values := make(map[string]string)
+	msg, ok := extractMessageDescriptorFromProperties(properties, file, objectStart)
+	return msg, ok, nil
+}
+
+func extractMessageDescriptorFromProperties(properties []extractObjectProperty, file string, objectStart int) (extractMessage, bool) {
+	var id, defaultMessage, description string
+	var hasID, hasDefaultMessage bool
 	for _, property := range properties {
 		if !property.stringValueSet {
 			continue
 		}
 		switch property.key {
-		case "description", "defaultMessage", "id":
-			values[property.key] = property.stringValue
+		case "id":
+			id = property.stringValue
+			hasID = true
+		case "defaultMessage":
+			defaultMessage = property.stringValue
+			hasDefaultMessage = true
+		case "description":
+			description = property.stringValue
 		}
 	}
 
-	id, ok := values["id"]
-	if !ok || strings.TrimSpace(id) == "" {
-		defaultMessage, ok := values["defaultMessage"]
-		if !ok {
-			return extractMessage{}, false, nil
-		}
-		id = generatedFormatJSMessageID(defaultMessage, values["description"])
+	if !hasDefaultMessage || strings.TrimSpace(defaultMessage) == "" {
+		return extractMessage{}, false
+	}
+	if !hasID || strings.TrimSpace(id) == "" {
+		id = generatedFormatJSMessageID(defaultMessage, description)
 	}
 
 	return extractMessage{
 		ID:             id,
-		DefaultMessage: values["defaultMessage"],
-		Description:    values["description"],
+		DefaultMessage: defaultMessage,
+		Description:    description,
 		sourcePath:     file,
 		sourcePos:      objectStart,
-	}, true, nil
+	}, true
 }
 
 func parseObjectProperties(src string, objectStart, objectEnd int) ([]extractObjectProperty, error) {
-	properties := make([]extractObjectProperty, 0)
+	properties := make([]extractObjectProperty, 0, 4)
 	for i := objectStart + 1; i < objectEnd; {
 		i = skipWhitespaceAndComments(src, i)
 		if i >= objectEnd {
@@ -698,12 +774,9 @@ func parseObjectPropertyValue(src, key string, valueStart, objectEnd int) (extra
 		return property, nil
 	}
 
-	if isStringQuote(src[valueStart]) {
-		value, _, ok := parseStaticStringLiteral(src, valueStart)
-		if ok {
-			property.stringValue = value
-			property.stringValueSet = true
-		}
+	if value, _, ok := parseStaticMessageExpression(src, valueStart, objectEnd); ok {
+		property.stringValue = value
+		property.stringValueSet = true
 		return property, nil
 	}
 
@@ -733,6 +806,10 @@ func readObjectPropertyKey(src string, index int) (string, int, bool) {
 	if isStringQuote(src[index]) {
 		value, next, ok := parseStaticStringLiteral(src, index)
 		return value, next, ok
+	}
+	if isDecimalDigit(src[index]) {
+		value, next := readNumericPropertyKey(src, index)
+		return value, next, true
 	}
 	if !isIdentifierStart(src[index]) {
 		return "", index, false
@@ -783,6 +860,12 @@ func extractReactIntlJSXMessagesRange(src, file string, start, end int) ([]extra
 
 	messages := make([]extractMessage, 0)
 	for i := start; i < end; {
+		pos := strings.IndexAny(src[i:end], "\"'`/<")
+		if pos < 0 {
+			break
+		}
+		i += pos
+
 		if src[i] == '`' {
 			next, expressions, ok := scanTemplateLiteral(src, i)
 			if !ok {
@@ -818,6 +901,14 @@ func extractReactIntlJSXMessagesRange(src, file string, start, end int) ([]extra
 			i++
 			continue
 		}
+		// Typed JSX such as <FormattedMessage<{ who: string }> ... />.
+		if typeStart := skipWhitespaceAndComments(src, nameEnd); typeStart < end && src[typeStart] == '<' {
+			typeEnd, ok := findTypeArgumentEnd(src, typeStart)
+			if !ok || typeEnd >= end {
+				return nil, fmt.Errorf("unterminated JSX type arguments at line %d", sourceLine(src, i))
+			}
+			nameEnd = typeEnd + 1
+		}
 
 		tagEnd, ok := findJSXTagEnd(src, nameEnd)
 		if !ok {
@@ -828,24 +919,27 @@ func extractReactIntlJSXMessagesRange(src, file string, start, end int) ([]extra
 		if err != nil {
 			return nil, err
 		}
-		id := attrs["id"]
-		if strings.TrimSpace(id) == "" {
-			defaultMessage, ok := attrs["defaultMessage"]
-			if !ok {
-				i = tagEnd + 1
-				continue
+		defaultMessage := attrs["defaultMessage"]
+		if defaultMessage == "" && !isSelfClosingJSXTag(src, tagEnd) {
+			if child, ok := readStaticJSXTextChildren(src, tagEnd+1, name); ok {
+				defaultMessage = child
 			}
+		}
+		id := attrs["id"]
+		if strings.TrimSpace(defaultMessage) == "" {
+			i = tagEnd + 1
+			continue
+		}
+		if strings.TrimSpace(id) == "" {
 			id = generatedFormatJSMessageID(defaultMessage, attrs["description"])
 		}
-		if strings.TrimSpace(id) != "" {
-			messages = append(messages, extractMessage{
-				ID:             id,
-				DefaultMessage: attrs["defaultMessage"],
-				Description:    attrs["description"],
-				sourcePath:     file,
-				sourcePos:      i,
-			})
-		}
+		messages = append(messages, extractMessage{
+			ID:             id,
+			DefaultMessage: defaultMessage,
+			Description:    attrs["description"],
+			sourcePath:     file,
+			sourcePos:      i,
+		})
 		i = tagEnd + 1
 	}
 
@@ -853,11 +947,13 @@ func extractReactIntlJSXMessagesRange(src, file string, start, end int) ([]extra
 }
 
 func generatedFormatJSMessageID(defaultMessage, description string) string {
-	content := defaultMessage
-	if description != "" {
-		content = defaultMessage + "#" + description
+	var sum [64]byte
+	if description == "" {
+		sum = sha512.Sum512(unsafe.Slice(unsafe.StringData(defaultMessage), len(defaultMessage)))
+	} else {
+		content := defaultMessage + "#" + description
+		sum = sha512.Sum512(unsafe.Slice(unsafe.StringData(content), len(content)))
 	}
-	sum := sha512.Sum512([]byte(content))
 	return base64.StdEncoding.EncodeToString(sum[:])[:6]
 }
 
@@ -908,7 +1004,7 @@ func findJSXTagEnd(src string, index int) (int, bool) {
 }
 
 func parseJSXAttributes(src string, index, tagEnd int) (map[string]string, error) {
-	attrs := make(map[string]string)
+	var attrs map[string]string
 	for i := index; i < tagEnd; {
 		i = skipWhitespaceAndComments(src, i)
 		if i >= tagEnd || src[i] == '/' {
@@ -927,11 +1023,16 @@ func parseJSXAttributes(src string, index, tagEnd int) (map[string]string, error
 			continue
 		}
 
-		value, valueEnd, ok, err := parseJSXAttributeValue(src, skipWhitespaceAndComments(src, valueStart+1), tagEnd)
+		capture := isReactIntlMessageAttribute(name)
+		value, valueEnd, ok, err := parseJSXAttributeValue(src, skipWhitespaceAndComments(src, valueStart+1), tagEnd, capture)
 		if err != nil {
 			return nil, err
 		}
-		if ok && isReactIntlMessageAttribute(name) {
+		if ok && capture {
+			if attrs == nil {
+				// BOLT OPTIMIZATION: Lazy-allocate map only when a React Intl attribute is matched.
+				attrs = make(map[string]string, 3)
+			}
 			attrs[name] = value
 		}
 		i = valueEnd
@@ -953,7 +1054,7 @@ func readJSXAttributeName(src string, index int) (string, int, bool) {
 	return src[index:i], i, true
 }
 
-func parseJSXAttributeValue(src string, index, tagEnd int) (string, int, bool, error) {
+func parseJSXAttributeValue(src string, index, tagEnd int, capture bool) (string, int, bool, error) {
 	if index >= tagEnd {
 		return "", index, false, nil
 	}
@@ -964,11 +1065,21 @@ func parseJSXAttributeValue(src string, index, tagEnd int) (string, int, bool, e
 		if end > tagEnd {
 			return "", index, false, fmt.Errorf("unterminated JSX attribute at line %d", sourceLine(src, index))
 		}
-		return html.UnescapeString(src[index+1 : end-1]), end, true, nil
+		if !capture {
+			return "", end, false, nil
+		}
+		raw := src[index+1 : end-1]
+		if strings.IndexByte(raw, '&') >= 0 {
+			return html.UnescapeString(raw), end, true, nil
+		}
+		return strings.Clone(raw), end, true, nil
 	case '{':
 		end, ok := findMatchingDelimiter(src, index, '{', '}')
 		if !ok || end > tagEnd {
 			return "", index, false, fmt.Errorf("unterminated JSX expression at line %d", sourceLine(src, index))
+		}
+		if !capture {
+			return "", end + 1, false, nil
 		}
 		value, ok := parseStaticJSXExpression(src[index+1 : end])
 		return value, end + 1, ok, nil
@@ -987,27 +1098,210 @@ func isReactIntlMessageAttribute(name string) bool {
 }
 
 func parseStaticJSXExpression(expr string) (string, bool) {
-	trimmed := strings.TrimSpace(expr)
-	if trimmed == "" || !isStringQuote(trimmed[0]) {
-		return "", false
-	}
-
-	value, next, ok := parseStaticStringLiteral(trimmed, 0)
-	if !ok || strings.TrimSpace(trimmed[next:]) != "" {
+	value, next, ok := parseStaticMessageExpression(expr, 0, len(expr))
+	if !ok || strings.TrimSpace(expr[next:]) != "" {
 		return "", false
 	}
 
 	return value, true
 }
 
-func skipQuotedJSXAttribute(src string, index int) int {
-	quote := src[index]
-	i := index + 1
-	for i < len(src) {
-		if src[i] == quote {
-			return i + 1
+func parseStaticMessageExpression(src string, index, end int) (string, int, bool) {
+	i := skipWhitespaceAndComments(src, index)
+	if i >= end {
+		return "", index, false
+	}
+	if src[i] == '(' {
+		closeParen, ok := findMatchingDelimiter(src, i, '(', ')')
+		if !ok || closeParen > end {
+			return "", index, false
+		}
+		value, _, ok := parseStaticMessageExpression(src, i+1, closeParen)
+		if !ok {
+			return "", index, false
+		}
+
+		return continueStaticStringConcat(src, closeParen+1, end, value)
+	}
+	if src[i] == '[' {
+		value, next, ok := parseStaticStringArray(src, i, end)
+		if !ok {
+			return "", index, false
+		}
+
+		return continueStaticStringConcat(src, next, end, value)
+	}
+
+	return parseStaticStringConcat(src, i, end)
+}
+
+func continueStaticStringConcat(src string, index, end int, prefix string) (string, int, bool) {
+	i := skipTSConstAssertion(src, index, end)
+	i = skipWhitespaceAndComments(src, i)
+	if i >= end || src[i] != '+' {
+		return prefix, i, true
+	}
+
+	rest, next, ok := parseStaticStringConcat(src, i+1, end)
+	if !ok {
+		return "", index, false
+	}
+
+	return prefix + rest, next, true
+}
+
+func parseStaticStringConcat(src string, index, end int) (string, int, bool) {
+	var b strings.Builder
+	i := index
+	needPart := true
+	for i < end {
+		i = skipWhitespaceAndComments(src, i)
+		if !needPart {
+			if i < end && src[i] == '+' {
+				i++
+				needPart = true
+				continue
+			}
+
+			return b.String(), i, true
+		}
+		if i >= end || !isStringQuote(src[i]) {
+			return "", index, false
+		}
+		value, next, ok := parseStaticStringLiteral(src, i)
+		if !ok {
+			return "", index, false
+		}
+		b.WriteString(value)
+		i = skipTSConstAssertion(src, next, end)
+		needPart = false
+	}
+	if needPart {
+		return "", index, false
+	}
+
+	return b.String(), i, true
+}
+
+func parseStaticStringArray(src string, index, end int) (string, int, bool) {
+	closeBracket, ok := findMatchingDelimiter(src, index, '[', ']')
+	if !ok || closeBracket > end {
+		return "", index, false
+	}
+
+	var b strings.Builder
+	saw := false
+	for i := index + 1; i < closeBracket; {
+		i = skipWhitespaceAndComments(src, i)
+		if i >= closeBracket {
+			break
+		}
+		if src[i] == ',' {
+			i++
+			continue
+		}
+		value, next, ok := parseStaticMessageExpression(src, i, closeBracket)
+		if !ok {
+			return "", index, false
+		}
+		b.WriteString(value)
+		saw = true
+		i = skipValueExpression(src, next, closeBracket)
+	}
+	if !saw {
+		return "", index, false
+	}
+
+	return b.String(), closeBracket + 1, true
+}
+
+func skipTSConstAssertion(src string, index, end int) int {
+	i := skipWhitespaceAndComments(src, index)
+	if i+1 >= end || src[i] != 'a' || src[i+1] != 's' {
+		return index
+	}
+	if i+2 < end && isIdentifierPart(src[i+2]) {
+		return index
+	}
+	name, next := readIdentifier(src, skipWhitespaceAndComments(src, i+2))
+	if name != "const" {
+		return index
+	}
+
+	return next
+}
+
+func isSelfClosingJSXTag(src string, tagEnd int) bool {
+	i := tagEnd - 1
+	for i >= 0 && isWhitespaceByte(src[i]) {
+		i--
+	}
+
+	return i >= 0 && src[i] == '/'
+}
+
+func readStaticJSXTextChildren(src string, start int, name string) (string, bool) {
+	closeStart, ok := findJSXClosingTag(src, start, name)
+	if !ok {
+		return "", false
+	}
+	inner := strings.TrimSpace(src[start:closeStart])
+	if inner == "" || strings.Contains(inner, "{") {
+		return "", false
+	}
+	if strings.IndexByte(inner, '&') >= 0 {
+		return html.UnescapeString(inner), true
+	}
+
+	return inner, true
+}
+
+func findJSXClosingTag(src string, start int, name string) (int, bool) {
+	depth := 1
+	for i := start; i < len(src); {
+		if next, ok := skipIgnoredToken(src, i); ok {
+			i = next
+			continue
+		}
+		if src[i] != '<' {
+			i++
+			continue
+		}
+		if i+1 < len(src) && src[i+1] == '/' && strings.HasPrefix(src[i+2:], name) {
+			j := i + 2 + len(name)
+			if j < len(src) && isJSXNamePart(src[j]) {
+				i++
+				continue
+			}
+			j = skipWhitespaceAndComments(src, j)
+			if j < len(src) && src[j] == '>' {
+				depth--
+				if depth == 0 {
+					return i, true
+				}
+			}
+			i++
+			continue
+		}
+		if i+1 < len(src) && src[i+1] != '/' && src[i+1] != '!' {
+			openName, nameEnd, ok := readJSXElementName(src, i+1)
+			if ok && openName == name {
+				tagEnd, ok := findJSXTagEnd(src, nameEnd)
+				if ok && !isSelfClosingJSXTag(src, tagEnd) {
+					depth++
+				}
+			}
 		}
 		i++
+	}
+
+	return 0, false
+}
+
+func skipQuotedJSXAttribute(src string, index int) int {
+	quote := src[index]
+	if i := strings.IndexByte(src[index+1:], quote); i >= 0 {
+		return index + 1 + i + 1
 	}
 
 	return len(src) + 1
@@ -1055,28 +1349,44 @@ func parseStaticStringLiteral(src string, index int) (string, int, bool) {
 
 func readStringLiteralContent(src string, index int) (string, int, bool) {
 	quote := src[index]
-	var b strings.Builder
-	for i := index + 1; i < len(src); i++ {
-		if src[i] == '\\' {
-			if i+1 >= len(src) {
-				return b.String(), len(src), false
-			}
-			b.WriteByte(src[i])
-			i++
-			b.WriteByte(src[i])
-			continue
-		}
-		if src[i] == quote {
-			return b.String(), i + 1, true
-		}
-		b.WriteByte(src[i])
+	var target string
+	switch quote {
+	case '\'':
+		target = "'\\"
+	case '"':
+		target = "\"\\"
+	case '`':
+		target = "`\\"
+	default:
+		return "", index, false
 	}
 
-	return b.String(), len(src), false
+	i := index + 1
+	for i < len(src) {
+		pos := strings.IndexAny(src[i:], target)
+		if pos < 0 {
+			return "", len(src), false
+		}
+		i += pos
+		if src[i] == quote {
+			return src[index+1 : i], i + 1, true
+		}
+		if i+1 >= len(src) {
+			return "", len(src), false
+		}
+		i += 2
+	}
+
+	return "", len(src), false
 }
 
 func unescapeJavaScriptString(raw string) string {
+	if strings.IndexByte(raw, '\\') < 0 {
+		return strings.Clone(raw)
+	}
+
 	var b strings.Builder
+	b.Grow(len(raw))
 	for i := 0; i < len(raw); i++ {
 		if raw[i] != '\\' || i+1 >= len(raw) {
 			b.WriteByte(raw[i])
@@ -1192,6 +1502,11 @@ func findTypeArgumentEnd(src string, open int) (int, bool) {
 		case '<':
 			depth++
 		case '>':
+			// The '>' of an arrow function type (() => void) does not close
+			// a type argument list.
+			if i > open && src[i-1] == '=' {
+				break
+			}
 			depth--
 			if depth == 0 {
 				return i, true
@@ -1407,10 +1722,17 @@ func skipComment(src string, index int) (int, bool) {
 	}
 }
 
+func isWhitespaceByte(ch byte) bool {
+	return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' || ch == '\v'
+}
+
 func skipWhitespaceAndComments(src string, index int) int {
 	for i := index; i < len(src); {
-		for i < len(src) && unicode.IsSpace(rune(src[i])) {
+		for i < len(src) && isWhitespaceByte(src[i]) {
 			i++
+		}
+		if i >= len(src) || src[i] != '/' {
+			return i
 		}
 
 		next, ok := skipComment(src, i)
@@ -1423,25 +1745,134 @@ func skipWhitespaceAndComments(src string, index int) int {
 	return len(src)
 }
 
+func startsAtIdentifierBoundary(src string, index int) bool {
+	return index <= 0 || !isIdentifierPart(src[index-1])
+}
+
 func readIdentifier(src string, index int) (string, int) {
-	if index >= len(src) || !isIdentifierStart(src[index]) {
+	if index >= len(src) {
 		return "", index
+	}
+	ch := src[index]
+	if ch < 0x80 {
+		if !isASCIIIdentifierStart(ch) {
+			return "", index
+		}
+		i := index + 1
+		for i < len(src) {
+			c := src[i]
+			if c < 0x80 {
+				if !isASCIIIdentifierPart(c) {
+					break
+				}
+				i++
+			} else {
+				return readIdentifierUnicode(src, index, i)
+			}
+		}
+		return src[index:i], i
+	}
+	return readIdentifierUnicode(src, index, index)
+}
+
+func readIdentifierUnicode(src string, startIndex, startScan int) (string, int) {
+	r, size := utf8.DecodeRuneInString(src[startScan:])
+	if startScan == startIndex && !isIdentifierStartRune(r) {
+		return "", startIndex
+	}
+
+	i := startScan + size
+	for i < len(src) {
+		r, size = utf8.DecodeRuneInString(src[i:])
+		if r == utf8.RuneError && size == 1 {
+			break
+		}
+		if !isIdentifierPartRune(r) {
+			break
+		}
+		i += size
+	}
+
+	return src[startIndex:i], i
+}
+
+func isASCIIIdentifierStart(ch byte) bool {
+	return ch == '_' || ch == '$' || ('A' <= ch && ch <= 'Z') || ('a' <= ch && ch <= 'z')
+}
+
+func isASCIIIdentifierPart(ch byte) bool {
+	return isASCIIIdentifierStart(ch) || ('0' <= ch && ch <= '9')
+}
+
+func isDecimalDigit(ch byte) bool {
+	return '0' <= ch && ch <= '9'
+}
+
+func isHexDigit(ch byte) bool {
+	return isDecimalDigit(ch) || ('A' <= ch && ch <= 'F') || ('a' <= ch && ch <= 'f')
+}
+
+func isBinaryDigit(ch byte) bool {
+	return ch == '0' || ch == '1'
+}
+
+func isOctalDigit(ch byte) bool {
+	return '0' <= ch && ch <= '7'
+}
+
+func readNumericPropertyKey(src string, index int) (string, int) {
+	if index+1 < len(src) && src[index] == '0' {
+		switch src[index+1] {
+		case 'x', 'X':
+			return readPrefixedNumericPropertyKey(src, index, isHexDigit)
+		case 'b', 'B':
+			return readPrefixedNumericPropertyKey(src, index, isBinaryDigit)
+		case 'o', 'O':
+			return readPrefixedNumericPropertyKey(src, index, isOctalDigit)
+		}
 	}
 
 	i := index + 1
-	for i < len(src) && isIdentifierPart(src[i]) {
+	for i < len(src) && (isDecimalDigit(src[i]) || src[i] == '_') {
+		i++
+	}
+	if i < len(src) && src[i] == 'n' {
 		i++
 	}
 
 	return src[index:i], i
 }
 
+func readPrefixedNumericPropertyKey(src string, index int, isDigit func(byte) bool) (string, int) {
+	i := index + 2
+	for i < len(src) && (isDigit(src[i]) || src[i] == '_') {
+		i++
+	}
+	if i < len(src) && src[i] == 'n' {
+		i++
+	}
+
+	return src[index:i], i
+}
+
+func isIdentifierStartRune(r rune) bool {
+	return r == '_' || r == '$' || unicode.IsLetter(r)
+}
+
+func isIdentifierPartRune(r rune) bool {
+	return isIdentifierStartRune(r) ||
+		unicode.IsDigit(r) ||
+		unicode.IsMark(r) ||
+		r == '\u200c' ||
+		r == '\u200d'
+}
+
 func isIdentifierStart(ch byte) bool {
-	return ch == '_' || ch == '$' || ('A' <= ch && ch <= 'Z') || ('a' <= ch && ch <= 'z')
+	return ch == '_' || ch == '$' || ('A' <= ch && ch <= 'Z') || ('a' <= ch && ch <= 'z') || ch >= 0xc0
 }
 
 func isIdentifierPart(ch byte) bool {
-	return isIdentifierStart(ch) || ('0' <= ch && ch <= '9')
+	return isIdentifierStart(ch) || ('0' <= ch && ch <= '9') || ch >= 0x80
 }
 
 func isStringQuote(ch byte) bool {

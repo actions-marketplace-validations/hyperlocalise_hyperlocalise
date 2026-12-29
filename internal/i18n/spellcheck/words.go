@@ -12,13 +12,21 @@ import (
 // UUIDs are skipped explicitly to avoid fragmenting them into meaningless single-letter tokens.
 var uuidPattern = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
 
-var bareURLPattern = regexp.MustCompile(`(?i)^(?:https?://|www\.)\S+`)
-
 const urlTrailingCutset = ".,;:!?\"')]"
 
 // scanWords appends user-visible words in source order, using rendered
 // spelling for decoded entities.
 func scanWords(fragment string, out []string) []string {
+	eachWord(fragment, func(word string, _, _ int) {
+		out = append(out, word)
+	})
+	return out
+}
+
+// eachWord calls emit for every user-visible word in source order, with the
+// byte range it came from. The word can differ from fragment[start:end]: its
+// entities are decoded and its soft hyphens removed.
+func eachWord(fragment string, emit func(word string, start, end int)) {
 	for i := 0; i < len(fragment); {
 		ch := fragment[i]
 
@@ -37,7 +45,7 @@ func scanWords(fragment string, out []string) []string {
 			if decoded, end, ok := scanEntity(fragment, i); ok {
 				if isAllWordChars(decoded) {
 					token, runEnd := scanWordRun(fragment, i)
-					out = append(out, token)
+					emit(token, i, runEnd)
 					i = runEnd
 					continue
 				}
@@ -59,20 +67,99 @@ func scanWords(fragment string, out []string) []string {
 			}
 		}
 
+		if ch == ':' {
+			if end, ok := scanColonPlaceholder(fragment, i); ok {
+				i = end
+				continue
+			}
+		}
+
 		r, size := utf8.DecodeRuneInString(fragment[i:])
+		if isIdentifierOnlyRune(r) {
+			// Numbers, ordinals (1st, 3rd) and identifiers (_id, 2fa).
+			i = skipIdentifier(fragment, i)
+			continue
+		}
 		if isWordChar(r) {
 			token, end := scanWordRun(fragment, i)
-			out = append(out, token)
+			if next, _ := utf8.DecodeRuneInString(fragment[end:]); isIdentifierOnlyRune(next) {
+				// Letters glued to digits or underscores are codes and
+				// identifiers (Web3, iPhone15, user_id), not words.
+				i = skipIdentifier(fragment, end)
+				continue
+			}
+			emit(token, i, end)
 			i = end
 			continue
 		}
 		i += size
 	}
-	return out
+}
+
+// isIdentifierOnlyRune reports runes that never appear in a spelled word but
+// do appear in numbers, codes and variable names.
+func isIdentifierOnlyRune(r rune) bool {
+	return r == '_' || unicode.IsDigit(r)
+}
+
+func skipIdentifier(fragment string, start int) int {
+	i := start
+	for i < len(fragment) {
+		r, size := utf8.DecodeRuneInString(fragment[i:])
+		if !isWordChar(r) && !isIdentifierOnlyRune(r) {
+			break
+		}
+		i += size
+	}
+	return i
+}
+
+// scanColonPlaceholder matches Laravel/Rails style ":name" placeholders.
+// The colon must start the fragment or follow whitespace so ordinary
+// punctuation ("Note: this", "Note:this") is not affected.
+func scanColonPlaceholder(fragment string, start int) (int, bool) {
+	if start > 0 {
+		prev, _ := utf8.DecodeLastRuneInString(fragment[:start])
+		if !unicode.IsSpace(prev) {
+			return 0, false
+		}
+	}
+	r, _ := utf8.DecodeRuneInString(fragment[start+1:])
+	if !isASCIILetterRune(r) {
+		return 0, false
+	}
+	end := start + 1
+	for end < len(fragment) {
+		ch := fragment[end]
+		if isASCIILetter(ch) || (ch >= '0' && ch <= '9') || ch == '_' {
+			end++
+			continue
+		}
+		break
+	}
+	return end, true
+}
+
+func isASCIILetterRune(r rune) bool {
+	return r < utf8.RuneSelf && isASCIILetter(byte(r))
+}
+
+// Regex scans look at a bounded window from the current position. Matching
+// against the whole remaining fragment made every candidate byte cost
+// O(len(fragment)), so long segments tokenized in quadratic time.
+const (
+	maxPlaceholderScanBytes = 128
+	uuidScanBytes           = 37 // 36-byte UUID plus one byte for the \b check
+	maxEntityScanBytes      = 40
+)
+
+func scanWindow(fragment string, start, size int) string {
+	end := min(start+size, len(fragment))
+	return fragment[start:end]
 }
 
 func scanPrintfPlaceholder(fragment string, start int) (int, bool) {
-	loc := segmentvalidate.ExtraPlaceholderPattern.FindStringIndex(fragment[start:])
+	loc := segmentvalidate.ExtraPlaceholderPattern.FindStringIndex(scanWindow(fragment, start, maxPlaceholderScanBytes))
 	if loc == nil || loc[0] != 0 {
 		return 0, false
 	}
@@ -83,20 +170,48 @@ func scanPrintfPlaceholder(fragment string, start int) (int, bool) {
 }
 
 func scanUUID(fragment string, start int) (int, bool) {
-	loc := uuidPattern.FindStringIndex(fragment[start:])
+	// Cheap shape check first: this runs at every word starting with a-f.
+	if len(fragment)-start < uuidScanBytes-1 || fragment[start+8] != '-' {
+		return 0, false
+	}
+	loc := uuidPattern.FindStringIndex(scanWindow(fragment, start, uuidScanBytes))
 	if loc == nil || loc[0] != 0 {
 		return 0, false
 	}
 	return start + loc[1], true
 }
 
+var bareURLPrefixes = []string{"https://", "http://", "www."}
+
+// scanBareURL matches http(s):// and www. URLs up to the next whitespace,
+// excluding trailing sentence punctuation.
 func scanBareURL(fragment string, start int) (int, bool) {
-	match := bareURLPattern.FindString(fragment[start:])
-	if match == "" {
+	rest := fragment[start:]
+	prefixLen := 0
+	for _, prefix := range bareURLPrefixes {
+		if len(rest) >= len(prefix) && strings.EqualFold(rest[:len(prefix)], prefix) {
+			prefixLen = len(prefix)
+			break
+		}
+	}
+	if prefixLen == 0 {
 		return 0, false
 	}
-	trimmed := strings.TrimRight(match, urlTrailingCutset)
-	if trimmed == "" {
+
+	end := prefixLen
+	for end < len(rest) {
+		r, size := utf8.DecodeRuneInString(rest[end:])
+		if unicode.IsSpace(r) {
+			break
+		}
+		end += size
+	}
+	if end == prefixLen {
+		return 0, false
+	}
+
+	trimmed := strings.TrimRight(rest[:end], urlTrailingCutset)
+	if len(trimmed) <= prefixLen {
 		return 0, false
 	}
 	return start + len(trimmed), true
@@ -158,6 +273,31 @@ func isHyphen(r rune) bool {
 	}
 }
 
+const middleDot = '\u00B7'
+
+// joinsWord reports whether r joins the letters around it into one word: an
+// apostrophe, a hyphen, or the middle dot of the Catalan "l·l" ("instal·lació").
+// Elsewhere a middle dot separates words ("Preu·Data").
+func joinsWord(before string, r rune, after string) bool {
+	next, _ := utf8.DecodeRuneInString(after)
+	if r == middleDot {
+		last, _ := utf8.DecodeLastRuneInString(before)
+		return unicode.ToLower(last) == 'l' && unicode.ToLower(next) == 'l'
+	}
+	return (isApostrophe(r) || isHyphen(r)) && isWordChar(next)
+}
+
+const softHyphen = '\u00AD'
+
+func isInvisibleJoiner(r rune) bool {
+	switch r {
+	case softHyphen, '\u200C', '\u200D':
+		return true
+	default:
+		return false
+	}
+}
+
 func isHexDigitByte(ch byte) bool {
 	return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')
 }
@@ -183,15 +323,12 @@ func scanWordRun(fragment string, start int) (string, int) {
 				continue
 			}
 			if i > start {
-				if r, single := decodedSingleRune(decoded); single && (isApostrophe(r) || isHyphen(r)) {
-					nr, nsize := utf8.DecodeRuneInString(fragment[end:])
-					if nsize > 0 && isWordChar(nr) {
-						b.WriteString(fragment[litStart:i])
-						b.WriteRune(r)
-						i = end
-						litStart = i
-						continue
-					}
+				if r, single := decodedSingleRune(decoded); single && joinsWord(fragment[start:i], r, fragment[end:]) {
+					b.WriteString(fragment[litStart:i])
+					b.WriteRune(r)
+					i = end
+					litStart = i
+					continue
 				}
 			}
 			break
@@ -202,12 +339,25 @@ func scanWordRun(fragment string, start int) (string, int) {
 			i += size
 			continue
 		}
-		if isApostrophe(r) || isHyphen(r) {
+		if isInvisibleJoiner(r) && i > start {
 			nr, nsize := utf8.DecodeRuneInString(fragment[i+size:])
 			if nsize > 0 && isWordChar(nr) {
+				if r == softHyphen {
+					// Soft hyphens are hyphenation hints, not part of the
+					// spelling: "Donau\u00ADdampf" is checked as "Donaudampf".
+					b.WriteString(fragment[litStart:i])
+					i += size
+					litStart = i
+					continue
+				}
+				// ZWJ/ZWNJ shape Indic and Persian script inside a word.
 				i += size
 				continue
 			}
+		}
+		if joinsWord(fragment[start:i], r, fragment[i+size:]) {
+			i += size
+			continue
 		}
 		break
 	}

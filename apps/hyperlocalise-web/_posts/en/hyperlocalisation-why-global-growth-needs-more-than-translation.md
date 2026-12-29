@@ -1,7 +1,7 @@
 ---
 title: "Hyperlocalisation: Why Global Growth Needs More Than Translation"
 date: 2026-06-20T00:00:00.000Z
-excerpt: Global growth has outpaced traditional localisation. Hyperlocalisation adapts communication so it feels natural, relevant, and trusted in every market — with context, not just translation.
+excerpt: Global growth has outpaced traditional localisation. Hyperlocalisation adapts communication so it feels natural, relevant, and trusted in every market.
 category: Product
 tags:
   - hyperlocalisation
@@ -129,7 +129,7 @@ We believe that knowledge should become reusable.
 
 A localisation system should learn from how a company communicates. It should remember how terms are used across products. It should understand how reviewers make decisions. It should recognise patterns in market feedback. It should help teams apply the right rules and context without requiring the same manual setup every time.
 
-This is what we mean by [self-evolving localisation intelligence](/product/self-evolving-knowledge).
+This is what we mean by [self-evolving localisation intelligence](/product/guidelines).
 
 The system should become more useful with every project. It should reduce repeated questions, improve consistency, and help teams make better decisions over time. The more a company localises, the stronger its localisation intelligence should become.
 

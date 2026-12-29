@@ -11,11 +11,11 @@
  * Version 2.0 or later.
  */
 import { NextRequest, NextResponse } from "next/server";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
-import { buildCrowdinAppFrameAncestorsCsp } from "@/lib/crowdin-app/frame-ancestors";
+import { APP_LOCALE_COOKIE_NAME, APP_LOCALE_HEADER_NAME } from "@/lib/app-i18n/locales";
 import { REQUEST_URL_HEADER } from "@/lib/workos/request-url-header";
-import proxy, { ensureRequestUrlHeader, isUnsupportedLocalePath } from "./proxy";
+import proxy, { config, ensureRequestUrlHeader, isUnsupportedLocalePath } from "./proxy";
 
 const { authkitProxyMock } = vi.hoisted(() => ({
   authkitProxyMock: vi.fn(),
@@ -48,8 +48,10 @@ describe("isUnsupportedLocalePath", () => {
     expect(isUnsupportedLocalePath("/auth/sign-in")).toBe(false);
     expect(isUnsupportedLocalePath("/install")).toBe(false);
     expect(isUnsupportedLocalePath("/api/auth/callback")).toBe(false);
-    expect(isUnsupportedLocalePath("/crowdin-app/inbox")).toBe(false);
-    expect(isUnsupportedLocalePath("/crowdin-app/manifest.json")).toBe(false);
+    expect(isUnsupportedLocalePath("/mcp")).toBe(false);
+    expect(isUnsupportedLocalePath("/mcp/callback")).toBe(false);
+    expect(isUnsupportedLocalePath("/mcp/consent")).toBe(false);
+    expect(isUnsupportedLocalePath("/connect/figma/oauth/callback")).toBe(false);
   });
 
   it("allows opaque UUID roots used by BotID challenge scripts", () => {
@@ -76,7 +78,10 @@ describe("isUnsupportedLocalePath", () => {
     expect(isUnsupportedLocalePath("/privacy")).toBe(false);
     expect(isUnsupportedLocalePath("/pricing")).toBe(false);
     expect(isUnsupportedLocalePath("/company")).toBe(false);
+    expect(isUnsupportedLocalePath("/contact")).toBe(false);
+    expect(isUnsupportedLocalePath("/support")).toBe(false);
     expect(isUnsupportedLocalePath("/startups")).toBe(false);
+    expect(isUnsupportedLocalePath("/iris")).toBe(false);
     expect(isUnsupportedLocalePath("/localisation-audit")).toBe(false);
     expect(isUnsupportedLocalePath("/localisation-audit/stripe-com")).toBe(false);
     expect(isUnsupportedLocalePath("/chat/acme/11111111-1111-4111-8111-111111111111")).toBe(false);
@@ -134,59 +139,48 @@ describe("proxy", () => {
     expect(authkitProxyMock).toHaveBeenCalledOnce();
     expect(response?.status).toBe(200);
     expect(response?.headers.get(`x-middleware-request-${REQUEST_URL_HEADER}`)).toBe(request.url);
-  });
-
-  it("redirects localized marketing paths without a locale prefix", async () => {
-    authkitProxyMock.mockReset();
-
-    const response = await proxy(createRequest("/product/agents-automation"), {} as never);
-
-    expect(response?.status).toBe(307);
-    expect(response?.headers.get("location")).toBe(
-      "https://www.hyperlocalise.com/en/product/agents-automation",
+    expect(response?.headers.get(`x-middleware-request-${APP_LOCALE_HEADER_NAME}`)).toBe("en");
+    expect(response?.headers.get("x-middleware-override-headers")?.split(",")).toContain(
+      APP_LOCALE_HEADER_NAME,
     );
-    expect(authkitProxyMock).not.toHaveBeenCalled();
   });
 
-  it("redirects claim-domain paths without a locale prefix", async () => {
+  it("sets the locale cookie on localized responses and keeps AuthKit's cookies", async () => {
     authkitProxyMock.mockReset();
+    // AuthKit forwards request headers and appends its refreshed session cookie afterwards.
+    const authkitResponse = NextResponse.next({ request: { headers: new Headers() } });
+    authkitResponse.headers.append("set-cookie", "wos-session=sealed; Path=/; HttpOnly");
+    authkitProxyMock.mockResolvedValueOnce(authkitResponse);
 
-    const response = await proxy(createRequest("/claim-domain/tourfinder-au-kidldm"), {} as never);
+    const request = createRequest("/de-DE/org/acme/projects/proj_1");
+    // Already set: the cookie is written again to renew it.
+    request.cookies.set(APP_LOCALE_COOKIE_NAME, "de-DE");
+    const response = await proxy(request, {} as never);
 
-    expect(response?.status).toBe(307);
-    expect(response?.headers.get("location")).toBe(
-      "https://www.hyperlocalise.com/en/claim-domain/tourfinder-au-kidldm",
+    const setCookies = response?.headers.getSetCookie() ?? [];
+    expect(setCookies).toContain("wos-session=sealed; Path=/; HttpOnly");
+    expect(setCookies.find((cookie) => cookie.startsWith(`${APP_LOCALE_COOKIE_NAME}=`))).toBe(
+      `${APP_LOCALE_COOKIE_NAME}=de-DE; Path=/; Max-Age=31536000; SameSite=Lax`,
     );
-    expect(authkitProxyMock).not.toHaveBeenCalled();
+    // Cookies passed this way would mark a server action response as changed data.
+    expect(response?.headers.get("x-middleware-set-cookie")).toBeNull();
   });
 
-  it("redirects blog paths without a locale prefix", async () => {
+  it.each([
+    "/product/agents-automation",
+    "/claim-domain/tourfinder-au-kidldm",
+    "/blog",
+    "/pricing",
+    "/company",
+    "/contact",
+    "/iris",
+  ])("redirects %s without a locale prefix", async (pathname) => {
     authkitProxyMock.mockReset();
 
-    const response = await proxy(createRequest("/blog"), {} as never);
+    const response = await proxy(createRequest(pathname), {} as never);
 
     expect(response?.status).toBe(307);
-    expect(response?.headers.get("location")).toBe("https://www.hyperlocalise.com/en/blog");
-    expect(authkitProxyMock).not.toHaveBeenCalled();
-  });
-
-  it("redirects pricing paths without a locale prefix", async () => {
-    authkitProxyMock.mockReset();
-
-    const response = await proxy(createRequest("/pricing"), {} as never);
-
-    expect(response?.status).toBe(307);
-    expect(response?.headers.get("location")).toBe("https://www.hyperlocalise.com/en/pricing");
-    expect(authkitProxyMock).not.toHaveBeenCalled();
-  });
-
-  it("redirects company paths without a locale prefix", async () => {
-    authkitProxyMock.mockReset();
-
-    const response = await proxy(createRequest("/company"), {} as never);
-
-    expect(response?.status).toBe(307);
-    expect(response?.headers.get("location")).toBe("https://www.hyperlocalise.com/en/company");
+    expect(response?.headers.get("location")).toBe(`https://www.hyperlocalise.com/en${pathname}`);
     expect(authkitProxyMock).not.toHaveBeenCalled();
   });
 
@@ -198,6 +192,18 @@ describe("proxy", () => {
 
     expect(authkitProxyMock).toHaveBeenCalledOnce();
     expect(response?.status).toBe(200);
+  });
+
+  it("delegates /mcp OAuth callback and consent paths to AuthKit", async () => {
+    authkitProxyMock.mockReset();
+    authkitProxyMock.mockResolvedValue(NextResponse.next());
+
+    for (const pathname of ["/mcp/callback", "/mcp/consent", "/mcp"]) {
+      const response = await proxy(createRequest(pathname), {} as never);
+
+      expect(response?.status, pathname).toBe(200);
+      expect(authkitProxyMock).toHaveBeenCalled();
+    }
   });
 
   it("does not 404 opaque UUID challenge paths as unsupported locale paths", async () => {
@@ -214,39 +220,71 @@ describe("proxy", () => {
     expect(response?.status).not.toBe(404);
     expect(authkitProxyMock).toHaveBeenCalledOnce();
   });
+});
 
-  it("runs Crowdin App iframe pages through AuthKit before applying frame-ancestors CSP", async () => {
-    authkitProxyMock.mockReset();
-    authkitProxyMock.mockResolvedValueOnce(NextResponse.next());
-
-    const response = await proxy(createRequest("/crowdin-app/inbox"), {} as never);
-
-    expect(authkitProxyMock).toHaveBeenCalledOnce();
-    expect(response?.status).toBe(200);
-    expect(response?.headers.get(`x-middleware-request-${REQUEST_URL_HEADER}`)).toBe(
-      "https://www.hyperlocalise.com/crowdin-app/inbox",
-    );
-    expect(response?.headers.get("Content-Security-Policy")).toBe(
-      buildCrowdinAppFrameAncestorsCsp(),
-    );
-    expect(response?.headers.get("X-Frame-Options")).toBeNull();
+describe("browser analytics", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
   });
 
-  it("keeps AuthKit redirects inside the Crowdin App iframe", async () => {
+  it.each([
+    "/ingest/flags/?v=4",
+    "/ingest/e/",
+    "/ingest/array/phc_test/config",
+    "/ingest/static/a.js",
+  ])("lets %s through to the PostHog rewrite without AuthKit or our cookies", async (path) => {
+    vi.stubEnv("NEXT_PUBLIC_POSTHOG_PROJECT_TOKEN", "phc_test");
     authkitProxyMock.mockReset();
-    authkitProxyMock.mockResolvedValueOnce(
-      NextResponse.redirect("https://www.hyperlocalise.com/auth/sign-in"),
-    );
+    const request = createRequest(path);
+    request.headers.set("cookie", "wos-session=sealed");
+    request.headers.set("content-type", "text/plain");
 
-    const response = await proxy(createRequest("/crowdin-app/inbox"), {} as never);
+    const response = await proxy(request, {} as never);
 
-    expect(response?.status).toBe(503);
-    expect(await response?.text()).toBe("Crowdin app unavailable");
-    expect(response?.headers.get("location")).toBeNull();
-    expect(response?.headers.get("Cache-Control")).toBe("no-store");
-    expect(response?.headers.get("Content-Security-Policy")).toBe(
-      buildCrowdinAppFrameAncestorsCsp(),
-    );
-    expect(response?.headers.get("X-Frame-Options")).toBeNull();
+    expect(response?.status).toBe(200);
+    expect(response?.headers.get("x-middleware-next")).toBe("1");
+    expect(authkitProxyMock).not.toHaveBeenCalled();
+    const forwarded = response?.headers.get("x-middleware-override-headers")?.split(",");
+    expect(forwarded).toContain("content-type");
+    expect(forwarded).not.toContain("cookie");
+    expect(response?.headers.getSetCookie()).toEqual([]);
+  });
+
+  it("still returns 404 for them when PostHog is not set up, and for paths that only look alike", async () => {
+    vi.stubEnv("NEXT_PUBLIC_POSTHOG_PROJECT_TOKEN", "");
+    expect((await proxy(createRequest("/ingest/e/"), {} as never))?.status).toBe(404);
+
+    vi.stubEnv("NEXT_PUBLIC_POSTHOG_PROJECT_TOKEN", "phc_test");
+    expect((await proxy(createRequest("/ingestion"), {} as never))?.status).toBe(404);
+  });
+});
+
+describe("proxy matcher", () => {
+  it("excludes the flag font, but no other path under /fonts", () => {
+    const regex = new RegExp(`^${config.matcher[0]}$`);
+
+    expect(regex.test("/fonts/twemoji-country-flags.woff2")).toBe(false);
+    expect(regex.test("/fonts/twemoji-country-flags.woff2/x")).toBe(true);
+    expect(regex.test("/fonts/missing.woff2")).toBe(true);
+  });
+
+  it("excludes /auth.md from the locale AuthKit matcher", () => {
+    const [localeMatcher] = config.matcher;
+    const regex = new RegExp(`^${localeMatcher}$`);
+
+    expect(regex.test("/auth.md")).toBe(false);
+    expect(regex.test("/llms.txt")).toBe(false);
+    expect(regex.test("/llms-full.txt")).toBe(false);
+    expect(regex.test("/en/org/acme/dashboard")).toBe(true);
+  });
+
+  it("re-includes /mcp paths via a dedicated AuthKit matcher", () => {
+    const [localeMatcher] = config.matcher;
+    const regex = new RegExp(`^${localeMatcher}$`);
+
+    expect(regex.test("/mcp")).toBe(false);
+    expect(regex.test("/mcp/callback")).toBe(false);
+    expect(regex.test("/mcp/consent")).toBe(false);
+    expect(config.matcher).toContain("/mcp/:path*");
   });
 });

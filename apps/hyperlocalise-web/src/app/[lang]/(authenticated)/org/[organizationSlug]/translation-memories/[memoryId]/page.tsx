@@ -10,13 +10,25 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { Suspense } from "react";
-
 import { hasCapability } from "@/api/auth/policy";
+import { decodeMemoryRouteId } from "@/lib/memory/translation-memory-query";
 import { requireAppAuthContext } from "@/lib/workos/app-auth";
+import { generateAuthenticatedPageMetadata } from "@/lib/seo/authenticated-page-metadata";
 import { TranslationMemoryDetailPageContent } from "./_components/translation-memory-detail-page-content";
 
-export default async function TranslationMemoryDetailPage({
+export async function generateMetadata({ params }: { params: Promise<{ lang: string }> }) {
+  return generateAuthenticatedPageMetadata(params, "translationMemoryDetail");
+}
+
+export default function TranslationMemoryDetailPage({
+  params,
+}: {
+  params: Promise<{ organizationSlug: string; memoryId: string }>;
+}) {
+  return <TranslationMemoryDetailPageLoader params={params} />;
+}
+
+async function TranslationMemoryDetailPageLoader({
   params,
 }: {
   params: Promise<{ organizationSlug: string; memoryId: string }>;
@@ -25,12 +37,10 @@ export default async function TranslationMemoryDetailPage({
   const auth = await requireAppAuthContext({ organizationSlug });
 
   return (
-    <Suspense fallback={null}>
-      <TranslationMemoryDetailPageContent
-        organizationSlug={organizationSlug}
-        memoryId={memoryId}
-        canManageMemories={hasCapability(auth.membership.role, "memories:write")}
-      />
-    </Suspense>
+    <TranslationMemoryDetailPageContent
+      organizationSlug={organizationSlug}
+      memoryId={decodeMemoryRouteId(memoryId)}
+      canManageIntegrations={hasCapability(auth.membership.role, "integrations:write")}
+    />
   );
 }

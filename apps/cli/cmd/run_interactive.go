@@ -611,6 +611,14 @@ func (m *runInteractiveModel) refreshStep() {
 	}
 }
 
+func (m *runInteractiveModel) refreshStepPreservingSelection() {
+	index := m.list.Index()
+	m.refreshStep()
+	if count := len(m.list.Items()); count > 0 {
+		m.list.Select(min(max(index, 0), count-1))
+	}
+}
+
 func (m *runInteractiveModel) setListItems(items []runInteractiveListItem) {
 	listItems := make([]list.Item, 0, len(items))
 	for _, item := range items {
@@ -820,10 +828,7 @@ func (m *runInteractiveModel) refreshFileTablePreservingPosition(page int, absol
 		start, end = m.pager.GetSliceBounds(len(m.tableRows))
 	}
 
-	cursor := absoluteIndex - start
-	if cursor < 0 {
-		cursor = 0
-	}
+	cursor := max(absoluteIndex-start, 0)
 	if visible := end - start; visible > 0 && cursor >= visible {
 		cursor = visible - 1
 	}
@@ -889,7 +894,7 @@ func (m *runInteractiveModel) mutateOption(value string, delta int) {
 		m.refreshStep()
 		return
 	}
-	m.refreshStep()
+	m.refreshStepPreservingSelection()
 }
 
 func (m *runInteractiveModel) mutateExperimentalOption(value string, delta int) {
@@ -921,7 +926,7 @@ func (m *runInteractiveModel) mutateExperimentalOption(value string, delta int) 
 		m.refreshStep()
 		return
 	}
-	m.refreshStep()
+	m.refreshStepPreservingSelection()
 }
 
 func runInteractiveStepsForMode(mode runInteractiveMode) []runInteractiveStep {

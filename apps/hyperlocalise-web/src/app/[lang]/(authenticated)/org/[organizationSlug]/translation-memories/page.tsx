@@ -10,13 +10,25 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { Suspense } from "react";
-
-import { hasCapability } from "@/api/auth/policy";
+import { pageAccess } from "../_components/page-access";
 import { requireAppAuthContext } from "@/lib/workos/app-auth";
+import { generateAuthenticatedPageMetadata } from "@/lib/seo/authenticated-page-metadata";
+
 import { TranslationMemoriesPageContent } from "./_components/translation-memories-page-content";
 
-export default async function TranslationMemoriesPage({
+export async function generateMetadata({ params }: { params: Promise<{ lang: string }> }) {
+  return generateAuthenticatedPageMetadata(params, "translationMemories");
+}
+
+export default function TranslationMemoriesPage({
+  params,
+}: {
+  params: Promise<{ organizationSlug: string }>;
+}) {
+  return <TranslationMemoriesPageLoader params={params} />;
+}
+
+async function TranslationMemoriesPageLoader({
   params,
 }: {
   params: Promise<{ organizationSlug: string }>;
@@ -25,11 +37,9 @@ export default async function TranslationMemoriesPage({
   const auth = await requireAppAuthContext({ organizationSlug });
 
   return (
-    <Suspense fallback={null}>
-      <TranslationMemoriesPageContent
-        organizationSlug={organizationSlug}
-        canCreateMemories={hasCapability(auth.membership.role, "memories:write")}
-      />
-    </Suspense>
+    <TranslationMemoriesPageContent
+      organizationSlug={organizationSlug}
+      {...pageAccess.memories(auth.membership.role)}
+    />
   );
 }

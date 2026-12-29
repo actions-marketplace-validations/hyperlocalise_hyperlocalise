@@ -27,6 +27,8 @@ vi.mock("@/lib/security/public-http-fetch", async (importOriginal) => {
   };
 });
 
+import { MAX_PUBLIC_HTTP_RESPONSE_BYTES } from "@/lib/security/public-http-fetch";
+
 import { crawlLocalisationAuditSample } from "./crawl";
 
 function htmlPage(
@@ -305,6 +307,33 @@ describe("crawlLocalisationAuditSample", () => {
     expect(result.pages.some((page) => page.url === "https://example.com/ja")).toBe(true);
   });
 
+  it("fetches robots.txt and sitemaps through the renderer when it supports fetchText", async () => {
+    const { renderer, createRenderer } = mockBrowser([
+      htmlPage("https://example.com/", "<html lang='en'><title>Home</title><body>Hi</body></html>"),
+    ]);
+    const fetched: string[] = [];
+    renderer.fetchText = async (url) => {
+      fetched.push(url);
+      if (url === "https://example.com/robots.txt") {
+        return "Sitemap: https://example.com/sitemap.xml\n";
+      }
+      if (url === "https://example.com/sitemap.xml") {
+        return "<urlset><url><loc>https://example.com/fr/pricing</loc></url></urlset>";
+      }
+      return null;
+    };
+
+    const result = await crawlLocalisationAuditSample(
+      { origin: "https://example.com", sourceUrl: "https://example.com/" },
+      { createRenderer },
+    );
+
+    expect(fetched).toEqual(["https://example.com/robots.txt", "https://example.com/sitemap.xml"]);
+    expect(withPublicHttpFetchMock).not.toHaveBeenCalled();
+    expect(result.sitemap.robotsFound).toBe(true);
+    expect(result.sitemap.localizedUrls).toContain("https://example.com/fr/pricing");
+  });
+
   it("parses robots.txt and sitemap locale URLs without adding them as scored pages", async () => {
     withPublicHttpFetchMock.mockImplementation(async (url, _init, handler) => {
       if (url === "https://example.com/robots.txt") {
@@ -344,6 +373,54 @@ describe("crawlLocalisationAuditSample", () => {
     expect(result.sitemap.sitemapUrls).toContain("https://example.com/sitemap.xml");
     expect(result.sitemap.localizedUrls).toContain("https://example.com/fr/pricing");
     expect(result.pages.some((page) => page.url === "https://example.com/sitemap.xml")).toBe(false);
+  });
+
+  it("keeps sitemap URLs from a sitemap larger than the response byte cap", async () => {
+    const entry = (path: string) =>
+      `<url><loc>https://example.com${path}</loc><xhtml:link rel="alternate" hreflang="x-default" href="https://example.com${path}" /></url>\n`;
+    const head = `<?xml version="1.0"?><urlset>${entry("/fr/pricing")}${entry("/de/pricing")}`;
+    const filler = entry("/about").repeat(
+      Math.ceil((MAX_PUBLIC_HTTP_RESPONSE_BYTES + 1024) / entry("/about").length),
+    );
+    const largeSitemap = `${head}${filler}</urlset>`;
+    expect(largeSitemap.length).toBeGreaterThan(MAX_PUBLIC_HTTP_RESPONSE_BYTES);
+
+    withPublicHttpFetchMock.mockImplementation(async (url, _init, handler) => {
+      if (url === "https://example.com/robots.txt") {
+        return handler(
+          new Response("Sitemap: https://example.com/sitemap.xml\n", {
+            status: 200,
+            headers: { "content-type": "text/plain" },
+          }),
+        );
+      }
+      if (url === "https://example.com/sitemap.xml") {
+        return handler(
+          new Response(largeSitemap, {
+            status: 200,
+            headers: { "content-type": "application/xml" },
+          }),
+        );
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+
+    const { createRenderer } = mockBrowser([
+      htmlPage(
+        "https://example.com/",
+        "<html lang='en'><title>Home</title><body>Welcome to the homepage content sample.</body></html>",
+      ),
+    ]);
+
+    const result = await crawlLocalisationAuditSample(
+      { origin: "https://example.com", sourceUrl: "https://example.com/" },
+      { createRenderer },
+    );
+
+    expect(result.sitemap.sitemapUrls).toContain("https://example.com/sitemap.xml");
+    expect(result.sitemap.localizedUrls).toEqual(
+      expect.arrayContaining(["https://example.com/fr/pricing", "https://example.com/de/pricing"]),
+    );
   });
 
   it("keeps UN M.49 locale prefixes such as es-419 in sitemap localizedUrls", async () => {

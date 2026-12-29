@@ -12,24 +12,38 @@
  */
 import type { createApiClient } from "@/lib/api-client";
 import { readApiResponseError } from "@/lib/api-error";
+import type {
+  GoSvcConversationApi,
+  GoSvcConversationDetail,
+  GoSvcConversationMessage,
+} from "@/lib/go-svc/go-svc-conversation-api";
+import { GoSvcClientError } from "@/lib/go-svc/go-svc-client";
+import { goSvcErrorMessage } from "@/lib/go-svc/go-svc-error";
 
-import type { GithubRepository } from "../../_components/github-repository";
-import type { Conversation, ConversationMessage, LinkedJob } from "./inbox-types";
-
-export type InboxGithubRepository = GithubRepository;
+import type { ChatRepository } from "@/packages/inbox/following-conversations/chat-repository";
+import {
+  listConnectedRepositories,
+  type BitbucketRepositoryReads,
+} from "../../_components/connected-repositories";
+import type {
+  Conversation,
+  ConversationMessage,
+  LinkedJob,
+  SendMessageOptions,
+} from "@/packages/inbox/following-conversations/conversation";
 
 export type SendConversationMessageInput = {
   text: string;
   files: File[];
-  projectId?: string;
-  repositoryFullName?: string;
-};
+} & SendMessageOptions;
 
 export type InboxApi = {
   listConversations(organizationSlug: string, limit?: number): Promise<Conversation[]>;
+  /** One conversation by id, or null when it does not exist or the reader cannot open it. */
+  getConversation(organizationSlug: string, conversationId: string): Promise<Conversation | null>;
   listMessages(organizationSlug: string, conversationId: string): Promise<ConversationMessage[]>;
   listLinkedJobs(organizationSlug: string, conversationId: string): Promise<LinkedJob[]>;
-  listGithubRepositories(organizationSlug: string): Promise<InboxGithubRepository[]>;
+  listChatRepositories(organizationSlug: string): Promise<ChatRepository[]>;
   createConversation(
     organizationSlug: string,
     input: SendConversationMessageInput,
@@ -37,27 +51,25 @@ export type InboxApi = {
     conversation: { id: string; title?: string };
     message?: { id: string; text: string };
   }>;
+  /** Resolves with the new user message, when the server returned it. */
   sendMessage(
     organizationSlug: string,
     conversationId: string,
     input: SendConversationMessageInput,
-  ): Promise<void>;
+  ): Promise<{ id: string; text: string } | null>;
 };
 
 type ApiClient = ReturnType<typeof createApiClient>;
+
+export type InboxConversationReads = Pick<
+  GoSvcConversationApi,
+  "list" | "get" | "listMessages" | "listJobs"
+>;
 
 const FILE_ONLY_CONVERSATION_TEXT = "Please translate the attached source file.";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
-}
-
-function isConversationMessages(value: unknown): value is ConversationMessage[] {
-  return Array.isArray(value);
-}
-
-function isLinkedJobs(value: unknown): value is LinkedJob[] {
-  return Array.isArray(value);
 }
 
 function isCreatedConversation(value: unknown): value is {
@@ -70,62 +82,118 @@ function isCreatedConversation(value: unknown): value is {
   return typeof value.conversation.id === "string";
 }
 
-export function createInboxApi(client: ApiClient): InboxApi {
+function toConversationMessage(message: GoSvcConversationMessage): ConversationMessage {
+  return {
+    id: message.id,
+    conversationId: message.interactionId,
+    senderType: message.senderType,
+    senderEmail: message.senderEmail,
+    text: message.text,
+    parts: Array.isArray(message.parts) ? message.parts : null,
+    attachments: Array.isArray(message.attachments)
+      ? (message.attachments as ConversationMessage["attachments"])
+      : null,
+    createdAt: message.createdAt,
+  };
+}
+
+function toConversation(
+  detail: GoSvcConversationDetail,
+  messages: GoSvcConversationMessage[],
+): Conversation {
+  const firstUserMessage = messages.find((message) => message.senderType === "user");
+  const lastMessage = messages.at(-1);
+  return {
+    id: detail.id,
+    title: detail.title,
+    source: detail.source,
+    status: detail.status,
+    projectId: detail.projectId,
+    lastMessageAt: detail.lastMessageAt,
+    createdAt: detail.createdAt,
+    participantEmail: firstUserMessage?.senderEmail ?? null,
+    lastMessage: lastMessage
+      ? {
+          text: lastMessage.text,
+          senderType: lastMessage.senderType,
+          createdAt: lastMessage.createdAt,
+        }
+      : null,
+  };
+}
+
+function conversationReadError(error: unknown, fallback: string): Error {
+  if (error instanceof GoSvcClientError) {
+    return new Error(goSvcErrorMessage(error, fallback), { cause: error });
+  }
+  return error instanceof Error ? error : new Error(fallback);
+}
+
+export function createInboxApi(
+  client: ApiClient,
+  conversationReads?: InboxConversationReads,
+  bitbucketReads?: BitbucketRepositoryReads,
+): InboxApi {
   const conversations = client.api.orgs[":organizationSlug"].conversations;
 
   return {
     async listConversations(organizationSlug, limit = 50) {
-      const response = await conversations.$get({
-        param: { organizationSlug },
-        query: { limit: String(limit) },
-      });
-      if (response.status !== 200) {
-        throw await readApiResponseError(response, "Failed to load conversations");
+      if (!conversationReads) {
+        throw new Error("Couldn't load conversations");
       }
-      const body = await response.json();
-      return body.conversations;
+      try {
+        const body = await conversationReads.list(organizationSlug, { limit });
+        return body.conversations;
+      } catch (error) {
+        throw conversationReadError(error, "Couldn't load conversations");
+      }
+    },
+
+    async getConversation(organizationSlug, conversationId) {
+      if (!conversationReads) {
+        throw new Error("Couldn't load conversation");
+      }
+      try {
+        const body = await conversationReads.get(organizationSlug, conversationId);
+        return toConversation(body.conversation, body.messages);
+      } catch (error) {
+        // go-svc answers 404 both for a missing chat and for someone else's private chat.
+        if (error instanceof GoSvcClientError && error.status === 404) {
+          return null;
+        }
+        throw conversationReadError(error, "Couldn't load conversation");
+      }
     },
 
     async listMessages(organizationSlug, conversationId) {
-      const response = await conversations[":conversationId"].messages.$get({
-        param: { organizationSlug, conversationId },
-      } as never);
-      if (response.status !== 200) {
-        throw await readApiResponseError(response, "Failed to load messages");
+      if (!conversationReads) {
+        throw new Error("Couldn't load messages");
       }
-      const body = await response.json();
-      if (!isRecord(body) || !isConversationMessages(body.messages)) {
-        throw new Error("Failed to load messages");
+      try {
+        const body = await conversationReads.listMessages(organizationSlug, conversationId);
+        return body.messages.map(toConversationMessage);
+      } catch (error) {
+        throw conversationReadError(error, "Couldn't load messages");
       }
-      return body.messages;
     },
 
     async listLinkedJobs(organizationSlug, conversationId) {
-      const response = await conversations[":conversationId"].jobs.$get({
-        param: { organizationSlug, conversationId },
-      } as never);
-      if (response.status !== 200) {
-        throw await readApiResponseError(response, "Failed to load jobs");
+      if (!conversationReads) {
+        throw new Error("Couldn't load jobs");
       }
-      const body = await response.json();
-      if (!isRecord(body) || !isLinkedJobs(body.jobs)) {
-        throw new Error("Failed to load jobs");
+      try {
+        const body = await conversationReads.listJobs(organizationSlug, conversationId);
+        return body.jobs;
+      } catch (error) {
+        throw conversationReadError(error, "Couldn't load jobs");
       }
-      return body.jobs;
     },
 
-    async listGithubRepositories(organizationSlug) {
-      const response = await client.api.orgs[":organizationSlug"]["github-installation"][
-        "repositories"
-      ].$get({
-        param: { organizationSlug },
-        query: {},
-      });
-      if (response.status !== 200) {
-        throw await readApiResponseError(response, "Failed to load GitHub repositories");
+    async listChatRepositories(organizationSlug) {
+      if (!bitbucketReads) {
+        throw new Error("Couldn't load repositories");
       }
-      const body = await response.json();
-      return body.repositories.filter((repository) => repository.enabled && !repository.archived);
+      return listConnectedRepositories(client, bitbucketReads, organizationSlug);
     },
 
     async createConversation(organizationSlug, input) {
@@ -135,15 +203,19 @@ export function createInboxApi(client: ApiClient): InboxApi {
           text: input.text.trim() || FILE_ONLY_CONVERSATION_TEXT,
           ...(input.projectId ? { projectId: input.projectId } : {}),
           ...(input.repositoryFullName ? { repositoryFullName: input.repositoryFullName } : {}),
+          ...(input.repositoryProvider ? { repositoryProvider: input.repositoryProvider } : {}),
+          ...(input.repositoryKeys && input.repositoryKeys.length > 1
+            ? { repositories: JSON.stringify(input.repositoryKeys) }
+            : {}),
           ...(input.files.length > 0 ? { files: input.files } : {}),
         },
       } as never);
       if (response.status !== 201) {
-        throw await readApiResponseError(response, "Failed to create conversation");
+        throw await readApiResponseError(response, "Couldn't create conversation");
       }
       const body = await response.json();
       if (!isCreatedConversation(body)) {
-        throw new Error("Failed to create conversation");
+        throw new Error("Couldn't create conversation");
       }
       return body;
     },
@@ -155,13 +227,27 @@ export function createInboxApi(client: ApiClient): InboxApi {
           text: input.text,
           ...(input.projectId ? { projectId: input.projectId } : {}),
           ...(input.repositoryFullName ? { repositoryFullName: input.repositoryFullName } : {}),
+          ...(input.repositoryProvider ? { repositoryProvider: input.repositoryProvider } : {}),
+          ...(input.repositoryKeys && input.repositoryKeys.length > 1
+            ? { repositories: JSON.stringify(input.repositoryKeys) }
+            : {}),
           ...(input.files.length > 0 ? { files: input.files } : {}),
         },
       } as never);
 
       if (response.status !== 201) {
-        throw await readApiResponseError(response, "Failed to send message");
+        throw await readApiResponseError(response, "Couldn't send the message");
       }
+      const body: unknown = await response.json().catch(() => null);
+      if (
+        isRecord(body) &&
+        isRecord(body.message) &&
+        typeof body.message.id === "string" &&
+        typeof body.message.text === "string"
+      ) {
+        return { id: body.message.id, text: body.message.text };
+      }
+      return null;
     },
   };
 }

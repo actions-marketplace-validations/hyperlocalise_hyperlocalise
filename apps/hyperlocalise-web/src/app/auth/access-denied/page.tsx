@@ -13,11 +13,15 @@
 import type { IntlShape } from "@formatjs/intl";
 import Link from "next/link";
 
+import { SignOutLink } from "@/components/app-shell/sign-out-link";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Box } from "@/components/ui/layout/box";
+import { Row } from "@/components/ui/layout/row";
 import { TypographyP } from "@/components/ui/typography";
 import { getIntlShape } from "@/lib/app-i18n/intl";
 import { getAppLocale } from "@/lib/app-i18n/server-locale";
+import { getAuthenticatedPageMetadata } from "@/lib/seo/authenticated-page-metadata";
 
 type AccessDeniedReason =
   | "workos-membership-lookup-failed"
@@ -32,20 +36,20 @@ function getAccessDeniedCopy(reason: AccessDeniedReason | undefined, intl: IntlS
     case "workos-membership-lookup-failed":
       return {
         title: intl.formatMessage({
-          defaultMessage: "Could not verify membership",
-          id: "qdFC9Qh/uN",
+          defaultMessage: "Couldn't verify membership",
+          id: "bsFq9xBSFX",
           description: "Access denied page title when WorkOS membership lookup fails",
         }),
         description: intl.formatMessage({
           defaultMessage:
-            "Your account is signed in, but we could not reach WorkOS to confirm your organization membership.",
-          id: "7MaLlZw62e",
+            "Your account is signed in, but we couldn't confirm your workspace membership. Try again in a moment.",
+          id: "VaIYf2C//U",
           description: "Access denied page summary when WorkOS membership lookup fails",
         }),
         body: intl.formatMessage({
           defaultMessage:
-            "Try again in a moment. If the problem continues, contact support or choose another organization.",
-          id: "jhMzSbK5qz",
+            "Try again in a moment. If the problem continues, contact support or choose another workspace.",
+          id: "Y5Nugu0ntx",
           description: "Access denied page guidance when WorkOS membership lookup fails",
         }),
       };
@@ -62,8 +66,8 @@ function getAccessDeniedCopy(reason: AccessDeniedReason | undefined, intl: IntlS
           description: "Access denied page summary when the workspace is archived",
         }),
         body: intl.formatMessage({
-          defaultMessage: "Choose another organization or sign out and retry with another account.",
-          id: "qaa1Bmj1zG",
+          defaultMessage: "Choose another workspace or sign out and retry with another account.",
+          id: "JbFM2y6rVI",
           description: "Access denied page guidance when the workspace is archived",
         }),
       };
@@ -80,9 +84,8 @@ function getAccessDeniedCopy(reason: AccessDeniedReason | undefined, intl: IntlS
           description: "Access denied page summary when the user lacks required permissions",
         }),
         body: intl.formatMessage({
-          defaultMessage:
-            "Ask an organization admin to update your role, or choose another organization.",
-          id: "RZPckpbVtF",
+          defaultMessage: "Ask a workspace admin to update your role, or choose another workspace.",
+          id: "tg4ng+0b9v",
           description: "Access denied page guidance when the user lacks required permissions",
         }),
       };
@@ -94,14 +97,14 @@ function getAccessDeniedCopy(reason: AccessDeniedReason | undefined, intl: IntlS
           description: "Access denied page title when the organization slug is missing",
         }),
         description: intl.formatMessage({
-          defaultMessage: "We could not determine which organization to open.",
-          id: "gQQcuhRlkz",
+          defaultMessage: "Couldn't determine which workspace to open.",
+          id: "xTUHddEkNG",
           description: "Access denied page summary when the organization slug is missing",
         }),
         body: intl.formatMessage({
           defaultMessage:
-            "Choose an organization from your account or contact support if this continues.",
-          id: "I9aLSBsZbT",
+            "Choose a workspace from your account or contact support if this continues.",
+          id: "nrylf88odq",
           description: "Access denied page guidance when the organization slug is missing",
         }),
       };
@@ -129,8 +132,8 @@ function getAccessDeniedCopy(reason: AccessDeniedReason | undefined, intl: IntlS
     case "callback":
       return {
         title: intl.formatMessage({
-          defaultMessage: "Sign-in could not be completed",
-          id: "DDsxRVuOKN",
+          defaultMessage: "Couldn't complete sign-in",
+          id: "rMi/ySVEdV",
           description: "Access denied page title when the auth callback fails",
         }),
         description: intl.formatMessage({
@@ -152,15 +155,14 @@ function getAccessDeniedCopy(reason: AccessDeniedReason | undefined, intl: IntlS
           description: "Default access denied page title",
         }),
         description: intl.formatMessage({
-          defaultMessage:
-            "Your account is signed in, but this workspace does not have an active organization context you can use.",
-          id: "Yi/8efQvnI",
+          defaultMessage: "Your account is signed in, but you don't have a workspace you can use.",
+          id: "o/BhVkpOeX",
           description: "Default access denied page summary",
         }),
         body: intl.formatMessage({
           defaultMessage:
-            "Ask your organization admin to confirm your WorkOS membership, choose another organization, or sign out and retry with another account.",
-          id: "+Ve/t+/sO9",
+            "Ask your workspace admin to confirm your membership, choose another workspace, or sign out and retry with another account.",
+          id: "Y3l2DjiLLD",
           description: "Default access denied page guidance",
         }),
       };
@@ -171,6 +173,12 @@ type AccessDeniedPageProps = {
   searchParams: Promise<{ reason?: string }>;
 };
 
+export async function generateMetadata() {
+  return getAuthenticatedPageMetadata(await getAppLocale(), "accessDenied", {
+    includeBrandSuffix: true,
+  });
+}
+
 export default async function AccessDeniedPage({ searchParams }: AccessDeniedPageProps) {
   const { reason: rawReason } = await searchParams;
   const reason = rawReason as AccessDeniedReason | undefined;
@@ -179,8 +187,8 @@ export default async function AccessDeniedPage({ searchParams }: AccessDeniedPag
   const copy = getAccessDeniedCopy(reason, intl);
 
   const chooseOrganizationLabel = intl.formatMessage({
-    defaultMessage: "Choose organization",
-    id: "fzv0wvOYfZ",
+    defaultMessage: "Choose workspace",
+    id: "axwdhzY0UM",
     description: "Button to open organization selection on the access denied page",
   });
   const signOutLabel = intl.formatMessage({
@@ -200,40 +208,36 @@ export default async function AccessDeniedPage({ searchParams }: AccessDeniedPag
   });
 
   return (
-    <main className="flex min-h-svh items-center justify-center bg-background px-4 py-10 text-foreground">
-      <Card className="w-full max-w-lg border-border bg-background shadow-2xl shadow-gray-alpha-200">
-        <CardHeader>
-          <CardTitle className="font-heading text-2xl">{copy.title}</CardTitle>
-          <CardDescription className="text-muted-foreground">{copy.description}</CardDescription>
-        </CardHeader>
-        <CardContent className="flex flex-col gap-4">
-          <TypographyP className="text-sm leading-6 text-muted-foreground">{copy.body}</TypographyP>
+    <main
+      className="flex min-h-svh items-center justify-center bg-background px-4 py-10 text-foreground"
+      data-testid="page-access-denied"
+    >
+      <Box width="full" maxWidth="form">
+        <Card>
+          <CardHeader>
+            <CardTitle typographyRole="page-title">{copy.title}</CardTitle>
+            <CardDescription>{copy.description}</CardDescription>
+          </CardHeader>
+          <CardContent spacing="2u">
+            <TypographyP lineHeight="loose" size="small" tone="subtle">
+              {copy.body}
+            </TypographyP>
 
-          <div className="flex flex-wrap gap-3">
-            {reason === "pending-invite" ? (
-              <Button nativeButton={false} render={<Link href="/dashboard" />}>
-                {tryAgainLabel}
+            <Row spacing="1.5u" wrap="wrap" constrainChildren={false} width="auto">
+              {reason === "pending-invite" ? (
+                <Button render={<Link href="/dashboard" />}>{tryAgainLabel}</Button>
+              ) : null}
+              <Button variant="outline" render={<Link href="/auth/select-organization" />}>
+                {chooseOrganizationLabel}
               </Button>
-            ) : null}
-            <Button
-              variant="outline"
-              nativeButton={false}
-              render={<Link href="/auth/select-organization" />}
-            >
-              {chooseOrganizationLabel}
-            </Button>
-            <Button
-              nativeButton={false}
-              render={<Link href="/auth/sign-out?returnTo=/" prefetch={false} />}
-            >
-              {signOutLabel}
-            </Button>
-            <Button variant="outline" nativeButton={false} render={<Link href="/" />}>
-              {backToSiteLabel}
-            </Button>
-          </div>
-        </CardContent>
-      </Card>
+              <Button render={<SignOutLink />}>{signOutLabel}</Button>
+              <Button variant="outline" render={<Link href="/" />}>
+                {backToSiteLabel}
+              </Button>
+            </Row>
+          </CardContent>
+        </Card>
+      </Box>
     </main>
   );
 }

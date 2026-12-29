@@ -11,11 +11,12 @@
  * Version 2.0 or later.
  */
 import { notFound } from "next/navigation";
+import type { ReactNode } from "react";
 
-import { isSupportedAppLocale } from "@/lib/app-i18n/locales";
+import { isSupportedAppLocale, normalizeAppLocale } from "@/lib/app-i18n/locales";
 
 type LocaleLayoutProps = {
-  children: React.ReactNode;
+  children: ReactNode;
   params: Promise<{ lang: string }>;
 };
 
@@ -23,6 +24,10 @@ export default async function LocaleLayout({ children, params }: LocaleLayoutPro
   const { lang } = await params;
 
   if (!isSupportedAppLocale(lang)) {
+    notFound();
+  }
+
+  if (!normalizeAppLocale(lang)) {
     notFound();
   }
 

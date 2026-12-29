@@ -12,30 +12,41 @@
  */
 import { describe, expect, it } from "vite-plus/test";
 
-import { createMarketingOgImage } from "./create-marketing-og-image";
+import {
+  createMarketingOgImage,
+  ogHeadingLayout,
+  splitOgHeading,
+  type MarketingOgVariant,
+} from "./create-marketing-og-image";
 import { loadMarketingOgFonts } from "./load-marketing-og-fonts";
 
 describe("loadMarketingOgFonts", () => {
-  it("uses Noto Serif + Inter for Vietnamese", async () => {
+  it("uses Google Sans Flex Bold + Google Sans Flex Regular for Vietnamese", async () => {
     const fonts = await loadMarketingOgFonts("vi-VN");
-    expect(fonts.headingFontFamily).toBe("Noto Serif");
-    expect(fonts.bodyFontFamily).toBe("Inter");
-    expect(fonts.fonts.map((font) => font.name)).toEqual(["Noto Serif", "Inter"]);
+    expect(fonts.headingFontFamily).toBe("Google Sans Flex");
+    expect(fonts.bodyFontFamily).toBe("Google Sans Flex");
+    expect(fonts.fonts.map((font) => font.name)).toEqual(["Google Sans Flex", "Google Sans Flex"]);
+    expect(fonts.fonts.map((font) => font.weight)).toEqual([700, 400]);
   });
 
-  it("uses Noto Serif SC for Simplified Chinese", async () => {
+  it("uses Noto Serif SC for Simplified Chinese glyph coverage", async () => {
     const fonts = await loadMarketingOgFonts("zh-CN");
     expect(fonts.headingFontFamily).toBe("Noto Serif SC");
     expect(fonts.bodyFontFamily).toContain("Noto Serif SC");
     expect(fonts.fonts.some((font) => font.name === "Noto Serif SC")).toBe(true);
+    expect(fonts.fonts.some((font) => font.name === "Google Sans Flex")).toBe(true);
   });
 
-  it("uses Domine + Inter for Latin locales", async () => {
+  it("uses Google Sans Flex for Latin locales", async () => {
     for (const locale of ["en", "de-DE", "fr-FR"] as const) {
       const fonts = await loadMarketingOgFonts(locale);
-      expect(fonts.headingFontFamily).toBe("Domine");
-      expect(fonts.bodyFontFamily).toBe("Inter");
-      expect(fonts.fonts.map((font) => font.name)).toEqual(["Domine", "Inter"]);
+      expect(fonts.headingFontFamily).toBe("Google Sans Flex");
+      expect(fonts.bodyFontFamily).toBe("Google Sans Flex");
+      expect(fonts.fonts.map((font) => font.name)).toEqual([
+        "Google Sans Flex",
+        "Google Sans Flex",
+      ]);
+      expect(fonts.fonts.map((font) => font.weight)).toEqual([700, 400]);
     }
   });
 });
@@ -54,7 +65,7 @@ describe("createMarketingOgImage", () => {
     expect(bytes.byteLength).toBeGreaterThan(10_000);
   });
 
-  it("renders Vietnamese copy without throwing (Noto Serif + Inter vietnamese)", async () => {
+  it("renders Vietnamese copy without throwing", async () => {
     const response = await createMarketingOgImage({
       heading: "Kiểm tra bản địa hóa website là gì?",
       description:
@@ -77,5 +88,82 @@ describe("createMarketingOgImage", () => {
     expect(response.status).toBe(200);
     const bytes = await response.arrayBuffer();
     expect(bytes.byteLength).toBeGreaterThan(10_000);
+  });
+});
+
+describe("splitOgHeading", () => {
+  it("highlights the given phrase", () => {
+    expect(splitOgHeading("Your brand voice in every locale", "every locale")).toEqual({
+      before: "Your brand voice in ",
+      phrase: "every locale",
+      after: "",
+    });
+  });
+
+  it("highlights after a colon or between sentences", () => {
+    expect(splitOgHeading("Integrations: connect your stack").phrase).toBe("connect your stack");
+    expect(splitOgHeading("Try It in One Market. Keep What Works.").phrase).toBe(
+      "Keep What Works.",
+    );
+  });
+
+  it("falls back to the last words, and to none for short or unspaced headings", () => {
+    expect(splitOgHeading("Pricing that scales with your markets").phrase).toBe("your markets");
+    expect(splitOgHeading("Privacy policy").phrase).toBe("");
+    expect(splitOgHeading("什么是网站本地化审计？").phrase).toBe("");
+    expect(splitOgHeading("Pricing that scales with your markets", null).phrase).toBe("");
+  });
+});
+
+describe("ogHeadingLayout", () => {
+  it("keeps a short heading on one line at full width", () => {
+    expect(ogHeadingLayout("Privacy policy", 60, 960)).toEqual({ lines: 1, boxWidth: 960 });
+  });
+
+  it("narrows a wrapping heading so its lines balance", () => {
+    const { lines, boxWidth } = ogHeadingLayout(
+      "Hyperlocalise vs Crowdin: which fits your team and your budget",
+      62,
+      648,
+    );
+    expect(lines).toBeGreaterThan(1);
+    expect(boxWidth).toBeLessThanOrEqual(648);
+  });
+});
+
+describe("createMarketingOgImage variants", () => {
+  it.each<MarketingOgVariant>(["hero", "feature", "announce", "plain"])(
+    "renders the %s variant",
+    async (variant) => {
+      const response = await createMarketingOgImage({
+        heading: "Localisation that runs itself",
+        description: "Draft, review, and publish in every language from one workflow.",
+        locale: "en",
+        variant,
+        eyebrow: "Agent Automation",
+        meta: "Dec 4, 2026",
+        mesh: "lavender",
+        illustration: "agents",
+        motif: "planes",
+      });
+
+      expect(response.status).toBe(200);
+      const bytes = await response.arrayBuffer();
+      expect(bytes.byteLength).toBeGreaterThan(10_000);
+    },
+    // The first image takes several seconds to draw, and longer when other tests use the CPU.
+    20_000,
+  );
+
+  it("renders every abstract screen", async () => {
+    for (const illustration of ["editor", "glossary", "qa", "studio", "integrations"] as const) {
+      const response = await createMarketingOgImage({
+        heading: "Every creative, in every market",
+        description: "x",
+        variant: "feature",
+        illustration,
+      });
+      expect(response.status).toBe(200);
+    }
   });
 });

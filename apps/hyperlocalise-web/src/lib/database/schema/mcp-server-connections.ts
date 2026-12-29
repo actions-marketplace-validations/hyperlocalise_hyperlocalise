@@ -12,8 +12,8 @@
  */
 import {
   boolean,
-  index,
   integer,
+  jsonb,
   pgTable,
   text,
   timestamp,
@@ -46,6 +46,8 @@ export const mcpServerConnections = pgTable(
     transport: text("transport").notNull().default("http"),
     authKind: text("auth_kind").notNull().default("none"),
     enabled: boolean("enabled").notNull().default(true),
+    /** Names of the server's tools that an admin ticked. Automations may call no others. */
+    allowedTools: jsonb("allowed_tools").$type<string[]>().notNull().default([]),
     validationStatus: text("validation_status").notNull().default("unvalidated"),
     validationMessage: text("validation_message"),
     lastValidatedAt: timestamp("last_validated_at", { withTimezone: true }),
@@ -63,6 +65,5 @@ export const mcpServerConnections = pgTable(
   },
   (table) => [
     uniqueIndex("mcp_server_connections_org_url_key").on(table.organizationId, table.serverUrl),
-    index("idx_mcp_server_connections_org").on(table.organizationId),
   ],
 );

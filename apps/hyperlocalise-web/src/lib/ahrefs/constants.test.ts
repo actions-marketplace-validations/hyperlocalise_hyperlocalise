@@ -12,14 +12,10 @@
  */
 import { describe, expect, it } from "vite-plus/test";
 
-import { AHREFS_MCP_URL, buildAhrefsApiKeyAuthorizationHeader } from "./constants";
+import { buildAhrefsApiKeyAuthorizationHeader } from "./constants";
 
 describe("ahrefs constants", () => {
   it("builds the Ahrefs Bearer authorization header", () => {
     expect(buildAhrefsApiKeyAuthorizationHeader("  abc123  ")).toBe("Bearer abc123");
-  });
-
-  it("points at the Ahrefs MCP HTTP endpoint", () => {
-    expect(AHREFS_MCP_URL).toBe("https://api.ahrefs.com/mcp/mcp");
   });
 });

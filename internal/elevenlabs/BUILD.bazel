@@ -1,0 +1,39 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "elevenlabs",
+    srcs = [
+        "audio.go",
+        "client.go",
+        "config.go",
+        "dialogue.go",
+        "doc.go",
+        "dubbing.go",
+        "errors.go",
+        "lipsync.go",
+        "pronunciation.go",
+        "stems.go",
+        "transcribe.go",
+        "voice.go",
+        "voice_clone.go",
+        "voice_design.go",
+        "voices.go",
+    ],
+    importpath = "github.com/hyperlocalise/hyperlocalise/internal/elevenlabs",
+    visibility = ["//:__subpackages__"],
+)
+
+go_test(
+    name = "elevenlabs_test",
+    srcs = [
+        "client_test.go",
+        "dubbing_test.go",
+        "features_test.go",
+        "lipsync_test.go",
+        "stems_test.go",
+        "voice_clone_test.go",
+        "voice_test.go",
+    ],
+    embed = [":elevenlabs"],
+    deps = ["@com_github_stretchr_testify//require"],
+)

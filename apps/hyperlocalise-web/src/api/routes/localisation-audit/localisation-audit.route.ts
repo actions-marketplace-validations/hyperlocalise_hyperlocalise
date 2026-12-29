@@ -10,12 +10,13 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
+import { createLogger } from "@/lib/log";
+import { safeErrorLogFields } from "@/lib/safe-error-log-fields";
 import { Hono } from "hono";
 
 import {
   badRequestResponse,
   conflictResponse,
-  forbiddenResponse,
   notFoundResponse,
   tooManyRequestsResponse,
 } from "@/api/response.schema";
@@ -25,7 +26,8 @@ import { DEFAULT_APP_LOCALE, normalizeAppLocale } from "@/lib/app-i18n/locales";
 import { rejectLocalisationAuditBot } from "@/lib/localisation-audit/bot-protection";
 import { LocalisationAuditDailyQuotaExceededError } from "@/lib/localisation-audit/daily-quota";
 import { resolveDomainIdentity, isValidDomainSlug } from "@/lib/localisation-audit/domain-slug";
-import { LOCALISATION_AUDIT_USER_AGENT_NAME } from "@/lib/localisation-audit/user-agent";
+import { asPublishedLocalisationAudit } from "@/lib/localisation-audit/report-coverage";
+import { LOCALISATION_AUDIT_EMAIL_BLOCKED_MESSAGE } from "@/lib/localisation-audit/user-agent";
 import {
   attachLocalisationAuditWorkflowRun,
   claimOrReuseLocalisationAudit,
@@ -57,12 +59,15 @@ import {
   unlockLocalisationAuditBodySchema,
 } from "./localisation-audit.schema";
 
+const logger = createLogger("localisation-audit");
+
 type LocalisationAuditRouteOptions = {
   localisationAuditQueue?: LocalisationAuditQueue;
   localisationAuditReportEmailQueue?: LocalisationAuditReportEmailQueue;
 };
 
-function publicAuditView(audit: LocalisationAuditRow) {
+function publicAuditView(row: LocalisationAuditRow) {
+  const audit = asPublishedLocalisationAudit(row);
   const retryable = isLocalisationAuditRetryable(audit);
   const blocked = audit.status === "blocked";
   return {
@@ -73,6 +78,10 @@ function publicAuditView(audit: LocalisationAuditRow) {
     status: audit.status,
     attemptNumber: audit.attemptNumber,
     progressStage: audit.progressStage,
+    progressSnapshot:
+      audit.status === "queued" || audit.status === "running"
+        ? (audit.progressSnapshot ?? null)
+        : null,
     score: blocked ? null : audit.score,
     focusLocales: audit.focusLocales,
     teaser: blocked ? null : audit.teaser,
@@ -171,7 +180,11 @@ export function createLocalisationAuditRoutes(options: LocalisationAuditRouteOpt
             workflowRunId,
           });
         }
-      } catch {
+      } catch (error) {
+        logger.error(
+          { auditId: claim.audit.id, ...safeErrorLogFields(error) },
+          "localisation audit could not be queued",
+        );
         await failLocalisationAudit({
           auditId: claim.audit.id,
           attemptNumber: claim.audit.attemptNumber,
@@ -210,11 +223,12 @@ export function createLocalisationAuditRoutes(options: LocalisationAuditRouteOpt
         return badRequestResponse(c, "invalid_domain_slug", "Domain slug is invalid");
       }
 
-      const audit = await findLocalisationAuditBySlug(domainSlug);
-      if (!audit) {
+      const found = await findLocalisationAuditBySlug(domainSlug);
+      if (!found) {
         return notFoundResponse(c, "localisation_audit_not_found");
       }
 
+      const audit = asPublishedLocalisationAudit(found);
       const publicReport = audit.status === "succeeded";
 
       return c.json({
@@ -241,11 +255,12 @@ export function createLocalisationAuditRoutes(options: LocalisationAuditRouteOpt
         return badRequestResponse(c, "invalid_email", "A valid email is required");
       }
 
-      const audit = await findLocalisationAuditBySlug(domainSlug);
-      if (!audit) {
+      const found = await findLocalisationAuditBySlug(domainSlug);
+      if (!found) {
         return notFoundResponse(c, "localisation_audit_not_found");
       }
 
+      const audit = asPublishedLocalisationAudit(found);
       if (audit.status === "failed") {
         return conflictResponse(
           c,
@@ -257,7 +272,7 @@ export function createLocalisationAuditRoutes(options: LocalisationAuditRouteOpt
         return conflictResponse(
           c,
           "localisation_audit_blocked",
-          `This audit was blocked by the domain. Allow ${LOCALISATION_AUDIT_USER_AGENT_NAME}, then start a new audit before requesting a report email.`,
+          LOCALISATION_AUDIT_EMAIL_BLOCKED_MESSAGE,
         );
       }
 
@@ -291,7 +306,11 @@ export function createLocalisationAuditRoutes(options: LocalisationAuditRouteOpt
             leadId: upsert.lead.id,
             token: upsert.token,
           });
-        } catch {
+        } catch (error) {
+          logger.error(
+            { auditId: audit.id, leadId: upsert.lead.id, ...safeErrorLogFields(error) },
+            "localisation audit report email could not be queued",
+          );
           await markLocalisationAuditLeadEmailFailed({
             leadId: upsert.lead.id,
             error: "localisation_audit_email_enqueue_failed",
@@ -341,14 +360,12 @@ export function createLocalisationAuditRoutes(options: LocalisationAuditRouteOpt
         return badRequestResponse(c, "invalid_token", "A report token is required");
       }
 
+      const reportPath = `/${locale}/localisation-audit/${domainSlug}`;
       // Token stays valid until expiry so email link-previews do not consume the link.
+      // Reports are public, so an expired token still lands on the report; it only skips tracking.
       const verified = await verifyLocalisationAuditReportToken({ domainSlug, token });
       if (!verified) {
-        return forbiddenResponse(
-          c,
-          "localisation_audit_token_invalid",
-          "This report link is invalid or expired.",
-        );
+        return c.redirect(reportPath, 302);
       }
 
       serverAnalytics.track(LOCALISATION_AUDIT_ANALYTICS_EVENTS.emailVerified, {
@@ -356,6 +373,6 @@ export function createLocalisationAuditRoutes(options: LocalisationAuditRouteOpt
         score_band: scoreBand(verified.audit.score),
       });
 
-      return c.redirect(`/${locale}/localisation-audit/${domainSlug}`, 302);
+      return c.redirect(reportPath, 302);
     });
 }

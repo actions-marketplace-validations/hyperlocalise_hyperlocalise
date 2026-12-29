@@ -12,24 +12,37 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
+import { LoadingValue } from "@/components/ui/loading-shapes";
+import { RelativeTime } from "@/components/ui/relative-time";
+import { NoValue } from "@/components/ui/no-value";
+import { DueDate } from "@/components/ui/due-date";
+import { IntegrationsIcon, ProjectsIcon } from "@/components/ui/app-icons";
 import {
-  Clock01Icon,
-  File01Icon,
-  LanguageSquareIcon,
-  Task01Icon,
-} from "@hugeicons/core-free-icons";
-import type { IntlShape } from "react-intl";
+  ArrowClockwiseIcon,
+  CalendarBlankIcon,
+  ChartBarIcon,
+  CheckCircleIcon,
+  ClockIcon,
+  FileIcon,
+  GlobeIcon,
+  HashIcon,
+  TagIcon,
+  TextTIcon,
+  TranslateIcon,
+  UserIcon,
+} from "@phosphor-icons/react";
+import { FormattedMessage, type IntlShape, type MessageDescriptor } from "react-intl";
 
-import { Badge } from "@/components/ui/badge";
-import { cn } from "@/lib/primitives/cn";
+import { LanguageList } from "@/components/ui/language";
+import { StatusBadge } from "@/components/ui/status-badge";
+import { isAgentAssignedJob, readJobFailureDetails } from "@/lib/projects/jobs/job-failure-details";
+import { nativeJobSourceFileDisplayLabel } from "@/lib/projects/jobs/native-job-source-file-display";
 import { getTmsProviderBranding } from "@/lib/providers/shared/tms-provider-branding";
 import type { TmsProviderLiveJobDetail } from "@/lib/providers/jobs/tms-provider-live";
+import { isClosedJobStatus, JOB_STATUS_KINDS } from "@/packages/jobs/tracking-jobs/job-status";
 
-import { getJobStatusMessage } from "../../../../../jobs/_components/jobs-page-view.messages";
-import { toneClass } from "../../../../../_components/workspace-resource-shared";
+import { getJobDisplayStatusMessage } from "../../../../../jobs/_components/jobs-page-view.messages";
 import {
-  formatLocaleList,
-  formatReadinessProgress,
   formatWordsToDo,
   getReadinessNumber,
   resolveProviderLocaleReadiness,
@@ -38,9 +51,14 @@ import {
   resolveProviderTaskTypeLabel,
 } from "../../../../../jobs/_components/provider-tms-job-display";
 
+import { JobAssigneeOverflowLabel } from "@/packages/jobs/editing-jobs/job-assignee-overflow-label";
 import { jobDetailLayoutHelpersMessages as messages } from "./job-detail-layout-helpers.messages";
-import { formatJobDetailDate, isProviderBackedJob, type JobDetailRecord } from "./job-detail-types";
-import type { JobDetailViewMetric, JobDetailViewProperty } from "./job-detail-view";
+import { isProviderBackedJob, type JobDetailRecord } from "./job-detail-types";
+import type {
+  JobDetailViewMetric,
+  JobDetailViewProperty,
+} from "@/packages/jobs/viewing-jobs/job-detail-view";
+import { percentDone } from "@/lib/primitives/percent-done";
 
 export type JobDetailTaskLayoutInput = {
   externalAssignedUsers: string[] | null;
@@ -62,24 +80,32 @@ export type JobDetailTaskLayoutInput = {
   status: JobDetailRecord["status"];
   title: string | null;
   updatedAt: string;
+  /** With `kind`, tell a task for people from an AI job, for its status label. */
+  assigneeType?: string | null;
+  inputPayload?: unknown;
+  ownerUserId?: string | null;
 };
 
-function statusTone(status: JobDetailRecord["status"]) {
-  switch (status) {
-    case "succeeded":
-      return "safe";
-    case "failed":
-      return "risk";
-    case "queued":
-    case "waiting_for_review":
-      return "watch";
-    default:
-      return "info";
-  }
+const JOB_KIND_LABELS: Record<string, MessageDescriptor> = {
+  translation: messages.kindTranslation,
+  research: messages.kindResearch,
+  review: messages.kindReview,
+  proofread: messages.kindProofread,
+  sync: messages.kindSync,
+  asset_management: messages.kindAssetManagement,
+};
+
+function formatJobKind(kind: string, intl: IntlShape) {
+  const label = JOB_KIND_LABELS[kind];
+  return label ? intl.formatMessage(label) : kind.replaceAll("_", " ");
 }
 
-function formatJobKind(kind: string) {
-  return kind.replaceAll("_", " ");
+const TITLE_TIMESTAMP_SUFFIX = / · \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/;
+
+/** A short label for breadcrumbs: the file name without its folder or creation timestamp. */
+export function shortJobTitle(title: string) {
+  const withoutTimestamp = title.replace(TITLE_TIMESTAMP_SUFFIX, "");
+  return withoutTimestamp.split("/").at(-1) || withoutTimestamp;
 }
 
 function formatProviderKind(kind: string | null | undefined) {
@@ -94,19 +120,21 @@ function resolveTaskLocaleReadiness(input: JobDetailTaskLayoutInput) {
   return resolveProviderLocaleReadiness(input.externalProviderKind, input.externalProviderPayload);
 }
 
-function getProgressValue(readiness: Record<string, unknown> | null) {
-  const translationProgress = getReadinessNumber(readiness, "translationProgress");
-  const approvalProgress = getReadinessNumber(readiness, "approvalProgress");
-  return Math.max(0, Math.min(100, Math.round(translationProgress ?? approvalProgress ?? 0)));
-}
-
-function getInputPayloadString(job: JobDetailRecord, key: string) {
-  if (typeof job.inputPayload !== "object" || !job.inputPayload || !(key in job.inputPayload)) {
-    return null;
+function formatReadinessProgress(readiness: Record<string, unknown>, intl: IntlShape) {
+  const translated = getReadinessNumber(readiness, "translationProgress");
+  const approved = getReadinessNumber(readiness, "approvalProgress");
+  if (approved === null) {
+    return intl.formatMessage(messages.percentTranslated, {
+      progress: percentDone(translated ?? 0),
+    });
   }
-
-  const value = (job.inputPayload as Record<string, unknown>)[key];
-  return typeof value === "string" && value.length > 0 ? value : null;
+  if (translated === null) {
+    return intl.formatMessage(messages.percentApproved, { progress: percentDone(approved) });
+  }
+  return intl.formatMessage(messages.percentTranslatedAndApproved, {
+    translated: percentDone(translated),
+    approved: percentDone(approved),
+  });
 }
 
 function getInputPayloadStringArray(job: JobDetailRecord, key: string) {
@@ -153,54 +181,39 @@ export function jobDetailTaskTitle(input: JobDetailTaskLayoutInput) {
   return input.title ?? input.id;
 }
 
+/**
+ * Facts shown under the title that the Properties card does not already list:
+ * the file or string count, and when the job last changed.
+ */
 export function jobDetailTaskMetrics(
   input: JobDetailTaskLayoutInput,
   intl: IntlShape,
 ): JobDetailViewMetric[] {
-  const providerKind = input.externalProviderKind;
-  const payload = input.externalProviderPayload;
   const readiness = resolveTaskLocaleReadiness(input);
   const wordsToDo = formatWordsToDo(readiness);
-  const taskLabel = providerKind
-    ? intl.formatMessage(messages.providerTaskMetric, {
-        providerName: formatProviderKind(providerKind),
-      })
-    : intl.formatMessage(messages.nativeTaskMetric, {
-        kind: formatJobKind(input.kind),
-      });
 
   return [
     {
-      icon: Task01Icon,
-      label: taskLabel,
-    },
-    {
-      icon: LanguageSquareIcon,
+      id: "files",
+      icon: FileIcon,
       label:
-        resolveProviderTaskLanguageLabel(providerKind, payload) ??
-        formatLocaleList(
-          resolveProviderTargetLocales(
-            providerKind,
-            payload,
-            input.externalTargetLocales?.length
-              ? input.externalTargetLocales
-              : input.nativeTargetLocales,
-          ),
-        ) ??
-        intl.formatMessage(messages.emptyValue),
-    },
-    {
-      icon: File01Icon,
-      label:
-        (input.localeReadinessLoading ? intl.formatMessage(messages.loadingProgress) : wordsToDo) ??
+        (input.localeReadinessLoading ? (
+          <LoadingValue label={intl.formatMessage(messages.loadingProgress)} />
+        ) : (
+          wordsToDo
+        )) ??
         input.sourceFilesMetric ??
         intl.formatMessage(messages.sourceFilesLinked),
     },
     {
-      icon: Clock01Icon,
-      label: intl.formatMessage(messages.updatedAt, {
-        date: formatJobDetailDate(input.updatedAt),
-      }),
+      id: "updated",
+      icon: ClockIcon,
+      label: (
+        <FormattedMessage
+          {...messages.updatedAt}
+          values={{ date: <RelativeTime value={input.updatedAt} inSentence /> }}
+        />
+      ),
     },
   ];
 }
@@ -214,67 +227,79 @@ export function jobDetailTaskProperties(
 } {
   const payload = input.externalProviderPayload;
   const readiness = resolveTaskLocaleReadiness(input);
-  const hasReadiness = readiness !== null;
-  const progress = hasReadiness ? getProgressValue(readiness) : null;
-  const progressLabel = input.localeReadinessLoading
-    ? intl.formatMessage(messages.loadingProgress)
-    : hasReadiness && progress !== null
-      ? (formatReadinessProgress(readiness) ??
-        intl.formatMessage(messages.percentTranslated, { progress }))
-      : null;
+  const progressLabel = input.localeReadinessLoading ? (
+    <LoadingValue label={intl.formatMessage(messages.loadingProgress)} />
+  ) : readiness ? (
+    formatReadinessProgress(readiness, intl)
+  ) : null;
   const providerName = formatProviderKind(input.externalProviderKind);
-  const targetLocales = formatLocaleList(
-    resolveProviderTargetLocales(
-      input.externalProviderKind,
-      payload,
-      input.externalTargetLocales?.length ? input.externalTargetLocales : input.nativeTargetLocales,
-    ),
+  const targetLocales = resolveProviderTargetLocales(
+    input.externalProviderKind,
+    payload,
+    input.externalTargetLocales?.length ? input.externalTargetLocales : input.nativeTargetLocales,
   );
+  const kindLabel = formatJobKind(input.kind, intl);
   const taskType =
-    resolveProviderTaskTypeLabel(input.externalProviderKind, payload, formatJobKind(input.kind)) ??
-    formatJobKind(input.kind);
+    resolveProviderTaskTypeLabel(input.externalProviderKind, payload, kindLabel) ?? kindLabel;
   const wordsToDo = formatWordsToDo(readiness);
-  const emptyValue = intl.formatMessage(messages.emptyValue);
+  const emptyValue = <NoValue />;
 
   const properties: JobDetailViewProperty[] = [
     {
+      id: "status",
+      icon: CheckCircleIcon,
       label: intl.formatMessage(messages.labelStatus),
       value: (
-        <Badge
-          variant="outline"
-          className={cn("rounded-full", toneClass(statusTone(input.status)))}
-        >
-          {intl.formatMessage(getJobStatusMessage(input.status))}
-        </Badge>
+        <StatusBadge status={JOB_STATUS_KINDS[input.status]}>
+          {intl.formatMessage(getJobDisplayStatusMessage(input))}
+        </StatusBadge>
       ),
     },
+    // Without progress data or a provider status the row would only repeat Status.
+    ...(progressLabel || input.externalStatus
+      ? [
+          {
+            id: "progress",
+            icon: ChartBarIcon,
+            label: intl.formatMessage(messages.labelProgress),
+            value:
+              progressLabel ??
+              intl.formatMessage(messages.providerStatus, { status: input.externalStatus }),
+          },
+        ]
+      : []),
     {
-      label: intl.formatMessage(messages.labelProgress),
-      value:
-        progressLabel ??
-        (input.externalStatus
-          ? intl.formatMessage(messages.providerStatus, { status: input.externalStatus })
-          : intl.formatMessage(getJobStatusMessage(input.status))),
+      icon: IntegrationsIcon,
+      label: intl.formatMessage(messages.labelProvider),
+      value: providerName,
     },
-    { label: intl.formatMessage(messages.labelProvider), value: providerName },
-    { label: intl.formatMessage(messages.labelTaskType), value: taskType },
-    { label: intl.formatMessage(messages.labelTargetLocales), value: targetLocales },
+    { icon: TagIcon, label: intl.formatMessage(messages.labelTaskType), value: taskType },
+    {
+      id: "target-locales",
+      icon: TranslateIcon,
+      label: intl.formatMessage(messages.labelTargetLocales),
+      value: <LanguageList locales={targetLocales} show="full" empty={emptyValue} />,
+    },
     {
       id: "assignees",
+      icon: UserIcon,
       label: intl.formatMessage(messages.labelAssignees),
       value:
-        input.externalAssignedUsers && input.externalAssignedUsers.length > 0
-          ? input.externalAssignedUsers.join(", ")
-          : null,
+        input.externalAssignedUsers && input.externalAssignedUsers.length > 0 ? (
+          <JobAssigneeOverflowLabel labels={input.externalAssignedUsers} emptyLabel={emptyValue} />
+        ) : null,
     },
     {
+      id: "due-date",
+      icon: CalendarBlankIcon,
       label: intl.formatMessage(messages.labelDueDate),
-      value: formatJobDetailDate(input.externalDueDate),
+      value: <DueDate value={input.externalDueDate} closed={isClosedJobStatus(input.status)} />,
     },
   ];
 
   if (wordsToDo) {
     properties.push({
+      icon: TextTIcon,
       label: intl.formatMessage(messages.labelWordsToDo),
       value: wordsToDo,
     });
@@ -282,24 +307,42 @@ export function jobDetailTaskProperties(
 
   const secondaryProperties: JobDetailViewProperty[] = [
     {
+      icon: ProjectsIcon,
       label: intl.formatMessage(messages.labelProject),
       value: input.projectName ?? input.projectId ?? emptyValue,
     },
     {
+      icon: GlobeIcon,
       label: intl.formatMessage(messages.labelLanguage),
       value: resolveProviderTaskLanguageLabel(input.externalProviderKind, payload) ?? emptyValue,
     },
     {
+      icon: HashIcon,
       label: intl.formatMessage(messages.labelExternalJobId),
       value: input.externalJobId,
     },
     {
+      icon: HashIcon,
       label: intl.formatMessage(messages.labelExternalTaskId),
       value: input.externalTaskId,
     },
   ];
 
   return { properties, secondaryProperties };
+}
+
+/** What a job is called, for a path or another page that only names it. */
+export function jobRecordName(job: JobDetailRecord) {
+  return shortJobTitle(
+    job.externalTitle ??
+      getInputPayloadMetadataTitle(job) ??
+      nativeJobSourceFileDisplayLabel({
+        inputPayload: job.inputPayload,
+        sourceFilename: job.sourceFilename,
+        sourcePath: job.sourcePath,
+      }) ??
+      job.id,
+  );
 }
 
 export function jobDetailTaskLayoutFromRecord(
@@ -312,7 +355,11 @@ export function jobDetailTaskLayoutFromRecord(
   secondaryProperties: JobDetailViewProperty[];
   title: string;
 } {
-  const sourcePath = getInputPayloadString(job, "sourceFileId");
+  const sourcePath = nativeJobSourceFileDisplayLabel({
+    inputPayload: job.inputPayload,
+    sourceFilename: job.sourceFilename,
+    sourcePath: job.sourcePath,
+  });
   const metadataTitle = getInputPayloadMetadataTitle(job);
   const input: JobDetailTaskLayoutInput = {
     id: job.id,
@@ -321,7 +368,7 @@ export function jobDetailTaskLayoutFromRecord(
     updatedAt: job.updatedAt,
     externalProviderKind: job.externalProviderKind,
     externalStatus: job.externalStatus,
-    externalDueDate: job.externalDueDate,
+    externalDueDate: job.externalDueDate ?? job.dueAt ?? null,
     externalTargetLocales: job.externalTargetLocales,
     externalAssignedUsers: job.externalAssignedUsers,
     externalJobId: job.externalJobId,
@@ -330,13 +377,31 @@ export function jobDetailTaskLayoutFromRecord(
     projectId: job.projectId,
     projectName: job.projectName,
     kind: job.kind,
+    assigneeType: job.assigneeType ?? null,
+    inputPayload: job.inputPayload,
+    ownerUserId: job.ownerUserId,
     nativeTargetLocales: getInputPayloadStringArray(job, "targetLocales"),
     sourceFilesMetric:
-      sourcePath ??
-      (isProviderBackedJob(job) ? null : intl.formatMessage(messages.sourceFilesLinked)),
+      job.type === "keys" && job.keyCount != null
+        ? intl.formatMessage(messages.keyJobStrings, { count: job.keyCount })
+        : (sourcePath ??
+          (isProviderBackedJob(job) ? null : intl.formatMessage(messages.sourceFilesLinked))),
   };
 
   const { properties, secondaryProperties } = jobDetailTaskProperties(input, intl);
+  // The failure notice explains the reason and unfinished locales; only the
+  // retry job's id belongs with the other identifiers.
+  if (isAgentAssignedJob(job)) {
+    const failure = readJobFailureDetails(job);
+    if (failure.followUpJobId) {
+      secondaryProperties.push({
+        id: "follow-up-job",
+        icon: ArrowClockwiseIcon,
+        label: intl.formatMessage(messages.labelFollowUpJob),
+        value: failure.followUpJobId,
+      });
+    }
+  }
 
   return {
     input,

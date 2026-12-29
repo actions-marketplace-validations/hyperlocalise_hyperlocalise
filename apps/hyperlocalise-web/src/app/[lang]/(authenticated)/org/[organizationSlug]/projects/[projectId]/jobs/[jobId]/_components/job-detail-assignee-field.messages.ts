@@ -20,54 +20,26 @@ export const jobDetailAssigneeFieldMessages = defineMessages({
     id: "5PG+VBWgIw",
     description: "Error when job assignee member list fails to load",
   },
-  saveFailed: {
-    defaultMessage: "Couldn't update assignees",
-    id: "R6n/KCAp4a",
-    description: "Toast when job assignee save fails",
-  },
-  saveSuccess: {
-    defaultMessage: "Assignees updated",
-    id: "uHbVM9Pw9Y",
-    description: "Toast when job assignees are saved",
+  loadFailed: {
+    defaultMessage: "Couldn't load who this job can be given to.",
+    id: "sw4R7jFBTq",
+    description: "Error when the list of people a job can be given to fails to load",
   },
   unassigned: {
     defaultMessage: "Unassigned",
     id: "FlKUTB/6A0",
     description: "Label when a native job has no owner",
   },
-  agent: {
-    defaultMessage: "Agent",
-    id: "Qgi/HinJwQ",
-    description: "Assignee label for a native job assigned to the translation agent",
+  notHandedOut: {
+    defaultMessage: "Not handed out",
+    id: "cIUW0uuGoH",
+    description:
+      "A vendor team manager's option that gives a team job back to the team, with no person",
   },
-  triggerAria: {
-    defaultMessage: "Assignees",
-    id: "xVxao1E4rb",
-    description: "Accessible label for the Crowdin multi-assignee picker trigger",
-  },
-  searchPlaceholder: {
-    defaultMessage: "Search members…",
-    id: "fM2wynVWWB",
-    description: "Placeholder in the Crowdin assignee picker search field",
-  },
-  empty: {
-    defaultMessage: "No members found",
-    id: "zPUQ6rTETA",
-    description: "Empty state in the Crowdin assignee picker",
-  },
-  loading: {
-    defaultMessage: "Loading…",
-    id: "bFbk34uFYE",
-    description: "Loading state in the Crowdin assignee picker",
-  },
-  clearAll: {
-    defaultMessage: "Clear all",
-    id: "dAeEJyCLaY",
-    description: "Action to clear all Crowdin assignees",
-  },
-  selectedCount: {
-    defaultMessage: "{count, plural, =0 {No assignees} one {# assignee} other {# assignees}}",
-    id: "/140Sd9x8r",
-    description: "Crowdin assignee picker trigger label with selection count",
+  outsideTeam: {
+    defaultMessage: "Someone not in the team's list",
+    id: "Cq3bx6WaUY",
+    description:
+      "Owner shown to a vendor team manager when the job's owner has left the team or can no longer be handed jobs",
   },
 });

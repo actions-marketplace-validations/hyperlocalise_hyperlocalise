@@ -10,14 +10,4 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { ViewTransition } from "react";
-
-import { OrganizationRouteLoading } from "./_components/organization-route-loading";
-
-export default function OrganizationLoading() {
-  return (
-    <ViewTransition exit="slide-down">
-      <OrganizationRouteLoading />
-    </ViewTransition>
-  );
-}
+export { WorkspacePageLoading as default } from "@/app/[lang]/(authenticated)/org/[organizationSlug]/_components/workspace-page-loading";

@@ -13,8 +13,8 @@
  * Version 2.0 or later.
  */
 import * as React from "react";
-import { ComputerIcon, Moon02Icon, Sun01Icon } from "@hugeicons/core-free-icons";
-import { HugeiconsIcon } from "@hugeicons/react";
+import { flushSync } from "react-dom";
+import { DesktopIcon, MoonIcon, SunIcon } from "@phosphor-icons/react";
 import { useTheme } from "next-themes";
 import { FormattedMessage, useIntl } from "react-intl";
 
@@ -26,7 +26,11 @@ import {
   DropdownMenuRadioItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { VisuallyHidden } from "@/components/ui/visually-hidden";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+
+import { useOptionalUserPreferences } from "@/components/user-preferences/user-preferences-provider";
+import type { UserAppearanceTheme } from "@/lib/database/schema/user-preferences";
 
 import { themeToggleMessages } from "./theme-toggle.messages";
 
@@ -34,19 +38,20 @@ type ThemeOption = "light" | "dark" | "system";
 
 function ThemeToggleIcon({ theme }: { theme: ThemeOption }) {
   if (theme === "dark") {
-    return <HugeiconsIcon icon={Moon02Icon} strokeWidth={2} className="size-4" />;
+    return <MoonIcon className="size-4" />;
   }
 
   if (theme === "system") {
-    return <HugeiconsIcon icon={ComputerIcon} strokeWidth={2} className="size-4" />;
+    return <DesktopIcon className="size-4" />;
   }
 
-  return <HugeiconsIcon icon={Sun01Icon} strokeWidth={2} className="size-4" />;
+  return <SunIcon className="size-4" />;
 }
 
-export function ThemeToggle() {
-  const intl = useIntl();
+/** The chosen theme and a way to change it, for any control that offers themes. */
+export function useThemeChoice() {
   const { resolvedTheme, setTheme, theme } = useTheme();
+  const preferences = useOptionalUserPreferences();
   const [mounted, setMounted] = React.useState(false);
 
   React.useEffect(() => {
@@ -62,6 +67,79 @@ export function ThemeToggle() {
       : activeTheme
     : "system";
 
+  const changeTheme = React.useCallback(
+    (nextTheme: ThemeOption) => {
+      const applyTheme = () => {
+        setTheme(nextTheme);
+        void preferences?.update({ theme: nextTheme as UserAppearanceTheme });
+      };
+
+      if (typeof document.startViewTransition !== "function") {
+        applyTheme();
+        return;
+      }
+
+      // Crossfade one snapshot of the page so every surface changes together,
+      // instead of only the elements that happen to have color transitions.
+      const root = document.documentElement;
+      root.dataset.themeTransition = "";
+      const transition = document.startViewTransition(() => {
+        flushSync(applyTheme);
+      });
+      void transition.finished.finally(() => {
+        delete root.dataset.themeTransition;
+      });
+    },
+    [preferences, setTheme],
+  );
+
+  return { activeTheme, mounted, changeTheme, triggerTheme };
+}
+
+export const THEME_OPTIONS = [
+  { value: "light", icon: SunIcon, label: themeToggleMessages.light },
+  { value: "dark", icon: MoonIcon, label: themeToggleMessages.dark },
+  { value: "system", icon: DesktopIcon, label: themeToggleMessages.system },
+] as const;
+
+/** Icon-only segmented control. Must be rendered inside a `DropdownMenuContent`. */
+function ThemeMenuSegmentedControl() {
+  const intl = useIntl();
+  const { activeTheme, changeTheme } = useThemeChoice();
+
+  return (
+    <DropdownMenuRadioGroup
+      aria-label={intl.formatMessage(themeToggleMessages.colorThemeAria)}
+      value={activeTheme}
+      onValueChange={(value) => changeTheme(value as ThemeOption)}
+      layout="segmented"
+    >
+      {THEME_OPTIONS.map(({ value, icon: Icon, label }) => (
+        <Tooltip key={value}>
+          <TooltipTrigger
+            render={<DropdownMenuRadioItem value={value} aria-label={intl.formatMessage(label)} />}
+          >
+            <Icon />
+          </TooltipTrigger>
+          <TooltipContent>{intl.formatMessage(label)}</TooltipContent>
+        </Tooltip>
+      ))}
+    </DropdownMenuRadioGroup>
+  );
+}
+
+type ThemeToggleProps = {
+  variant?: "dropdown" | "segmented";
+};
+
+export function ThemeToggle({ variant = "dropdown" }: ThemeToggleProps) {
+  const intl = useIntl();
+  const { activeTheme, changeTheme, triggerTheme } = useThemeChoice();
+
+  if (variant === "segmented") {
+    return <ThemeMenuSegmentedControl />;
+  }
+
   return (
     <DropdownMenu>
       <Tooltip>
@@ -69,11 +147,11 @@ export function ThemeToggle() {
           render={
             <DropdownMenuTrigger
               render={
-                <Button variant="outline" size="icon-sm" className="rounded-full">
+                <Button variant="outline" size="icon-sm" shape="pill">
                   <ThemeToggleIcon theme={triggerTheme} />
-                  <span className="sr-only">
+                  <VisuallyHidden>
                     <FormattedMessage {...themeToggleMessages.changeTheme} />
-                  </span>
+                  </VisuallyHidden>
                 </Button>
               }
             />
@@ -87,18 +165,18 @@ export function ThemeToggle() {
         <DropdownMenuRadioGroup
           aria-label={intl.formatMessage(themeToggleMessages.colorThemeAria)}
           value={activeTheme}
-          onValueChange={(value) => setTheme(value as ThemeOption)}
+          onValueChange={(value) => changeTheme(value as ThemeOption)}
         >
           <DropdownMenuRadioItem value="light">
-            <HugeiconsIcon icon={Sun01Icon} strokeWidth={2} className="size-4" />
+            <SunIcon />
             <FormattedMessage {...themeToggleMessages.light} />
           </DropdownMenuRadioItem>
           <DropdownMenuRadioItem value="dark">
-            <HugeiconsIcon icon={Moon02Icon} strokeWidth={2} className="size-4" />
+            <MoonIcon />
             <FormattedMessage {...themeToggleMessages.dark} />
           </DropdownMenuRadioItem>
           <DropdownMenuRadioItem value="system">
-            <HugeiconsIcon icon={ComputerIcon} strokeWidth={2} className="size-4" />
+            <DesktopIcon />
             <FormattedMessage {...themeToggleMessages.system} />
           </DropdownMenuRadioItem>
         </DropdownMenuRadioGroup>

@@ -10,53 +10,31 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
+import type { OrganizationIssuesListQuery } from "@/lib/go-svc/go-svc-client.types";
 import {
+  DEFAULT_ISSUE_LIST_STATE as DEFAULT_STATE,
+  defaultSortDirForField,
+  getActiveIssueFilterChips,
+  ISSUE_ASSIGNEE_FILTERS,
   ISSUE_LIST_SORT_DIRECTIONS,
   ISSUE_LIST_SORT_FIELDS,
   ISSUE_LIST_VIEWS,
   ISSUE_PRIORITIES,
-  type IssueListSortDirection,
-  type IssueListSortField,
-  type IssueListView,
-  type IssuePriority,
-} from "@/lib/projects/issue-sheet/issue-list-constants";
+  ISSUE_STATUS_FILTERS,
+  ISSUE_TYPE_FILTERS,
+  type IssueListState,
+} from "@/packages/queries/tracking-queries/issue-list-state";
+import {
+  savedViewSearchParams,
+  type SavedViewFormat,
+} from "@/packages/workspace/saving-views/saved-view";
+import {
+  translationQaScanCheckTypes,
+  type TranslationQaCheckType,
+} from "@/packages/qa/setting-checks/qa-check";
 
-export const ISSUE_STATUS_FILTERS = ["open", "in_progress", "resolved", "wont_fix"] as const;
-
-export const ISSUE_TYPE_FILTERS = [
-  "general_question",
-  "translation_mistake",
-  "context_request",
-  "source_mistake",
-  "glossary_violation",
-  "qa_failure",
-] as const;
-
-export const ISSUE_ASSIGNEE_FILTERS = ["me", "unassigned"] as const;
-
-export type IssueStatusFilter = (typeof ISSUE_STATUS_FILTERS)[number];
-export type IssueTypeFilter = (typeof ISSUE_TYPE_FILTERS)[number];
-export type IssueAssigneeFilter = (typeof ISSUE_ASSIGNEE_FILTERS)[number];
-
-export type IssueListUrlState = {
-  view: IssueListView;
-  status?: IssueStatusFilter;
-  issueType?: IssueTypeFilter;
-  priority?: IssuePriority;
-  locale?: string;
-  assignee?: IssueAssigneeFilter;
-  projectId?: string;
-  search: string;
-  sort: IssueListSortField;
-  sortDir: IssueListSortDirection;
-};
-
-const DEFAULT_STATE: IssueListUrlState = {
-  view: "all_open",
-  search: "",
-  sort: "status",
-  sortDir: "asc",
-};
+/** The state of a list as its address keeps it, with a kind of check that only a link can set. */
+export type IssueListUrlState = IssueListState & { qaCheckType?: TranslationQaCheckType };
 
 function readAllowedValue<T extends string>(
   searchParams: URLSearchParams,
@@ -84,6 +62,7 @@ export function parseIssueListSearchParams(
   const priority = readAllowedValue(searchParams, "priority", ISSUE_PRIORITIES);
   const assignee = readAllowedValue(searchParams, "assignee", ISSUE_ASSIGNEE_FILTERS);
   const locale = searchParams.get("locale")?.trim() || undefined;
+  const qaCheckType = readAllowedValue(searchParams, "qaCheckType", translationQaScanCheckTypes);
   const search = searchParams.get("search")?.trim() ?? "";
   const projectId = options?.includeProject
     ? searchParams.get("projectId")?.trim() || undefined
@@ -95,6 +74,7 @@ export function parseIssueListSearchParams(
     issueType,
     priority,
     locale,
+    qaCheckType,
     assignee,
     projectId,
     search,
@@ -122,6 +102,9 @@ export function buildIssueListSearchParams(
   }
   if (state.locale) {
     params.set("locale", state.locale);
+  }
+  if (state.qaCheckType) {
+    params.set("qaCheckType", state.qaCheckType);
   }
   if (state.assignee) {
     params.set("assignee", state.assignee);
@@ -151,71 +134,44 @@ export function buildIssueListHref(
   return query ? `${pathname}?${query}` : pathname;
 }
 
-export function clearIssueListFilters(state: IssueListUrlState): IssueListUrlState {
+/**
+ * How a view of the queries is saved: as the fields of the list's address. The workspace's list and
+ * each project's list share their views, except that a view of one project only shows in the
+ * workspace's list.
+ */
+export function issueListViewFormat(options?: {
+  includeProject?: boolean;
+}): SavedViewFormat<IssueListUrlState> {
   return {
-    view: state.view,
-    search: "",
-    sort: state.sort,
-    sortDir: state.sortDir,
+    write: (state) => Object.fromEntries(buildIssueListSearchParams(state, options)),
+    read: (saved) =>
+      saved.projectId && !options?.includeProject
+        ? null
+        : parseIssueListSearchParams(savedViewSearchParams(saved), options),
+    // Only a built-in view, such as Mine, is there already.
+    isWorthSaving: (written) => Object.keys(written).some((key) => key !== "view"),
   };
 }
 
-export type IssueFilterChip =
-  | { key: "status"; value: IssueStatusFilter }
-  | { key: "issueType"; value: IssueTypeFilter }
-  | { key: "priority"; value: IssuePriority }
-  | { key: "locale"; value: string }
-  | { key: "assignee"; value: IssueAssigneeFilter }
-  | { key: "projectId"; value: string; projectName: string }
-  | { key: "search"; value: string };
-
-export function getActiveIssueFilterChips(
-  state: IssueListUrlState,
-  options?: {
-    includeProject?: boolean;
-    projectNameById?: Record<string, string>;
-  },
-): IssueFilterChip[] {
-  const chips: IssueFilterChip[] = [];
-  if (state.status) {
-    chips.push({ key: "status", value: state.status });
-  }
-  if (state.issueType) {
-    chips.push({ key: "issueType", value: state.issueType });
-  }
-  if (state.priority) {
-    chips.push({ key: "priority", value: state.priority });
-  }
-  if (state.locale) {
-    chips.push({ key: "locale", value: state.locale });
-  }
-  if (state.assignee) {
-    chips.push({ key: "assignee", value: state.assignee });
-  }
-  if (options?.includeProject && state.projectId) {
-    const projectName = options.projectNameById?.[state.projectId] ?? state.projectId;
-    chips.push({ key: "projectId", value: state.projectId, projectName });
-  }
-  if (state.search.trim()) {
-    chips.push({ key: "search", value: state.search.trim() });
-  }
-  return chips;
-}
-
-export function defaultSortDirForField(sort: IssueListSortField): IssueListSortDirection {
-  return sort === "priority" || sort === "status" ? "asc" : "desc";
+/** Whether the list shows less than all open queries, so an empty list says nothing about them. */
+export function isIssueListFiltered(state: IssueListUrlState): boolean {
+  return (
+    state.view !== DEFAULT_STATE.view ||
+    Boolean(state.qaCheckType) ||
+    getActiveIssueFilterChips(state, { includeProject: true }).length > 0
+  );
 }
 
 export function issueListStateToApiQuery(
   state: IssueListUrlState,
   options?: { includeProject?: boolean; limit?: number; offset?: number },
-) {
-  const query: Record<string, string> = {
+): OrganizationIssuesListQuery {
+  const query: OrganizationIssuesListQuery = {
     view: state.view,
     sort: state.sort,
     sortDir: state.sortDir,
-    limit: String(options?.limit ?? 50),
-    offset: String(options?.offset ?? 0),
+    limit: options?.limit ?? 50,
+    offset: options?.offset ?? 0,
   };
   if (state.status) {
     query.status = state.status;
@@ -228,6 +184,9 @@ export function issueListStateToApiQuery(
   }
   if (state.locale) {
     query.locale = state.locale;
+  }
+  if (state.qaCheckType) {
+    query.qaCheckType = state.qaCheckType;
   }
   if (state.assignee) {
     query.assignee = state.assignee;

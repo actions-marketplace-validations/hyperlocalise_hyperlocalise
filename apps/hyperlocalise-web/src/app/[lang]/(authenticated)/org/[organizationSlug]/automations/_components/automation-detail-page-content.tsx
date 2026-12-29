@@ -12,39 +12,57 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
+import { FailureNotice, useFailureNotice } from "@/components/ui/failure-notice";
+import { PageHeaderTitle } from "@/components/ui/page-header";
+import { LoadError } from "@/components/ui/load-error";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { DeleteDialog } from "@/components/ui/delete-dialog";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Delete02Icon, PlayIcon, SaveIcon } from "@hugeicons/core-free-icons";
-import { HugeiconsIcon } from "@hugeicons/react";
+import { OrgNavLink } from "@/components/app-shell/org-nav-link";
+import {
+  ArrowCounterClockwiseIcon,
+  ArrowUUpLeftIcon,
+  ArrowUUpRightIcon,
+  DotsThreeIcon,
+  PlayIcon,
+  TrashIcon,
+} from "@phosphor-icons/react";
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useSearchParams } from "next/navigation";
 import { FormattedMessage, useIntl } from "react-intl";
-import { toast } from "sonner";
 
-import {
-  AlertDialog,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
 import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
-import { Spinner } from "@/components/ui/spinner";
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuShortcut,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { toast } from "sonner";
+import { useDoneMark } from "@/components/ui/done-mark";
+import { doneMarkMessages } from "@/components/ui/done-mark.messages";
+import { Box } from "@/components/ui/layout/box";
 import { buildAutomationsPath } from "@/components/app-shell/navigation-config";
+import { useAppShellBreadcrumbAppend } from "@/components/app-shell/store/use-app-shell-breadcrumb";
 import { apiClient } from "@/lib/api-client-instance";
-import { readApiResponseError } from "@/lib/api-error";
+import { goSvcErrorMessage } from "@/lib/go-svc/go-svc-error";
+import { useGoSvcClient } from "@/lib/go-svc/use-go-svc-client";
+import {
+  AUTOMATION_RUN_QUERY,
+  parseWorkspaceAutomationEditorTab,
+} from "@/lib/navigation/workspace-automation-editor-tab";
+import { ApiResponseError, readApiResponseError } from "@/lib/api-error";
+import {
+  changedWorkspaceAutomationFormParts,
+  describeWorkspaceAutomationDiscard,
+  describeWorkspaceAutomationReload,
+  rebaseWorkspaceAutomationForm,
+  workspaceAutomationUndoStackOptions,
+  type WorkspaceAutomationFormChange,
+} from "@/lib/agents/workspace-automation-undo";
 import { buildWorkspaceAutomationWebChatHref } from "@/lib/agents/workspace-automation-web-chat-url";
 import {
   createWorkspaceAutomationFormStateFromRecord,
@@ -53,9 +71,37 @@ import {
   validateWorkspaceAutomationFormState,
   workspaceAutomationFormHasChanges,
   workspaceAutomationFormSupportsOnDemandRun,
+  type WorkspaceAutomationFormState,
 } from "@/lib/agents/workspace-automation-view-model";
-import { WorkspacePageShell } from "../../_components/workspace-resource-shared";
+import { useUndoShortcuts } from "@/lib/undo-stack/use-undo-shortcuts";
+import { useUndoStack } from "@/lib/undo-stack/use-undo-stack";
+import { useUnsavedChangesLeaveGuard } from "../../_components/unsaved-changes-leave-guard";
+import { shortcutStore } from "@/components/ui/shortcuts/shortcut-store";
+import { PageShell } from "@/components/ui/page-shell";
+import { AutomationSourceFilesDialog } from "./automation-source-files-dialog";
 import { automationDetailPageContentMessages } from "./automation-detail-page-content.messages";
+import {
+  AutomationStartedRuns,
+  STARTED_RUNS_REFRESH_MS,
+  followStartedRuns,
+  type StartedRuns,
+} from "@/packages/automations/following-runs/started-runs";
+import { useAssistantUndoSteps } from "@/packages/automations/editing-automations/assistant-undo-steps";
+import {
+  AutomationShortcutAffordance,
+  ShortcutHintAnchor,
+} from "@/packages/automations/editing-automations/automation-shortcut-hint";
+import { automationShortcutsMessages } from "@/packages/automations/editing-automations/automation-shortcuts.messages";
+import { useAutomationPowerShortcuts } from "@/packages/automations/editing-automations/use-automation-power-shortcuts";
+import {
+  useAutomationUndoNotice,
+  useShortcutLabels,
+} from "@/packages/automations/editing-automations/automation-undo-controls";
+import { automationUndoMessages } from "@/packages/automations/editing-automations/automation-undo.messages";
+import { slackChannelFieldMessages } from "@/packages/automations/choosing-channels/slack-channel-field.messages";
+import { AutomationPageSkeleton } from "@/packages/automations/setting-up-automations/automation-page-skeleton";
+import { isSlackChannelMissing } from "./slack-channel-select";
+import { useAutomationFieldErrors } from "./use-automation-field-errors";
 import { WebChatUrlCopyField } from "./web-chat-url-copy-field";
 import { WorkspaceAutomationEditor } from "./workspace-automation-form";
 
@@ -78,22 +124,29 @@ function uniqueSourceFilesByPath(files: ReadonlyArray<{ sourcePath: string }>) {
 }
 
 export function AutomationDetailPageContent({
+  assistantEnabled = false,
   organizationSlug,
   projectId,
   automationId,
   knowledgeAvailable = false,
-  canUpdateKnowledgeMemory = false,
 }: {
+  /** Offers the automation assistant beside the form. */
+  assistantEnabled?: boolean;
   organizationSlug: string;
   projectId?: string;
   automationId: string;
   knowledgeAvailable?: boolean;
-  canUpdateKnowledgeMemory?: boolean;
 }) {
   const intl = useIntl();
-  const router = useRouter();
+  const searchParams = useSearchParams();
+  const initialEditorTab = parseWorkspaceAutomationEditorTab(searchParams.get("tab")) ?? undefined;
+  const openRunId = searchParams.get(AUTOMATION_RUN_QUERY) ?? undefined;
   const queryClient = useQueryClient();
+  const { client: goSvcClient } = useGoSvcClient();
   const automationsBasePath = buildAutomationsPath(organizationSlug, { projectId });
+
+  // What Run now started, followed under the buttons until it is over.
+  const [startedRuns, setStartedRuns] = useState<StartedRuns | null>(null);
 
   const automationQuery = useQuery({
     queryKey: ["workspace-automation", organizationSlug, automationId],
@@ -102,21 +155,84 @@ export function AutomationDetailPageContent({
         ":automationId"
       ].$get({
         param: { organizationSlug, automationId },
+        query: {},
       });
       if (response.status !== 200) {
-        throw new Error("Failed to load automation");
+        throw await readApiResponseError(response, "Couldn't load the automation");
       }
       return response.json();
     },
+    retry: (failureCount, error) =>
+      !(error instanceof ApiResponseError && (error.status === 403 || error.status === 404)) &&
+      failureCount < 2,
+    refetchInterval: (query) =>
+      followStartedRuns(startedRuns, query.state.data?.recentRuns ?? []).working
+        ? STARTED_RUNS_REFRESH_MS
+        : false,
   });
 
   const automation = automationQuery.data?.automation;
   const recentRuns = automationQuery.data?.recentRuns ?? [];
-  const [form, setForm] = useState<ReturnType<
-    typeof createWorkspaceAutomationFormStateFromRecord
-  > | null>(null);
-  const [errors, setErrors] = useState<Record<string, string | undefined>>({});
+  const automationTitle = automation?.name.trim();
+
+  useAppShellBreadcrumbAppend({
+    id: "automation-detail",
+    label: automationTitle,
+    title: automationTitle,
+    isLoading: automationQuery.isLoading && !automationTitle,
+  });
+  const history = useUndoStack<
+    WorkspaceAutomationFormState | null,
+    WorkspaceAutomationFormChange | null
+  >(null, workspaceAutomationUndoStackOptions);
+  const form = history.form;
+  const [errors, setErrors] = useAutomationFieldErrors(form);
+  const { notifyUndo, notifyRedo } = useAutomationUndoNotice();
+  // Its Undo brings back the edits a conflict took out, so it goes away with the next change.
+  const conflict = useFailureNotice();
+  // The notice's action runs after later renders, so it reads the history as it is then.
+  const historyRef = useRef(history);
+  historyRef.current = history;
+  // The saved configuration the form was last brought in line with, and the automation it was.
+  const previousSavedRef = useRef<{
+    automationId: string;
+    saved: WorkspaceAutomationFormState;
+  } | null>(null);
+  // What the latest save stored, so its own refetch is not taken for a change made elsewhere.
+  const submittedFormRef = useRef<WorkspaceAutomationFormState | null>(null);
+  // The version the form's edits are made on. It moves on with a save, before the refetch does.
+  const formVersionRef = useRef(0);
+
+  const runRedo = () => {
+    const step = historyRef.current.redoStep;
+    if (!step) {
+      return;
+    }
+    historyRef.current.redo();
+    setErrors({});
+    notifyRedo(step, runUndo);
+  };
+  const performUndo = () => {
+    const step = historyRef.current.undoStep;
+    if (!step) {
+      return;
+    }
+    historyRef.current.undo();
+    conflict.clear();
+    setErrors({});
+    notifyUndo(step, runRedo);
+  };
+  const { runUndo, applyAssistantChange, undoConfirmDialog } = useAssistantUndoSteps(
+    historyRef,
+    performUndo,
+  );
+  const failure = useFailureNotice();
+  const saveFailure = useFailureNotice();
+  const done = useDoneMark();
+  const sourceFilesFailure = useFailureNotice();
+  const [assistantWorking, setAssistantWorking] = useState(false);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
+  const [runPromptOpen, setRunPromptOpen] = useState(false);
   const [sourceFileDialogOpen, setSourceFileDialogOpen] = useState(false);
   const [selectedSourcePaths, setSelectedSourcePaths] = useState<string[]>([]);
   const [sourceFileSearch, setSourceFileSearch] = useState("");
@@ -140,27 +256,19 @@ export function AutomationDetailPageContent({
       if (!projectId) {
         return [];
       }
-      const response = await apiClient.api.orgs[":organizationSlug"].projects[
-        ":projectId"
-      ].files.$get({
-        param: { organizationSlug, projectId },
-        query: {
-          limit: String(AUTOMATION_SOURCE_FILES_PAGE_SIZE),
+      try {
+        const body = await goSvcClient.project.files(organizationSlug, projectId, {
+          limit: AUTOMATION_SOURCE_FILES_PAGE_SIZE,
           offset: pageParam,
           origin: "repository",
           ...(debouncedSourceFileSearch ? { search: debouncedSourceFileSearch } : {}),
-        },
-      });
-      if (response.status !== 200) {
-        throw await readApiResponseError(response, "Failed to load source files");
+        });
+        return uniqueSourceFilesByPath(
+          body.files.map((file) => ({ sourcePath: file.sourcePath })),
+        ).toSorted((left, right) => left.sourcePath.localeCompare(right.sourcePath));
+      } catch (error) {
+        throw new Error(goSvcErrorMessage(error, "Couldn't load source files"), { cause: error });
       }
-      const body = await response.json();
-      if (!("files" in body)) {
-        throw new Error("Failed to load source files");
-      }
-      return uniqueSourceFilesByPath(
-        body.files.map((file) => ({ sourcePath: file.sourcePath })),
-      ).toSorted((left, right) => left.sourcePath.localeCompare(right.sourcePath));
     },
     getNextPageParam: (lastPage, pages) => {
       if (lastPage.length < AUTOMATION_SOURCE_FILES_PAGE_SIZE) {
@@ -175,13 +283,65 @@ export function AutomationDetailPageContent({
     [sourceFilesQuery.data?.pages],
   );
 
+  // Brings the form in line with the record when the saved configuration itself changes. A run
+  // changes only the record's last-run fields, which the form does not hold, so edits survive it.
+  const syncFormWithRecord = useEffectEvent((record: NonNullable<typeof automation>) => {
+    const saved = createWorkspaceAutomationFormStateFromRecord(record);
+    const previous = previousSavedRef.current;
+    previousSavedRef.current = { automationId, saved };
+    formVersionRef.current = Math.max(formVersionRef.current, record.configVersion);
+    if (!previous || previous.automationId !== automationId) {
+      history.reset(saved);
+      return;
+    }
+    if (!workspaceAutomationFormHasChanges(previous.saved, saved)) {
+      return;
+    }
+    const submitted = submittedFormRef.current;
+    if (submitted && !workspaceAutomationFormHasChanges(submitted, saved)) {
+      // This page's own save came back; edits made while it was on its way are kept.
+      submittedFormRef.current = null;
+      return;
+    }
+    const current = history.form;
+    // With nothing unsaved the form simply follows the record, and no step is made.
+    if (!current || !workspaceAutomationFormHasChanges(current, previous.saved)) {
+      history.replace(saved);
+      return;
+    }
+    // Someone else saved over unsaved edits; the edits are one undo away. They go on top of what the
+    // other person saved, so that undoing and saving again does not take that person's changes out.
+    const edits = rebaseWorkspaceAutomationForm(previous.saved, current, saved);
+    history.replace(edits);
+    history.change(saved, {
+      origin: "system",
+      description: describeWorkspaceAutomationReload(edits, saved),
+    });
+  });
   useEffect(() => {
     if (automation) {
-      setForm(createWorkspaceAutomationFormStateFromRecord(automation));
+      syncFormWithRecord(automation);
     }
   }, [automation]);
+  useEffect(
+    () => () => {
+      // Another automation's page starts with an empty history.
+      previousSavedRef.current = null;
+      submittedFormRef.current = null;
+      formVersionRef.current = 0;
+      historyRef.current.reset(null);
+    },
+    [automationId],
+  );
+
+  const clearFailures = () => {
+    failure.clear();
+    saveFailure.clear();
+    conflict.clear();
+  };
 
   const saveMutation = useMutation({
+    onMutate: clearFailures,
     mutationFn: async () => {
       if (!form) {
         throw new Error("missing_form");
@@ -198,20 +358,40 @@ export function AutomationDetailPageContent({
           throw new Error("validation_failed");
         }
 
+        // Slack is asked once more here, so a missing channel stops the save from any tab.
+        if (
+          form.slackEnabled &&
+          (await isSlackChannelMissing({
+            channelId: form.slackChannelId,
+            organizationSlug,
+            queryClient,
+          }))
+        ) {
+          setErrors({
+            slackChannelId: intl.formatMessage(slackChannelFieldMessages.channelNotFound),
+          });
+          throw new Error("validation_failed");
+        }
+        // What an earlier save found no longer stands.
+        setErrors({});
+
         const payload = formStateToWorkspaceAutomationPayload(form);
         const response = await apiClient.api.orgs[":organizationSlug"].automations[
           ":automationId"
         ].$patch({
           param: { organizationSlug, automationId },
-          json: payload,
+          json: { ...payload, expectedConfigVersion: formVersionRef.current },
         });
 
         if (response.status !== 200) {
           const body = await response.json();
+          if ("error" in body && body.error === "version_conflict") {
+            throw new Error("version_conflict");
+          }
           if ("error" in body && typeof body.error === "string") {
             setErrors(mapWorkspaceAutomationApiErrorToFieldErrors(body.error));
           }
-          throw new Error("Failed to update automation");
+          throw new Error("Couldn't update the automation");
         }
 
         return response.json();
@@ -221,8 +401,11 @@ export function AutomationDetailPageContent({
         }
       }
     },
-    onSuccess: () => {
-      toast.success(intl.formatMessage(automationDetailPageContentMessages.updateSuccess));
+    onSuccess: (saved) => {
+      // The server trims and fills in fields, so the record it returns is what the refetch brings.
+      submittedFormRef.current = createWorkspaceAutomationFormStateFromRecord(saved.automation);
+      formVersionRef.current = saved.automation.configVersion;
+      done.show(intl.formatMessage(doneMarkMessages.saved));
       void queryClient.invalidateQueries({
         queryKey: ["workspace-automation", organizationSlug, automationId],
       });
@@ -230,15 +413,28 @@ export function AutomationDetailPageContent({
         queryKey: ["workspace-automations", organizationSlug],
       });
     },
-    onError: (error) => {
+    onError: async (error) => {
       if (error.message === "validation_failed" || error.message === "delete_in_progress") {
         return;
       }
-      toast.error(intl.formatMessage(automationDetailPageContentMessages.updateError));
+      if (error.message === "version_conflict") {
+        // Brings the other person's version into the form, with this person's edits one undo away.
+        const latest = await automationQuery.refetch();
+        if (!latest.isError) {
+          conflict.show(
+            intl.formatMessage(automationDetailPageContentMessages.updateError),
+            intl.formatMessage(automationDetailPageContentMessages.updateConflictDescription),
+            { label: <FormattedMessage {...automationUndoMessages.undo} />, onClick: runUndo },
+          );
+          return;
+        }
+      }
+      saveFailure.show(intl.formatMessage(automationDetailPageContentMessages.updateError));
     },
   });
 
   const runMutation = useMutation({
+    onMutate: clearFailures,
     mutationFn: async () => {
       const response = await apiClient.api.orgs[":organizationSlug"].automations[
         ":automationId"
@@ -249,23 +445,28 @@ export function AutomationDetailPageContent({
         },
       });
       if (!response.ok) {
-        throw new Error("Failed to queue automation run");
+        throw await readApiResponseError(
+          response,
+          intl.formatMessage(automationDetailPageContentMessages.runError),
+        );
       }
       return response.json();
     },
-    onSuccess: () => {
-      toast.success(intl.formatMessage(automationDetailPageContentMessages.runQueued));
+    onSuccess: ({ automationRun }) => {
+      setStartedRuns({ runId: automationRun.id });
       void queryClient.invalidateQueries({
         queryKey: ["workspace-automation", organizationSlug, automationId],
       });
     },
-    onError: () => {
-      toast.error(intl.formatMessage(automationDetailPageContentMessages.runError));
+    onError: (error) => {
+      failure.show(intl.formatMessage(automationDetailPageContentMessages.runError), error);
     },
   });
 
   const sourceFileRunMutation = useMutation({
+    onMutate: sourceFilesFailure.clear,
     mutationFn: async (sourcePaths: string[]) => {
+      const knownRunIds = recentRuns.map((run) => run.id);
       const response = await apiClient.api.orgs[":organizationSlug"].automations[":automationId"][
         "source-files"
       ].$post({
@@ -273,17 +474,15 @@ export function AutomationDetailPageContent({
         json: { sourcePaths },
       });
       if (response.status !== 202) {
-        throw await readApiResponseError(response, "Failed to run automation for source files");
+        throw await readApiResponseError(
+          response,
+          intl.formatMessage(automationDetailPageContentMessages.sourceFilesRunError),
+        );
       }
-      return response.json();
+      return { ...(await response.json()), knownRunIds };
     },
-    onSuccess: ({ selectedCount, queuedCount }) => {
-      toast.success(
-        intl.formatMessage(automationDetailPageContentMessages.sourceFilesQueued, {
-          count: selectedCount,
-          queued: queuedCount,
-        }),
-      );
+    onSuccess: ({ queuedCount, knownRunIds }) => {
+      setStartedRuns({ count: queuedCount, knownRunIds });
       setSourceFileDialogOpen(false);
       setSelectedSourcePaths([]);
       setSourceFileSearch("");
@@ -291,8 +490,11 @@ export function AutomationDetailPageContent({
         queryKey: ["workspace-automation", organizationSlug, automationId],
       });
     },
-    onError: () => {
-      toast.error(intl.formatMessage(automationDetailPageContentMessages.sourceFilesRunError));
+    onError: (error) => {
+      sourceFilesFailure.show(
+        intl.formatMessage(automationDetailPageContentMessages.sourceFilesRunError),
+        error,
+      );
     },
   });
 
@@ -309,7 +511,7 @@ export function AutomationDetailPageContent({
           param: { organizationSlug, automationId },
         });
         if (!response.ok) {
-          throw new Error("Failed to delete automation");
+          throw new Error("Couldn't delete the automation");
         }
       } finally {
         if (writeLockRef.current === "delete") {
@@ -318,145 +520,292 @@ export function AutomationDetailPageContent({
       }
     },
     onSuccess: () => {
+      // oxlint-disable-next-line hyperlocalise/no-success-toast -- The page closes with it.
       toast.success(intl.formatMessage(automationDetailPageContentMessages.deleteSuccess));
       void queryClient.invalidateQueries({
         queryKey: ["workspace-automations", organizationSlug],
       });
       setDeleteDialogOpen(false);
-      router.push(automationsBasePath);
-    },
-    onError: (error) => {
-      if (error.message === "save_in_progress") {
-        return;
-      }
-      toast.error(intl.formatMessage(automationDetailPageContentMessages.deleteError));
+      leaveTo(automationsBasePath);
     },
   });
 
-  if (automationQuery.isLoading || !form || !automation) {
-    return (
-      <WorkspacePageShell>
-        <p className="text-sm text-muted-foreground">
-          <FormattedMessage {...automationDetailPageContentMessages.loading} />
-        </p>
-      </WorkspacePageShell>
+  // Read before the loading return, because a hook cannot come after it.
+  const hasUnsavedChanges =
+    form !== null &&
+    automation !== undefined &&
+    automation !== null &&
+    workspaceAutomationFormHasChanges(
+      form,
+      createWorkspaceAutomationFormStateFromRecord(automation),
     );
+  const { leaveGuardDialog, leaveTo } = useUnsavedChangesLeaveGuard(
+    hasUnsavedChanges || assistantWorking,
+  );
+  const { rootRef } = useUndoShortcuts({
+    enabled: !(saveMutation.isPending || deleteMutation.isPending),
+    onUndo: runUndo,
+    onRedo: runRedo,
+    onSeal: history.seal,
+  });
+  // What a press on Save changes does, which ⌘S does too.
+  const pressSaveRef = useRef<(() => void) | null>(null);
+  const requestRunRef = useRef<(() => void) | null>(null);
+  useAutomationPowerShortcuts({
+    surface: "automation",
+    assistant: assistantEnabled,
+    enabled: Boolean(form) && !(saveMutation.isPending || deleteMutation.isPending),
+    onSave: () => pressSaveRef.current?.(),
+    onPrimary: () => requestRunRef.current?.(),
+  });
+  const { undoText, redoText } = useShortcutLabels();
+
+  if (automationQuery.isError && !automation) {
+    const notFound =
+      automationQuery.error instanceof ApiResponseError &&
+      (automationQuery.error.status === 403 || automationQuery.error.status === 404);
+    return (
+      <PageShell>
+        <LoadError
+          titleTagName="h1"
+          title={
+            <FormattedMessage
+              {...(notFound
+                ? automationDetailPageContentMessages.loadFailedNotFound
+                : automationDetailPageContentMessages.loadFailed)}
+            />
+          }
+          onRetry={notFound ? undefined : () => void automationQuery.refetch()}
+          retrying={automationQuery.isFetching}
+          actions={
+            <Button size="sm" variant="ghost" render={<OrgNavLink href={automationsBasePath} />}>
+              <FormattedMessage {...automationDetailPageContentMessages.backToAutomations} />
+            </Button>
+          }
+        />
+      </PageShell>
+    );
+  }
+
+  if (automationQuery.isLoading || !form || !automation) {
+    return <AutomationPageSkeleton />;
   }
 
   const savedForm = createWorkspaceAutomationFormStateFromRecord(automation);
   const hasChanges = workspaceAutomationFormHasChanges(form, savedForm);
+  const isContentSync = form.kind === "content_sync";
   const showRunButton =
-    workspaceAutomationFormSupportsOnDemandRun(form.triggerMode) &&
-    workspaceAutomationFormSupportsOnDemandRun(savedForm.triggerMode);
+    isContentSync ||
+    (workspaceAutomationFormSupportsOnDemandRun(form.triggerMode) &&
+      workspaceAutomationFormSupportsOnDemandRun(savedForm.triggerMode));
   const showSourceFileRunButton =
     form.triggerMode === "source_upload" && savedForm.triggerMode === "source_upload";
   const saveInFlight = saveMutation.isPending;
   const deleteInFlight = deleteMutation.isPending;
   const writeInFlight = saveInFlight || deleteInFlight;
 
+  const discardChanges = () => {
+    history.change(savedForm, { description: describeWorkspaceAutomationDiscard(form, savedForm) });
+    setErrors({});
+  };
+
+  const startRun = () => {
+    if (showSourceFileRunButton) {
+      setSourceFileDialogOpen(true);
+      return;
+    }
+    runMutation.mutate();
+  };
+
+  const canRun =
+    (showRunButton || showSourceFileRunButton) &&
+    !runMutation.isPending &&
+    !sourceFileRunMutation.isPending &&
+    !writeInFlight &&
+    automation.status === "active";
+
+  const requestRun = () => {
+    if (!canRun) {
+      return;
+    }
+    if (hasChanges) {
+      setRunPromptOpen(true);
+      return;
+    }
+    startRun();
+  };
+
+  const requestSave = () => {
+    if (deleteInFlight || !hasChanges) {
+      return;
+    }
+    saveMutation.mutate();
+  };
+  requestRunRef.current = canRun ? requestRun : null;
+
+  // Loose, not in a row of their own, so the editor's action row can wrap them on a narrow screen.
+  const editorActions = (
+    <>
+      <AutomationShortcutAffordance />
+      {form.triggerMode === "web_chat" ? (
+        <>
+          <div className="hidden min-w-0 max-w-xs md:block">
+            <WebChatUrlCopyField automationId={automationId} organizationSlug={organizationSlug} />
+          </div>
+          <Button
+            variant="outline"
+            render={
+              // oxlint-disable-next-line hyperlocalise/own-pages-same-tab -- The chat is tried beside changes that are not saved yet.
+              <Link
+                href={buildWorkspaceAutomationWebChatHref({
+                  organizationSlug,
+                  automationId,
+                  locale: intl.locale,
+                })}
+                target="_blank"
+                rel="noreferrer"
+              />
+            }
+            disabled={automation.status !== "active"}
+          >
+            <FormattedMessage {...automationDetailPageContentMessages.openChat} />
+          </Button>
+        </>
+      ) : showRunButton || showSourceFileRunButton ? (
+        <ShortcutHintAnchor shortcut="primary">
+          <Button
+            variant="outline"
+            onClick={requestRun}
+            pending={runMutation.isPending || sourceFileRunMutation.isPending}
+            disabled={writeInFlight || automation.status !== "active"}
+          >
+            <PlayIcon data-icon="inline-start" />
+            <FormattedMessage {...automationDetailPageContentMessages.runNow} />
+          </Button>
+        </ShortcutHintAnchor>
+      ) : null}
+      <DropdownMenu>
+        <DropdownMenuTrigger
+          render={
+            <Button
+              type="button"
+              variant="outline"
+              size="icon"
+              aria-label={intl.formatMessage(automationDetailPageContentMessages.moreActions)}
+              disabled={writeInFlight}
+            />
+          }
+        >
+          <DotsThreeIcon />
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end">
+          <DropdownMenuItem disabled={writeInFlight || !history.canUndo} onClick={runUndo}>
+            <ArrowUUpLeftIcon />
+            <FormattedMessage {...automationUndoMessages.undo} />
+            <DropdownMenuShortcut>{undoText}</DropdownMenuShortcut>
+          </DropdownMenuItem>
+          <DropdownMenuItem disabled={writeInFlight || !history.canRedo} onClick={runRedo}>
+            <ArrowUUpRightIcon />
+            <FormattedMessage {...automationUndoMessages.redo} />
+            <DropdownMenuShortcut>{redoText}</DropdownMenuShortcut>
+          </DropdownMenuItem>
+          <DropdownMenuSeparator />
+          <DropdownMenuItem onClick={() => shortcutStore.setHelpOpen(true)}>
+            <FormattedMessage {...automationShortcutsMessages.openShortcuts} />
+            <DropdownMenuShortcut>?</DropdownMenuShortcut>
+          </DropdownMenuItem>
+          <DropdownMenuSeparator />
+          <DropdownMenuItem
+            variant="destructive"
+            disabled={writeInFlight}
+            onClick={() => {
+              if (writeInFlight) {
+                return;
+              }
+              setDeleteDialogOpen(true);
+            }}
+          >
+            <TrashIcon />
+            <FormattedMessage {...automationDetailPageContentMessages.deleteAutomation} />
+          </DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </>
+  );
+
   return (
-    <WorkspacePageShell className="max-w-5xl">
+    <PageShell
+      ref={rootRef}
+      // With the assistant offered the page is two panes that fill the app's content area.
+      layout={assistantEnabled ? "panes" : "column"}
+      data-undo-root="automation"
+      data-testid="page-automation"
+    >
+      <PageHeaderTitle visibility="shell">{automation.name}</PageHeaderTitle>
       <WorkspaceAutomationEditor
         mode="detail"
         organizationSlug={organizationSlug}
         automationId={automationId}
+        authorUserId={automation.authorUserId}
+        authorName={automation.authorName}
         form={form}
         errors={errors}
         knowledgeAvailable={knowledgeAvailable}
-        canUpdateKnowledgeMemory={canUpdateKnowledgeMemory}
-        onChange={setForm}
+        assistantEnabled={assistantEnabled}
+        assistantHasUnsavedChanges={hasChanges}
+        footer={
+          <Box paddingTop="2u">
+            <Button variant="outline" render={<OrgNavLink href={automationsBasePath} />}>
+              <FormattedMessage {...automationDetailPageContentMessages.backToAutomations} />
+            </Button>
+          </Box>
+        }
+        onAssistantChange={applyAssistantChange}
+        onAssistantWorkingChange={setAssistantWorking}
+        onChange={(...change) => {
+          conflict.clear();
+          history.change(...change);
+        }}
         runHistory={recentRuns}
-        actions={
-          <div className="flex gap-2">
-            <Button
-              variant="outline"
-              onClick={() => {
-                if (writeInFlight) {
-                  return;
-                }
-                setDeleteDialogOpen(true);
-              }}
-              disabled={writeInFlight}
-            >
-              <HugeiconsIcon icon={Delete02Icon} strokeWidth={1.8} data-icon="inline-start" />
-              <FormattedMessage {...automationDetailPageContentMessages.deleteAutomation} />
-            </Button>
-            {form.triggerMode === "web_chat" ? (
-              <>
-                <div className="hidden min-w-0 max-w-xs md:block">
-                  <WebChatUrlCopyField
-                    automationId={automationId}
-                    organizationSlug={organizationSlug}
-                  />
-                </div>
-                <Button
-                  variant="outline"
-                  nativeButton={false}
-                  render={
-                    <Link
-                      href={buildWorkspaceAutomationWebChatHref({
-                        organizationSlug,
-                        automationId,
-                        locale: intl.locale,
-                      })}
-                      target="_blank"
-                      rel="noreferrer"
-                    />
-                  }
-                  disabled={automation.status !== "active"}
-                >
-                  <FormattedMessage {...automationDetailPageContentMessages.openChat} />
-                </Button>
-              </>
-            ) : showRunButton || showSourceFileRunButton ? (
-              <Button
-                variant="outline"
-                onClick={() => {
-                  if (showSourceFileRunButton) {
-                    setSourceFileDialogOpen(true);
-                    return;
-                  }
-                  runMutation.mutate();
-                }}
-                disabled={
-                  runMutation.isPending ||
-                  sourceFileRunMutation.isPending ||
-                  automation.status !== "active"
-                }
-              >
-                {runMutation.isPending || sourceFileRunMutation.isPending ? (
-                  <Spinner data-icon="inline-start" />
-                ) : (
-                  <HugeiconsIcon icon={PlayIcon} strokeWidth={1.8} data-icon="inline-start" />
-                )}
-                <FormattedMessage {...automationDetailPageContentMessages.runNow} />
-              </Button>
-            ) : null}
-            <Button
-              onClick={() => {
-                if (deleteInFlight) {
-                  return;
-                }
-                saveMutation.mutate();
-              }}
-              disabled={writeInFlight || !hasChanges}
-            >
-              {saveInFlight ? (
-                <Spinner data-icon="inline-start" />
-              ) : (
-                <HugeiconsIcon icon={SaveIcon} strokeWidth={1.8} data-icon="inline-start" />
-              )}
-              {saveInFlight ? (
-                <FormattedMessage {...automationDetailPageContentMessages.saving} />
-              ) : (
-                <FormattedMessage {...automationDetailPageContentMessages.saveChanges} />
-              )}
-            </Button>
-          </div>
+        openRunId={startedRuns && "runId" in startedRuns ? startedRuns.runId : openRunId}
+        runHistoryRefreshing={
+          automationQuery.isFetching &&
+          !automationQuery.isLoading &&
+          // Looking at a run every two seconds would make the button flicker.
+          !followStartedRuns(startedRuns, recentRuns).working
+        }
+        onRefreshRunHistory={() => {
+          void automationQuery.refetch();
+        }}
+        initialEditorTab={initialEditorTab}
+        actions={editorActions}
+        actionsFailure={conflict.notice ?? failure.notice}
+        unsaved={changedWorkspaceAutomationFormParts(form, savedForm)}
+        saveForm={{
+          onSave: requestSave,
+          onDiscard: () => {
+            saveFailure.clear();
+            discardChanges();
+          },
+          pending: saveInFlight,
+          done: done.labelAt(),
+          failure: saveFailure.notice,
+          saveDisabled: deleteInFlight,
+          saveRef: pressSaveRef,
+        }}
+        renderStartedRuns={(onShowRuns) =>
+          startedRuns ? (
+            <AutomationStartedRuns
+              started={startedRuns}
+              recentRuns={recentRuns}
+              onShowRuns={onShowRuns}
+              onDismiss={() => setStartedRuns(null)}
+            />
+          ) : null
         }
       />
 
-      <Dialog
+      <AutomationSourceFilesDialog
         open={sourceFileDialogOpen}
         onOpenChange={(open) => {
           if (sourceFileRunMutation.isPending) {
@@ -466,186 +815,96 @@ export function AutomationDetailPageContent({
           if (!open) {
             setSelectedSourcePaths([]);
             setSourceFileSearch("");
+            sourceFilesFailure.clear();
           }
         }}
-      >
-        <DialogContent className="flex max-h-[80vh] flex-col sm:max-w-xl">
-          <DialogHeader>
-            <DialogTitle>
-              <FormattedMessage {...automationDetailPageContentMessages.selectSourceFilesTitle} />
-            </DialogTitle>
-            <DialogDescription>
-              <FormattedMessage
-                {...automationDetailPageContentMessages.selectSourceFilesDescription}
-              />
-            </DialogDescription>
-          </DialogHeader>
-          <Input
-            value={sourceFileSearch}
-            onChange={(event) => setSourceFileSearch(event.target.value)}
-            placeholder={intl.formatMessage(
-              automationDetailPageContentMessages.searchSourceFilesPlaceholder,
-            )}
-            aria-label={intl.formatMessage(
-              automationDetailPageContentMessages.searchSourceFilesLabel,
-            )}
-          />
-          <div className="min-h-0 flex-1 overflow-y-auto rounded-lg border border-border">
-            {sourceFilesQuery.isLoading ? (
-              <div className="flex items-center justify-center gap-2 p-8 text-muted-foreground">
-                <Spinner />
-                <FormattedMessage {...automationDetailPageContentMessages.loadingSourceFiles} />
-              </div>
-            ) : sourceFilesQuery.isError ? (
-              <p className="p-6 text-center text-sm text-destructive">
-                <FormattedMessage {...automationDetailPageContentMessages.loadSourceFilesError} />
-              </p>
-            ) : visibleSourceFiles.length === 0 ? (
-              <p className="p-6 text-center text-sm text-muted-foreground">
-                <FormattedMessage {...automationDetailPageContentMessages.noSourceFiles} />
-              </p>
-            ) : (
-              <div className="divide-y divide-border">
-                {visibleSourceFiles.map((file) => {
-                  const checked = selectedSourcePaths.includes(file.sourcePath);
-                  return (
-                    <label
-                      key={file.sourcePath}
-                      className="flex cursor-pointer items-center gap-3 px-4 py-3 hover:bg-muted/50"
-                    >
-                      <Checkbox
-                        checked={checked}
-                        onCheckedChange={(nextChecked) => {
-                          setSelectedSourcePaths((current) =>
-                            nextChecked
-                              ? [...current, file.sourcePath]
-                              : current.filter((sourcePath) => sourcePath !== file.sourcePath),
-                          );
-                        }}
-                      />
-                      <span className="min-w-0 truncate font-mono text-xs">{file.sourcePath}</span>
-                    </label>
-                  );
-                })}
-                {sourceFilesQuery.hasNextPage ? (
-                  <div className="p-2">
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      className="w-full"
-                      disabled={sourceFilesQuery.isFetchingNextPage}
-                      onClick={() => {
-                        void sourceFilesQuery.fetchNextPage();
-                      }}
-                    >
-                      {sourceFilesQuery.isFetchingNextPage ? (
-                        <>
-                          <Spinner data-icon="inline-start" />
-                          <FormattedMessage
-                            {...automationDetailPageContentMessages.loadingMoreSourceFiles}
-                          />
-                        </>
-                      ) : (
-                        <FormattedMessage
-                          {...automationDetailPageContentMessages.loadMoreSourceFiles}
-                        />
-                      )}
-                    </Button>
-                  </div>
-                ) : null}
-              </div>
-            )}
-          </div>
-          <DialogFooter>
-            <Button
-              variant="outline"
-              onClick={() => setSourceFileDialogOpen(false)}
-              disabled={sourceFileRunMutation.isPending}
-            >
-              <FormattedMessage
-                {...automationDetailPageContentMessages.cancelSourceFileSelection}
-              />
-            </Button>
-            <Button
-              onClick={() => sourceFileRunMutation.mutate(selectedSourcePaths)}
-              disabled={selectedSourcePaths.length === 0 || sourceFileRunMutation.isPending}
-            >
-              {sourceFileRunMutation.isPending ? (
-                <Spinner data-icon="inline-start" />
-              ) : (
-                <HugeiconsIcon icon={PlayIcon} strokeWidth={1.8} data-icon="inline-start" />
-              )}
-              <FormattedMessage
-                {...automationDetailPageContentMessages.runSelectedSourceFiles}
-                values={{ count: selectedSourcePaths.length }}
-              />
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+        search={sourceFileSearch}
+        onSearchChange={setSourceFileSearch}
+        files={visibleSourceFiles.map((file) => file.sourcePath)}
+        isLoading={sourceFilesQuery.isLoading}
+        onRetry={sourceFilesQuery.isError ? () => void sourceFilesQuery.refetch() : undefined}
+        onLoadMore={
+          sourceFilesQuery.hasNextPage ? () => void sourceFilesQuery.fetchNextPage() : undefined
+        }
+        isLoadingMore={sourceFilesQuery.isFetchingNextPage}
+        selected={selectedSourcePaths}
+        onSelectedChange={setSelectedSourcePaths}
+        failure={sourceFilesFailure.notice}
+        pending={sourceFileRunMutation.isPending}
+        onRun={() => sourceFileRunMutation.mutate(selectedSourcePaths)}
+      />
 
-      <AlertDialog
+      <DeleteDialog
         open={deleteDialogOpen}
         onOpenChange={(open) => {
-          if (deleteInFlight) {
-            return;
-          }
           if (open && saveInFlight) {
             return;
           }
           setDeleteDialogOpen(open);
+          if (!open) {
+            deleteMutation.reset();
+          }
         }}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>
-              <FormattedMessage {...automationDetailPageContentMessages.deleteTitle} />
-            </AlertDialogTitle>
-            <AlertDialogDescription>
-              {intl.formatMessage(automationDetailPageContentMessages.deleteDescription, {
-                automationName: automation.name,
-              })}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={deleteInFlight}>
-              <FormattedMessage {...automationDetailPageContentMessages.deleteCancel} />
-            </AlertDialogCancel>
-            <Button
-              variant="destructive"
-              disabled={writeInFlight}
-              onClick={() => {
-                if (saveInFlight) {
-                  return;
-                }
-                deleteMutation.mutate();
-              }}
-            >
-              {deleteInFlight ? (
-                <Spinner />
-              ) : (
-                <HugeiconsIcon icon={Delete02Icon} strokeWidth={1.8} />
-              )}
-              {deleteInFlight ? (
-                <FormattedMessage {...automationDetailPageContentMessages.deleting} />
-              ) : (
-                <FormattedMessage {...automationDetailPageContentMessages.deleteConfirm} />
-              )}
-            </Button>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+        title={
+          <FormattedMessage
+            {...automationDetailPageContentMessages.deleteTitle}
+            values={{ automationName: automation.name }}
+          />
+        }
+        description={
+          <FormattedMessage {...automationDetailPageContentMessages.deleteDescription} />
+        }
+        confirmLabel={<FormattedMessage {...automationDetailPageContentMessages.deleteConfirm} />}
+        pending={deleteInFlight}
+        failure={
+          deleteMutation.isError && deleteMutation.error.message !== "save_in_progress" ? (
+            <FailureNotice
+              title={intl.formatMessage(automationDetailPageContentMessages.deleteError)}
+            />
+          ) : null
+        }
+        confirmDisabled={writeInFlight}
+        onConfirm={() => {
+          if (saveInFlight) {
+            return;
+          }
+          deleteMutation.mutate();
+        }}
+      />
 
-      <div className="pt-4">
-        <Button
-          variant="outline"
-          nativeButton={false}
-          render={<Link href={`/org/${organizationSlug}/automations`} />}
-        >
-          <FormattedMessage {...automationDetailPageContentMessages.backToAutomations} />
-        </Button>
-      </div>
-    </WorkspacePageShell>
+      <ConfirmDialog
+        open={runPromptOpen}
+        onOpenChange={setRunPromptOpen}
+        title={<FormattedMessage {...automationDetailPageContentMessages.runUnsavedTitle} />}
+        description={
+          <FormattedMessage {...automationDetailPageContentMessages.runUnsavedDescription} />
+        }
+        cancelLabel={<FormattedMessage {...automationDetailPageContentMessages.runUnsavedCancel} />}
+        confirmLabel={<FormattedMessage {...automationDetailPageContentMessages.saveAndRun} />}
+        icon={PlayIcon}
+        otherAction={
+          <Button
+            variant="outline"
+            tone="critical"
+            onClick={() => {
+              setRunPromptOpen(false);
+              discardChanges();
+              startRun();
+            }}
+          >
+            <ArrowCounterClockwiseIcon data-icon="inline-start" />
+            <FormattedMessage {...automationDetailPageContentMessages.discardAndRun} />
+          </Button>
+        }
+        onConfirm={() => {
+          setRunPromptOpen(false);
+          // The run is queued only once the save has gone through.
+          saveMutation.mutate(undefined, { onSuccess: startRun });
+        }}
+      />
+
+      {leaveGuardDialog}
+      {undoConfirmDialog}
+    </PageShell>
   );
 }

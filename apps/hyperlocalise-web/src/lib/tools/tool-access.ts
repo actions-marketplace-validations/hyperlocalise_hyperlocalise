@@ -11,17 +11,20 @@
  * Version 2.0 or later.
  */
 export {
-  apiAuthContextFromToolContext,
   toolAccessibleJobsWhere,
   toolAccessibleProjectsWhere,
   toolCanAccessGlossary,
   toolCanAccessMemory,
   toolCanAccessProject,
-  toolCanAccessStoredFileProject,
+  toolCanAccessStoredFile,
+  toolCanReadGlossaryLocale,
+  toolCanReadMemoryLocale,
   toolGetAccessibleGlossary,
   toolGetAccessibleMemory,
   toolGlossaryOrgMutationWhere,
   toolMemoryOrgMutationWhere,
   toolProjectLinkedGlossaryWhere,
   toolProjectLinkedMemoryWhere,
+  toolReadableGlossaryWhere,
+  toolReadableMemoryWhere,
 } from "@/lib/agent-runtime/tools/tool-access";

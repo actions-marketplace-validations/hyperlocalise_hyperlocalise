@@ -10,20 +10,33 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { Suspense } from "react";
+import { generateAuthenticatedPageMetadata } from "@/lib/seo/authenticated-page-metadata";
+import { normalizeProjectId } from "@/lib/projects/identity/project-id";
+import { requireAppAuthContext } from "@/lib/workos/app-auth";
 
 import { JobsPageContent } from "../../../jobs/_components/jobs-page-content";
 
-export default async function ProjectJobsPage({
+export async function generateMetadata({ params }: { params: Promise<{ lang: string }> }) {
+  return generateAuthenticatedPageMetadata(params, "projectJobs");
+}
+
+export default function ProjectJobsPage({
   params,
 }: {
   params: Promise<{ organizationSlug: string; projectId: string }>;
 }) {
-  const { organizationSlug, projectId } = await params;
+  return <ProjectJobsPageLoader params={params} />;
+}
 
-  return (
-    <Suspense fallback={null}>
-      <JobsPageContent organizationSlug={organizationSlug} projectId={projectId} />
-    </Suspense>
-  );
+async function ProjectJobsPageLoader({
+  params,
+}: {
+  params: Promise<{ organizationSlug: string; projectId: string }>;
+}) {
+  const { organizationSlug, projectId: rawProjectId } = await params;
+  // Next.js leaves the colons of `ext:{provider}:{project}` encoded.
+  const projectId = normalizeProjectId(rawProjectId);
+  await requireAppAuthContext({ organizationSlug });
+
+  return <JobsPageContent organizationSlug={organizationSlug} projectId={projectId} />;
 }

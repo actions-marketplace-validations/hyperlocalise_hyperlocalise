@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -18,6 +17,7 @@ import (
 	sdkcrowdin "github.com/crowdin/crowdin-api-client-go/crowdin"
 	"github.com/crowdin/crowdin-api-client-go/crowdin/model"
 	"github.com/hyperlocalise/hyperlocalise/internal/i18n/storage"
+	"github.com/hyperlocalise/hyperlocalise/internal/tmsapi"
 )
 
 type HTTPClient struct {
@@ -28,7 +28,6 @@ type HTTPClient struct {
 
 const (
 	maxUpsertRetries = 3
-	retryBaseDelay   = 250 * time.Millisecond
 	pageLimit        = 500
 
 	envCrowdinDebug      = "HYPERLOCALISE_CROWDIN_DEBUG"
@@ -48,43 +47,22 @@ func (e *partialUpsertError) Error() string {
 func (e *partialUpsertError) Unwrap() error { return e.cause }
 
 func retryDelay(attempt int, err error) time.Duration {
-	var apiErr *model.ErrorResponse
-	if errors.As(err, &apiErr) && apiErr.Response != nil {
-		retryAfter := strings.TrimSpace(apiErr.Response.Header.Get("Retry-After"))
-		if retryAfter != "" {
-			if seconds, convErr := strconv.Atoi(retryAfter); convErr == nil && seconds > 0 {
-				return time.Duration(seconds) * time.Second
-			}
-		}
-	}
-
-	delay := retryBaseDelay
-	for i := 0; i < attempt; i++ {
-		delay *= 2
-	}
-	return delay
+	return tmsapi.RetryDelay(attempt, refusalResponse(err))
 }
 
 func isRetryableUpsertError(err error) bool {
-	var apiErr *model.ErrorResponse
-	if errors.As(err, &apiErr) && apiErr.Response != nil {
-		code := apiErr.Response.StatusCode
-		return code == http.StatusTooManyRequests || code >= http.StatusInternalServerError
+	if resp := refusalResponse(err); resp != nil {
+		return tmsapi.ShouldRetry(resp, nil)
 	}
-
-	var netErr net.Error
-	return errors.As(err, &netErr)
+	return err != nil && tmsapi.ShouldRetry(nil, err)
 }
 
-func waitForRetry(ctx context.Context, delay time.Duration) error {
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
+// refusalResponse is the response of a request that Crowdin refused, or nil.
+func refusalResponse(err error) *http.Response {
+	if refused, ok := errors.AsType[*model.ErrorResponse](err); ok {
+		return refused.Response
 	}
+	return nil
 }
 
 func NewHTTPClient(cfg Config) (*HTTPClient, error) {
@@ -99,11 +77,7 @@ func NewHTTPClient(cfg Config) (*HTTPClient, error) {
 		if err != nil {
 			return nil, fmt.Errorf("crowdin client init: parse apiBaseURL: %w", err)
 		}
-		httpClient.Transport = &apiBaseURLRoundTripper{
-			base:      http.DefaultTransport,
-			override:  overrideURL,
-			cloudHost: "api.crowdin.com",
-		}
+		httpClient.Transport = tmsapi.CrowdinTransport(http.DefaultTransport, overrideURL)
 	}
 	debug := debugEnabled(os.Getenv(envCrowdinDebug)) || debugEnabled(os.Getenv(envGenericDebug))
 	if debug {
@@ -114,15 +88,12 @@ func NewHTTPClient(cfg Config) (*HTTPClient, error) {
 		}
 	}
 
-	client, err := sdkcrowdin.NewClient(
-		cfg.APIToken,
-		sdkcrowdin.WithHTTPClient(httpClient),
-	)
+	client, err := tmsapi.NewCrowdinSDK(cfg.APIToken, httpClient)
 	if err != nil {
 		return nil, fmt.Errorf("crowdin client init: %w", err)
 	}
 
-	httpCrowdinClient := &HTTPClient{client: client, httpClient: httpClient}
+	httpCrowdinClient := &HTTPClient{client: client.Client, httpClient: httpClient}
 	if debug {
 		httpCrowdinClient.debugWriter = os.Stdout
 	}
@@ -263,50 +234,6 @@ func colorHTTPDebugLine(line string, statusCode int, err error) string {
 	return dim + "crowdin http:" + reset + color + strings.TrimPrefix(line, "crowdin http:") + reset
 }
 
-type apiBaseURLRoundTripper struct {
-	base      http.RoundTripper
-	override  *url.URL
-	cloudHost string
-}
-
-func (rt *apiBaseURLRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	transport := rt.base
-	if transport == nil {
-		transport = http.DefaultTransport
-	}
-
-	if req == nil || req.URL == nil || rt.override == nil {
-		return transport.RoundTrip(req)
-	}
-
-	if !strings.EqualFold(req.URL.Host, rt.cloudHost) {
-		return transport.RoundTrip(req)
-	}
-
-	rewritten := req.Clone(req.Context())
-	rewritten.URL.Scheme = rt.override.Scheme
-	rewritten.URL.Host = rt.override.Host
-	rewritten.URL.Path = joinURLPath(rt.override.Path, req.URL.Path)
-	rewritten.URL.RawPath = ""
-	rewritten.Host = rt.override.Host
-
-	return transport.RoundTrip(rewritten)
-}
-
-func joinURLPath(prefix, path string) string {
-	trimmedPrefix := strings.TrimSuffix(prefix, "/")
-	trimmedPath := strings.TrimPrefix(path, "/")
-
-	if trimmedPrefix == "" {
-		return "/" + trimmedPath
-	}
-	if trimmedPath == "" {
-		return trimmedPrefix
-	}
-
-	return trimmedPrefix + "/" + trimmedPath
-}
-
 type sourceStringKey struct {
 	key     string
 	context string
@@ -315,6 +242,7 @@ type sourceStringKey struct {
 type sourceStringMeta struct {
 	key     string
 	context string
+	plural  bool
 }
 
 type translationLookupKey struct {
@@ -339,7 +267,7 @@ func indexSourceString(byID map[int]sourceStringMeta, byKey map[sourceStringKey]
 		return
 	}
 	context := strings.TrimSpace(src.Context)
-	byID[src.ID] = sourceStringMeta{key: key, context: context}
+	byID[src.ID] = sourceStringMeta{key: key, context: context, plural: src.HasPlurals}
 	indexKey := sourceStringKey{key: key, context: context}
 	if existingID, exists := byKey[indexKey]; exists && existingID != src.ID {
 		// Ambiguous mapping across multiple source strings.
@@ -362,10 +290,8 @@ func (c *HTTPClient) listSourceStrings(
 
 	for {
 		strs, _, err := c.client.SourceStrings.List(ctx, projectID, &model.SourceStringsListOptions{
-			ListOptions: model.ListOptions{
-				Limit:  pageLimit,
-				Offset: offset,
-			},
+			Limit:  pageLimit,
+			Offset: offset,
 		})
 		if err != nil {
 			return nil, nil, fmt.Errorf("list source strings: %w", err)
@@ -381,7 +307,26 @@ func (c *HTTPClient) listSourceStrings(
 		offset += pageLimit
 	}
 
+	dropUnneededContexts(byID, byKey)
 	return byID, byKey, nil
+}
+
+// dropUnneededContexts leaves a context only on strings that share their
+// identifier. Crowdin's context is a note for translators that local files don't
+// have, so it can't be part of the identity of a string that has its own key.
+func dropUnneededContexts(byID map[int]sourceStringMeta, byKey map[sourceStringKey]int) {
+	count := make(map[string]int, len(byID))
+	for _, meta := range byID {
+		count[meta.key]++
+	}
+	for id, meta := range byID {
+		if count[meta.key] > 1 || meta.context == "" {
+			continue
+		}
+		byKey[sourceStringKey{key: meta.key}] = id
+		meta.context = ""
+		byID[id] = meta
+	}
 }
 
 func (c *HTTPClient) listTranslationTexts(
@@ -399,10 +344,8 @@ func (c *HTTPClient) listTranslationTexts(
 			&model.StringTranslationsListOptions{
 				StringID:   stringID,
 				LanguageID: locale,
-				ListOptions: model.ListOptions{
-					Limit:  pageLimit,
-					Offset: offset,
-				},
+				Limit:      pageLimit,
+				Offset:     offset,
 			},
 		)
 		if err != nil {
@@ -611,11 +554,9 @@ func (c *HTTPClient) ResolveBranch(ctx context.Context, projectID, branch string
 	offset := 0
 	for {
 		branches, _, err := c.client.Branches.List(ctx, projectInt, &model.BranchesListOptions{
-			Name: branch,
-			ListOptions: model.ListOptions{
-				Limit:  pageLimit,
-				Offset: offset,
-			},
+			Name:   branch,
+			Limit:  pageLimit,
+			Offset: offset,
 		})
 		if err != nil {
 			return 0, fmt.Errorf("list branches for %q: %w", branch, err)
@@ -644,7 +585,7 @@ func (c *HTTPClient) EnsureDirectory(ctx context.Context, projectID string, bran
 	}
 
 	parentID := 0
-	for _, segment := range strings.Split(normalized, "/") {
+	for segment := range strings.SplitSeq(normalized, "/") {
 		directory, err := c.findDirectory(ctx, projectInt, branchID, parentID, segment)
 		if err != nil {
 			return 0, err
@@ -686,7 +627,7 @@ func (c *HTTPClient) FindDirectory(ctx context.Context, projectID string, branch
 	}
 
 	parentID := 0
-	for _, segment := range strings.Split(normalized, "/") {
+	for segment := range strings.SplitSeq(normalized, "/") {
 		directory, err := c.findDirectory(ctx, projectInt, branchID, parentID, segment)
 		if err != nil {
 			return 0, err
@@ -739,7 +680,9 @@ func (c *HTTPClient) UpsertSourceFile(ctx context.Context, projectID string, bra
 	if err != nil {
 		return 0, fmt.Errorf("update source file %q: %w", name, err)
 	}
-	if excludedTargetLanguagesDiffer(file.ExcludeTargetLanguages, group.ExcludedTargetLanguages) {
+	// nil means "leave existing exclusions alone" (content-only upload).
+	// A non-nil slice, including empty, is an explicit file-mode update.
+	if group.ExcludedTargetLanguages != nil && excludedTargetLanguagesDiffer(file.ExcludeTargetLanguages, group.ExcludedTargetLanguages) {
 		file, _, err = c.client.SourceFiles.EditFile(ctx, projectInt, file.ID, []*model.UpdateRequest{{
 			Op:    model.OpReplace,
 			Path:  "/excludedTargetLanguages",
@@ -767,6 +710,7 @@ func (c *HTTPClient) FindFile(ctx context.Context, projectID string, branchID, d
 	return file.ID, nil
 }
 
+// UploadTranslationFile imports a translated file and waits until Crowdin has processed it.
 func (c *HTTPClient) UploadTranslationFile(ctx context.Context, projectID, languageID string, fileID int, localPath string) error {
 	projectInt, err := parseProjectID(projectID)
 	if err != nil {
@@ -776,9 +720,26 @@ func (c *HTTPClient) UploadTranslationFile(ctx context.Context, projectID, langu
 	if err != nil {
 		return err
 	}
-	_, _, err = c.client.Translations.UploadTranslations(ctx, projectInt, languageID, &model.UploadTranslationsRequest{
-		StorageID: storageID,
-		FileID:    fileID,
+	started, _, err := c.client.Translations.ImportTranslations(ctx, projectInt, &model.TranslationImportRequest{
+		StorageID:   storageID,
+		FileID:      fileID,
+		LanguageIDs: []string{languageID},
+	})
+	if err != nil {
+		return fmt.Errorf("upload translations for %s: %w", languageID, err)
+	}
+	if started == nil || strings.TrimSpace(started.Identifier) == "" {
+		return fmt.Errorf("upload translations for %s: empty import identifier", languageID)
+	}
+	_, err = c.pollImport(ctx, started.Identifier, started.Status, started.Progress, func(ctx context.Context) (string, string, int, error) {
+		status, _, err := c.client.Translations.ImportTranslationsStatus(ctx, projectInt, started.Identifier)
+		if err != nil {
+			return "", "", 0, err
+		}
+		if status == nil {
+			return "", "", 0, fmt.Errorf("empty import status")
+		}
+		return status.Identifier, status.Status, status.Progress, nil
 	})
 	if err != nil {
 		return fmt.Errorf("upload translations for %s: %w", languageID, err)
@@ -857,7 +818,7 @@ func (c *HTTPClient) uploadStorage(ctx context.Context, localPath string) (int, 
 }
 
 func (c *HTTPClient) findDirectory(ctx context.Context, projectID, branchID, parentDirectoryID int, name string) (*model.Directory, error) {
-	opts := &model.DirectoryListOptions{Filter: name, ListOptions: model.ListOptions{Limit: pageLimit}}
+	opts := &model.DirectoryListOptions{Filter: name, Limit: pageLimit}
 	if parentDirectoryID > 0 {
 		opts.DirectoryID = parentDirectoryID
 	} else if branchID > 0 {
@@ -868,7 +829,7 @@ func (c *HTTPClient) findDirectory(ctx context.Context, projectID, branchID, par
 		return nil, fmt.Errorf("list directories for %q: %w", name, err)
 	}
 	for _, directory := range directories {
-		if directory != nil && directory.Name == name {
+		if directory != nil && directory.Name == name && matchesRequestedBranch(directory.BranchID, branchID) {
 			return directory, nil
 		}
 	}
@@ -876,7 +837,7 @@ func (c *HTTPClient) findDirectory(ctx context.Context, projectID, branchID, par
 }
 
 func (c *HTTPClient) findFile(ctx context.Context, projectID, branchID, directoryID int, name string) (*model.File, error) {
-	opts := &model.FileListOptions{Filter: name, ListOptions: model.ListOptions{Limit: pageLimit}}
+	opts := &model.FileListOptions{Filter: name, Limit: pageLimit}
 	if directoryID > 0 {
 		opts.DirectoryID = directoryID
 	} else if branchID > 0 {
@@ -887,11 +848,18 @@ func (c *HTTPClient) findFile(ctx context.Context, projectID, branchID, director
 		return nil, fmt.Errorf("list files for %q: %w", name, err)
 	}
 	for _, file := range files {
-		if file != nil && file.Name == name {
+		if file != nil && file.Name == name && matchesRequestedBranch(file.BranchID, branchID) {
 			return file, nil
 		}
 	}
 	return nil, nil
+}
+
+func matchesRequestedBranch(entryBranchID *int, requestedBranchID int) bool {
+	if requestedBranchID > 0 {
+		return true
+	}
+	return entryBranchID == nil || *entryBranchID <= 0
 }
 
 func (c *HTTPClient) downloadURL(ctx context.Context, rawURL string) ([]byte, error) {
@@ -945,10 +913,8 @@ func (c *HTTPClient) ListStrings(ctx context.Context, in ListStringsInput) ([]St
 				projectID,
 				locale.LanguageID,
 				&model.LanguageTranslationsListOptions{
-					ListOptions: model.ListOptions{
-						Limit:  pageLimit,
-						Offset: offset,
-					},
+					Limit:  pageLimit,
+					Offset: offset,
 				},
 			)
 			if listErr != nil {
@@ -959,8 +925,8 @@ func (c *HTTPClient) ListStrings(ctx context.Context, in ListStringsInput) ([]St
 				if tr == nil || tr.StringID <= 0 || tr.Text == nil {
 					continue
 				}
-				value := strings.TrimSpace(*tr.Text)
-				if value == "" {
+				value := *tr.Text
+				if strings.TrimSpace(value) == "" {
 					continue
 				}
 				source, exists := sourceByID[tr.StringID]
@@ -993,7 +959,7 @@ func (c *HTTPClient) UpsertTranslations(ctx context.Context, in UpsertTranslatio
 	if err != nil {
 		return UpsertTranslationsResult{}, err
 	}
-	_, sourceByKey, err := c.listSourceStrings(ctx, projectID)
+	sourceByID, sourceByKey, err := c.listSourceStrings(ctx, projectID)
 	if err != nil {
 		return UpsertTranslationsResult{}, err
 	}
@@ -1006,7 +972,7 @@ func (c *HTTPClient) UpsertTranslations(ctx context.Context, in UpsertTranslatio
 	}
 
 	for idx, entry := range in.Entries {
-		outcome, upsertErr := c.upsertTranslationEntry(ctx, projectID, entry, sourceByKey, &languageIDByLocale, translationsByTarget)
+		outcome, upsertErr := c.upsertTranslationEntry(ctx, projectID, entry, sourceByID, sourceByKey, &languageIDByLocale, translationsByTarget)
 		if upsertErr != nil {
 			return result, &partialUpsertError{sentIndexes: result.Applied, cause: upsertErr}
 		}
@@ -1041,6 +1007,7 @@ func (c *HTTPClient) upsertTranslationEntry(
 	ctx context.Context,
 	projectID int,
 	entry StringTranslation,
+	sourceByID map[int]sourceStringMeta,
 	sourceByKey map[sourceStringKey]int,
 	languageIDByLocale *map[string]string,
 	translationsByTarget map[translationLookupKey]map[string]struct{},
@@ -1053,6 +1020,14 @@ func (c *HTTPClient) upsertTranslationEntry(
 	stringID, err := resolveSourceStringID(sourceByKey, key, entry.Context)
 	if err != nil {
 		return upsertTranslationOutcome{conflict: classifySourceStringConflict(err)}, nil
+	}
+	if sourceByID[stringID].plural {
+		// Crowdin wants one translation for each plural form, which a flat text
+		// doesn't have. Without this, its refusal would end the whole push.
+		return upsertTranslationOutcome{conflict: &upsertConflict{
+			reason:  "plural_source_string",
+			message: fmt.Sprintf("%q is a plural string in Crowdin; use file mode for it", key),
+		}}, nil
 	}
 
 	languageID, err := c.resolveCrowdinLanguageID(ctx, projectID, locale, languageIDByLocale)
@@ -1187,7 +1162,7 @@ func (c *HTTPClient) addTranslationWithRetry(ctx context.Context, projectID, str
 		if !isRetryableUpsertError(lastErr) || attempt == maxUpsertRetries {
 			break
 		}
-		if err := waitForRetry(ctx, retryDelay(attempt, lastErr)); err != nil {
+		if err := tmsapi.Sleep(ctx, retryDelay(attempt, lastErr)); err != nil {
 			return err
 		}
 	}

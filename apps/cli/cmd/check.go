@@ -9,7 +9,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -22,6 +21,8 @@ import (
 	"github.com/hyperlocalise/hyperlocalise/apps/cli/internal/progressui"
 	"github.com/hyperlocalise/hyperlocalise/internal/i18n/htmltagparity"
 	"github.com/hyperlocalise/hyperlocalise/internal/i18n/icuparser"
+	"github.com/hyperlocalise/hyperlocalise/internal/i18n/qavalidate"
+	"github.com/hyperlocalise/hyperlocalise/internal/i18n/segmentvalidate"
 	"github.com/hyperlocalise/hyperlocalise/internal/i18n/storage"
 	"github.com/hyperlocalise/hyperlocalise/internal/i18n/translationfileparser"
 	config "github.com/hyperlocalise/hyperlocalise/pkg/i18nconfig"
@@ -31,6 +32,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/sync/errgroup"
 )
 
 var runCheckFixSvc = runsvc.Run
@@ -46,8 +48,10 @@ const (
 	checkPlaceholder       = "placeholder_mismatch"
 	checkHTMLTag           = "html_tag_mismatch"
 	checkICUShape          = "icu_shape_mismatch"
+	checkUnreachablePlural = "unreachable_plural_case"
 	checkMarkdownAST       = "markdown_ast_mismatch"
 	checkWhitespaceOnly    = "whitespace_only"
+	checkEscapedChar       = "escaped_char_mismatch"
 	checkSeverityError     = "error"
 	checkSeverityWarning   = "warning"
 )
@@ -62,8 +66,10 @@ var (
 		checkPlaceholder,
 		checkHTMLTag,
 		checkICUShape,
+		checkUnreachablePlural,
 		checkMarkdownAST,
 		checkWhitespaceOnly,
+		checkEscapedChar,
 	}
 )
 
@@ -88,6 +94,12 @@ type checkOptions struct {
 	fixDryRun         bool
 	workers           int
 	quiet             bool
+	dictionaryDir     string
+	qaPolicyFile      string
+	ai                bool
+	aiProvider        string
+	aiModel           string
+	aiChecks          []string
 }
 
 type checkFinding struct {
@@ -101,6 +113,11 @@ type checkFinding struct {
 	Message        string `json:"message,omitempty"`
 	AnnotationFile string `json:"annotationFile,omitempty"`
 	AnnotationLine int    `json:"annotationLine,omitempty"`
+	// Probability is set on AI findings: P(true) for a Yes/No check, or the
+	// model's confidence in the quality level.
+	Probability *float64 `json:"probability,omitempty"`
+	// Score is the 0-1 quality score on ai_quality findings.
+	Score *float64 `json:"score,omitempty"`
 }
 
 type checkSummary struct {
@@ -111,14 +128,12 @@ type checkSummary struct {
 	ByLocale   map[string]int `json:"byLocale"`
 }
 
-type checkLocationResolver struct {
-	content map[string][]byte
-}
-
 type checkReport struct {
 	Checks   []string       `json:"checks"`
 	Findings []checkFinding `json:"findings"`
 	Summary  checkSummary   `json:"summary"`
+	// AI reports the decision calls made by --ai.
+	AI *checkAISummary `json:"ai,omitempty"`
 
 	// sourceEntryKeysByPacked maps source file path -> packed key -> original source key.
 	// Populated when --prefix-id is active so --fix can look up entries in prefixed source files.
@@ -140,6 +155,7 @@ type checkConfigIndex struct {
 	sources        []checkSourceDescriptor
 	sourceByPath   map[string]checkSourceDescriptor
 	targetToSource map[string]checkTargetLookup
+	sourceLocale   string
 }
 
 type checkTargetLookup struct {
@@ -200,6 +216,7 @@ func newCheckLikeCmd(use, short string, fixDefault bool) *cobra.Command {
 				attribute.Bool("cli.check.no_fail", o.noFail),
 				attribute.Bool("cli.check.quiet", o.quiet),
 				attribute.String("cli.check.format", checkFormatTelemetryValue(formatLower)),
+				attribute.Bool("cli.check.ai", o.ai),
 			)
 			if o.fix {
 				span.SetAttributes(attribute.Int("cli.workers", o.workers))
@@ -313,6 +330,12 @@ func newCheckLikeCmd(use, short string, fixDefault bool) *cobra.Command {
 	cmd.Flags().BoolVar(&o.fixDryRun, "fix-dry-run", false, "with --fix, plan translation tasks without writing targets or calling the API")
 	cmd.Flags().IntVar(&o.workers, "workers", 0, "with --fix, number of parallel translation workers (default: number of CPU cores)")
 	cmd.Flags().BoolVar(&o.quiet, "quiet", false, "omit warning-severity findings from output and JSON report; exit 0 when only warnings exist (errors and --fix still use the full result)")
+	cmd.Flags().StringVar(&o.dictionaryDir, "dictionary-dir", "", "directory of per-locale spellcheck allow-lists ({locale}.txt); overrides spellcheck.dictionary_dir")
+	cmd.Flags().StringVar(&o.qaPolicyFile, "qa-policy", "", "versioned cloud QA policy snapshot (overrides qa.policy_file)")
+	cmd.Flags().BoolVar(&o.ai, "ai", false, "also run decision-model checks per key (mistranslation, omission, wrong_term, untranslated, tone_mismatch, quality); needs GEMINI_API_KEY or AI_GATEWAY_API_KEY")
+	cmd.Flags().StringVar(&o.aiProvider, "ai-provider", "", "with --ai, decision provider: auto (default), gemini or gateway (overrides qa.ai.provider)")
+	cmd.Flags().StringVar(&o.aiModel, "ai-model", "", "with --ai, decision model: google/gemini-decision-2 (default) or typesafe-ai/jev (overrides qa.ai.model)")
+	cmd.Flags().StringSliceVar(&o.aiChecks, "ai-check", nil, "with --ai, AI check(s) to run (overrides qa.ai.checks)")
 
 	return cmd
 }
@@ -340,6 +363,11 @@ func applyCheckSpanSummary(span trace.Span, s checkSummary) {
 			attrs = append(attrs, attribute.Int("check.type."+typ, n))
 		}
 	}
+	for typ, n := range s.ByCheck {
+		if strings.HasPrefix(typ, checkAIPrefix) && n > 0 {
+			attrs = append(attrs, attribute.Int("check.type."+typ, n))
+		}
+	}
 	span.SetAttributes(attrs...)
 }
 
@@ -357,11 +385,16 @@ func runCheck(ctx context.Context, o checkOptions) (checkReport, error) {
 	}
 
 	_, resolveSpan := tr.Start(ctx, "check.resolve")
-	cfg, err := config.Load(o.configPath)
+	cfg, err := config.LoadForCLI(o.configPath)
 	if err != nil {
 		resolveSpan.SetStatus(codes.Error, "load_config")
 		resolveSpan.End()
 		return checkReport{}, fmt.Errorf("load config: %w", err)
+	}
+	if _, err := resolveCheckDictionaryDir(cfg, o.dictionaryDir, o.configPath); err != nil {
+		resolveSpan.SetStatus(codes.Error, "resolve_dictionary_dir")
+		resolveSpan.End()
+		return checkReport{}, err
 	}
 	locales, err := resolveStatusLocales(cfg, o.locales, o.group)
 	if err != nil {
@@ -387,13 +420,59 @@ func runCheck(ctx context.Context, o checkOptions) (checkReport, error) {
 		resolveSpan.End()
 		return checkReport{}, err
 	}
+	var aiRunner *checkAIRunner
+	if o.ai {
+		aiRunner, err = newCheckAIRunner(cfg, o)
+		if err != nil {
+			resolveSpan.SetStatus(codes.Error, "resolve_ai")
+			resolveSpan.End()
+			return checkReport{}, err
+		}
+	} else if strings.TrimSpace(o.aiProvider) != "" || strings.TrimSpace(o.aiModel) != "" || len(o.aiChecks) > 0 {
+		resolveSpan.End()
+		return checkReport{}, fmt.Errorf("--ai-provider, --ai-model and --ai-check require --ai")
+	}
 	resolveSpan.SetAttributes(
 		attribute.Int("check.locale_count", len(locales)),
 		attribute.Int("check.bucket_count", len(buckets)),
 	)
 	resolveSpan.End()
 
-	index, err := buildCheckConfigIndex(cfg, buckets, locales)
+	configRoot, err := config.ConfigDirectory(o.configPath)
+	if err != nil {
+		return checkReport{}, fmt.Errorf("resolve config directory: %w", err)
+	}
+	var qaPolicy *qavalidate.Policy
+	qaPolicyPath := o.qaPolicyFile
+	if qaPolicyPath == "" && cfg.QA != nil {
+		qaPolicyPath = cfg.QA.PolicyFile
+	}
+	if qaPolicyPath != "" {
+		if len(o.checks) > 0 || len(o.excludeChecks) > 0 {
+			return checkReport{}, fmt.Errorf("--check and --exclude-check cannot be combined with a QA policy")
+		}
+		if !filepath.IsAbs(qaPolicyPath) {
+			qaPolicyPath = filepath.Join(configRoot, qaPolicyPath)
+		}
+		loaded, err := qavalidate.LoadPolicy(qaPolicyPath)
+		if err != nil {
+			return checkReport{}, fmt.Errorf("load QA policy: %w", err)
+		}
+		qaPolicy = &loaded
+		aiRunner.useQAPolicyGlossary(qaPolicy)
+		filtered := enabledChecks[:0]
+		for _, name := range enabledChecks {
+			switch name {
+			case checkNotLocalized, checkSameAsSource, checkWhitespaceOnly, checkEscapedChar, checkPlaceholder:
+				continue
+			default:
+				filtered = append(filtered, name)
+			}
+		}
+		enabledChecks = filtered
+	}
+
+	index, err := buildCheckConfigIndex(cfg, buckets, locales, configRoot)
 	if err != nil {
 		return checkReport{}, err
 	}
@@ -403,12 +482,12 @@ func runCheck(ctx context.Context, o checkOptions) (checkReport, error) {
 		prefixIndex = collectPackPrefixIndex()
 	}
 
-	selection, err := buildCheckSelection(index, o.file, o.key, o.prefixID, prefixIndex)
+	selection, err := buildCheckSelection(index, o.file, o.key, o.prefixID, prefixIndex, configRoot)
 	if err != nil {
 		return checkReport{}, err
 	}
 	if o.diffStdin {
-		selection, err = buildCheckSelectionFromDiff(index, o.diffContent, o.key, o.prefixID, o.ignoreDuplicateID, prefixIndex)
+		selection, err = buildCheckSelectionFromDiff(index, o.diffContent, o.key, o.prefixID, o.ignoreDuplicateID, prefixIndex, configRoot)
 		if err != nil {
 			return checkReport{}, err
 		}
@@ -416,7 +495,7 @@ func runCheck(ctx context.Context, o checkOptions) (checkReport, error) {
 	}
 
 	_, collectSpan := tr.Start(ctx, "check.collect_findings")
-	collected, err := collectCheckFindings(index, enabledChecks, selection, o.prefixID, o.ignoreDuplicateID, prefixIndex)
+	collected, err := collectCheckFindings(ctx, index, enabledChecks, selection, o.prefixID, o.ignoreDuplicateID, prefixIndex, qaPolicy, aiRunner)
 	if err != nil {
 		collectSpan.SetStatus(codes.Error, "collect_findings")
 		collectSpan.End()
@@ -425,30 +504,46 @@ func runCheck(ctx context.Context, o checkOptions) (checkReport, error) {
 	collectSpan.End()
 
 	sortCheckFindings(collected.Findings)
+	if err := ctx.Err(); err != nil {
+		return checkReport{}, err
+	}
+	if qaPolicy != nil {
+		for name, setting := range qaPolicy.Checks {
+			if setting.Enabled {
+				enabledChecks = append(enabledChecks, name)
+			}
+		}
+		slices.Sort(enabledChecks)
+	}
+	if aiRunner != nil {
+		enabledChecks = append(enabledChecks, aiCheckFindingTypes(aiRunner.opts.Checks)...)
+	}
 	return checkReport{
 		Checks:                  enabledChecks,
 		Findings:                collected.Findings,
 		Summary:                 summarizeCheckFindings(collected.Findings),
+		AI:                      collected.AI,
 		sourceEntryKeysByPacked: collected.sourceEntryKeysByPacked,
 	}, nil
 }
 
-func buildCheckConfigIndex(cfg *config.I18NConfig, buckets, locales []string) (*checkConfigIndex, error) {
+func buildCheckConfigIndex(cfg *config.I18NConfig, buckets, locales []string, configRoot string) (*checkConfigIndex, error) {
 	index := &checkConfigIndex{
 		sourceByPath:   make(map[string]checkSourceDescriptor),
 		targetToSource: make(map[string]checkTargetLookup),
+		sourceLocale:   cfg.Locales.Source,
 	}
 
 	for _, bucketName := range buckets {
 		bucket := cfg.Buckets[bucketName]
 		for _, file := range bucket.Files {
 			sourcePattern := pathresolver.ResolveSourcePath(file.From, cfg.Locales.Source)
-			sourcePaths, err := resolveSourcePathsForStatus(sourcePattern)
+			sourcePaths, err := resolveSourcePathsForStatus(configRoot, sourcePattern)
 			if err != nil {
 				return nil, fmt.Errorf("resolve source paths for %q: %w", sourcePattern, err)
 			}
 			for _, sourcePath := range sourcePaths {
-				if shouldIgnoreSourcePathForStatus(sourcePath, cfg.Locales.Targets) {
+				if shouldIgnoreSourcePathForStatus(sourcePath, configRoot, targetLocaleDirNames(cfg.Locales.Targets, cfg.Locales.Mapping)) {
 					continue
 				}
 
@@ -458,8 +553,8 @@ func buildCheckConfigIndex(cfg *config.I18NConfig, buckets, locales []string) (*
 					targets:    make([]checkTargetDescriptor, 0, len(locales)),
 				}
 				for _, locale := range locales {
-					targetPattern := pathresolver.ResolveTargetPath(file.To, cfg.Locales.Source, locale)
-					targetPath, err := resolveTargetPathForStatus(sourcePattern, targetPattern, sourcePath)
+					targetPattern := pathresolver.ResolveTargetPathMapped(file.To, cfg.Locales.Source, locale, cfg.Locales.Mapping)
+					targetPath, err := resolveTargetPathForStatus(configRoot, sourcePattern, targetPattern, sourcePath)
 					if err != nil {
 						return nil, fmt.Errorf("resolve target path for source %q: %w", sourcePath, err)
 					}
@@ -481,7 +576,7 @@ func buildCheckConfigIndex(cfg *config.I18NConfig, buckets, locales []string) (*
 	return index, nil
 }
 
-func buildCheckSelection(index *checkConfigIndex, sourceFileFilter, keyFilter string, prefixID bool, prefixIndex packPrefixIndex) (checkSelection, error) {
+func buildCheckSelection(index *checkConfigIndex, sourceFileFilter, keyFilter string, prefixID bool, prefixIndex packPrefixIndex, configRoot string) (checkSelection, error) {
 	selection := checkSelection{}
 
 	trimmedKey := strings.TrimSpace(keyFilter)
@@ -496,22 +591,18 @@ func buildCheckSelection(index *checkConfigIndex, sourceFileFilter, keyFilter st
 	if trimmedFile == "" {
 		return selection, nil
 	}
-	fileFilter, err := filepath.Abs(trimmedFile)
-	if err != nil {
-		return checkSelection{}, fmt.Errorf("resolve --file path %q: %w", trimmedFile, err)
-	}
-	fileFilter = filepath.Clean(fileFilter)
-	if _, ok := index.sourceByPath[fileFilter]; !ok {
+	desc, ok := lookupCheckSourceDescriptor(index, configRoot, trimmedFile)
+	if !ok {
 		selection.bySource = map[string]checkSourceScope{}
 		return selection, nil
 	}
 	selection.bySource = map[string]checkSourceScope{
-		fileFilter: {},
+		filepath.Clean(desc.sourcePath): {},
 	}
 	return selection, nil
 }
 
-func buildCheckSelectionFromDiff(index *checkConfigIndex, diffContent []byte, keyFilter string, prefixID, ignoreDuplicateID bool, prefixIndex packPrefixIndex) (checkSelection, error) {
+func buildCheckSelectionFromDiff(index *checkConfigIndex, diffContent []byte, keyFilter string, prefixID, ignoreDuplicateID bool, prefixIndex packPrefixIndex, configRoot string) (checkSelection, error) {
 	changedFiles, err := parseUnifiedDiffChangedFiles(diffContent)
 	if err != nil {
 		return checkSelection{}, err
@@ -530,7 +621,7 @@ func buildCheckSelectionFromDiff(index *checkConfigIndex, diffContent []byte, ke
 		changedPath := filepath.Clean(changed.path)
 		changedKeys := changed.keys
 		if prefixID {
-			if _, isSource := index.sourceByPath[changedPath]; isSource {
+			if _, isSource := lookupCheckSourceDescriptor(index, configRoot, changedPath); isSource {
 				var err error
 				changedKeys, err = normalizeCheckChangedKeys(changed.keys, prefixIndex, ignoreDuplicateID)
 				if err != nil {
@@ -538,7 +629,7 @@ func buildCheckSelectionFromDiff(index *checkConfigIndex, diffContent []byte, ke
 				}
 			}
 		}
-		if sourceDesc, ok := index.sourceByPath[changedPath]; ok {
+		if sourceDesc, ok := lookupCheckSourceDescriptor(index, configRoot, changedPath); ok {
 			scope := selection.bySource[filepath.Clean(sourceDesc.sourcePath)]
 			scope.keys = intersectChangedKeys(scope.keys, changedKeys, filterKey)
 			scope.sourceInDiff = true
@@ -546,7 +637,7 @@ func buildCheckSelectionFromDiff(index *checkConfigIndex, diffContent []byte, ke
 			selection.bySource[filepath.Clean(sourceDesc.sourcePath)] = scope
 			continue
 		}
-		targetLookup, ok := index.targetToSource[changedPath]
+		targetLookup, ok := lookupCheckTargetLookup(index, configRoot, changedPath)
 		if !ok {
 			continue
 		}
@@ -588,12 +679,14 @@ func intersectChangedKeys(existing, changed map[string]struct{}, filterKey strin
 
 func restrictChecksForDiffMode(enabledChecks []string) []string {
 	allowed := map[string]struct{}{
-		checkNotLocalized:   {},
-		checkSameAsSource:   {},
-		checkWhitespaceOnly: {},
-		checkPlaceholder:    {},
-		checkHTMLTag:        {},
-		checkICUShape:       {},
+		checkNotLocalized:      {},
+		checkSameAsSource:      {},
+		checkWhitespaceOnly:    {},
+		checkEscapedChar:       {},
+		checkPlaceholder:       {},
+		checkHTMLTag:           {},
+		checkICUShape:          {},
+		checkUnreachablePlural: {},
 	}
 	out := make([]string, 0, len(enabledChecks))
 	for _, check := range enabledChecks {
@@ -654,7 +747,9 @@ func executeCheckFix(cmd *cobra.Command, parentCtx context.Context, o checkOptio
 	)
 
 	output := cmd.OutOrStdout()
-	runCtx, stop := signal.NotifyContext(fixCtx, os.Interrupt)
+	// The root context already cancels on SIGINT/SIGTERM; this cancel lets the progress UI stop
+	// the run when it captures Ctrl+C as a key press.
+	runCtx, stop := context.WithCancel(fixCtx)
 	defer stop()
 
 	var renderer *progressui.Renderer
@@ -710,13 +805,14 @@ func executeCheckFix(cmd *cobra.Command, parentCtx context.Context, o checkOptio
 	}
 
 	_, verifySpan := tr.Start(parentCtx, "check.fix.verify")
-	after, err := runCheck(parentCtx, o)
+	after, err := runCheck(parentCtx, checkVerifyOptions(o))
 	if err != nil {
 		verifySpan.SetStatus(codes.Error, "verify_rerun")
 		verifySpan.End()
 		return nil, err
 	}
 	verifySpan.End()
+	after = carryOverCheckAIResults(after, initial)
 	if _, err := fmt.Fprintln(cmd.OutOrStdout(), ""); err != nil {
 		return nil, err
 	}
@@ -743,6 +839,38 @@ func executeCheckFix(cmd *cobra.Command, parentCtx context.Context, o checkOptio
 		}
 	}
 	return &after, nil
+}
+
+// checkVerifyOptions turns off --ai for the post-fix verify run. --fix never changes AI
+// findings (isFixableFindingType excludes them), so a second decision pass only adds cost.
+func checkVerifyOptions(o checkOptions) checkOptions {
+	o.ai = false
+	o.aiProvider = ""
+	o.aiModel = ""
+	o.aiChecks = nil
+	return o
+}
+
+// carryOverCheckAIResults copies the AI findings, AI check names and AI summary of the
+// first run into the verify report, which was run without --ai.
+func carryOverCheckAIResults(after, initial checkReport) checkReport {
+	if initial.AI == nil {
+		return after
+	}
+	for _, name := range initial.Checks {
+		if strings.HasPrefix(name, checkAIPrefix) {
+			after.Checks = append(after.Checks, name)
+		}
+	}
+	for _, f := range initial.Findings {
+		if strings.HasPrefix(f.Type, checkAIPrefix) {
+			after.Findings = append(after.Findings, f)
+		}
+	}
+	sortCheckFindings(after.Findings)
+	after.Summary = summarizeCheckFindings(after.Findings)
+	after.AI = initial.AI
+	return after
 }
 
 func buildFixTargetsFromFindings(findings []checkFinding, sourceEntryKeysByPacked map[string]map[string]string) []runsvc.FixTarget {
@@ -819,7 +947,7 @@ func fixTargetDedupeKey(sourcePath, targetPath, locale, key string) string {
 
 func isFixableFindingType(t string) bool {
 	switch t {
-	case checkNotLocalized, checkWhitespaceOnly, checkPlaceholder, checkHTMLTag, checkICUShape:
+	case checkNotLocalized, checkWhitespaceOnly, checkEscapedChar, checkPlaceholder, checkHTMLTag, checkICUShape, checkUnreachablePlural:
 		return true
 	default:
 		return false
@@ -949,105 +1077,320 @@ func normalizeCheckChangedKeys(changed map[string]struct{}, prefixIndex packPref
 	return out, nil
 }
 
-func collectCheckFindings(index *checkConfigIndex, enabledChecks []string, selection checkSelection, prefixID, ignoreDuplicateID bool, prefixIndex packPrefixIndex) (checkReport, error) {
+// checkSourceJob is one selected source file and its parsed entries.
+type checkSourceJob struct {
+	desc           checkSourceDescriptor
+	entries        map[string]string
+	packedToSource map[string]string
+}
+
+// checkPairResult holds the findings and cloud QA segments for one source/target pair.
+type checkPairResult struct {
+	findings    []checkFinding
+	qaSegments  []qavalidate.Segment
+	qaLocations []cloudQALocation
+}
+
+func collectCheckFindings(ctx context.Context, index *checkConfigIndex, enabledChecks []string, selection checkSelection, prefixID, ignoreDuplicateID bool, prefixIndex packPrefixIndex, qaPolicy *qavalidate.Policy, aiRunner *checkAIRunner) (checkReport, error) {
 	parser := translationfileparser.NewDefaultStrategy()
-	resolver := checkLocationResolver{content: make(map[string][]byte)}
+	files := newCheckFileCache()
+	resolver := &checkLocationResolver{files: files}
 	checkSet := make(map[string]struct{}, len(enabledChecks))
 	for _, check := range enabledChecks {
 		checkSet[check] = struct{}{}
 	}
+	workers := runtime.GOMAXPROCS(0)
 
-	var findings []checkFinding
-	sourceEntryKeysByPacked := make(map[string]map[string]string)
+	sources := make([]checkSourceJob, 0, len(index.sources))
 	for _, sourceDesc := range index.sources {
-		if !selection.allowsSource(sourceDesc.sourcePath) {
-			continue
+		if selection.allowsSource(sourceDesc.sourcePath) {
+			sources = append(sources, checkSourceJob{desc: sourceDesc})
 		}
-		sourceEntries, err := readEntriesForStatus(parser, sourceDesc.sourcePath)
+	}
+	sourceGroup, sourceCtx := errgroup.WithContext(ctx)
+	sourceGroup.SetLimit(workers)
+	for i := range sources {
+		sourceGroup.Go(func() error {
+			if err := sourceCtx.Err(); err != nil {
+				return err
+			}
+			job := &sources[i]
+			entries, err := readCheckSourceEntries(parser, files, job.desc.sourcePath, index.sourceLocale)
+			if err != nil {
+				return err
+			}
+			if prefixID {
+				entries, job.packedToSource, err = normalizeCheckSourceEntries(entries, prefixIndex, ignoreDuplicateID)
+				if err != nil {
+					return err
+				}
+			}
+			job.entries = entries
+			return nil
+		})
+	}
+	if err := sourceGroup.Wait(); err != nil {
+		return checkReport{}, checkContextError(ctx, err)
+	}
+
+	type pairJob struct {
+		source *checkSourceJob
+		target checkTargetDescriptor
+	}
+	sourceEntryKeysByPacked := make(map[string]map[string]string)
+	var pairs []pairJob
+	for i := range sources {
+		source := &sources[i]
+		if len(source.packedToSource) > 0 {
+			sourceEntryKeysByPacked[filepath.Clean(source.desc.sourcePath)] = source.packedToSource
+		}
+		for _, target := range source.desc.targets {
+			if selection.allowsLocale(source.desc.sourcePath, target.locale) {
+				pairs = append(pairs, pairJob{source: source, target: target})
+			}
+		}
+	}
+
+	results := make([]checkPairResult, len(pairs))
+	pairGroup, pairCtx := errgroup.WithContext(ctx)
+	pairGroup.SetLimit(workers)
+	for i, pair := range pairs {
+		pairGroup.Go(func() error {
+			if err := pairCtx.Err(); err != nil {
+				return err
+			}
+			result, err := collectCheckPairFindings(pairCtx, parser, files, resolver, pair.source.desc.bucketName, pair.source.desc.sourcePath, pair.target, pair.source.entries, checkSet, selection, qaPolicy != nil || aiRunner != nil)
+			if err != nil {
+				return err
+			}
+			results[i] = result
+			return nil
+		})
+	}
+	if err := pairGroup.Wait(); err != nil {
+		return checkReport{}, checkContextError(ctx, err)
+	}
+
+	// Not nil: reports without findings have an empty list in JSON.
+	findings := []checkFinding{}
+	var qaSegments []qavalidate.Segment
+	var qaLocations []cloudQALocation
+	for _, result := range results {
+		findings = append(findings, result.findings...)
+		qaSegments = append(qaSegments, result.qaSegments...)
+		qaLocations = append(qaLocations, result.qaLocations...)
+	}
+	if qaPolicy != nil && len(qaSegments) > 0 {
+		report, err := qavalidate.ValidateBatch(ctx, qaSegments, *qaPolicy)
 		if err != nil {
 			return checkReport{}, err
 		}
-		if prefixID {
-			var packedToSource map[string]string
-			sourceEntries, packedToSource, err = normalizeCheckSourceEntries(sourceEntries, prefixIndex, ignoreDuplicateID)
-			if err != nil {
-				return checkReport{}, err
-			}
-			if len(packedToSource) > 0 {
-				sourceEntryKeysByPacked[filepath.Clean(sourceDesc.sourcePath)] = packedToSource
-			}
-		}
-		for _, target := range sourceDesc.targets {
-			if !selection.allowsLocale(sourceDesc.sourcePath, target.locale) {
-				continue
-			}
-
-			targetEntries, sourceContent, targetContent, targetExists, err := readCheckTargetEntries(parser, sourceDesc.sourcePath, target.targetPath, target.locale)
-			if err != nil {
-				return checkReport{}, err
-			}
-			if !targetExists {
-				if selection.shouldRunFileScopedChecks() {
-					if _, ok := checkSet[checkMissingTargetFile]; ok {
-						annotationFile, annotationLine := resolver.resolve(sourceDesc.sourcePath, target.targetPath, "", "", "", true)
-						findings = append(findings, checkFinding{
-							Type:           checkMissingTargetFile,
-							Severity:       severityForCheck(checkMissingTargetFile),
-							Bucket:         sourceDesc.bucketName,
-							Locale:         target.locale,
-							SourceFile:     sourceDesc.sourcePath,
-							TargetFile:     target.targetPath,
-							Message:        "target file does not exist",
-							AnnotationFile: annotationFile,
-							AnnotationLine: annotationLine,
-						})
-					}
-				}
-				continue
-			}
-
-			findings = append(findings, collectEntryCheckFindings(&resolver, sourceDesc.bucketName, target.locale, sourceDesc.sourcePath, target.targetPath, sourceEntries, targetEntries, checkSet, selection)...)
-			if selection.shouldRunFileScopedChecks() && hasCheck(checkSet, checkMarkdownAST) && isMarkdownPath(target.targetPath) {
-				findings = append(findings, collectMarkdownASTParityFindings(&resolver, sourceDesc.bucketName, target.locale, sourceDesc.sourcePath, target.targetPath, sourceContent, targetContent)...)
+		for i, result := range report.Results {
+			location := qaLocations[i]
+			for _, check := range result.Checks {
+				annotationFile, annotationLine := resolver.resolve(location.sourcePath, location.targetPath,
+					location.key, location.sourceValue, location.targetValue, location.missing)
+				findings = append(findings, checkFinding{
+					Type: check.CheckType, Severity: check.Severity, Bucket: location.bucket,
+					Locale: location.locale, SourceFile: location.sourcePath, TargetFile: location.targetPath,
+					Key: location.key, Message: check.Message, AnnotationFile: annotationFile,
+					AnnotationLine: annotationLine,
+				})
 			}
 		}
+	}
+
+	var aiSummary *checkAISummary
+	if aiRunner != nil {
+		aiFindings, summary, err := aiRunner.run(ctx, resolver, index.sourceLocale, qaLocations)
+		if err != nil {
+			return checkReport{}, checkContextError(ctx, err)
+		}
+		findings = append(findings, aiFindings...)
+		aiSummary = &summary
 	}
 
 	return checkReport{
 		Findings:                findings,
+		AI:                      aiSummary,
 		sourceEntryKeysByPacked: sourceEntryKeysByPacked,
 	}, nil
 }
 
-func readCheckTargetEntries(parser *translationfileparser.Strategy, sourcePath, targetPath, locale string) (map[string]string, []byte, []byte, bool, error) {
-	ext := strings.ToLower(filepath.Ext(targetPath))
-	if ext == ".md" || ext == ".mdx" {
-		sourceContent, err := os.ReadFile(sourcePath)
-		if err != nil {
-			return nil, nil, nil, false, err
-		}
-		targetContent, err := os.ReadFile(targetPath)
-		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				return nil, nil, nil, false, nil
-			}
-			return nil, nil, nil, false, err
-		}
-		targetEntries := translationfileparser.AlignMarkdownTargetToSource(sourceContent, targetContent, ext == ".mdx")
-		return targetEntries, sourceContent, targetContent, true, nil
+// checkContextError prefers the caller's cancellation over the errors it caused in workers.
+func checkContextError(ctx context.Context, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
 	}
-
-	targetEntries, err := readTargetEntriesForStatus(parser, sourcePath, targetPath, locale)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, nil, nil, false, nil
-		}
-		return nil, nil, nil, false, err
-	}
-	return targetEntries, nil, nil, true, nil
+	return err
 }
 
-func collectEntryCheckFindings(resolver *checkLocationResolver, bucketName, locale, sourcePath, targetPath string, sourceEntries, targetEntries map[string]string, checkSet map[string]struct{}, selection checkSelection) []checkFinding {
+// collectCheckPairFindings checks one source/target pair. With collectSegments it also returns
+// every selected key as a segment for the cloud QA policy and --ai.
+func collectCheckPairFindings(ctx context.Context, parser *translationfileparser.Strategy, files *checkFileCache, resolver *checkLocationResolver, bucketName, sourcePath string, target checkTargetDescriptor, sourceEntries map[string]string, checkSet map[string]struct{}, selection checkSelection, collectSegments bool) (checkPairResult, error) {
+	var result checkPairResult
+	targetEntries, targetExists, err := readCheckTargetEntries(parser, files, sourcePath, target.targetPath, target.locale)
+	if err != nil {
+		return result, err
+	}
+	if !targetExists {
+		if selection.shouldRunFileScopedChecks() {
+			if _, ok := checkSet[checkMissingTargetFile]; ok {
+				annotationFile, annotationLine := resolver.resolve(sourcePath, target.targetPath, "", "", "", true)
+				result.findings = append(result.findings, checkFinding{
+					Type:           checkMissingTargetFile,
+					Severity:       severityForCheck(checkMissingTargetFile),
+					Bucket:         bucketName,
+					Locale:         target.locale,
+					SourceFile:     sourcePath,
+					TargetFile:     target.targetPath,
+					Message:        "target file does not exist",
+					AnnotationFile: annotationFile,
+					AnnotationLine: annotationLine,
+				})
+			}
+		}
+		if collectSegments {
+			appendCloudQASegments(&result.qaSegments, &result.qaLocations, selection, bucketName, target.locale, sourcePath, target.targetPath, sourceEntries, nil, true)
+		}
+		return result, nil
+	}
+
+	result.findings = append(result.findings, collectEntryCheckFindings(ctx, resolver, bucketName, target.locale, sourcePath, target.targetPath, sourceEntries, targetEntries, checkSet, selection)...)
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	if collectSegments {
+		appendCloudQASegments(&result.qaSegments, &result.qaLocations, selection, bucketName, target.locale, sourcePath, target.targetPath, sourceEntries, targetEntries, false)
+	}
+	if selection.shouldRunFileScopedChecks() && hasCheck(checkSet, checkMarkdownAST) && isMarkdownPath(target.targetPath) {
+		result.findings = append(result.findings, collectMarkdownASTParityFindings(resolver, bucketName, target.locale, sourcePath, target.targetPath)...)
+	}
+	return result, nil
+}
+
+type cloudQALocation struct {
+	bucket, locale, sourcePath, targetPath, key, sourceValue, targetValue string
+	missing                                                               bool
+}
+
+func appendCloudQASegments(
+	qaSegments *[]qavalidate.Segment,
+	qaLocations *[]cloudQALocation,
+	selection checkSelection,
+	bucket, locale, sourcePath, targetPath string,
+	sourceEntries map[string]string,
+	targetEntries map[string]string,
+	targetFileMissing bool,
+) {
+	keys := make([]string, 0, len(sourceEntries))
+	for key := range sourceEntries {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	for _, key := range keys {
+		if !selection.allowsKey(sourcePath, key) {
+			continue
+		}
+		sourceValue := sourceEntries[key]
+		targetValue := ""
+		missing := targetFileMissing
+		if !targetFileMissing {
+			var ok bool
+			targetValue, ok = targetEntries[key]
+			missing = !ok
+		}
+		*qaSegments = append(*qaSegments, qavalidate.Segment{
+			ID: fmt.Sprint(len(*qaSegments)), SourceText: sourceValue, TargetText: targetValue,
+			SourcePath: sourcePath, TargetLocale: locale,
+		})
+		*qaLocations = append(*qaLocations, cloudQALocation{
+			bucket, locale, sourcePath, targetPath, key, sourceValue, targetValue, missing,
+		})
+	}
+}
+
+func readCheckSourceEntries(parser *translationfileparser.Strategy, files *checkFileCache, sourcePath, sourceLocale string) (map[string]string, error) {
+	content, err := files.read(sourcePath)
+	if err != nil {
+		return nil, err
+	}
+	entries, _, err := parser.ParseSource(sourcePath, content, sourceLocale)
+	if err != nil {
+		return nil, fmt.Errorf("parse translation file %q: %w", sourcePath, err)
+	}
+	return entries, nil
+}
+
+// readCheckTargetEntries returns the target entries keyed like the source. A missing target
+// file reports exists=false without an error.
+func readCheckTargetEntries(parser *translationfileparser.Strategy, files *checkFileCache, sourcePath, targetPath, locale string) (map[string]string, bool, error) {
+	ext := strings.ToLower(filepath.Ext(targetPath))
+	isMarkdown := ext == ".md" || ext == ".mdx"
+	isAsciiDoc := translationfileparser.IsAsciiDocDocumentExtension(targetPath)
+	isPlainText := translationfileparser.IsPlainTextDocumentExtension(targetPath)
+
+	var sourceContent []byte
+	if isMarkdown || isAsciiDoc || isPlainText {
+		content, err := files.read(sourcePath)
+		if err != nil {
+			return nil, false, err
+		}
+		sourceContent = content
+	}
+	targetContent, err := files.read(targetPath)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+
+	switch {
+	case isMarkdown:
+		mdx := ext == ".mdx"
+		sourceDoc, err := files.markdownDocument(sourcePath, mdx)
+		if err != nil {
+			return nil, false, err
+		}
+		targetDoc, err := files.markdownDocument(targetPath, mdx)
+		if err != nil {
+			return nil, false, err
+		}
+		return sourceDoc.AlignTargetDocument(targetDoc), true, nil
+	case isAsciiDoc:
+		sourceDoc, err := files.asciiDocDocument(sourcePath)
+		if err != nil {
+			return nil, false, err
+		}
+		targetDoc, err := files.asciiDocDocument(targetPath)
+		if err != nil {
+			return nil, false, err
+		}
+		return sourceDoc.AlignTargetDocument(targetDoc), true, nil
+	case isPlainText:
+		return translationfileparser.AlignPlainTextTargetToSource(sourceContent, targetContent), true, nil
+	case ext == ".xcstrings" || ext == ".csv" || ext == ".tsv":
+		entries, err := parser.ParseWithLocale(targetPath, targetContent, locale)
+		if err != nil {
+			return nil, false, fmt.Errorf("parse translation file %q: %w", targetPath, err)
+		}
+		return entries, true, nil
+	default:
+		entries, _, err := parser.ParseSource(targetPath, targetContent, "")
+		if err != nil {
+			return nil, false, fmt.Errorf("parse translation file %q: %w", targetPath, err)
+		}
+		return entries, true, nil
+	}
+}
+
+// checkCancelInterval is how many keys collectEntryCheckFindings processes between cancellation checks.
+const checkCancelInterval = 1024
+
+// collectEntryCheckFindings returns early with partial findings when ctx is cancelled; callers
+// check ctx.Err() before using the result.
+func collectEntryCheckFindings(ctx context.Context, resolver *checkLocationResolver, bucketName, locale, sourcePath, targetPath string, sourceEntries, targetEntries map[string]string, checkSet map[string]struct{}, selection checkSelection) []checkFinding {
 	keys := make([]string, 0, len(sourceEntries))
 	for key := range sourceEntries {
 		keys = append(keys, key)
@@ -1055,7 +1398,10 @@ func collectEntryCheckFindings(resolver *checkLocationResolver, bucketName, loca
 	slices.Sort(keys)
 
 	findings := make([]checkFinding, 0)
-	for _, key := range keys {
+	for i, key := range keys {
+		if i%checkCancelInterval == 0 && ctx.Err() != nil {
+			return findings
+		}
 		if !selection.allowsKey(sourcePath, key) {
 			continue
 		}
@@ -1116,6 +1462,23 @@ func collectEntryCheckFindings(resolver *checkLocationResolver, bucketName, loca
 				AnnotationLine: annotationLine,
 			})
 		}
+		if _, ok := checkSet[checkEscapedChar]; ok {
+			if tokens := segmentvalidate.IntroducedEscapedChars(sourceValue, targetValue); len(tokens) > 0 {
+				annotationFile, annotationLine := resolver.resolve(sourcePath, targetPath, key, sourceValue, targetValue, false)
+				findings = append(findings, checkFinding{
+					Type:           checkEscapedChar,
+					Severity:       severityForCheck(checkEscapedChar),
+					Bucket:         bucketName,
+					Locale:         locale,
+					SourceFile:     sourcePath,
+					TargetFile:     targetPath,
+					Key:            key,
+					Message:        describeEscapedCharMismatch(tokens),
+					AnnotationFile: annotationFile,
+					AnnotationLine: annotationLine,
+				})
+			}
+		}
 		if _, ok := checkSet[checkHTMLTag]; ok && htmltagparity.Mismatch(sourceValue, targetValue) {
 			annotationFile, annotationLine := resolver.resolve(sourcePath, targetPath, key, sourceValue, targetValue, false)
 			findings = append(findings, checkFinding{
@@ -1131,12 +1494,12 @@ func collectEntryCheckFindings(resolver *checkLocationResolver, bucketName, loca
 				AnnotationLine: annotationLine,
 			})
 		}
-		shouldCheckInvariant := hasCheck(checkSet, checkPlaceholder) || (hasCheck(checkSet, checkICUShape) && !isMarkdownPath(targetPath))
+		shouldCheckInvariant := hasCheck(checkSet, checkPlaceholder) || (hasCheck(checkSet, checkICUShape) && !isProseDocumentPath(targetPath))
 		if shouldCheckInvariant {
 			diags := validateCheckInvariant(storage.Entry{Key: key, Locale: locale, Value: targetValue}, storage.Entry{Key: key, Locale: locale, Value: sourceValue})
 			if _, ok := checkSet[checkPlaceholder]; ok {
 				for _, diag := range diags {
-					if strings.Contains(diag, "placeholder parity mismatch") {
+					if strings.Contains(diag, "placeholder parity mismatch") || strings.Contains(diag, "placeholder count mismatch") {
 						annotationFile, annotationLine := resolver.resolve(sourcePath, targetPath, key, sourceValue, targetValue, false)
 						findings = append(findings, checkFinding{
 							Type:           checkPlaceholder,
@@ -1153,7 +1516,7 @@ func collectEntryCheckFindings(resolver *checkLocationResolver, bucketName, loca
 					}
 				}
 			}
-			if _, ok := checkSet[checkICUShape]; ok && !isMarkdownPath(targetPath) {
+			if _, ok := checkSet[checkICUShape]; ok && !isProseDocumentPath(targetPath) {
 				for _, diag := range diags {
 					if strings.Contains(diag, "ICU parity mismatch") || strings.Contains(diag, "invalid ICU/braces structure") || strings.Contains(diag, "duplicate # tokens") {
 						annotationFile, annotationLine := resolver.resolve(sourcePath, targetPath, key, sourceValue, targetValue, false)
@@ -1171,6 +1534,23 @@ func collectEntryCheckFindings(resolver *checkLocationResolver, bucketName, loca
 						})
 					}
 				}
+			}
+		}
+		if _, ok := checkSet[checkUnreachablePlural]; ok && !isProseDocumentPath(targetPath) {
+			if cases := segmentvalidate.UnreachablePluralCases(locale, targetValue); len(cases) > 0 {
+				annotationFile, annotationLine := resolver.resolve(sourcePath, targetPath, key, sourceValue, targetValue, false)
+				findings = append(findings, checkFinding{
+					Type:           checkUnreachablePlural,
+					Severity:       severityForCheck(checkUnreachablePlural),
+					Bucket:         bucketName,
+					Locale:         locale,
+					SourceFile:     sourcePath,
+					TargetFile:     targetPath,
+					Key:            key,
+					Message:        segmentvalidate.UnreachablePluralMessage(locale, cases),
+					AnnotationFile: annotationFile,
+					AnnotationLine: annotationLine,
+				})
 			}
 		}
 	}
@@ -1206,14 +1586,23 @@ func collectEntryCheckFindings(resolver *checkLocationResolver, bucketName, loca
 	return findings
 }
 
-func collectMarkdownASTParityFindings(resolver *checkLocationResolver, bucketName, locale, sourcePath, targetPath string, sourceContent, targetContent []byte) []checkFinding {
-	if len(sourceContent) == 0 || len(targetContent) == 0 {
+func collectMarkdownASTParityFindings(resolver *checkLocationResolver, bucketName, locale, sourcePath, targetPath string) []checkFinding {
+	files := resolver.files
+	sourceContent, sourceErr := files.read(sourcePath)
+	targetContent, targetErr := files.read(targetPath)
+	if sourceErr != nil || targetErr != nil || len(sourceContent) == 0 || len(targetContent) == 0 {
 		return nil
 	}
-	sourceMDX := strings.EqualFold(filepath.Ext(sourcePath), ".mdx")
-	targetMDX := strings.EqualFold(filepath.Ext(targetPath), ".mdx")
-	sourcePaths := translationfileparser.MarkdownASTPaths(sourceContent, sourceMDX)
-	targetPaths := translationfileparser.MarkdownASTPaths(targetContent, targetMDX)
+	sourceDoc, err := files.markdownDocument(sourcePath, strings.EqualFold(filepath.Ext(sourcePath), ".mdx"))
+	if err != nil {
+		return nil
+	}
+	targetDoc, err := files.markdownDocument(targetPath, strings.EqualFold(filepath.Ext(targetPath), ".mdx"))
+	if err != nil {
+		return nil
+	}
+	sourcePaths := sourceDoc.ASTPaths()
+	targetPaths := targetDoc.ASTPaths()
 
 	sourceSet := make(map[string]struct{}, len(sourcePaths))
 	for _, path := range sourcePaths {
@@ -1517,8 +1906,8 @@ func advanceDiffKeyStack(content string, stack []string) []string {
 }
 
 func normalizeChangedDiffKey(key string) string {
-	if strings.HasSuffix(key, ".defaultMessage") {
-		return strings.TrimSuffix(key, ".defaultMessage")
+	if before, ok := strings.CutSuffix(key, ".defaultMessage"); ok {
+		return before
 	}
 	return key
 }
@@ -1531,6 +1920,12 @@ func hasCheck(checkSet map[string]struct{}, name string) bool {
 func isMarkdownPath(path string) bool {
 	ext := strings.ToLower(filepath.Ext(path))
 	return ext == ".md" || ext == ".mdx"
+}
+
+func isProseDocumentPath(path string) bool {
+	return isMarkdownPath(path) ||
+		translationfileparser.IsAsciiDocDocumentExtension(path) ||
+		translationfileparser.IsPlainTextDocumentExtension(path)
 }
 
 func validateCheckInvariant(candidate, baseline storage.Entry) []string {
@@ -1547,13 +1942,36 @@ func validateCheckInvariant(candidate, baseline storage.Entry) []string {
 	if !icuparser.SamePlaceholderSet(baseInv.Placeholders, candInv.Placeholders) {
 		diags = append(diags, fmt.Sprintf("placeholder parity mismatch (expected %v, got %v)", baseInv.Placeholders, candInv.Placeholders))
 	}
-	if !icuparser.SameICUBlocks(baseInv.ICUBlocks, candInv.ICUBlocks) {
+	if err := segmentvalidate.ValidateExtraPlaceholderParity(baseline.Value, candidate.Value); err != nil {
+		diags = append(diags, err.Error())
+	}
+	sameBlocks := icuparser.SameICUBlocks(baseInv.ICUBlocks, candInv.ICUBlocks)
+	if !sameBlocks {
 		diags = append(diags, fmt.Sprintf("ICU parity mismatch (expected %s, got %s)", icuparser.FormatICUBlocks(baseInv.ICUBlocks), icuparser.FormatICUBlocks(candInv.ICUBlocks)))
+	}
+	if len(diags) == 0 && sameBlocks {
+		if diag := placeholderCountDiag(baseline.Value, candidate.Value); diag != "" {
+			diags = append(diags, diag)
+		}
 	}
 	if icuparser.HasDuplicatePounds(candInv.ICUBlocks) {
 		diags = append(diags, fmt.Sprintf("duplicate # tokens in ICU plural/selectordinal branch (got %s)", icuparser.FormatICUBlocks(candInv.ICUBlocks)))
 	}
 	return diags
+}
+
+// placeholderCountDiag reports ICU placeholders and tags the candidate repeats or
+// drops, compared branch by branch with the baseline.
+func placeholderCountDiag(baseline, candidate string) string {
+	mismatches, err := icuparser.PlaceholderCountMismatches(baseline, candidate, icuparser.InvariantOptions{})
+	if err != nil || len(mismatches) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(mismatches))
+	for _, mismatch := range mismatches {
+		parts = append(parts, mismatch.String())
+	}
+	return fmt.Sprintf("placeholder count mismatch (%s; %s)", strings.Join(parts, "; "), segmentvalidate.PLACEHOLDER_COUNT_HINT)
 }
 
 // isMissingOrEmptyTarget reports missing target keys or empty target strings (after trim).
@@ -1586,6 +2004,13 @@ func describeNotLocalized(_ string, _ string, hasTargetKey bool) string {
 
 func describeSameAsSource() string {
 	return "target value matches source"
+}
+
+func describeEscapedCharMismatch(tokens []string) string {
+	if len(tokens) == 0 {
+		return "target introduces escaped characters that are not in the source"
+	}
+	return "target introduces escaped characters (" + strings.Join(tokens, ", ") + ") that are not in the source"
 }
 
 func sortCheckFindings(findings []checkFinding) {
@@ -1773,6 +2198,9 @@ func stylishMetaSuffix(f checkFinding) string {
 	if f.TargetFile != "" && f.TargetFile != path {
 		parts = append(parts, "target="+f.TargetFile)
 	}
+	if f.Probability != nil {
+		parts = append(parts, fmt.Sprintf("p=%.2f", *f.Probability))
+	}
 	return strings.Join(parts, " ")
 }
 
@@ -1903,6 +2331,12 @@ func writeCheckText(w io.Writer, report checkReport) error {
 		if finding.Message != "" {
 			line += fmt.Sprintf(" message=%q", finding.Message)
 		}
+		if finding.Probability != nil {
+			line += fmt.Sprintf(" probability=%.3f", *finding.Probability)
+		}
+		if finding.Score != nil {
+			line += fmt.Sprintf(" score=%.3f", *finding.Score)
+		}
 		if finding.AnnotationFile != "" {
 			line += fmt.Sprintf(" annotation=%s:%d", finding.AnnotationFile, finding.AnnotationLine)
 		}
@@ -1927,95 +2361,11 @@ func writeCheckText(w io.Writer, report checkReport) error {
 
 func severityForCheck(name string) string {
 	switch name {
-	case checkOrphanedKey, checkWhitespaceOnly, checkSameAsSource:
+	case checkOrphanedKey, checkWhitespaceOnly, checkSameAsSource, checkEscapedChar, checkUnreachablePlural:
 		return checkSeverityWarning
 	default:
 		return checkSeverityError
 	}
-}
-
-func (r *checkLocationResolver) resolve(sourcePath, targetPath, key, sourceValue, targetValue string, preferSource bool) (string, int) {
-	primaryPath, primaryValue := targetPath, targetValue
-	secondaryPath, secondaryValue := sourcePath, sourceValue
-	if preferSource {
-		primaryPath, primaryValue, secondaryPath, secondaryValue = sourcePath, sourceValue, targetPath, targetValue
-	}
-	if file, line := r.resolveInFile(primaryPath, key, primaryValue); file != "" {
-		return file, line
-	}
-	if file, line := r.resolveInFile(secondaryPath, key, secondaryValue); file != "" {
-		return file, line
-	}
-	if primaryPath != "" {
-		return primaryPath, 1
-	}
-	if secondaryPath != "" {
-		return secondaryPath, 1
-	}
-	return "", 0
-}
-
-func (r *checkLocationResolver) resolveInFile(filePath, key, value string) (string, int) {
-	if filePath == "" {
-		return "", 0
-	}
-	if r.content == nil {
-		r.content = make(map[string][]byte)
-	}
-	content, ok := r.content[filePath]
-	if !ok {
-		data, err := os.ReadFile(filePath)
-		if err != nil {
-			return "", 0
-		}
-		content = data
-		r.content[filePath] = data
-	}
-	ext := strings.ToLower(filepath.Ext(filePath))
-	if (ext == ".md" || ext == ".mdx") && strings.HasPrefix(key, "md.") {
-		if line := translationfileparser.LineForMarkdownKey(content, ext == ".mdx", key); line > 0 {
-			return filePath, line
-		}
-	}
-	if line := lineForKey(content, key); line > 0 {
-		return filePath, line
-	}
-	if line := lineForValue(content, value); line > 0 {
-		return filePath, line
-	}
-	return filePath, 1
-}
-
-func lineForKey(content []byte, key string) int {
-	key = strings.TrimSpace(key)
-	if key == "" {
-		return 0
-	}
-	segments := strings.Split(key, ".")
-	for i := len(segments) - 1; i >= 0; i-- {
-		segment := strings.TrimSpace(segments[i])
-		if segment == "" {
-			continue
-		}
-		if line := lineForValue(content, `"`+segment+`"`); line > 0 {
-			return line
-		}
-	}
-	return 0
-}
-
-func lineForValue(content []byte, value string) int {
-	needle := strings.TrimSpace(value)
-	if needle == "" {
-		return 0
-	}
-	lines := strings.Split(string(content), "\n")
-	for i, line := range lines {
-		if strings.Contains(line, needle) {
-			return i + 1
-		}
-	}
-	return 0
 }
 
 func writeCheckSummaryMap(w io.Writer, heading string, counts map[string]int) error {

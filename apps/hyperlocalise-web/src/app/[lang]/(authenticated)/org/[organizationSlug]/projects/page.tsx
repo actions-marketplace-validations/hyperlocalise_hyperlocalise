@@ -10,20 +10,31 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { Suspense } from "react";
+import { generateAuthenticatedPageMetadata } from "@/lib/seo/authenticated-page-metadata";
+import { pageAccess } from "../_components/page-access";
+import { requireAppAuthContext } from "@/lib/workos/app-auth";
 
 import { ProjectsPageContent } from "./_components/projects-page-content";
 
-export default async function ProjectsPage({
+export async function generateMetadata({ params }: { params: Promise<{ lang: string }> }) {
+  return generateAuthenticatedPageMetadata(params, "projects");
+}
+
+export default function ProjectsPage({
   params,
 }: {
   params: Promise<{ organizationSlug: string }>;
 }) {
-  const { organizationSlug } = await params;
+  return <ProjectsPageLoader params={params} />;
+}
 
+async function ProjectsPageLoader({ params }: { params: Promise<{ organizationSlug: string }> }) {
+  const { organizationSlug } = await params;
+  const auth = await requireAppAuthContext({ organizationSlug });
   return (
-    <Suspense fallback={null}>
-      <ProjectsPageContent organizationSlug={organizationSlug} />
-    </Suspense>
+    <ProjectsPageContent
+      organizationSlug={organizationSlug}
+      {...pageAccess.projects(auth.membership.role)}
+    />
   );
 }

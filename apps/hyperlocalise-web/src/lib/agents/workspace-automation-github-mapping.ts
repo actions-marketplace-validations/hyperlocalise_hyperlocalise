@@ -16,6 +16,7 @@ import {
 } from "@/lib/agents/github/github-repository-automation-settings";
 
 import {
+  isContentSyncAutomation,
   workspaceAutomationGithubEventsInclude,
   type WorkspaceAutomationRecord,
   type WorkspaceAutomationToolConfig,
@@ -66,6 +67,9 @@ export function hasWorkspaceAutomationGithubCommentTool(
 }
 
 function workspaceAutomationHasGithubDispatchTools(automation: WorkspaceAutomationRecord): boolean {
+  if (isContentSyncAutomation(automation) && automation.syncConfig?.provider === "github") {
+    return true;
+  }
   return (
     hasWorkspaceAutomationGithubWorkflow(automation.toolConfig) ||
     hasWorkspaceAutomationGithubAgentTool(automation.toolConfig) ||
@@ -76,9 +80,19 @@ function workspaceAutomationHasGithubDispatchTools(automation: WorkspaceAutomati
 export function workspaceAutomationShouldDispatchOnGithubPush(
   automation: WorkspaceAutomationRecord,
   branch: string,
+  options: { defaultBranch?: string } = {},
 ): boolean {
   if (automation.repositoryTarget.kind !== "github") {
     return false;
+  }
+
+  if (isContentSyncAutomation(automation) && automation.syncConfig?.provider === "github") {
+    // A sync reads one branch, its own or the default one, and its pull request targets that
+    // branch: a push anywhere else has nothing for it.
+    const syncBranch = automation.syncConfig.branch?.trim() || options.defaultBranch;
+    if (syncBranch && branch !== syncBranch) {
+      return false;
+    }
   }
 
   if (!workspaceAutomationGithubEventsInclude(automation.triggerConfig.events, "push")) {

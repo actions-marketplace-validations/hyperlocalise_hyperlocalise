@@ -13,38 +13,15 @@
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import type { JobRecord } from "@/api/routes/project/job.schema";
+import type { GoSvcJobApi } from "@/lib/go-svc/go-svc-job-api";
+import type { GoSvcTmsApi } from "@/lib/go-svc/go-svc-tms-api";
 
 const { nativeJobsGetMock, tmsJobsGetMock } = vi.hoisted(() => ({
   nativeJobsGetMock: vi.fn(),
   tmsJobsGetMock: vi.fn(),
 }));
-
-vi.mock("@/lib/api-client-instance", () => ({
-  apiClient: {
-    api: {
-      orgs: {
-        ":organizationSlug": {
-          projects: {
-            ":projectId": {
-              jobs: {
-                $get: nativeJobsGetMock,
-              },
-            },
-          },
-          "tms-provider": {
-            projects: {
-              ":externalProjectId": {
-                jobs: {
-                  $get: tmsJobsGetMock,
-                },
-              },
-            },
-          },
-        },
-      },
-    },
-  },
-}));
+const jobApi = { listProject: nativeJobsGetMock } as unknown as GoSvcJobApi;
+const tmsApi = { listProjectJobs: tmsJobsGetMock } as unknown as GoSvcTmsApi;
 
 import {
   fetchNativeProjectJobs,
@@ -52,14 +29,8 @@ import {
   filterOpenProjectJobs,
   filterOverviewTriageProjectJobs,
   selectOverviewTriageProjectJobs,
+  selectRecentProjectJobs,
 } from "./fetch-project-jobs";
-
-function jsonResponse(body: unknown, status = 200) {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
-}
 
 function createJob(overrides: Partial<JobRecord> = {}): JobRecord {
   return {
@@ -116,15 +87,15 @@ describe("fetchProjectJobs", () => {
       createJob({ id: "job_queued", status: "queued" }),
       createJob({ id: "job_running", status: "running" }),
     ];
-    nativeJobsGetMock.mockResolvedValue(jsonResponse({ jobs }));
+    nativeJobsGetMock.mockResolvedValue({ jobs });
 
     await expect(
-      fetchNativeProjectJobs("acme", "project_1", { open: true, limit: 5 }),
+      fetchNativeProjectJobs(jobApi, "acme", "project_1", { open: true, limit: 5 }),
     ).resolves.toEqual(jobs);
 
-    expect(nativeJobsGetMock).toHaveBeenCalledWith({
-      param: { organizationSlug: "acme", projectId: "project_1" },
-      query: { limit: "5", open: true },
+    expect(nativeJobsGetMock).toHaveBeenCalledWith("acme", "project_1", {
+      limit: 5,
+      open: true,
     });
   });
 
@@ -133,32 +104,45 @@ describe("fetchProjectJobs", () => {
       createJob({ id: "job_review", status: "waiting_for_review" }),
       createJob({ id: "job_failed", status: "failed" }),
     ];
-    nativeJobsGetMock.mockResolvedValue(jsonResponse({ jobs }));
+    nativeJobsGetMock.mockResolvedValue({ jobs });
 
     await expect(
-      fetchNativeProjectJobs("acme", "project_1", { triage: true, limit: 5 }),
+      fetchNativeProjectJobs(jobApi, "acme", "project_1", { triage: true, limit: 5 }),
     ).resolves.toEqual(jobs);
 
-    expect(nativeJobsGetMock).toHaveBeenCalledWith({
-      param: { organizationSlug: "acme", projectId: "project_1" },
-      query: { limit: "5", triage: true },
+    expect(nativeJobsGetMock).toHaveBeenCalledWith("acme", "project_1", {
+      limit: 5,
+      triage: true,
     });
   });
 
-  it("loads TMS project jobs using the external project id and mine query", async () => {
+  it("loads TMS project jobs using the project id and mine query", async () => {
     const jobs = [
       {
         status: "running",
         updatedAt: "2026-07-02T00:00:00.000Z",
       },
     ];
-    tmsJobsGetMock.mockResolvedValue(jsonResponse({ jobs }));
+    tmsJobsGetMock.mockResolvedValue({ jobs });
 
-    await expect(fetchTmsProjectJobs("acme", "902807", { mine: true })).resolves.toEqual(jobs);
+    await expect(
+      fetchTmsProjectJobs(tmsApi, "acme", "ext:crowdin:902807", { mine: true }),
+    ).resolves.toEqual(jobs);
 
-    expect(tmsJobsGetMock).toHaveBeenCalledWith({
-      param: { organizationSlug: "acme", externalProjectId: "902807" },
-      query: { mine: "true" },
+    expect(tmsJobsGetMock).toHaveBeenCalledWith("acme", "ext:crowdin:902807", {
+      mine: true,
+      recent: false,
+    });
+  });
+
+  it("requests recent TMS project jobs ordered by provider activity", async () => {
+    tmsJobsGetMock.mockResolvedValue({ jobs: [] });
+
+    await fetchTmsProjectJobs(tmsApi, "acme", "ext:crowdin:902807", { recent: true });
+
+    expect(tmsJobsGetMock).toHaveBeenCalledWith("acme", "ext:crowdin:902807", {
+      mine: false,
+      recent: true,
     });
   });
 
@@ -246,6 +230,19 @@ describe("fetchProjectJobs", () => {
     expect(selectOverviewTriageProjectJobs(jobs, 5, nowMs).map((job) => job.id)).toEqual([
       "recent-review",
       "recent-queued",
+    ]);
+  });
+
+  it("keeps the most recently updated jobs for project overview", () => {
+    const jobs = [
+      { id: "older-failed", status: "failed", updatedAt: "2026-07-01T00:00:00.000Z" },
+      { id: "newer-succeeded", status: "succeeded", updatedAt: "2026-07-02T00:00:10.000Z" },
+      { id: "middle-running", status: "running", updatedAt: "2026-07-02T00:00:05.000Z" },
+    ];
+
+    expect(selectRecentProjectJobs(jobs, 2).map((job) => job.id)).toEqual([
+      "newer-succeeded",
+      "middle-running",
     ]);
   });
 });

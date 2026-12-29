@@ -12,53 +12,38 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { useState } from "react";
 import { useRouter } from "next/navigation";
-import { Edit02Icon } from "@hugeicons/core-free-icons";
-import { HugeiconsIcon } from "@hugeicons/react";
-import { useMutation } from "@tanstack/react-query";
-import { FormattedMessage, useIntl } from "react-intl";
-import { toast } from "sonner";
+import { useIntl, type IntlShape } from "react-intl";
 
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { apiClient } from "@/lib/api-client-instance";
+import { useTextSetting } from "@/components/settings/use-text-setting";
+import { GoSvcClientError } from "@/lib/go-svc/go-svc-client";
+import { withGoSvcErrorReason } from "@/lib/go-svc/go-svc-error";
+import { useGoSvcClient } from "@/lib/go-svc/use-go-svc-client";
 
-import { workspaceSettingsFormMessages } from "./workspace-settings-form.messages";
+import { useUnsavedChangesLeaveGuard } from "../../_components/unsaved-changes-leave-guard";
+import { storeActiveOrganizationSlugAction } from "./workspace-settings-actions";
+import { WorkspaceSettingsFormView } from "@/packages/workspace/editing-workspace/workspace-settings-form-view";
+import { workspaceSettingsFormMessages } from "@/packages/workspace/editing-workspace/workspace-settings-form.messages";
 
-function isStaleOrganizationSlugBody(
-  body: unknown,
-): body is { error: "stale_organization_slug"; details: { redirectTo: string } } {
-  return (
-    body !== null &&
-    typeof body === "object" &&
-    "error" in body &&
-    body.error === "stale_organization_slug" &&
-    "details" in body &&
-    body.details !== null &&
-    typeof body.details === "object" &&
-    "redirectTo" in body.details &&
-    typeof body.details.redirectTo === "string"
-  );
+/** Whether go-svc refused this field: `details.issues` names each refused field in its path. */
+function isRefusedField(details: unknown, field: "name" | "slug") {
+  const issues = (details as { issues?: Array<{ path?: unknown[] }> } | undefined)?.issues;
+  return Array.isArray(issues) && issues.some((issue) => issue.path?.[0] === field);
 }
 
-function readWorkspaceErrorBody(body: unknown, fallback: string) {
-  if (body && typeof body === "object" && "message" in body) {
-    const message = body.message;
-    if (typeof message === "string" && message.length > 0) {
-      return message;
-    }
+/** go-svc answers every refused name or slug with the same message, so say here what to enter. */
+function refusedText(error: unknown, intl: IntlShape) {
+  const cause = error instanceof Error && error.cause ? error.cause : error;
+  if (!(cause instanceof GoSvcClientError)) return null;
+  if (cause.code === "workspace_slug_conflict") return cause.message;
+  if (cause.code !== "invalid_workspace_payload") return null;
+  if (isRefusedField(cause.details, "name")) {
+    return intl.formatMessage(workspaceSettingsFormMessages.nameInvalid);
   }
-
-  if (body && typeof body === "object" && "error" in body) {
-    const error = body.error;
-    if (typeof error === "string" && error.length > 0) {
-      return error;
-    }
+  if (isRefusedField(cause.details, "slug")) {
+    return intl.formatMessage(workspaceSettingsFormMessages.slugInvalid);
   }
-
-  return fallback;
+  return null;
 }
 
 export function WorkspaceSettingsForm({
@@ -72,103 +57,54 @@ export function WorkspaceSettingsForm({
 }) {
   const intl = useIntl();
   const router = useRouter();
-  const [name, setName] = useState(organizationName);
-  const [slug, setSlug] = useState(organizationSlug);
+  const { client } = useGoSvcClient();
+  const failed = intl.formatMessage(workspaceSettingsFormMessages.updateFailed);
+  const refusal = (error: unknown) => refusedText(error, intl);
 
-  const updateWorkspace = useMutation({
-    mutationFn: async () => {
-      const trimmedName = name.trim();
-      const trimmedSlug = slug.trim().toLowerCase();
-      const response = await apiClient.api.orgs[":organizationSlug"].workspace.$patch({
-        param: { organizationSlug },
-        json: {
-          name: trimmedName,
-          slug: trimmedSlug,
-        },
-      });
-
-      const body: unknown = await response.json().catch(() => null);
-
-      if (!response.ok) {
-        if (response.status === 403 && isStaleOrganizationSlugBody(body)) {
-          router.replace(body.details.redirectTo);
-          router.refresh();
-          return null;
-        }
-
-        throw new Error(
-          readWorkspaceErrorBody(
-            body,
-            intl.formatMessage(workspaceSettingsFormMessages.updateFailed),
-          ),
-        );
-      }
-
-      return body as {
-        workspace: { name: string; slug: string | null };
-        redirectTo: string;
-      };
-    },
-    onSuccess: (data) => {
-      if (!data) {
-        return;
-      }
-
-      toast.success(intl.formatMessage(workspaceSettingsFormMessages.updatedToast));
-      const nextSlug = data.workspace.slug ?? organizationSlug;
-      router.replace(data.redirectTo);
-      router.refresh();
-      setName(data.workspace.name);
-      setSlug(nextSlug);
-    },
-    onError: (error) => {
-      toast.error(error.message);
-    },
+  const name = useTextSetting({
+    saved: organizationName,
+    check: (value) => (value ? null : intl.formatMessage(workspaceSettingsFormMessages.nameEmpty)),
+    onSave: (value) => save({ name: value }),
+    failed,
+    refusal,
   });
+  const slug = useTextSetting({
+    saved: organizationSlug,
+    clean: (value) => value.trim().toLowerCase(),
+    check: (value) => (value ? null : intl.formatMessage(workspaceSettingsFormMessages.slugEmpty)),
+    onSave: async (value) => {
+      // The page opens again at the new address, which would lose the name that is being typed.
+      if (name.isDirty) {
+        throw new Error(intl.formatMessage(workspaceSettingsFormMessages.saveNameFirst));
+      }
+      await save({ slug: value });
+    },
+    failed,
+    refusal,
+  });
+  const isSaving = name.isSaving || slug.isSaving;
+  // Off while it saves: a new slug opens the page at its new address, which must not ask.
+  const { leaveGuardDialog } = useUnsavedChangesLeaveGuard(
+    (name.isDirty || slug.isDirty) && !isSaving,
+  );
 
-  const hasChanges =
-    name.trim() !== organizationName || slug.trim().toLowerCase() !== organizationSlug;
+  async function save(input: { name?: string; slug?: string }) {
+    const data = await withGoSvcErrorReason(client.workspace.update(organizationSlug, input));
+    const nextSlug = data.workspace.slug ?? organizationSlug;
+    // Not the answer's `redirectTo`, which is the Account page: this form is on General.
+    router.replace(`/org/${nextSlug}/settings`);
+    router.refresh();
+    // After the navigation: a server action that sets a cookie can render the open page again,
+    // and the page at the old slug would send the person to the workspace picker.
+    storeActiveOrganizationSlugAction(nextSlug).catch(() => {
+      // The new address still opens; app-auth copes with an old slug in the cookie.
+    });
+  }
 
   return (
-    <form
-      className="grid gap-4 sm:grid-cols-[1fr_1fr_auto] sm:items-end"
-      onSubmit={(event) => {
-        event.preventDefault();
-        if (hasChanges) {
-          updateWorkspace.mutate();
-        }
-      }}
-    >
-      <div className="grid gap-2">
-        <Label htmlFor="workspace-name" className="text-xs font-medium text-muted-foreground">
-          <FormattedMessage {...workspaceSettingsFormMessages.organizationNameLabel} />
-        </Label>
-        <Input
-          id="workspace-name"
-          value={name}
-          readOnly={!canUpdateWorkspace}
-          onChange={(event) => setName(event.target.value)}
-          className="h-10 rounded-lg border-border bg-muted text-foreground"
-        />
-      </div>
-      <div className="grid gap-2">
-        <Label htmlFor="workspace-slug" className="text-xs font-medium text-muted-foreground">
-          <FormattedMessage {...workspaceSettingsFormMessages.workspaceSlugLabel} />
-        </Label>
-        <Input
-          id="workspace-slug"
-          value={slug}
-          readOnly={!canUpdateWorkspace}
-          onChange={(event) => setSlug(event.target.value)}
-          className="h-10 rounded-lg border-border bg-muted text-foreground"
-        />
-      </div>
-      {canUpdateWorkspace ? (
-        <Button type="submit" disabled={!hasChanges || updateWorkspace.isPending}>
-          <HugeiconsIcon icon={Edit02Icon} strokeWidth={1.8} />
-          <FormattedMessage {...workspaceSettingsFormMessages.save} />
-        </Button>
-      ) : null}
-    </form>
+    <>
+      <WorkspaceSettingsFormView canUpdateWorkspace={canUpdateWorkspace} name={name} slug={slug} />
+      {leaveGuardDialog}
+    </>
   );
 }

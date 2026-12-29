@@ -15,19 +15,13 @@ import {
   projectIdParamsSchema,
   externalTmsTranslationPushBodySchema,
 } from "./project/project.schema";
-import { createJobAgentRunBodySchema } from "./project/agent-run.schema";
-import { upsertTmsAgentAutomationSettingsBodySchema } from "./tms-agent-automation/tms-agent-automation.schema";
 import {
   jobProjectParamsSchema,
   jobParamsSchema,
   workspaceJobParamsSchema,
   fileTranslationJobInputSchema,
 } from "./project/job.schema";
-import {
-  createPublicJobBodySchema,
-  jobIdParamsSchema,
-  latestPublicJobQuerySchema,
-} from "./public-jobs/public-jobs.schema";
+import { createPublicJobBodySchema, jobIdParamsSchema } from "./public-jobs/public-jobs.schema";
 import {
   uploadBodySchema,
   fileParamsSchema as publicFileParamsSchema,
@@ -36,7 +30,7 @@ import { verifySlackChannelQuerySchema } from "./agent-slack/agent-slack.schema"
 import { searchRepositoriesSchema } from "./github-installation/github-installation.schema";
 import { apiKeyIdParamsSchema } from "./api-key/api-key.schema";
 import { fileParamsSchema } from "./file/file.schema";
-import { glossaryIdParamsSchema } from "./glossary/glossary.schema";
+import { glossaryIdParamsSchema } from "@/lib/glossary/glossary-api.schema";
 import { createConversationRequestSchema } from "./conversation/conversation.schema";
 
 describe("Identifier Schema length limits", () => {
@@ -65,9 +59,6 @@ describe("Identifier Schema length limits", () => {
 
   it("should enforce max length on projectId and jobId in public-jobs.schema", () => {
     expect(jobIdParamsSchema.safeParse({ jobId: longId }).success).toBe(false);
-    expect(
-      latestPublicJobQuerySchema.safeParse({ projectId: longId, sourcePath: "a" }).success,
-    ).toBe(false);
 
     const stringJobResult = createPublicJobBodySchema.safeParse({
       type: "string",
@@ -147,26 +138,6 @@ describe("Identifier Schema length limits", () => {
       externalTmsTranslationPushBodySchema.safeParse({
         externalJobId: "valid",
         translations: [{ key: "k", locale: "en", text: "a".repeat(100_001) }],
-      }).success,
-    ).toBe(false);
-  });
-
-  it("should enforce length limits on findings and locales", () => {
-    const item = { externalStringId: "v", key: "v" };
-    const findings = (message: string, key = "v") => ({
-      action: "run_qa_checks",
-      selectedFindings: [
-        { checkType: "glossary", severity: "error", message, item: { ...item, key } },
-      ],
-    });
-    expect(createJobAgentRunBodySchema.safeParse(findings("a".repeat(2049))).success).toBe(false);
-    expect(createJobAgentRunBodySchema.safeParse(findings("v", "a".repeat(513))).success).toBe(
-      false,
-    );
-    expect(createJobAgentRunBodySchema.safeParse(findings("")).success).toBe(false);
-    expect(
-      upsertTmsAgentAutomationSettingsBodySchema.safeParse({
-        settings: { autoDraftTranslations: { enabled: true, locales: ["a".repeat(33)] } },
       }).success,
     ).toBe(false);
   });

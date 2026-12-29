@@ -16,7 +16,7 @@ import { contextualHeuristicScorers } from "./heuristics/contextual";
 import { linguisticHeuristicScorers } from "./heuristics/linguistic";
 import { technicalHeuristicScorers } from "./heuristics/technical";
 import { visualHeuristicScorers } from "./heuristics/visual";
-import { detectLocales } from "./shared";
+import { detectLocales, resolveFocusLocaleCode } from "./shared";
 import type { AuditCreditContext } from "./types";
 import { EMPTY_SITEMAP_SIGNAL, emptyCrawledPage } from "../types";
 
@@ -28,7 +28,7 @@ function context(
   return {
     pages,
     focusLocales,
-    detectedLocales: extras?.detectedLocales ?? detectLocales(pages, focusLocales),
+    detectedLocales: extras?.detectedLocales ?? detectLocales(pages),
     sitemap: extras?.sitemap ?? EMPTY_SITEMAP_SIGNAL,
   };
 }
@@ -155,7 +155,7 @@ describe("technical heuristic credits", () => {
     expect(missing[0]?.summary).toContain("3 sampled pages");
   });
 
-  it("scores missing hreflang as high severity when multiple locales exist", () => {
+  it("scores missing hreflang as zero when multiple locales exist", () => {
     const outcome = technicalHeuristicScorers.hreflang!(
       context([
         emptyCrawledPage({ url: "https://example.com/", htmlLang: "en" }),
@@ -166,7 +166,7 @@ describe("technical heuristic credits", () => {
     expect(outcome).toEqual(
       expect.objectContaining({
         status: "scored",
-        score: 38,
+        score: 0,
         findings: [
           expect.objectContaining({
             id: "hreflang-missing",
@@ -518,62 +518,55 @@ describe("technical heuristic credits", () => {
   });
 
   it("detects subdomain locale signals and normalizes underscore locale tags", () => {
-    const locales = detectLocales(
-      [
-        emptyCrawledPage({
-          url: "https://fr.example.com/",
-          htmlLang: "fr_FR",
-          hreflang: [{ locale: "x-default", href: "https://example.com/" }],
-        }),
-      ],
-      ["pt_BR"],
-    );
-    expect(locales.map((entry) => entry.locale).toSorted()).toEqual(["fr-fr", "pt-br"]);
+    const locales = detectLocales([
+      emptyCrawledPage({
+        url: "https://fr.example.com/",
+        htmlLang: "fr_FR",
+        hreflang: [{ locale: "x-default", href: "https://example.com/" }],
+      }),
+    ]);
+    expect(locales.map((entry) => entry.locale).toSorted()).toEqual(["fr-fr"]);
     expect(locales.find((entry) => entry.locale === "fr-fr")?.source).toBe("html_lang");
     expect(locales.some((entry) => entry.locale === "x-default")).toBe(false);
   });
 
-  it("resolves English language names in focus locales", () => {
-    const locales = detectLocales([], ["French", "German"]);
-    expect(locales.map((entry) => entry.locale).toSorted()).toEqual(["de", "fr"]);
-    expect(locales.every((entry) => entry.source === "focus")).toBe(true);
+  it("resolves English language names in focus locales without counting them as detected", () => {
+    expect(resolveFocusLocaleCode("French")).toBe("fr");
+    expect(resolveFocusLocaleCode("pt_BR")).toBe("pt-br");
+    expect(
+      detectLocales([emptyCrawledPage({ url: "https://example.com/", htmlLang: "en" })]),
+    ).toEqual([{ locale: "en", source: "html_lang", sampleUrl: "https://example.com/" }]);
   });
 
   it("keeps subdomain language when html lang is absent", () => {
-    const locales = detectLocales(
-      [emptyCrawledPage({ url: "https://fr.example.com/", htmlLang: null })],
-      [],
-    );
+    const locales = detectLocales([
+      emptyCrawledPage({ url: "https://fr.example.com/", htmlLang: null }),
+    ]);
     expect(locales.map((entry) => entry.locale)).toEqual(["fr"]);
     expect(locales[0]?.source).toBe("url_subdomain");
   });
 
   it("maps region URL prefixes to language-region locale signals", () => {
-    const locales = detectLocales(
-      [emptyCrawledPage({ url: "https://example.com/au/pricing", htmlLang: "en" })],
-      [],
-    );
+    const locales = detectLocales([
+      emptyCrawledPage({ url: "https://example.com/au/pricing", htmlLang: "en" }),
+    ]);
     expect(locales.map((entry) => entry.locale)).toEqual(["en-au"]);
     expect(locales[0]?.source).toBe("url_prefix");
   });
 
   it("keeps UN M.49 html lang tags such as es-419", () => {
-    const locales = detectLocales(
-      [emptyCrawledPage({ url: "https://www.dropbox.com/es/", htmlLang: "es-419" })],
-      [],
-    );
+    const locales = detectLocales([
+      emptyCrawledPage({ url: "https://www.dropbox.com/es/", htmlLang: "es-419" }),
+    ]);
     expect(locales.map((entry) => entry.locale)).toEqual(["es-419"]);
     expect(locales[0]?.source).toBe("html_lang");
   });
 
   it("keeps bare language and region markets as distinct locales", () => {
-    const locales = detectLocales(
-      [
-        emptyCrawledPage({ url: "https://example.com/en/pricing", htmlLang: "en" }),
-        emptyCrawledPage({ url: "https://example.com/au/pricing", htmlLang: "en" }),
-      ],
-      [],
-    );
+    const locales = detectLocales([
+      emptyCrawledPage({ url: "https://example.com/en/pricing", htmlLang: "en" }),
+      emptyCrawledPage({ url: "https://example.com/au/pricing", htmlLang: "en" }),
+    ]);
     expect(locales.map((entry) => entry.locale).toSorted()).toEqual(["en", "en-au"]);
   });
 
@@ -695,7 +688,7 @@ describe("linguistic heuristic credits", () => {
     ).toBe(true);
   });
 
-  it("keeps Latin-script completeness inconclusive when there is no exact CTA overlap", () => {
+  it("passes Latin-script completeness when both pages have CTAs and none overlap", () => {
     const outcome = linguisticHeuristicScorers["translation-completeness"]!(
       context([
         emptyCrawledPage({
@@ -713,6 +706,26 @@ describe("linguistic heuristic credits", () => {
       ]),
     );
 
+    expect(outcome).toEqual({ status: "scored", score: 100, findings: [] });
+  });
+
+  it("keeps Latin-script completeness inconclusive when target pages have no CTAs", () => {
+    const outcome = linguisticHeuristicScorers["translation-completeness"]!(
+      context([
+        emptyCrawledPage({
+          url: "https://example.com/en/pricing",
+          htmlLang: "en",
+          buttons: ["Start free trial"],
+          textSample: "Welcome to our pricing page for growing product teams worldwide.",
+        }),
+        emptyCrawledPage({
+          url: "https://example.com/fr/pricing",
+          htmlLang: "fr",
+          textSample: "Bienvenue sur notre page tarifs pour les equipes produit.",
+        }),
+      ]),
+    );
+
     expect(outcome.status).toBe("inconclusive");
   });
 
@@ -722,19 +735,19 @@ describe("linguistic heuristic credits", () => {
     const outcome = linguisticHeuristicScorers["translation-completeness"]!(
       context([
         emptyCrawledPage({
-          url: "https://www.weex.com/",
+          url: "https://www.example.com/",
           htmlLang: "en",
           buttons: [shimmer, "Get started"],
           textSample: "Trade crypto with a global exchange built for growing teams worldwide.",
         }),
         emptyCrawledPage({
-          url: "https://www.weex.com/vi",
+          url: "https://www.example.com/vi",
           htmlLang: "vi",
           buttons: [shimmer, "Bắt đầu ngay"],
           textSample: "Giao dịch tiền mã hóa trên sàn toàn cầu dành cho các nhóm đang phát triển.",
         }),
         emptyCrawledPage({
-          url: "https://www.weex.com/de",
+          url: "https://www.example.com/de",
           htmlLang: "de",
           buttons: [shimmer, "Jetzt starten"],
           textSample: "Handle Krypto auf einer globalen Börse für wachsende Teams weltweit.",
@@ -742,11 +755,7 @@ describe("linguistic heuristic credits", () => {
       ]),
     );
 
-    expect(outcome.status).toBe("inconclusive");
-    if (outcome.status !== "inconclusive") return;
-    expect(
-      (outcome.findings ?? []).some((finding) => finding.title === "Untranslated call to action"),
-    ).toBe(false);
+    expect(outcome).toEqual({ status: "scored", score: 100, findings: [] });
   });
 
   it("still flags leftover source-language CTA copy on Latin-script locale pages", () => {
@@ -798,7 +807,7 @@ describe("contextual heuristic credits", () => {
     expect(outcome.status).toBe("na");
   });
 
-  it("still flags US-style dollar amounts on a non-English page", () => {
+  it("leaves dollar amounts to international formatting instead of double-counting them", () => {
     const outcome = contextualHeuristicScorers["cultural-adaptation"]!(
       context([
         emptyCrawledPage({
@@ -809,9 +818,36 @@ describe("contextual heuristic credits", () => {
       ]),
     );
 
+    expect(outcome.status).toBe("na");
+  });
+
+  it("flags US phone numbers on locale pages outside North America", () => {
+    const outcome = contextualHeuristicScorers["cultural-adaptation"]!(
+      context([
+        emptyCrawledPage({
+          url: "https://example.com/",
+          htmlLang: "en",
+          textSample: "Call us on +1 (415) 555-0100 for sales.",
+        }),
+        emptyCrawledPage({
+          url: "https://example.com/de/kontakt",
+          htmlLang: "de-DE",
+          textSample: "Rufen Sie uns an: +1 (415) 555-0100.",
+        }),
+        emptyCrawledPage({
+          url: "https://example.com/fr/contact",
+          htmlLang: "fr-FR",
+          textSample: "Appelez-nous au +33 1 23 45 67 89.",
+        }),
+      ]),
+    );
+
     expect(outcome.status).toBe("scored");
     if (outcome.status !== "scored") return;
-    expect(outcome.findings.some((finding) => finding.id.startsWith("cultural-"))).toBe(true);
+    expect(outcome.score).toBe(50);
+    expect(outcome.findings.map((finding) => finding.url)).toEqual([
+      "https://example.com/de/kontakt",
+    ]);
   });
 });
 
@@ -915,7 +951,7 @@ describe("visual heuristic credits", () => {
         }),
       ]),
     );
-    expect(outcome).toEqual({ status: "scored", score: 92, findings: [] });
+    expect(outcome).toEqual({ status: "scored", score: 100, findings: [] });
   });
 
   it("does not score visual hierarchy when headings are not excessively long", () => {
@@ -935,6 +971,11 @@ describe("visual heuristic credits", () => {
   it("still flags headings that are excessively long", () => {
     const outcome = visualHeuristicScorers["visual-hierarchy"]!(
       context([
+        emptyCrawledPage({
+          url: "https://example.com/",
+          htmlLang: "en",
+          headings: ["Store and share your files"],
+        }),
         emptyCrawledPage({
           url: "https://example.com/de/",
           htmlLang: "de",
@@ -969,5 +1010,774 @@ describe("visual heuristic credits", () => {
     );
 
     expect(outcome.status).toBe("na");
+  });
+});
+
+describe("methodology v2 checks", () => {
+  const navAnchors = (labels: string[]) =>
+    labels.map((text, index) => ({ href: `https://example.com/${index}`, text }));
+
+  it("does not penalise single-locale routing beyond the coverage factor", () => {
+    const outcome = technicalHeuristicScorers["locale-routing"]!(
+      context([
+        emptyCrawledPage({ url: "https://example.com/", htmlLang: "en" }),
+        emptyCrawledPage({ url: "https://example.com/pricing", htmlLang: "en" }),
+      ]),
+    );
+
+    expect(outcome.status).toBe("scored");
+    if (outcome.status !== "scored") return;
+    expect(outcome.score).toBe(100);
+    expect(
+      outcome.findings.find((finding) => finding.id === "locale-routing-single-locale"),
+    ).toEqual(expect.objectContaining({ severity: "info" }));
+  });
+
+  it("rejects three-letter hreflang language subtags", () => {
+    const outcome = technicalHeuristicScorers.hreflang!(
+      context([
+        emptyCrawledPage({
+          url: "https://example.com/",
+          htmlLang: "en",
+          hreflang: [
+            { locale: "eng", href: "https://example.com/" },
+            { locale: "fr", href: "https://example.com/fr/" },
+          ],
+        }),
+        emptyCrawledPage({
+          url: "https://example.com/fr/",
+          htmlLang: "fr",
+          hreflang: [
+            { locale: "eng", href: "https://example.com/" },
+            { locale: "fr", href: "https://example.com/fr/" },
+          ],
+        }),
+      ]),
+    );
+
+    expect(outcome.status).toBe("scored");
+    if (outcome.status !== "scored") return;
+    expect(
+      outcome.findings.some(
+        (finding) =>
+          finding.id.startsWith("hreflang-code-") && finding.evidence?.includes("eng") === true,
+      ),
+    ).toBe(true);
+  });
+
+  it("rejects hreflang codes that only pass through ICU aliases", () => {
+    const outcome = technicalHeuristicScorers.hreflang!(
+      context([
+        emptyCrawledPage({
+          url: "https://example.com/",
+          htmlLang: "en",
+          hreflang: [
+            { locale: "en-UK", href: "https://example.com/" },
+            { locale: "fr", href: "https://example.com/fr/" },
+          ],
+        }),
+        emptyCrawledPage({
+          url: "https://example.com/fr/",
+          htmlLang: "fr",
+          hreflang: [
+            { locale: "en-UK", href: "https://example.com/" },
+            { locale: "fr", href: "https://example.com/fr/" },
+          ],
+        }),
+      ]),
+    );
+
+    expect(outcome.status).toBe("scored");
+    if (outcome.status !== "scored") return;
+    expect(outcome.score).toBe(0);
+    const code = outcome.findings.find((finding) => finding.id.startsWith("hreflang-code-"));
+    expect(code?.advice).toContain("en-GB");
+  });
+
+  it("fails hreflang pages whose alternates do not link back", () => {
+    const outcome = technicalHeuristicScorers.hreflang!(
+      context([
+        emptyCrawledPage({
+          url: "https://example.com/",
+          htmlLang: "en",
+          hreflang: [
+            { locale: "en", href: "https://example.com/" },
+            { locale: "fr", href: "https://example.com/fr/" },
+            { locale: "x-default", href: "https://example.com/" },
+          ],
+        }),
+        emptyCrawledPage({
+          url: "https://example.com/fr/",
+          htmlLang: "fr",
+          hreflang: [
+            { locale: "fr", href: "https://example.com/fr/" },
+            { locale: "x-default", href: "https://example.com/" },
+          ],
+        }),
+      ]),
+    );
+
+    expect(outcome.status).toBe("scored");
+    if (outcome.status !== "scored") return;
+    expect(outcome.score).toBe(50);
+    expect(outcome.findings.some((finding) => finding.id.startsWith("hreflang-reciprocal-"))).toBe(
+      true,
+    );
+  });
+
+  it("treats a site without canonical tags as not applicable", () => {
+    const outcome = technicalHeuristicScorers["canonical-urls"]!(
+      context([
+        emptyCrawledPage({ url: "https://example.com/", htmlLang: "en" }),
+        emptyCrawledPage({ url: "https://example.com/fr/", htmlLang: "fr" }),
+      ]),
+    );
+
+    expect(outcome.status).toBe("na");
+  });
+
+  it("flags chrome labels left untranslated on some target pages", () => {
+    const sourceNav = ["Pricing", "Features", "Customers", "Contact sales", "Sign in"];
+    const outcome = linguisticHeuristicScorers["terminology-consistency"]!(
+      context([
+        emptyCrawledPage({
+          url: "https://example.com/",
+          htmlLang: "en",
+          anchors: navAnchors(sourceNav),
+        }),
+        emptyCrawledPage({
+          url: "https://example.com/pricing",
+          htmlLang: "en",
+          anchors: navAnchors(sourceNav),
+        }),
+        emptyCrawledPage({
+          url: "https://example.com/de/",
+          htmlLang: "de",
+          anchors: navAnchors([
+            "Preise",
+            "Funktionen",
+            "Kunden",
+            "Vertrieb kontaktieren",
+            "Anmelden",
+          ]),
+        }),
+        emptyCrawledPage({
+          url: "https://example.com/de/preise",
+          htmlLang: "de",
+          anchors: navAnchors(["Preise", "Funktionen", "Kunden", "Contact sales", "Anmelden"]),
+        }),
+      ]),
+    );
+
+    expect(outcome.status).toBe("scored");
+    if (outcome.status !== "scored") return;
+    expect(outcome.score).toBe(80);
+    expect(outcome.findings).toHaveLength(1);
+    expect(outcome.findings[0]?.summary).toContain('"Contact sales"');
+  });
+
+  it("does not treat an omitted chrome label as a translation", () => {
+    const sourceNav = [
+      { href: "https://example.com/pricing", text: "Pricing" },
+      { href: "https://example.com/features", text: "Features" },
+      { href: "https://example.com/customers", text: "Customers" },
+      { href: "https://example.com/contact", text: "Contact sales" },
+      { href: "https://example.com/signin", text: "Sign in" },
+      { href: "https://example.com/blog", text: "Blog" },
+    ];
+    const outcome = linguisticHeuristicScorers["terminology-consistency"]!(
+      context([
+        emptyCrawledPage({
+          url: "https://example.com/",
+          htmlLang: "en",
+          anchors: sourceNav,
+        }),
+        emptyCrawledPage({
+          url: "https://example.com/pricing",
+          htmlLang: "en",
+          anchors: sourceNav,
+        }),
+        emptyCrawledPage({
+          url: "https://example.com/de/",
+          htmlLang: "de",
+          anchors: [
+            { href: "https://example.com/de/pricing", text: "Preise" },
+            { href: "https://example.com/de/features", text: "Funktionen" },
+            { href: "https://example.com/de/customers", text: "Kunden" },
+            { href: "https://example.com/de/contact", text: "Contact sales" },
+            { href: "https://example.com/de/signin", text: "Anmelden" },
+            { href: "https://example.com/de/blog", text: "Blog" },
+          ],
+        }),
+        emptyCrawledPage({
+          url: "https://example.com/de/preise",
+          htmlLang: "de",
+          anchors: [
+            { href: "https://example.com/de/pricing", text: "Preise" },
+            { href: "https://example.com/de/features", text: "Funktionen" },
+            { href: "https://example.com/de/customers", text: "Kunden" },
+            { href: "https://example.com/de/signin", text: "Anmelden" },
+            { href: "https://example.com/de/blog", text: "Blog" },
+          ],
+        }),
+      ]),
+    );
+
+    expect(outcome.status).toBe("scored");
+    if (outcome.status !== "scored") return;
+    expect(outcome.findings).toHaveLength(0);
+    expect(outcome.score).toBe(100);
+  });
+
+  it("is not applicable without rendered layout measurements", () => {
+    const pages = [
+      emptyCrawledPage({ url: "https://example.com/", htmlLang: "en" }),
+      emptyCrawledPage({ url: "https://example.com/de/", htmlLang: "de" }),
+    ];
+
+    expect(visualHeuristicScorers["text-overflow"]!(context(pages)).status).toBe("na");
+    expect(visualHeuristicScorers["layout-breakage"]!(context(pages)).status).toBe("na");
+    expect(visualHeuristicScorers["responsive-localisation"]!(context(pages)).status).toBe("na");
+  });
+
+  it("blames clipped text on localisation only when the source page is cleaner", () => {
+    const viewport = (
+      width: number,
+      clippedText: Array<{ tag: string; text: string }>,
+      horizontalOverflowPx = 0,
+    ) => ({ width, horizontalOverflowPx, clippedText, offscreen: [] });
+    const pages = [
+      emptyCrawledPage({
+        url: "https://example.com/",
+        htmlLang: "en",
+        layout: {
+          viewports: [
+            viewport(1440, [{ tag: "a", text: "Read the long legal footer" }]),
+            viewport(390, []),
+          ],
+        },
+      }),
+      emptyCrawledPage({
+        url: "https://example.com/de/",
+        htmlLang: "de",
+        layout: {
+          viewports: [
+            viewport(1440, [
+              { tag: "a", text: "Lesen Sie die lange rechtliche Fußzeile" },
+              { tag: "button", text: "Kostenlos testen" },
+            ]),
+            viewport(390, [], 64),
+          ],
+        },
+      }),
+      emptyCrawledPage({
+        url: "https://example.com/fr/",
+        htmlLang: "fr",
+        layout: {
+          viewports: [
+            viewport(1440, [{ tag: "a", text: "Lire le long pied de page juridique" }]),
+            viewport(390, []),
+          ],
+        },
+      }),
+    ];
+
+    const overflow = visualHeuristicScorers["text-overflow"]!(context(pages));
+    expect(overflow.status).toBe("scored");
+    if (overflow.status !== "scored") return;
+    expect(overflow.score).toBe(50);
+    expect(overflow.findings.map((finding) => finding.url)).toEqual(["https://example.com/de/"]);
+
+    const responsive = visualHeuristicScorers["responsive-localisation"]!(context(pages));
+    expect(responsive.status).toBe("scored");
+    if (responsive.status !== "scored") return;
+    expect(responsive.score).toBe(50);
+    expect(responsive.findings[0]?.evidence).toContain("64px");
+  });
+
+  it("does not score clipped text without a matching source viewport", () => {
+    const viewport = (width: number, clippedText: Array<{ tag: string; text: string }>) => ({
+      width,
+      horizontalOverflowPx: 0,
+      clippedText,
+      offscreen: [],
+    });
+    const outcome = visualHeuristicScorers["text-overflow"]!(
+      context([
+        emptyCrawledPage({
+          url: "https://example.com/",
+          htmlLang: "en",
+        }),
+        emptyCrawledPage({
+          url: "https://example.com/de/",
+          htmlLang: "de",
+          layout: {
+            viewports: [viewport(1440, [{ tag: "button", text: "Kostenlos testen" }])],
+          },
+        }),
+        emptyCrawledPage({
+          url: "https://example.com/de/preise",
+          htmlLang: "de",
+          layout: {
+            viewports: [viewport(1440, [{ tag: "a", text: "Preise und Pakete" }])],
+          },
+        }),
+      ]),
+    );
+
+    expect(outcome.status).toBe("na");
+  });
+});
+
+describe("translation completeness false positives", () => {
+  const englishBody =
+    "Welcome to the platform for your team. We help you ship more with the tools you have, and our guides show how it all works for teams of every size. You can start today and see what is possible.";
+  const frenchBody =
+    "Bienvenue sur la plateforme pour votre équipe. Nous vous aidons avec des outils simples et nos guides sont pour les équipes de toutes tailles. Vous pouvez commencer dans cette page avec votre compte et voir ce qui est possible aux équipes.";
+
+  it("does not flag words spelled the same in both languages or language switcher links", () => {
+    const outcome = linguisticHeuristicScorers["translation-completeness"]!(
+      context([
+        emptyCrawledPage({
+          url: "https://example.com/en/",
+          htmlLang: "en",
+          buttons: ["Get started"],
+          anchors: [
+            { href: "/en/solutions", text: "Solutions" },
+            { href: "/en/docs", text: "Documentation" },
+            { href: "https://www.linkedin.com/company/example", text: "LinkedIn" },
+            { href: "/fr/", text: "Français" },
+            { href: "/de/", text: "Deutsch (DE)" },
+          ],
+          textSample: englishBody,
+        }),
+        emptyCrawledPage({
+          url: "https://example.com/fr/",
+          htmlLang: "fr",
+          buttons: ["Commencer maintenant"],
+          anchors: [
+            { href: "/fr/solutions", text: "Solutions" },
+            { href: "/fr/docs", text: "Documentation" },
+            { href: "https://www.linkedin.com/company/example", text: "LinkedIn" },
+            { href: "/fr/", text: "Français" },
+            { href: "/de/", text: "Deutsch (DE)" },
+            { href: "/en/", text: "Read in English instead" },
+          ],
+          textSample: frenchBody,
+        }),
+      ]),
+    );
+
+    expect(outcome).toEqual({ status: "scored", score: 100, findings: [] });
+  });
+
+  it("scores the share of calls to action left in the source language", () => {
+    const outcome = linguisticHeuristicScorers["translation-completeness"]!(
+      context([
+        emptyCrawledPage({
+          url: "https://example.com/en/",
+          htmlLang: "en",
+          buttons: ["Get started", "Book a demo"],
+          textSample: englishBody,
+        }),
+        emptyCrawledPage({
+          url: "https://example.com/fr/",
+          htmlLang: "fr",
+          buttons: ["Commencer maintenant", "Book a demo"],
+          textSample: frenchBody,
+        }),
+      ]),
+    );
+
+    expect(outcome.status).toBe("scored");
+    if (outcome.status !== "scored") return;
+    expect(outcome.score).toBe(50);
+    expect(outcome.findings[0]?.summary).toBe(
+      "1 of 2 calls to action on a fr page still use English copy.",
+    );
+  });
+
+  it("flags a Latin-script locale page whose body text is still English", () => {
+    const outcome = linguisticHeuristicScorers["translation-completeness"]!(
+      context([
+        emptyCrawledPage({
+          url: "https://example.com/en/",
+          htmlLang: "en",
+          buttons: ["Get started"],
+          textSample: englishBody,
+        }),
+        emptyCrawledPage({
+          url: "https://example.com/fr/",
+          htmlLang: "fr",
+          buttons: ["Commencer maintenant"],
+          textSample: englishBody,
+        }),
+      ]),
+    );
+
+    expect(outcome.status).toBe("scored");
+    if (outcome.status !== "scored") return;
+    expect(outcome.score).toBe(0);
+    expect(outcome.findings[0]?.title).toBe("Locale URL still reads as English");
+    expect(outcome.findings[0]?.severity).toBe("critical");
+  });
+
+  it("passes a French page without CTAs when its body text reads as French", () => {
+    const outcome = linguisticHeuristicScorers["translation-completeness"]!(
+      context([
+        emptyCrawledPage({
+          url: "https://example.com/en/",
+          htmlLang: "en",
+          buttons: ["Get started"],
+          textSample: englishBody,
+        }),
+        emptyCrawledPage({
+          url: "https://example.com/fr/",
+          htmlLang: "fr",
+          textSample: frenchBody,
+        }),
+      ]),
+    );
+
+    expect(outcome).toEqual({ status: "scored", score: 100, findings: [] });
+  });
+});
+
+describe("translation coverage", () => {
+  it("flags source pages whose hreflang omits a published language", () => {
+    const outcome = linguisticHeuristicScorers["translation-coverage"]!(
+      context([
+        emptyCrawledPage({
+          url: "https://example.com/en/pricing",
+          htmlLang: "en",
+          hreflang: [
+            { locale: "en", href: "https://example.com/en/pricing" },
+            { locale: "fr", href: "https://example.com/fr/pricing" },
+            { locale: "x-default", href: "https://example.com/en/pricing" },
+          ],
+        }),
+        emptyCrawledPage({ url: "https://example.com/fr/pricing", htmlLang: "fr" }),
+        emptyCrawledPage({ url: "https://example.com/de/", htmlLang: "de" }),
+      ]),
+    );
+
+    expect(outcome.status).toBe("scored");
+    if (outcome.status !== "scored") return;
+    expect(outcome.score).toBe(50);
+    expect(outcome.findings).toHaveLength(1);
+    expect(outcome.findings[0]?.evidence).toContain("Missing: German");
+  });
+
+  it("counts a crawled page on the same path as coverage", () => {
+    const outcome = linguisticHeuristicScorers["translation-coverage"]!(
+      context([
+        emptyCrawledPage({
+          url: "https://example.com/en/pricing",
+          htmlLang: "en",
+          hreflang: [{ locale: "en", href: "https://example.com/en/pricing" }],
+        }),
+        emptyCrawledPage({ url: "https://example.com/de/pricing", htmlLang: "de" }),
+      ]),
+    );
+
+    expect(outcome).toEqual({ status: "scored", score: 100, findings: [] });
+  });
+
+  it("is not applicable when source pages declare no hreflang", () => {
+    const outcome = linguisticHeuristicScorers["translation-coverage"]!(
+      context([
+        emptyCrawledPage({ url: "https://example.com/en/pricing", htmlLang: "en" }),
+        emptyCrawledPage({ url: "https://example.com/de/", htmlLang: "de" }),
+      ]),
+    );
+
+    expect(outcome).toEqual({ status: "na" });
+  });
+});
+
+describe("mixed language", () => {
+  const source = emptyCrawledPage({
+    url: "https://example.com/en/",
+    htmlLang: "en",
+    textSample: "Welcome to the platform for growing product teams around the world.",
+  });
+
+  it("flags English sentences inside Japanese copy", () => {
+    const outcome = linguisticHeuristicScorers["mixed-language"]!(
+      context([
+        source,
+        emptyCrawledPage({
+          url: "https://example.com/ja/",
+          htmlLang: "ja",
+          textSample:
+            "チーム向けのプラットフォームへようこそ。製品をより早く届けます。Learn more about the features of our platform today. 次へ進んでください。",
+        }),
+      ]),
+    );
+
+    expect(outcome.status).toBe("scored");
+    if (outcome.status !== "scored") return;
+    expect(outcome.score).toBe(0);
+    expect(outcome.findings[0]?.evidence).toBe(
+      '"Learn more about the features of our platform today"',
+    );
+  });
+
+  it("ignores brand and product names in Latin script", () => {
+    const outcome = linguisticHeuristicScorers["mixed-language"]!(
+      context([
+        source,
+        emptyCrawledPage({
+          url: "https://example.com/ja/",
+          htmlLang: "ja",
+          textSample:
+            "Acme Cloud Pro でチームの作業をもっと早く。Google Workspace と Slack に対応しています。今すぐ始めましょう。",
+        }),
+      ]),
+    );
+
+    expect(outcome).toEqual({ status: "scored", score: 100, findings: [] });
+  });
+});
+
+describe("international formatting numbers and dates", () => {
+  it("flags English number separators on a decimal-comma locale", () => {
+    const outcome = technicalHeuristicScorers["international-formatting"]!(
+      context([
+        emptyCrawledPage({
+          url: "https://example.com/de/pricing",
+          htmlLang: "de",
+          textSample: "Der Jahresplan kostet 1,299.00 € für bis zu zehn Personen.",
+        }),
+      ]),
+    );
+
+    expect(outcome.status).toBe("scored");
+    if (outcome.status !== "scored") return;
+    expect(outcome.findings.map((finding) => finding.title)).toContain(
+      "Numbers use English separators",
+    );
+  });
+
+  it("accepts local number separators", () => {
+    const outcome = technicalHeuristicScorers["international-formatting"]!(
+      context([
+        emptyCrawledPage({
+          url: "https://example.com/de/pricing",
+          htmlLang: "de",
+          textSample: "Der Jahresplan kostet 1.299,00 € für bis zu zehn Personen.",
+        }),
+      ]),
+    );
+
+    expect(outcome).toEqual({ status: "scored", score: 100, findings: [] });
+  });
+
+  it("flags month-first dates on a day-first locale but not on en-US", () => {
+    const flagged = technicalHeuristicScorers["international-formatting"]!(
+      context([
+        emptyCrawledPage({
+          url: "https://example.com/en-gb/blog",
+          htmlLang: "en-GB",
+          textSample: "Posted on 12/31/2026 by the product team.",
+        }),
+      ]),
+    );
+    const us = technicalHeuristicScorers["international-formatting"]!(
+      context([
+        emptyCrawledPage({
+          url: "https://example.com/en-us/blog",
+          htmlLang: "en-US",
+          textSample: "Posted on 12/31/2026 by the product team.",
+        }),
+      ]),
+    );
+
+    expect(flagged.status).toBe("scored");
+    if (flagged.status !== "scored") return;
+    expect(flagged.findings[0]?.title).toBe("Dates are written month first");
+    // en-US writes month first, so its dates cannot fail and the page is not inspected.
+    expect(us).toEqual({ status: "na" });
+  });
+});
+
+describe("accessibility localisation on Latin-script locales", () => {
+  it("does not flag Indonesian alt text as English", () => {
+    const outcome = technicalHeuristicScorers["accessibility-localisation"]!(
+      context([
+        emptyCrawledPage({
+          url: "https://example.com/id/",
+          htmlLang: "id",
+          altTexts: [
+            {
+              alt: "Tim kami bekerja sama dengan pelanggan di seluruh dunia untuk membangun produk",
+              src: "/team.png",
+            },
+          ],
+        }),
+      ]),
+    );
+
+    expect(outcome.status).toBe("inconclusive");
+  });
+
+  it("flags English accessible names on a French page", () => {
+    const outcome = technicalHeuristicScorers["accessibility-localisation"]!(
+      context([
+        emptyCrawledPage({
+          url: "https://example.com/fr/",
+          htmlLang: "fr",
+          ariaLabels: [
+            "Open the menu for your account and see all of your settings",
+            "Close this dialog and go back to the page you were on",
+            "Search the help center for answers to your questions about the product",
+          ],
+        }),
+      ]),
+    );
+
+    expect(outcome.status).toBe("scored");
+    if (outcome.status !== "scored") return;
+    expect(outcome.findings[0]?.title).toBe("Accessible names look untranslated");
+  });
+});
+
+describe("script and brand false positives", () => {
+  const englishBody =
+    "Welcome to the platform for your team. We help you ship more with the tools you have, and our guides show how it all works for teams of every size. You can start today and see what is possible.";
+
+  it("passes a translated Greek page that mentions a Latin-script brand", () => {
+    const outcome = linguisticHeuristicScorers["translation-completeness"]!(
+      context([
+        emptyCrawledPage({
+          url: "https://example.com/en/",
+          htmlLang: "en",
+          textSample: englishBody,
+        }),
+        emptyCrawledPage({
+          url: "https://example.com/el/",
+          htmlLang: "el",
+          textSample:
+            "Καλώς ήρθατε στην πλατφόρμα Acme Cloud για την ομάδα σας και τους πελάτες σας.",
+        }),
+      ]),
+    );
+
+    expect(outcome).toEqual({ status: "scored", score: 100, findings: [] });
+  });
+
+  it("does not flag app store badges and other off-site product names", () => {
+    const badges = [
+      { href: "https://play.google.com/store/apps/details?id=com.example", text: "Google Play" },
+      { href: "https://apps.apple.com/app/example", text: "App Store" },
+    ];
+    const outcome = linguisticHeuristicScorers["translation-completeness"]!(
+      context([
+        emptyCrawledPage({
+          url: "https://example.com/en/",
+          htmlLang: "en",
+          buttons: ["Get started"],
+          anchors: badges,
+          textSample: englishBody,
+        }),
+        emptyCrawledPage({
+          url: "https://example.com/fr/",
+          htmlLang: "fr",
+          buttons: ["Commencer maintenant"],
+          anchors: badges,
+          textSample: "Bienvenue sur la plateforme pour votre équipe.",
+        }),
+      ]),
+    );
+
+    expect(outcome).toEqual({ status: "scored", score: 100, findings: [] });
+  });
+
+  it("still flags an off-site call to action left in English", () => {
+    const demo = [{ href: "https://calendly.com/example/demo", text: "Book a demo" }];
+    const outcome = linguisticHeuristicScorers["translation-completeness"]!(
+      context([
+        emptyCrawledPage({
+          url: "https://example.com/en/",
+          htmlLang: "en",
+          anchors: demo,
+          textSample: englishBody,
+        }),
+        emptyCrawledPage({
+          url: "https://example.com/fr/",
+          htmlLang: "fr",
+          anchors: demo,
+          textSample: "Bienvenue sur la plateforme pour votre équipe.",
+        }),
+      ]),
+    );
+
+    expect(outcome.status).toBe("scored");
+    if (outcome.status !== "scored") return;
+    expect(outcome.score).toBe(0);
+  });
+
+  it("flags English body text on a locale without a function-word profile", () => {
+    const outcome = linguisticHeuristicScorers["translation-completeness"]!(
+      context([
+        emptyCrawledPage({
+          url: "https://example.com/en/",
+          htmlLang: "en",
+          textSample: englishBody,
+        }),
+        emptyCrawledPage({
+          url: "https://example.com/pl/",
+          htmlLang: "pl",
+          textSample: englishBody,
+        }),
+      ]),
+    );
+
+    expect(outcome.status).toBe("scored");
+    if (outcome.status !== "scored") return;
+    expect(outcome.findings[0]?.title).toBe("Locale URL still reads as English");
+  });
+
+  it("does not read Polish body text as English", () => {
+    const outcome = linguisticHeuristicScorers["translation-completeness"]!(
+      context([
+        emptyCrawledPage({
+          url: "https://example.com/en/",
+          htmlLang: "en",
+          textSample: englishBody,
+        }),
+        emptyCrawledPage({
+          url: "https://example.com/pl/",
+          htmlLang: "pl",
+          textSample:
+            "Witamy na platformie dla Twojego zespołu. Pomagamy szybciej dostarczać produkty, a nasze przewodniki pokazują, jak to wszystko działa dla zespołów każdej wielkości. Możesz zacząć już dziś i zobaczyć, co jest możliwe.",
+        }),
+      ]),
+    );
+
+    expect(outcome.status).toBe("inconclusive");
+  });
+
+  it("does not let English pages dilute the formatting score", () => {
+    const outcome = technicalHeuristicScorers["international-formatting"]!(
+      context([
+        ...[1, 2, 3, 4].map((index) =>
+          emptyCrawledPage({
+            url: `https://example.com/en/plan-${index}`,
+            htmlLang: "en",
+            textSample: "Plans from $1,299.00 per year, billed on 12/31/2026.",
+          }),
+        ),
+        emptyCrawledPage({
+          url: "https://example.com/de/plan-1",
+          htmlLang: "de",
+          textSample: "Ab 1,299.00 € pro Jahr.",
+        }),
+      ]),
+    );
+
+    expect(outcome.status).toBe("scored");
+    if (outcome.status !== "scored") return;
+    expect(outcome.score).toBe(0);
   });
 });

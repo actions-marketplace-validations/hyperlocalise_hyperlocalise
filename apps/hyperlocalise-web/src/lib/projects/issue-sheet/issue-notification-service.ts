@@ -20,16 +20,23 @@ import type {
   IssueNotificationType,
 } from "@/lib/database/schema/issue-sheet";
 import { stripMarkdown } from "@/lib/markdown/strip-markdown";
+import { isActiveOrganizationMembership } from "@/lib/workos/constants";
 import { ProjectServiceBase } from "@/lib/projects/project-service-base";
+
+import { findOwnedFileTaskOfString } from "@/lib/projects/jobs/task-access";
 
 import { userHasIssueProjectAccess } from "./issue-sheet-assignee";
 import { issueSubscriptionService } from "./issue-subscription-service";
+import { priorityColumns, priorityValues, type IssuePriority } from "./issue-list-query";
 
 export const ISSUE_NOTIFICATION_ASSIGNED = "assigned" as const;
 export const ISSUE_NOTIFICATION_MENTIONED = "mentioned" as const;
 export const ISSUE_NOTIFICATION_COMMENT = "comment" as const;
+export const ISSUE_NOTIFICATION_QUERY_ANSWERED = "query_answered" as const;
 export const ISSUE_NOTIFICATION_STATUS_CHANGED = "status_changed" as const;
 export const ISSUE_NOTIFICATION_ASSIGNEE_CHANGED = "assignee_changed" as const;
+export const ISSUE_NOTIFICATION_QA_ERRORS_INCREASED = "qa_errors_increased" as const;
+export const ISSUE_NOTIFICATION_QA_SCAN_FAILED = "qa_scan_failed" as const;
 
 const STATUS_DEDUPE_WINDOW_MS = 5 * 60 * 1000;
 const COMMENT_EXCERPT_MAX_LENGTH = 160;
@@ -45,7 +52,11 @@ export type IssueNotification = {
   id: string;
   organizationId: string;
   projectId: string;
-  issueId: string;
+  issueId: string | null;
+  qaRunId: string | null;
+  jobId: string | null;
+  translationCommentId: string | null;
+  priority: IssuePriority | null;
   type: IssueNotificationType;
   payload: IssueNotificationPayload;
   actor: IssueNotificationActor | null;
@@ -67,12 +78,20 @@ type IssueContext = {
   reporterUserId: string | null;
 };
 
+function normalizeIssuePriority(value: string | null): IssuePriority | null {
+  return value === "P0" || value === "P1" || value === "P2" ? value : null;
+}
+
 function timeBucket(now = new Date(), windowMs = STATUS_DEDUPE_WINDOW_MS): number {
   return Math.floor(now.getTime() / windowMs);
 }
 
-function commentExcerpt(body: string): string {
-  const trimmed = stripMarkdown(body);
+/**
+ * Pictures are marked with a sign, or a comment that is only a picture would read as the file's
+ * name. go-svc writes the same excerpt in `internal/contenteditor/issue-org-notify.go`.
+ */
+export function commentExcerpt(body: string): string {
+  const trimmed = stripMarkdown(body.replace(/!\[[^\]]*\]\(/g, "🖼️ $&"));
   if (trimmed.length <= COMMENT_EXCERPT_MAX_LENGTH) {
     return trimmed;
   }
@@ -92,7 +111,11 @@ function mapNotificationRow(row: {
   id: string;
   organizationId: string;
   projectId: string;
-  issueId: string;
+  issueId: string | null;
+  qaRunId: string | null;
+  jobId: string | null;
+  translationCommentId: string | null;
+  priority: string | null;
   type: string;
   payload: IssueNotificationPayload;
   readAt: Date | null;
@@ -108,6 +131,10 @@ function mapNotificationRow(row: {
     organizationId: row.organizationId,
     projectId: row.projectId,
     issueId: row.issueId,
+    qaRunId: row.qaRunId,
+    jobId: row.jobId,
+    translationCommentId: row.translationCommentId,
+    priority: normalizeIssuePriority(row.priority),
     type: row.type as IssueNotificationType,
     payload: row.payload,
     actor: row.actorUserId
@@ -179,7 +206,9 @@ export class IssueNotificationService extends ProjectServiceBase {
       projectId: string;
       recipientUserId: string;
       actorUserId: string | null;
-      issueId: string;
+      issueId: string | null;
+      qaRunId?: string | null;
+      jobId?: string | null;
       type: IssueNotificationType;
       dedupeKey: string;
       payload: IssueNotificationPayload;
@@ -224,7 +253,8 @@ export class IssueNotificationService extends ProjectServiceBase {
     organizationId: string;
     projectId: string;
     issueId: string;
-    actorUserId: string;
+    /** Null when the Hyperlocalise agent did it. */
+    actorUserId: string | null;
     issueTitle: string;
     recipientUserIds: Iterable<string>;
     type: IssueNotificationType;
@@ -496,6 +526,237 @@ export class IssueNotificationService extends ProjectServiceBase {
       },
       database,
     });
+    await this.notifyReporterThroughTask({ ...input, database });
+  }
+
+  /**
+   * Tells the person who asked a query about a string that it was answered, when they cannot open
+   * the project: a vendor, or someone given a task outside their teams. They read the answer on
+   * the string, in the editor of their open task, so the notification is about that task, and
+   * nobody is told once the task has ended.
+   *
+   * The Go service tells them of people's answers (`notifyReporterThroughTask` in
+   * internal/queries/notify.go). Keep them in step.
+   */
+  private async notifyReporterThroughTask(input: {
+    organizationId: string;
+    projectId: string;
+    issueId: string;
+    /** Null when the Hyperlocalise agent answered. */
+    actorUserId: string | null;
+    commentId: string;
+    commentBody: string;
+    database?: DatabaseClient;
+  }): Promise<void> {
+    const database = input.database ?? this.database;
+    const issues = schema.issueSheetIssues;
+    const members = schema.organizationMemberships;
+    const [query] = await database
+      .select({
+        title: issues.title,
+        reporterUserId: members.userId,
+        workosMembershipId: members.workosMembershipId,
+        translationKeyId: issues.translationKeyId,
+        targetLocale: issues.targetLocale,
+      })
+      .from(issues)
+      .innerJoin(
+        members,
+        and(
+          eq(members.organizationId, issues.organizationId),
+          eq(members.userId, issues.reporterUserId),
+        ),
+      )
+      .where(
+        and(
+          eq(issues.id, input.issueId),
+          eq(issues.organizationId, input.organizationId),
+          eq(issues.projectId, input.projectId),
+        ),
+      )
+      .limit(1);
+    if (
+      !query?.translationKeyId ||
+      !isActiveOrganizationMembership(query.workosMembershipId) ||
+      query.reporterUserId === input.actorUserId
+    ) {
+      return;
+    }
+    const { reporterUserId, translationKeyId } = query;
+    const scope = {
+      organizationId: input.organizationId,
+      projectId: input.projectId,
+      userId: reporterUserId,
+      database,
+    };
+    if (await userHasIssueProjectAccess(scope)) {
+      return;
+    }
+    const task = await findOwnedFileTaskOfString({
+      ...scope,
+      translationKeyId,
+      targetLocale: query.targetLocale,
+    });
+    if (!task) {
+      return;
+    }
+    await this.upsertNotifications(
+      [
+        {
+          organizationId: input.organizationId,
+          projectId: input.projectId,
+          recipientUserId: reporterUserId,
+          actorUserId: input.actorUserId,
+          issueId: null,
+          jobId: task.id,
+          type: ISSUE_NOTIFICATION_QUERY_ANSWERED,
+          dedupeKey: `query_answered:${input.commentId}:${reporterUserId}`,
+          payload: {
+            issueTitle: query.title,
+            projectId: input.projectId,
+            queryId: input.issueId,
+            commentId: input.commentId,
+            commentExcerpt: commentExcerpt(input.commentBody),
+            translationKeyId,
+            targetLocale: task.targetLocale,
+            ...(input.actorUserId ? {} : { actorKind: "agent" as const }),
+          },
+        },
+      ],
+      database,
+    );
+  }
+
+  /**
+   * Tells the person who mentioned the Hyperlocalise agent that it has replied, and whoever asked
+   * the query through their task that it was answered.
+   */
+  async notifyAgentReplied(input: {
+    organizationId: string;
+    projectId: string;
+    issueId: string;
+    commentId: string;
+    commentBody: string;
+    recipientUserId: string;
+  }): Promise<void> {
+    const issue = await this.loadIssueContext(input);
+    if (!issue) {
+      return;
+    }
+    await this.notifyRecipients({
+      organizationId: input.organizationId,
+      projectId: input.projectId,
+      issueId: input.issueId,
+      actorUserId: null,
+      issueTitle: issue.title,
+      recipientUserIds: [input.recipientUserId],
+      type: ISSUE_NOTIFICATION_COMMENT,
+      dedupeKeyFor: (recipientUserId) => `comment:${input.commentId}:${recipientUserId}`,
+      payloadExtra: {
+        commentId: input.commentId,
+        commentExcerpt: commentExcerpt(input.commentBody),
+        actorKind: "agent",
+      },
+    });
+    await this.notifyReporterThroughTask({ ...input, actorUserId: null });
+  }
+
+  /**
+   * Job notifications. Callers pass only recipients who can access the project, or the task
+   * (its owner, or someone who may claim it: `task-access.ts`, `task-audience.ts`). A dedupe key
+   * already used is skipped rather than re-raised, so replaying a job change event or a reminder
+   * sweep never marks a read notification unread again.
+   */
+  async notifyJob(input: {
+    organizationId: string;
+    projectId: string;
+    jobId: string;
+    actorUserId: string | null;
+    recipientUserIds: Iterable<string>;
+    type: Extract<
+      IssueNotificationType,
+      | "job_assigned"
+      | "job_ready_for_review"
+      | "job_opened"
+      | "job_available"
+      | "job_unclaimed"
+      | "job_completed"
+      | "job_cancelled"
+      | "job_due_soon"
+      | "job_overdue"
+      | "job_due_changed"
+      | "job_marked_urgent"
+      | "job_late"
+      | "job_failed"
+    >;
+    dedupeKeyFor: (recipientUserId: string) => string;
+    payload: IssueNotificationPayload;
+    /**
+     * Leave email to the caller, which sends one batch for many notifications
+     * (`issueNotificationEmailService.scheduleImmediateDelivery`).
+     */
+    deferEmail?: boolean;
+    database?: DatabaseClient;
+  }): Promise<string[]> {
+    const database = input.database ?? this.database;
+    const recipients = [...new Set(input.recipientUserIds)].filter(
+      (userId) => userId !== input.actorUserId,
+    );
+    if (recipients.length === 0) {
+      return [];
+    }
+
+    const inserted = await database
+      .insert(schema.issueNotifications)
+      .values(
+        recipients.map((recipientUserId) => ({
+          organizationId: input.organizationId,
+          projectId: input.projectId,
+          recipientUserId,
+          actorUserId: input.actorUserId,
+          jobId: input.jobId,
+          type: input.type,
+          dedupeKey: input.dedupeKeyFor(recipientUserId),
+          payload: input.payload,
+        })),
+      )
+      .onConflictDoNothing({
+        target: [schema.issueNotifications.recipientUserId, schema.issueNotifications.dedupeKey],
+      })
+      .returning({ id: schema.issueNotifications.id });
+
+    const notificationIds = inserted.map((row) => row.id);
+    if (!input.deferEmail) {
+      const { issueNotificationEmailService } = await import("./issue-notification-email-service");
+      await issueNotificationEmailService.scheduleImmediateDelivery(notificationIds);
+    }
+    return notificationIds;
+  }
+
+  /** Callers must pass only recipients who can access the project. */
+  async notifyQaRun(input: {
+    organizationId: string;
+    projectId: string;
+    qaRunId: string;
+    type: typeof ISSUE_NOTIFICATION_QA_ERRORS_INCREASED | typeof ISSUE_NOTIFICATION_QA_SCAN_FAILED;
+    recipientUserIds: Iterable<string>;
+    payload: IssueNotificationPayload;
+    database?: DatabaseClient;
+  }): Promise<void> {
+    await this.upsertNotifications(
+      [...new Set(input.recipientUserIds)].map((recipientUserId) => ({
+        organizationId: input.organizationId,
+        projectId: input.projectId,
+        recipientUserId,
+        actorUserId: null,
+        issueId: null,
+        qaRunId: input.qaRunId,
+        type: input.type,
+        dedupeKey: `${input.type}:${input.qaRunId}`,
+        payload: input.payload,
+      })),
+      input.database ?? this.database,
+    );
   }
 
   private async recipientScopeWhere(auth: ApiAuthContext): Promise<{
@@ -535,8 +796,13 @@ export class IssueNotificationService extends ProjectServiceBase {
       .select({
         id: schema.issueNotifications.id,
         organizationId: schema.issueNotifications.organizationId,
-        projectId: schema.issueNotifications.projectId,
+        // The joined project's id: this list has no glossary notifications, which have none.
+        projectId: schema.projects.id,
         issueId: schema.issueNotifications.issueId,
+        qaRunId: schema.issueNotifications.qaRunId,
+        jobId: schema.issueNotifications.jobId,
+        translationCommentId: schema.issueNotifications.translationCommentId,
+        priority: sql<string | null>`${priorityValues.value} #>> '{}'`,
         type: schema.issueNotifications.type,
         payload: schema.issueNotifications.payload,
         readAt: schema.issueNotifications.readAt,
@@ -549,6 +815,21 @@ export class IssueNotificationService extends ProjectServiceBase {
       })
       .from(schema.issueNotifications)
       .innerJoin(schema.projects, eq(schema.issueNotifications.projectId, schema.projects.id))
+      .leftJoin(
+        priorityColumns,
+        and(
+          eq(priorityColumns.organizationId, schema.issueNotifications.organizationId),
+          eq(priorityColumns.projectId, schema.issueNotifications.projectId),
+          eq(priorityColumns.key, "priority"),
+        ),
+      )
+      .leftJoin(
+        priorityValues,
+        and(
+          eq(priorityValues.issueId, schema.issueNotifications.issueId),
+          eq(priorityValues.columnId, priorityColumns.id),
+        ),
+      )
       .leftJoin(schema.users, eq(schema.issueNotifications.actorUserId, schema.users.id))
       .where(where)
       .orderBy(desc(schema.issueNotifications.createdAt), desc(schema.issueNotifications.id))
@@ -580,8 +861,13 @@ export class IssueNotificationService extends ProjectServiceBase {
       .select({
         id: schema.issueNotifications.id,
         organizationId: schema.issueNotifications.organizationId,
-        projectId: schema.issueNotifications.projectId,
+        // The joined project's id: this list has no glossary notifications, which have none.
+        projectId: schema.projects.id,
         issueId: schema.issueNotifications.issueId,
+        qaRunId: schema.issueNotifications.qaRunId,
+        jobId: schema.issueNotifications.jobId,
+        translationCommentId: schema.issueNotifications.translationCommentId,
+        priority: sql<string | null>`${priorityValues.value} #>> '{}'`,
         type: schema.issueNotifications.type,
         payload: schema.issueNotifications.payload,
         readAt: schema.issueNotifications.readAt,
@@ -594,6 +880,21 @@ export class IssueNotificationService extends ProjectServiceBase {
       })
       .from(schema.issueNotifications)
       .innerJoin(schema.projects, eq(schema.issueNotifications.projectId, schema.projects.id))
+      .leftJoin(
+        priorityColumns,
+        and(
+          eq(priorityColumns.organizationId, schema.issueNotifications.organizationId),
+          eq(priorityColumns.projectId, schema.issueNotifications.projectId),
+          eq(priorityColumns.key, "priority"),
+        ),
+      )
+      .leftJoin(
+        priorityValues,
+        and(
+          eq(priorityValues.issueId, schema.issueNotifications.issueId),
+          eq(priorityValues.columnId, priorityColumns.id),
+        ),
+      )
       .leftJoin(schema.users, eq(schema.issueNotifications.actorUserId, schema.users.id))
       .where(
         and(

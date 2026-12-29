@@ -12,155 +12,125 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { useEffect, useMemo, useState } from "react";
-import { useRouter } from "next/navigation";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useKeptFilters } from "@/components/app-shell/store/use-kept-filters";
+import { useOpenCreateFromUrl } from "@/hooks/use-open-create-from-url";
+import { useEffect, useMemo } from "react";
+import { observer } from "mobx-react-lite";
+import { useOrgRouter } from "@/lib/navigation/use-org-router";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useIntl } from "react-intl";
-import { toast } from "sonner";
 
-import { readApiError, readApiResponseError } from "@/lib/api-error";
+import { useFailureNotice } from "@/components/ui/failure-notice";
+import { matchesWords } from "@/components/ui/search-match-ranges";
+
 import { apiClient } from "@/lib/api-client-instance";
+import { GoSvcClientError, type GoSvcClient } from "@/lib/go-svc/go-svc-client";
+import { goSvcErrorMessage } from "@/lib/go-svc/go-svc-error";
+import { useGoSvcClient } from "@/lib/go-svc/use-go-svc-client";
 
 import { useActiveTmsProvider } from "../../_hooks/use-active-tms-provider";
 
 import {
   buildProjectIdByExternalKey,
+  filterLiveGlossaryRows,
   mapGlossaryToListRow,
   mapLiveTmsProviderGlossaryToListRow,
   type ApiGlossary,
-  type GlossaryListRow,
-} from "./glossary-list";
+  type MappedGlossary,
+} from "./glossary-list-rows";
 import type { TmsProviderLiveGlossary } from "@/lib/providers/jobs/tms-provider-live";
+import { crowdinGlossariesOrder, type GlossaryListFilters } from "../store/glossaries-page-store";
 import {
-  GlossariesPageView,
-  GLOSSARIES_PAGE_SIZE,
-  type GlossaryCreateForm,
-} from "./glossaries-page-view";
-import { glossariesPageContentMessages } from "./glossaries-page-content.messages";
+  GlossariesPageStoreProvider,
+  useGlossariesPageStore,
+} from "../store/glossaries-store-context";
+import { GlossariesPageView } from "@/packages/glossaries/browsing-glossaries/glossaries-page-view";
+import type {
+  GlossaryCreateErrors,
+  GlossaryCreateForm,
+  GlossaryListLinks,
+  GlossarySort,
+} from "@/packages/glossaries/browsing-glossaries/glossary-list";
+import { OrgNavLink } from "@/components/app-shell/org-nav-link";
+import { TmsProviderGroupIcon } from "@/lib/providers/shared/tms-provider-group-icon";
 
-type GlossaryListFilters = {
-  searchQuery: string;
-};
+import { TmsLiveProjectPicker } from "../../_components/tms-live-project-picker";
+import { glossariesPageContentMessages } from "./glossaries-page-content.messages";
 
 type WorkspaceGlossariesResult = {
   glossaries: ApiGlossary[];
   total: number;
+  unfilteredTotal: number | null;
 };
 
 type LiveGlossariesResult = {
-  liveRows: GlossaryListRow[];
+  liveRows: MappedGlossary[];
   total: number;
   hasMore: boolean;
 };
 
+const GLOSSARIES_PAGE_SIZE = 100;
 const CROWDIN_GLOSSARIES_PAGE_SIZE = 25;
-const CROWDIN_GLOSSARIES_DEFAULT_ORDER = "createdAt desc,name";
-
-function isWorkspaceGlossariesResult(
-  result: WorkspaceGlossariesResult | LiveGlossariesResult | undefined,
-): result is WorkspaceGlossariesResult {
-  return Boolean(result && "glossaries" in result);
-}
-
-function isLiveGlossariesResult(
-  result: WorkspaceGlossariesResult | LiveGlossariesResult | undefined,
-): result is LiveGlossariesResult {
-  return Boolean(result && "liveRows" in result);
-}
-
-const glossariesQueryKey = (
-  organizationSlug: string,
-  page: number,
-  filters: GlossaryListFilters,
-) => ["glossaries", organizationSlug, page, filters];
 
 function buildGlossaryListQuery(
   page: number,
   filters: GlossaryListFilters,
-  source?: "native" | "external_tms",
+  sort: GlossarySort,
+  source: "native" | "external_tms",
 ) {
-  const query: {
-    limit: string;
-    offset: string;
-    search?: string;
-    source?: "native" | "external_tms";
-  } = {
-    limit: String(GLOSSARIES_PAGE_SIZE),
-    offset: String((page - 1) * GLOSSARIES_PAGE_SIZE),
+  const query: NonNullable<Parameters<GoSvcClient["glossary"]["list"]>[1]> = {
+    source,
+    sort,
+    limit: GLOSSARIES_PAGE_SIZE,
+    offset: (page - 1) * GLOSSARIES_PAGE_SIZE,
   };
 
   const search = filters.searchQuery.trim();
   if (search) {
     query.search = search;
   }
-  if (source) query.source = source;
+  if (filters.projectId) query.projectId = filters.projectId;
+  if (filters.locale) query.locale = filters.locale;
 
   return query;
 }
 
 async function fetchWorkspaceGlossaries(
+  goSvcClient: GoSvcClient,
   organizationSlug: string,
   intl: ReturnType<typeof useIntl>,
   page: number,
   filters: GlossaryListFilters,
-  source?: "native" | "external_tms",
+  sort: GlossarySort,
+  source: "native" | "external_tms",
 ): Promise<WorkspaceGlossariesResult> {
-  const response = await apiClient.api.orgs[":organizationSlug"].glossaries.$get({
-    param: { organizationSlug },
-    query: buildGlossaryListQuery(page, filters, source),
-  });
-
-  if (!response.ok) {
+  try {
+    const body = await goSvcClient.glossary.list(
+      organizationSlug,
+      buildGlossaryListQuery(page, filters, sort, source),
+    );
+    return {
+      glossaries: body.glossaries as ApiGlossary[],
+      total: body.total,
+      unfilteredTotal: body.unfilteredTotal ?? null,
+    };
+  } catch (error) {
     throw new Error(
-      intl.formatMessage(glossariesPageContentMessages.loadGlossariesFailed, {
-        status: response.status,
-      }),
+      goSvcErrorMessage(
+        error,
+        intl.formatMessage(glossariesPageContentMessages.loadGlossariesFailed, {
+          status: error instanceof GoSvcClientError ? error.status : 0,
+        }),
+      ),
+      { cause: error },
     );
   }
-
-  const body = await response.json();
-  return {
-    glossaries: body.glossaries as ApiGlossary[],
-    total: body.total as number,
-  };
 }
 const projectsQueryKey = (organizationSlug: string) => ["glossary-projects", organizationSlug];
 const credentialsQueryKey = (organizationSlug: string) => [
   "glossary-credentials",
   organizationSlug,
 ];
-
-function createEmptyGlossaryForm(): GlossaryCreateForm {
-  return {
-    name: "",
-    description: "",
-    sourceLocale: "en-US",
-    projectIds: [],
-  };
-}
-
-function useGlossaryFilters() {
-  const [searchQuery, setSearchQuery] = useState("");
-
-  const filters = useMemo(() => ({ searchQuery }), [searchQuery]);
-
-  const activeFilterCount = searchQuery.trim() ? 1 : 0;
-
-  const hasActiveFilters = activeFilterCount > 0;
-
-  function clearFilters() {
-    setSearchQuery("");
-  }
-
-  return {
-    filters,
-    searchQuery,
-    setSearchQuery,
-    activeFilterCount,
-    hasActiveFilters,
-    clearFilters,
-  };
-}
 
 export function GlossariesPageContent({
   organizationSlug,
@@ -169,46 +139,55 @@ export function GlossariesPageContent({
   organizationSlug: string;
   canManageGlossaries: boolean;
 }) {
+  return (
+    <GlossariesPageStoreProvider organizationSlug={organizationSlug}>
+      <GlossariesPageContentView canManageGlossaries={canManageGlossaries} />
+    </GlossariesPageStoreProvider>
+  );
+}
+
+const GlossariesPageContentView = observer(function GlossariesPageContentView({
+  canManageGlossaries,
+}: {
+  canManageGlossaries: boolean;
+}) {
   const intl = useIntl();
-  const router = useRouter();
+  const router = useOrgRouter();
   const queryClient = useQueryClient();
-  const [page, setPage] = useState(1);
-  const [crowdinPage, setCrowdinPage] = useState(1);
-  const [crowdinOrderBy, setCrowdinOrderBy] = useState(CROWDIN_GLOSSARIES_DEFAULT_ORDER);
-  const [createDialogOpen, setCreateDialogOpen] = useState(false);
-  const [createForm, setCreateForm] = useState<GlossaryCreateForm>(() => createEmptyGlossaryForm());
-  const [createErrors, setCreateErrors] = useState<{ name?: string; projectIds?: string }>({});
-  const [selectedExternalProjectId, setSelectedExternalProjectId] = useState("");
+  const { client: goSvcClient } = useGoSvcClient();
+  const pageStore = useGlossariesPageStore();
+  const organizationSlug = pageStore.organizationSlug;
+  const { projectId, locale, sort } = pageStore;
+  const crowdinOrderBy = crowdinGlossariesOrder(sort);
+  const createDialogOpen = pageStore.createDialogOpen;
+  const createForm = pageStore.createForm;
+  const createErrors = pageStore.createErrors;
+  const selectedExternalProjectId = pageStore.selectedExternalProjectId;
   const { data: activeTmsProvider } = useActiveTmsProvider(organizationSlug);
   const useLiveProviderGlossaries = Boolean(activeTmsProvider);
   const useLiveCrowdinGlossaries = activeTmsProvider?.providerKind === "crowdin";
   const allowCreateGlossaries = canManageGlossaries;
-  const {
-    filters,
-    searchQuery,
-    setSearchQuery,
-    activeFilterCount,
-    hasActiveFilters,
-    clearFilters,
-  } = useGlossaryFilters();
+  useOpenCreateFromUrl(() => pageStore.setCreateDialogOpen(true), { ready: allowCreateGlossaries });
+  const filters = pageStore.filters;
+  const searchQuery = pageStore.searchQuery;
+  const hasActiveFilters = pageStore.hasActiveFilters;
+  useKeptFilters("glossaries", { ...filters, sort }, (kept) => pageStore.restoreFilters(kept));
 
   const projectsQuery = useQuery({
     queryKey: projectsQueryKey(organizationSlug),
-    enabled: allowCreateGlossaries,
     queryFn: async () => {
-      const response = await apiClient.api.orgs[":organizationSlug"].projects.$get({
-        param: { organizationSlug },
-      });
-
-      if (!response.ok) {
-        throw await readApiResponseError(
-          response,
-          intl.formatMessage(glossariesPageContentMessages.loadProjectsFailed),
+      try {
+        const body = await goSvcClient.project.list(organizationSlug);
+        return body.projects;
+      } catch (error) {
+        throw new Error(
+          goSvcErrorMessage(
+            error,
+            intl.formatMessage(glossariesPageContentMessages.loadProjectsFailed),
+          ),
+          { cause: error },
         );
       }
-
-      const body = await response.json();
-      return body.projects;
     },
   });
 
@@ -235,104 +214,116 @@ export function GlossariesPageContent({
     },
   });
 
-  const glossariesQuery = useQuery<WorkspaceGlossariesResult | LiveGlossariesResult>({
-    queryKey: [
-      ...glossariesQueryKey(organizationSlug, page, filters),
-      useLiveProviderGlossaries ? "live" : "native",
-      selectedExternalProjectId,
-    ],
-    enabled:
-      !useLiveCrowdinGlossaries &&
-      (!useLiveProviderGlossaries || Boolean(selectedExternalProjectId)),
-    queryFn: async () => {
-      if (useLiveProviderGlossaries && activeTmsProvider) {
-        const response = await apiClient.api.orgs[":organizationSlug"][
-          "tms-provider"
-        ].glossaries.$get({
-          param: { organizationSlug },
-          query: {
-            externalProjectId: selectedExternalProjectId,
-            limit: String(CROWDIN_GLOSSARIES_PAGE_SIZE),
-            offset: "0",
-            orderBy: CROWDIN_GLOSSARIES_DEFAULT_ORDER,
-          },
-        });
-
-        if (!response.ok) {
-          throw new Error(
-            intl.formatMessage(glossariesPageContentMessages.loadProviderGlossariesFailed, {
-              status: response.status,
-            }),
-          );
-        }
-
-        const body = (await response.json()) as { glossaries: TmsProviderLiveGlossary[] };
-        const rows = body.glossaries.map((glossary: TmsProviderLiveGlossary) =>
-          mapLiveTmsProviderGlossaryToListRow(glossary, activeTmsProvider.providerKind, intl),
-        );
-        const normalizedSearch = filters.searchQuery.trim().toLowerCase();
-        const filtered = rows.filter((row: GlossaryListRow) => {
-          if (normalizedSearch) {
-            const haystack = [row.name, row.description, row.id].join(" ").toLowerCase();
-            if (!haystack.includes(normalizedSearch)) return false;
-          }
-          return true;
-        });
-
-        return {
-          glossaries: [] as ApiGlossary[],
-          liveRows: filtered,
-          total: filtered.length,
-          hasMore: false,
-        };
-      }
-
-      return fetchWorkspaceGlossaries(organizationSlug, intl, page, filters);
+  const nativeGlossariesQuery = useInfiniteQuery({
+    queryKey: ["native-glossaries", organizationSlug, searchQuery, projectId, locale, sort],
+    initialPageParam: 1,
+    queryFn: ({ pageParam }) =>
+      fetchWorkspaceGlossaries(
+        goSvcClient,
+        organizationSlug,
+        intl,
+        pageParam,
+        filters,
+        sort,
+        "native",
+      ),
+    getNextPageParam: (lastPage, pages) => {
+      const loaded = pages.reduce((count, page) => count + page.glossaries.length, 0);
+      return loaded < lastPage.total ? pages.length + 1 : undefined;
     },
   });
 
-  const nativeGlossariesQuery = useQuery<WorkspaceGlossariesResult>({
-    queryKey: ["native-glossaries", organizationSlug, page, filters],
-    enabled: useLiveProviderGlossaries,
-    queryFn: () => fetchWorkspaceGlossaries(organizationSlug, intl, page, filters, "native"),
+  const persistedExternalGlossariesQuery = useInfiniteQuery({
+    queryKey: ["external-glossaries", organizationSlug, searchQuery, projectId, locale, sort],
+    initialPageParam: 1,
+    enabled: !useLiveProviderGlossaries,
+    queryFn: ({ pageParam }) =>
+      fetchWorkspaceGlossaries(
+        goSvcClient,
+        organizationSlug,
+        intl,
+        pageParam,
+        filters,
+        sort,
+        "external_tms",
+      ),
+    getNextPageParam: (lastPage, pages) => {
+      const loaded = pages.reduce((count, page) => count + page.glossaries.length, 0);
+      return loaded < lastPage.total ? pages.length + 1 : undefined;
+    },
   });
 
-  const liveCrowdinGlossariesQuery = useQuery<LiveGlossariesResult>({
+  const liveProviderGlossariesQuery = useQuery<LiveGlossariesResult>({
+    queryKey: [
+      "live-provider-glossaries",
+      organizationSlug,
+      selectedExternalProjectId,
+      activeTmsProvider?.providerKind,
+      searchQuery,
+    ],
+    enabled:
+      useLiveProviderGlossaries && !useLiveCrowdinGlossaries && Boolean(selectedExternalProjectId),
+    queryFn: async () => {
+      const body = await goSvcClient.tms
+        .listGlossaries<TmsProviderLiveGlossary>(organizationSlug, {
+          externalProjectId: selectedExternalProjectId,
+        })
+        .catch((error: unknown) => {
+          throw new Error(
+            goSvcErrorMessage(
+              error,
+              intl.formatMessage(glossariesPageContentMessages.loadProviderGlossariesFailed, {
+                status: error instanceof GoSvcClientError ? error.status : 0,
+              }),
+            ),
+            { cause: error },
+          );
+        });
+      const rows = body.glossaries.map((glossary: TmsProviderLiveGlossary) =>
+        mapLiveTmsProviderGlossaryToListRow(glossary, activeTmsProvider!.providerKind, intl),
+      );
+      const filtered = rows.filter((row) =>
+        matchesWords(filters.searchQuery, [row.name, row.description, row.id]),
+      );
+
+      return {
+        liveRows: filtered,
+        total: filtered.length,
+        hasMore: false,
+      };
+    },
+  });
+
+  const liveCrowdinGlossariesQuery = useInfiniteQuery({
     queryKey: [
       "live-crowdin-glossaries",
       organizationSlug,
-      crowdinPage,
       crowdinOrderBy,
       selectedExternalProjectId,
-      filters.searchQuery,
+      searchQuery,
     ],
+    initialPageParam: 1,
     enabled: useLiveCrowdinGlossaries,
-    queryFn: async () => {
-      const response = await apiClient.api.orgs[":organizationSlug"][
-        "tms-provider"
-      ].glossaries.$get({
-        param: { organizationSlug },
-        query: {
-          limit: String(CROWDIN_GLOSSARIES_PAGE_SIZE),
-          offset: String((crowdinPage - 1) * CROWDIN_GLOSSARIES_PAGE_SIZE),
+    queryFn: async ({ pageParam }) => {
+      const body = await goSvcClient.tms
+        .listGlossaries<TmsProviderLiveGlossary>(organizationSlug, {
+          limit: CROWDIN_GLOSSARIES_PAGE_SIZE,
+          offset: (pageParam - 1) * CROWDIN_GLOSSARIES_PAGE_SIZE,
           orderBy: crowdinOrderBy,
-          ...(filters.searchQuery.trim() ? { filter: filters.searchQuery.trim() } : {}),
-          ...(selectedExternalProjectId ? { externalProjectId: selectedExternalProjectId } : {}),
-        },
-      });
-
-      if (!response.ok) {
-        throw new Error(
-          intl.formatMessage(glossariesPageContentMessages.loadProviderGlossariesFailed, {
-            status: response.status,
-          }),
-        );
-      }
-
-      const body = (await response.json()) as {
-        glossaries: TmsProviderLiveGlossary[];
-        pagination?: { hasMore?: boolean };
-      };
+          filter: filters.searchQuery.trim() || undefined,
+          externalProjectId: selectedExternalProjectId || undefined,
+        })
+        .catch((error: unknown) => {
+          throw new Error(
+            goSvcErrorMessage(
+              error,
+              intl.formatMessage(glossariesPageContentMessages.loadProviderGlossariesFailed, {
+                status: error instanceof GoSvcClientError ? error.status : 0,
+              }),
+            ),
+            { cause: error },
+          );
+        });
       const rows = body.glossaries.map((glossary) =>
         mapLiveTmsProviderGlossaryToListRow(glossary, "crowdin", intl),
       );
@@ -340,44 +331,45 @@ export function GlossariesPageContent({
       return {
         liveRows: rows,
         total: rows.length,
-        hasMore: body.pagination?.hasMore ?? rows.length === CROWDIN_GLOSSARIES_PAGE_SIZE,
+        hasMore: body.pagination.hasMore,
       };
     },
+    getNextPageParam: (lastPage, pages) => (lastPage.hasMore ? pages.length + 1 : undefined),
   });
+  const createFailure = useFailureNotice();
   const createGlossary = useMutation({
+    onMutate: createFailure.clear,
     mutationFn: async (values: GlossaryCreateForm) => {
-      const response = await apiClient.api.orgs[":organizationSlug"].glossaries.$post({
-        param: { organizationSlug },
-        json: {
+      try {
+        return await goSvcClient.glossary.create(organizationSlug, {
           name: values.name.trim(),
           description: values.description.trim(),
           sourceLocale: values.sourceLocale,
           controlLevel: "org",
           projectIds: values.projectIds,
-        },
-      });
-
-      if (!response.ok) {
+        });
+      } catch (error) {
         throw new Error(
-          await readApiError(
-            response,
+          goSvcErrorMessage(
+            error,
             intl.formatMessage(glossariesPageContentMessages.createGlossaryFailed),
           ),
+          { cause: error },
         );
       }
-
-      return response.json();
     },
     onSuccess: async (body) => {
-      await queryClient.invalidateQueries({ queryKey: ["glossaries", organizationSlug] });
-      await queryClient.invalidateQueries({ queryKey: ["native-glossaries", organizationSlug] });
-      setCreateDialogOpen(false);
-      setCreateForm(createEmptyGlossaryForm());
-      toast.success(intl.formatMessage(glossariesPageContentMessages.glossaryCreated));
+      void queryClient.invalidateQueries({ queryKey: ["glossaries", organizationSlug] });
+      void queryClient.invalidateQueries({ queryKey: ["native-glossaries", organizationSlug] });
+      void queryClient.invalidateQueries({ queryKey: ["external-glossaries", organizationSlug] });
+      pageStore.resetCreateDialog();
       router.push(`/org/${organizationSlug}/glossaries/${body.glossary.id}`);
     },
     onError: (error) => {
-      toast.error(error.message);
+      createFailure.show(
+        intl.formatMessage(glossariesPageContentMessages.createGlossaryFailed),
+        error,
+      );
     },
   });
 
@@ -386,92 +378,52 @@ export function GlossariesPageContent({
     [projectsQuery.data],
   );
 
-  const persistedRows = useMemo(() => {
-    if (useLiveProviderGlossaries) return [];
-
-    const result = isWorkspaceGlossariesResult(glossariesQuery.data)
-      ? glossariesQuery.data
-      : undefined;
-    return (result?.glossaries ?? []).map((glossary) =>
-      mapGlossaryToListRow(glossary, projectIdByExternalKey, intl),
-    );
-  }, [glossariesQuery.data, intl, projectIdByExternalKey, useLiveProviderGlossaries]);
-
-  const legacyLiveRows = useMemo(
-    () => (isLiveGlossariesResult(glossariesQuery.data) ? glossariesQuery.data.liveRows : []),
-    [glossariesQuery.data],
-  );
-
-  const nativeGlossaries = useMemo(() => {
-    if (useLiveProviderGlossaries) {
-      return (nativeGlossariesQuery.data?.glossaries ?? []).map((glossary) =>
-        mapGlossaryToListRow(glossary, projectIdByExternalKey, intl),
-      );
-    }
-
-    return persistedRows.filter((glossary) => glossary.source === "native");
-  }, [
-    intl,
-    nativeGlossariesQuery.data?.glossaries,
-    persistedRows,
-    projectIdByExternalKey,
-    useLiveProviderGlossaries,
-  ]);
-
-  const externalGlossaries = useMemo(
+  const nativeGlossaries = useMemo(
     () =>
-      useLiveCrowdinGlossaries
-        ? (liveCrowdinGlossariesQuery.data?.liveRows ?? [])
-        : useLiveProviderGlossaries
-          ? legacyLiveRows
-          : persistedRows.filter((glossary) => glossary.source === "external_tms"),
-    [
-      legacyLiveRows,
-      liveCrowdinGlossariesQuery.data?.liveRows,
-      persistedRows,
-      useLiveCrowdinGlossaries,
-      useLiveProviderGlossaries,
-    ],
+      (nativeGlossariesQuery.data?.pages ?? []).flatMap((page) =>
+        page.glossaries.map((glossary) =>
+          mapGlossaryToListRow(glossary, projectIdByExternalKey, intl),
+        ),
+      ),
+    [intl, nativeGlossariesQuery.data?.pages, projectIdByExternalKey],
   );
 
-  const nativeTotal = useLiveProviderGlossaries
-    ? (nativeGlossariesQuery.data?.total ?? 0)
-    : nativeGlossaries.length;
-  const externalTotal = useLiveCrowdinGlossaries
-    ? (liveCrowdinGlossariesQuery.data?.total ?? 0)
-    : externalGlossaries.length;
-  const glossaryTotal = useLiveProviderGlossaries
-    ? nativeTotal + externalTotal
-    : isWorkspaceGlossariesResult(glossariesQuery.data)
-      ? glossariesQuery.data.total
-      : externalTotal;
-  const totalPages = Math.max(
-    1,
-    Math.ceil((useLiveProviderGlossaries ? nativeTotal : glossaryTotal) / GLOSSARIES_PAGE_SIZE),
+  const persistedExternalGlossaries = useMemo(
+    () =>
+      (persistedExternalGlossariesQuery.data?.pages ?? []).flatMap((page) =>
+        page.glossaries.map((glossary) =>
+          mapGlossaryToListRow(glossary, projectIdByExternalKey, intl),
+        ),
+      ),
+    [intl, persistedExternalGlossariesQuery.data?.pages, projectIdByExternalKey],
   );
-  const paginationTotal = useLiveProviderGlossaries ? nativeTotal : glossaryTotal;
-  const pageStart = paginationTotal === 0 ? 0 : (page - 1) * GLOSSARIES_PAGE_SIZE + 1;
-  const pageEnd = Math.min(page * GLOSSARIES_PAGE_SIZE, paginationTotal);
+
+  const liveCrowdinGlossaries = useMemo(
+    () => (liveCrowdinGlossariesQuery.data?.pages ?? []).flatMap((page) => page.liveRows),
+    [liveCrowdinGlossariesQuery.data?.pages],
+  );
+
+  const externalGlossaries = useLiveCrowdinGlossaries
+    ? filterLiveGlossaryRows(liveCrowdinGlossaries, { projectId, locale })
+    : useLiveProviderGlossaries
+      ? filterLiveGlossaryRows(liveProviderGlossariesQuery.data?.liveRows ?? [], {
+          projectId,
+          locale,
+        })
+      : persistedExternalGlossaries;
+
+  const nativeTotal = nativeGlossariesQuery.data?.pages[0]?.total ?? nativeGlossaries.length;
+  const externalTotal = useLiveProviderGlossaries
+    ? externalGlossaries.length
+    : (persistedExternalGlossariesQuery.data?.pages[0]?.total ??
+      persistedExternalGlossaries.length);
+  const unfilteredTotal = useLiveProviderGlossaries
+    ? null
+    : (nativeGlossariesQuery.data?.pages[0]?.unfilteredTotal ?? null);
 
   useEffect(() => {
-    setPage(1);
-    setCrowdinPage(1);
-  }, [organizationSlug, filters, selectedExternalProjectId, useLiveCrowdinGlossaries]);
-
-  useEffect(() => {
-    setCrowdinPage(1);
-  }, [crowdinOrderBy]);
-
-  useEffect(() => {
-    setSelectedExternalProjectId("");
-  }, [organizationSlug, useLiveProviderGlossaries, useLiveCrowdinGlossaries]);
-
-  useEffect(() => {
-    const paginationQuery = useLiveProviderGlossaries ? nativeGlossariesQuery : glossariesQuery;
-    if (paginationQuery.isSuccess && page > totalPages) {
-      setPage(totalPages);
-    }
-  }, [glossariesQuery, nativeGlossariesQuery, page, totalPages, useLiveProviderGlossaries]);
+    pageStore.resetExternalProjectSelection();
+  }, [organizationSlug, useLiveProviderGlossaries, useLiveCrowdinGlossaries, pageStore]);
 
   const connectedCredentials = (credentialsQuery.data ?? []).filter(
     (credential) => credential.validationStatus === "connected",
@@ -480,29 +432,78 @@ export function GlossariesPageContent({
     ? Boolean(activeTmsProvider)
     : credentialsQuery.isSuccess && connectedCredentials.length > 0;
 
-  const nativeQueryState = useLiveProviderGlossaries ? nativeGlossariesQuery : glossariesQuery;
+  const nativeQueryState = {
+    isLoading: nativeGlossariesQuery.isLoading,
+    isError: nativeGlossariesQuery.isError,
+    isSuccess: nativeGlossariesQuery.isSuccess,
+    error: nativeGlossariesQuery.error,
+    refetch: () => {
+      void nativeGlossariesQuery.refetch();
+    },
+  };
   const externalQueryState = useLiveCrowdinGlossaries
-    ? liveCrowdinGlossariesQuery
-    : glossariesQuery;
+    ? {
+        isLoading: liveCrowdinGlossariesQuery.isLoading,
+        isError: liveCrowdinGlossariesQuery.isError,
+        isSuccess: liveCrowdinGlossariesQuery.isSuccess,
+        error: liveCrowdinGlossariesQuery.error,
+        refetch: () => {
+          void liveCrowdinGlossariesQuery.refetch();
+        },
+      }
+    : useLiveProviderGlossaries
+      ? {
+          isLoading: Boolean(selectedExternalProjectId) && liveProviderGlossariesQuery.isLoading,
+          isError: liveProviderGlossariesQuery.isError,
+          isSuccess: !selectedExternalProjectId || liveProviderGlossariesQuery.isSuccess,
+          error: liveProviderGlossariesQuery.error,
+          refetch: () => {
+            void liveProviderGlossariesQuery.refetch();
+          },
+        }
+      : {
+          isLoading: persistedExternalGlossariesQuery.isLoading,
+          isError: persistedExternalGlossariesQuery.isError,
+          isSuccess: persistedExternalGlossariesQuery.isSuccess,
+          error: persistedExternalGlossariesQuery.error,
+          refetch: () => {
+            void persistedExternalGlossariesQuery.refetch();
+          },
+        };
 
   function submitCreateGlossary() {
-    const errors: { name?: string; projectIds?: string } = {};
+    const errors: GlossaryCreateErrors = {};
     if (!createForm.name.trim()) {
       errors.name = intl.formatMessage(glossariesPageContentMessages.nameRequired);
     }
-    setCreateErrors(errors);
+    pageStore.setCreateErrors(errors);
     if (Object.keys(errors).length > 0) {
       return;
     }
     createGlossary.mutate(createForm);
   }
 
+  const links: GlossaryListLinks = {
+    glossary: ({ glossaryId, children }) => (
+      <OrgNavLink href={`/org/${organizationSlug}/glossaries/${glossaryId}`} prefetch>
+        {children}
+      </OrgNavLink>
+    ),
+    project: (projectId) => (
+      <OrgNavLink
+        href={`/org/${organizationSlug}/projects/${projectId}`}
+        prefetch
+        className="underline-offset-2 hover:text-foreground hover:underline"
+      />
+    ),
+    integrations: <OrgNavLink href={`/org/${organizationSlug}/integrations`} />,
+  };
+
   return (
     <GlossariesPageView
-      organizationSlug={organizationSlug}
+      links={links}
       nativeGlossaries={nativeGlossaries}
       externalGlossaries={externalGlossaries}
-      glossaryTotal={glossaryTotal}
       nativeTotal={nativeTotal}
       externalTotal={externalTotal}
       nativeQuery={nativeQueryState}
@@ -511,33 +512,71 @@ export function GlossariesPageContent({
       hasConnectedProvider={hasConnectedProvider}
       useLiveProviderGlossaries={useLiveProviderGlossaries}
       useLiveCrowdinGlossaries={useLiveCrowdinGlossaries}
-      selectedExternalProjectId={selectedExternalProjectId}
-      onSelectedExternalProjectIdChange={setSelectedExternalProjectId}
+      connectedProviderKinds={
+        useLiveProviderGlossaries && activeTmsProvider
+          ? [activeTmsProvider.providerKind]
+          : [...new Set(connectedCredentials.map((credential) => credential.providerKind))]
+      }
+      isProviderProjectChosen={Boolean(selectedExternalProjectId)}
+      providerProjectPicker={
+        useLiveProviderGlossaries ? (
+          <TmsLiveProjectPicker
+            organizationSlug={organizationSlug}
+            value={selectedExternalProjectId}
+            onValueChange={(value) => pageStore.setSelectedExternalProjectId(value)}
+            allowAll={useLiveCrowdinGlossaries}
+          />
+        ) : null
+      }
+      renderProviderIcon={(providerKind) => <TmsProviderGroupIcon providerKind={providerKind} />}
       searchQuery={searchQuery}
-      onSearchQueryChange={setSearchQuery}
+      onSearchQueryChange={(value) => pageStore.setSearchQuery(value)}
       hasActiveFilters={hasActiveFilters}
-      activeFilterCount={activeFilterCount}
-      onClearFilters={clearFilters}
-      page={page}
-      totalPages={totalPages}
-      pageStart={pageStart}
-      pageEnd={pageEnd}
-      onPageChange={setPage}
-      crowdinPage={crowdinPage}
-      crowdinHasMore={liveCrowdinGlossariesQuery.data?.hasMore ?? false}
-      onCrowdinPageChange={setCrowdinPage}
-      crowdinOrderBy={crowdinOrderBy}
-      onCrowdinOrderByChange={setCrowdinOrderBy}
+      onClearFilters={(options) => pageStore.clearFilters(options)}
+      nativeHasMore={Boolean(nativeGlossariesQuery.hasNextPage)}
+      nativeIsLoadingMore={nativeGlossariesQuery.isFetchingNextPage}
+      onNativeLoadMore={() => {
+        void nativeGlossariesQuery.fetchNextPage();
+      }}
+      externalHasMore={
+        useLiveCrowdinGlossaries
+          ? Boolean(liveCrowdinGlossariesQuery.hasNextPage)
+          : useLiveProviderGlossaries
+            ? false
+            : Boolean(persistedExternalGlossariesQuery.hasNextPage)
+      }
+      externalIsLoadingMore={
+        useLiveCrowdinGlossaries
+          ? liveCrowdinGlossariesQuery.isFetchingNextPage
+          : persistedExternalGlossariesQuery.isFetchingNextPage
+      }
+      onExternalLoadMore={() => {
+        if (useLiveCrowdinGlossaries) {
+          void liveCrowdinGlossariesQuery.fetchNextPage();
+          return;
+        }
+        void persistedExternalGlossariesQuery.fetchNextPage();
+      }}
+      filters={filters}
+      onFilterChange={(field, value) => pageStore.setFilter(field, value)}
+      sort={sort}
+      onSortChange={(value) => pageStore.setSort(value)}
+      unfilteredTotal={unfilteredTotal}
+      filterProjects={projectsQuery.data ?? []}
       createDialogOpen={createDialogOpen}
-      onCreateDialogOpenChange={setCreateDialogOpen}
+      onCreateDialogOpenChange={(open) => {
+        createFailure.clear();
+        pageStore.setCreateDialogOpen(open);
+      }}
       createForm={createForm}
-      onCreateFormChange={setCreateForm}
-      projects={(projectsQuery.data ?? []).flatMap(({ id, name, sourceLocale }) =>
-        sourceLocale ? [{ id, name, sourceLocale }] : [],
+      onCreateFormChange={(form) => pageStore.setCreateForm(form)}
+      projects={(projectsQuery.data ?? []).flatMap(({ id, name, sourceLocale, icon }) =>
+        sourceLocale ? [{ id, name, sourceLocale, icon }] : [],
       )}
       createErrors={createErrors}
+      createFailure={createFailure.notice}
       isCreating={createGlossary.isPending}
       onSubmitCreateGlossary={submitCreateGlossary}
     />
   );
-}
+});

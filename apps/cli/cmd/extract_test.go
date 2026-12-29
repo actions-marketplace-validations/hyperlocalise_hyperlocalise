@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unsafe"
 )
 
 func TestExtractCommandExtractsReactIntlMessages(t *testing.T) {
@@ -62,8 +63,7 @@ export function AppHeader() {
 		t.Fatalf("execute extract command: %v", err)
 	}
 
-	got := decodeExtractTestCatalog(t, out.Bytes())
-	want := map[string]extractCatalogMessage{
+	assertExtractTestCatalog(t, out, map[string]extractCatalogMessage{
 		"app.header.title": {
 			DefaultMessage: "Dashboard",
 			Description:    "Main dashboard heading",
@@ -83,77 +83,798 @@ export function AppHeader() {
 			DefaultMessage: "No projects yet",
 			Description:    "Empty project list text",
 		},
-	}
-
-	if len(got) != len(want) {
-		t.Fatalf("message count = %d, want %d; output=%s", len(got), len(want), out.String())
-	}
-	for id, wantMessage := range want {
-		gotMessage, ok := got[id]
-		if !ok {
-			t.Fatalf("missing message %q in output=%s", id, out.String())
-		}
-		if gotMessage.DefaultMessage != wantMessage.DefaultMessage ||
-			gotMessage.Description != wantMessage.Description {
-			t.Fatalf("message %q = %#v, want %#v", id, gotMessage, wantMessage)
-		}
-	}
+	})
 
 	if strings.Contains(out.String(), sourcePath) {
 		t.Fatalf("output should not include source metadata: %s", out.String())
 	}
-	if strings.Contains(out.String(), `"description": ""`) {
-		t.Fatalf("output should omit empty descriptions: %s", out.String())
-	}
-	if strings.Contains(out.String(), `"id":`) {
-		t.Fatalf("formatjs catalog should use ids as keys: %s", out.String())
-	}
 }
 
-func TestExtractCommandExtractsDefineMessagesWithComputedKeys(t *testing.T) {
-	dir := t.TempDir()
-	t.Chdir(dir)
-
-	writeExtractTestFile(t, filepath.Join(dir, "src", "DeleteAccount.tsx"), `
+func TestExtractCommandExtractsDefineMessagesObjectKeys(t *testing.T) {
+	tests := []struct {
+		name   string
+		source string
+		want   map[string]extractCatalogMessage
+	}{
+		{
+			name: "decimal keys",
+			source: `
 import { defineMessages } from "react-intl";
 
-enum UserDeleteReason {
-  Leaving_current_role = "Leaving_current_role",
-  Switching_to_another_product = "Switching_to_another_product",
-}
-
-const DELETE_REASON_LABELS = defineMessages({
-  [UserDeleteReason.Leaving_current_role]: {
-    id: '8+RXxBclvz',
-    defaultMessage: 'Leaving current role',
-    description: 'Account deletion survey: reason option',
+export const messages = defineMessages({
+  0: {
+    id: "msg.0",
+    defaultMessage: "Zero",
+    description: "Numeric key 0",
   },
-  [UserDeleteReason.Switching_to_another_product]: {
-    id: '5faw+pEI3P',
-    defaultMessage: 'Switching to another product',
-    description: 'Account deletion survey: reason option',
+  12: {
+    id: "msg.12",
+    defaultMessage: "Twelve",
+    description: "Numeric key 12",
   },
 });
-`)
+`,
+			want: map[string]extractCatalogMessage{
+				"msg.0":  {DefaultMessage: "Zero", Description: "Numeric key 0"},
+				"msg.12": {DefaultMessage: "Twelve", Description: "Numeric key 12"},
+			},
+		},
+		{
+			name: "quoted numeric keys",
+			source: `
+import { defineMessages } from "react-intl";
 
-	cmd := newExtractCmd()
-	out := bytes.NewBuffer(nil)
-	cmd.SetOut(out)
-	cmd.SetArgs([]string{"src"})
+export const messages = defineMessages({
+  "0": {
+    id: "msg.0",
+    defaultMessage: "Zero",
+    description: "Quoted numeric key 0",
+  },
+  '12': {
+    id: "msg.12",
+    defaultMessage: "Twelve",
+    description: "Quoted numeric key 12",
+  },
+});
+`,
+			want: map[string]extractCatalogMessage{
+				"msg.0":  {DefaultMessage: "Zero", Description: "Quoted numeric key 0"},
+				"msg.12": {DefaultMessage: "Twelve", Description: "Quoted numeric key 12"},
+			},
+		},
+		{
+			name: "separator key",
+			source: `
+import { defineMessages } from "react-intl";
 
-	if err := cmd.Execute(); err != nil {
-		t.Fatalf("execute extract command: %v", err)
+export const messages = defineMessages({
+  10_000: {
+    id: "msg.10000",
+    defaultMessage: "Many",
+    description: "Numeric key with separator",
+  },
+});
+`,
+			want: map[string]extractCatalogMessage{
+				"msg.10000": {DefaultMessage: "Many", Description: "Numeric key with separator"},
+			},
+		},
+		{
+			name: "mixed identifier and numeric keys",
+			source: `
+import { defineMessages } from "react-intl";
+
+export const messages = defineMessages({
+  label: {
+    id: "msg.label",
+    defaultMessage: "Label",
+    description: "Identifier key",
+  },
+  0: {
+    id: "msg.0",
+    defaultMessage: "Zero",
+    description: "Numeric key",
+  },
+  "2": {
+    id: "msg.2",
+    defaultMessage: "Two",
+    description: "Quoted numeric key",
+  },
+});
+`,
+			want: map[string]extractCatalogMessage{
+				"msg.label": {DefaultMessage: "Label", Description: "Identifier key"},
+				"msg.0":     {DefaultMessage: "Zero", Description: "Numeric key"},
+				"msg.2":     {DefaultMessage: "Two", Description: "Quoted numeric key"},
+			},
+		},
+		{
+			name: "computed keys",
+			source: `
+import { defineMessages } from "react-intl";
+
+enum ExampleKey {
+  First = "First",
+  Second = "Second",
+}
+
+export const messages = defineMessages({
+  [ExampleKey.First]: {
+    id: "msg.first",
+    defaultMessage: "First",
+    description: "Computed key first",
+  },
+  [ExampleKey.Second]: {
+    id: "msg.second",
+    defaultMessage: "Second",
+    description: "Computed key second",
+  },
+});
+`,
+			want: map[string]extractCatalogMessage{
+				"msg.first":  {DefaultMessage: "First", Description: "Computed key first"},
+				"msg.second": {DefaultMessage: "Second", Description: "Computed key second"},
+			},
+		},
+		{
+			name: "satisfies type assertion",
+			source: `
+import { defineMessages, type MessageDescriptor } from "react-intl";
+
+export const messages = defineMessages({
+  0: {
+    id: "msg.0",
+    defaultMessage: "Zero",
+    description: "Numeric key with satisfies",
+  },
+}) satisfies Record<number, MessageDescriptor>;
+`,
+			want: map[string]extractCatalogMessage{
+				"msg.0": {DefaultMessage: "Zero", Description: "Numeric key with satisfies"},
+			},
+		},
+		{
+			name: "type arguments",
+			source: `
+import { defineMessages, type MessageDescriptor } from "react-intl";
+
+export const messages = defineMessages<Record<number, MessageDescriptor>>({
+  0: {
+    id: "msg.0",
+    defaultMessage: "Zero",
+    description: "Numeric key with type arguments",
+  },
+});
+`,
+			want: map[string]extractCatalogMessage{
+				"msg.0": {DefaultMessage: "Zero", Description: "Numeric key with type arguments"},
+			},
+		},
+		{
+			name: "omits empty description",
+			source: `
+import { defineMessages } from "react-intl";
+
+export const messages = defineMessages({
+  0: {
+    id: "msg.0",
+    defaultMessage: "Zero",
+  },
+});
+`,
+			want: map[string]extractCatalogMessage{
+				"msg.0": {DefaultMessage: "Zero"},
+			},
+		},
+		{
+			name: "missing id generates formatjs id",
+			source: `
+import { defineMessages } from "react-intl";
+
+export const messages = defineMessages({
+  0: {
+    defaultMessage: "Zero",
+    description: "Numeric key without id",
+  },
+});
+`,
+			want: map[string]extractCatalogMessage{
+				generatedFormatJSMessageID("Zero", "Numeric key without id"): {
+					DefaultMessage: "Zero",
+					Description:    "Numeric key without id",
+				},
+			},
+		},
 	}
 
-	catalog := decodeExtractTestCatalog(t, out.Bytes())
-	if got, want := len(catalog), 2; got != want {
-		t.Fatalf("message count = %d, want %d; output=%s", got, want, out.String())
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Chdir(dir)
+
+			writeExtractTestFile(t, filepath.Join(dir, "src", "Messages.tsx"), tt.source)
+
+			cmd := newExtractCmd()
+			out := bytes.NewBuffer(nil)
+			cmd.SetOut(out)
+			cmd.SetArgs([]string{"src"})
+
+			if err := cmd.Execute(); err != nil {
+				t.Fatalf("execute extract command: %v", err)
+			}
+
+			assertExtractTestCatalog(t, out, tt.want)
+		})
 	}
-	if got, want := catalog["8+RXxBclvz"].DefaultMessage, "Leaving current role"; got != want {
-		t.Fatalf("computed-key message defaultMessage = %q, want %q", got, want)
+}
+
+func TestExtractCommandExtractsFormatJSEdgeCases(t *testing.T) {
+	tests := []struct {
+		name   string
+		source string
+		want   map[string]extractCatalogMessage
+	}{
+		{
+			name: "parenthesized defineMessages",
+			source: `
+import { defineMessages } from "react-intl";
+
+export const messages = defineMessages(({
+  label: {
+    id: "msg.parenthesized",
+    defaultMessage: "Parenthesized",
+  },
+}));
+`,
+			want: map[string]extractCatalogMessage{
+				"msg.parenthesized": {DefaultMessage: "Parenthesized"},
+			},
+		},
+		{
+			name: "parenthesized defineMessage",
+			source: `
+import { defineMessage } from "react-intl";
+
+export const message = defineMessage(({
+  id: "msg.wrapped",
+  defaultMessage: "Wrapped define",
+}));
+`,
+			want: map[string]extractCatalogMessage{
+				"msg.wrapped": {DefaultMessage: "Wrapped define"},
+			},
+		},
+		{
+			name: "optional call and non-null assertion",
+			source: `
+import { useIntl } from "react-intl";
+
+export function Label(intl: ReturnType<typeof useIntl>) {
+  return intl.formatMessage?.({
+    id: "msg.optional",
+    defaultMessage: "Optional",
+  }) + intl.formatMessage!({
+    id: "msg.nonnull",
+    defaultMessage: "Non-null",
+  });
+}
+`,
+			want: map[string]extractCatalogMessage{
+				"msg.optional": {DefaultMessage: "Optional"},
+				"msg.nonnull":  {DefaultMessage: "Non-null"},
+			},
+		},
+		{
+			name: "optional call with type arguments",
+			source: `
+import { useIntl } from "react-intl";
+
+export function Label(intl: ReturnType<typeof useIntl>) {
+  return intl.formatMessage?.<string>({
+    id: "msg.optional-typed",
+    defaultMessage: "Optional typed",
+  });
+}
+`,
+			want: map[string]extractCatalogMessage{
+				"msg.optional-typed": {DefaultMessage: "Optional typed"},
+			},
+		},
+		{
+			name: "unicode identifier key",
+			source: `
+import { defineMessages } from "react-intl";
+
+export const messages = defineMessages({
+  标题: {
+    id: "msg.unicode",
+    defaultMessage: "Title",
+    description: "Unicode identifier key",
+  },
+});
+`,
+			want: map[string]extractCatalogMessage{
+				"msg.unicode": {DefaultMessage: "Title", Description: "Unicode identifier key"},
+			},
+		},
+		{
+			name: "hex and bigint keys",
+			source: `
+import { defineMessages } from "react-intl";
+
+export const messages = defineMessages({
+  0x10: {
+    id: "msg.hex",
+    defaultMessage: "Hex key",
+  },
+  0n: {
+    id: "msg.bigint",
+    defaultMessage: "Bigint key",
+  },
+});
+`,
+			want: map[string]extractCatalogMessage{
+				"msg.hex":    {DefaultMessage: "Hex key"},
+				"msg.bigint": {DefaultMessage: "Bigint key"},
+			},
+		},
+		{
+			name: "array defaultMessage",
+			source: `
+import { defineMessage } from "react-intl";
+
+export const message = defineMessage({
+  id: "msg.array",
+  defaultMessage: [
+    "Hello {name},",
+    "welcome back.",
+  ],
+});
+`,
+			want: map[string]extractCatalogMessage{
+				"msg.array": {DefaultMessage: "Hello {name},welcome back."},
+			},
+		},
+		{
+			name: "concatenated defaultMessage",
+			source: `
+import { defineMessage } from "react-intl";
+
+export const message = defineMessage({
+  id: "msg.concat",
+  defaultMessage: "Hello " + "world",
+  description: "Concatenated static strings",
+});
+`,
+			want: map[string]extractCatalogMessage{
+				"msg.concat": {DefaultMessage: "Hello world", Description: "Concatenated static strings"},
+			},
+		},
+		{
+			name: "jsx children defaultMessage",
+			source: `
+import { FormattedMessage } from "react-intl";
+
+export function Label() {
+  return (
+    <FormattedMessage id="msg.children" description="From children">
+      Hello children
+    </FormattedMessage>
+  );
+}
+`,
+			want: map[string]extractCatalogMessage{
+				"msg.children": {DefaultMessage: "Hello children", Description: "From children"},
+			},
+		},
+		{
+			name: "jsx children with rich text",
+			source: `
+import { FormattedMessage } from "react-intl";
+
+export function Label() {
+  return (
+    <FormattedMessage id="msg.rich">
+      Hello <b>world</b>
+    </FormattedMessage>
+  );
+}
+`,
+			want: map[string]extractCatalogMessage{
+				"msg.rich": {DefaultMessage: "Hello <b>world</b>"},
+			},
+		},
+		{
+			name: "binary octal and hex bigint keys",
+			source: `
+import { defineMessages } from "react-intl";
+
+export const messages = defineMessages({
+  0b10: {
+    id: "msg.binary",
+    defaultMessage: "Binary key",
+  },
+  0o17: {
+    id: "msg.octal",
+    defaultMessage: "Octal key",
+  },
+  0x10n: {
+    id: "msg.hex-bigint",
+    defaultMessage: "Hex bigint key",
+  },
+});
+`,
+			want: map[string]extractCatalogMessage{
+				"msg.binary":     {DefaultMessage: "Binary key"},
+				"msg.octal":      {DefaultMessage: "Octal key"},
+				"msg.hex-bigint": {DefaultMessage: "Hex bigint key"},
+			},
+		},
+		{
+			name: "as const on descriptor fields",
+			source: `
+import { defineMessage } from "react-intl";
+
+export const message = defineMessage({
+  id: "msg.asconst" as const,
+  defaultMessage: "Hello" as const,
+  description: "Const assertion" as const,
+});
+`,
+			want: map[string]extractCatalogMessage{
+				"msg.asconst": {DefaultMessage: "Hello", Description: "Const assertion"},
+			},
+		},
+		{
+			name: "parenthesized concatenated defaultMessage",
+			source: `
+import { defineMessage } from "react-intl";
+
+export const message = defineMessage({
+  id: "msg.paren-concat",
+  defaultMessage: ("Hello " + "world"),
+});
+`,
+			want: map[string]extractCatalogMessage{
+				"msg.paren-concat": {DefaultMessage: "Hello world"},
+			},
+		},
+		{
+			name: "array of concatenated strings",
+			source: `
+import { defineMessage } from "react-intl";
+
+export const message = defineMessage({
+  id: "msg.array-concat",
+  defaultMessage: [
+    "Hello ",
+    "wo" + "rld",
+  ],
+});
+`,
+			want: map[string]extractCatalogMessage{
+				"msg.array-concat": {DefaultMessage: "Hello world"},
+			},
+		},
+		{
+			name: "template plus string concat",
+			source: `
+import { defineMessage } from "react-intl";
+
+export const message = defineMessage({
+  id: "msg.template-concat",
+  defaultMessage: ` + "`Hello `" + ` + "world",
+});
+`,
+			want: map[string]extractCatalogMessage{
+				"msg.template-concat": {DefaultMessage: "Hello world"},
+			},
+		},
+		{
+			name: "nested parenthesized defineMessages",
+			source: `
+import { defineMessages } from "react-intl";
+
+export const messages = defineMessages((({
+  label: {
+    id: "msg.nested-paren",
+    defaultMessage: "Nested parens",
+  },
+})));
+`,
+			want: map[string]extractCatalogMessage{
+				"msg.nested-paren": {DefaultMessage: "Nested parens"},
+			},
+		},
+		{
+			name: "parenthesized formatMessage",
+			source: `
+import { useIntl } from "react-intl";
+
+export function Label(intl: ReturnType<typeof useIntl>) {
+  return intl.formatMessage(({
+    id: "msg.format-paren",
+    defaultMessage: "Format paren",
+  }));
+}
+`,
+			want: map[string]extractCatalogMessage{
+				"msg.format-paren": {DefaultMessage: "Format paren"},
+			},
+		},
+		{
+			name: "non-null assertion with type arguments",
+			source: `
+import { useIntl } from "react-intl";
+
+export function Label(intl: ReturnType<typeof useIntl>) {
+  return intl.formatMessage!<string>({
+    id: "msg.nonnull-typed",
+    defaultMessage: "Non-null typed",
+  });
+}
+`,
+			want: map[string]extractCatalogMessage{
+				"msg.nonnull-typed": {DefaultMessage: "Non-null typed"},
+			},
+		},
+		{
+			name: "jsx attribute concatenation",
+			source: `
+import { FormattedMessage } from "react-intl";
+
+export function Label() {
+  return <FormattedMessage id="msg.jsx-concat" defaultMessage={"Hello " + "world"} />;
+}
+`,
+			want: map[string]extractCatalogMessage{
+				"msg.jsx-concat": {DefaultMessage: "Hello world"},
+			},
+		},
+		{
+			name: "jsx attribute array defaultMessage",
+			source: `
+import { FormattedMessage } from "react-intl";
+
+export function Label() {
+  return <FormattedMessage id="msg.jsx-array" defaultMessage={["Hello ", "world"]} />;
+}
+`,
+			want: map[string]extractCatalogMessage{
+				"msg.jsx-array": {DefaultMessage: "Hello world"},
+			},
+		},
+		{
+			name: "jsx children generate formatjs id",
+			source: `
+import { FormattedMessage } from "react-intl";
+
+export function Label() {
+  return (
+    <FormattedMessage description="Children without id">
+      Generated from children
+    </FormattedMessage>
+  );
+}
+`,
+			want: map[string]extractCatalogMessage{
+				generatedFormatJSMessageID("Generated from children", "Children without id"): {
+					DefaultMessage: "Generated from children",
+					Description:    "Children without id",
+				},
+			},
+		},
+		{
+			name: "jsx attribute wins over children",
+			source: `
+import { FormattedMessage } from "react-intl";
+
+export function Label() {
+  return (
+    <FormattedMessage id="msg.attr-wins" defaultMessage="From attribute">
+      From children
+    </FormattedMessage>
+  );
+}
+`,
+			want: map[string]extractCatalogMessage{
+				"msg.attr-wins": {DefaultMessage: "From attribute"},
+			},
+		},
+		{
+			name: "formatted html message children",
+			source: `
+import { FormattedHTMLMessage } from "react-intl";
+
+export function Label() {
+  return (
+    <FormattedHTMLMessage id="msg.html-children">
+      Hello <b>html</b>
+    </FormattedHTMLMessage>
+  );
+}
+`,
+			want: map[string]extractCatalogMessage{
+				"msg.html-children": {DefaultMessage: "Hello <b>html</b>"},
+			},
+		},
+		{
+			name: "paren then dynamic concat is not extracted",
+			source: `
+import { defineMessage } from "react-intl";
+
+const name = "Ada";
+export const message = defineMessage({
+  id: "msg.paren-dynamic",
+  defaultMessage: ("Hello ") + name,
+});
+`,
+			want: map[string]extractCatalogMessage{},
+		},
+		{
+			name: "jsx children decode html entities",
+			source: `
+import { FormattedMessage } from "react-intl";
+
+export function Label() {
+  return (
+    <FormattedMessage id="msg.entities">
+      Tom &amp; Jerry
+    </FormattedMessage>
+  );
+}
+`,
+			want: map[string]extractCatalogMessage{
+				"msg.entities": {DefaultMessage: "Tom & Jerry"},
+			},
+		},
+		{
+			name: "unicode combining-mark key",
+			source: `
+import { defineMessages } from "react-intl";
+
+export const messages = defineMessages({
+  शीर्षक: {
+    id: "msg.devanagari",
+    defaultMessage: "Title",
+  },
+});
+`,
+			want: map[string]extractCatalogMessage{
+				"msg.devanagari": {DefaultMessage: "Title"},
+			},
+		},
+		{
+			name: "dynamic concat is not extracted",
+			source: `
+import { defineMessage } from "react-intl";
+
+const name = "Ada";
+export const message = defineMessage({
+  id: "msg.dynamic-concat",
+  defaultMessage: "Hello " + name,
+});
+`,
+			want: map[string]extractCatalogMessage{},
+		},
+		{
+			name: "render prop children are not extracted",
+			source: `
+import { FormattedMessage } from "react-intl";
+
+export function Label() {
+  return (
+    <FormattedMessage id="msg.render">
+      {(txt) => txt}
+    </FormattedMessage>
+  );
+}
+`,
+			want: map[string]extractCatalogMessage{},
+		},
+		{
+			name: "self-closing formatted message without defaultMessage is skipped",
+			source: `
+import { FormattedMessage } from "react-intl";
+
+export function Label() {
+  return <FormattedMessage id="msg.empty" />;
+}
+`,
+			want: map[string]extractCatalogMessage{},
+		},
+		{
+			name: "formatMessage arrow param is not a descriptor",
+			source: `
+import { useIntl } from "react-intl";
+
+export function Label(intl: ReturnType<typeof useIntl>) {
+  return intl.formatMessage(({id}) => id);
+}
+`,
+			want: map[string]extractCatalogMessage{},
+		},
+		{
+			name: "react-intl v12 $t alias",
+			source: `
+import { useIntl } from "react-intl";
+
+export function Label() {
+  const intl = useIntl();
+  return intl.$t({
+    id: "msg.dollar-t",
+    defaultMessage: "Dollar t",
+  }) + intl.$t<{ count: number }, React.ReactNode>({
+    id: "msg.dollar-t-typed",
+    defaultMessage: "{count} items",
+  }, { count: 1 });
+}
+`,
+			want: map[string]extractCatalogMessage{
+				"msg.dollar-t":       {DefaultMessage: "Dollar t"},
+				"msg.dollar-t-typed": {DefaultMessage: "{count} items"},
+			},
+		},
+		{
+			name: "react-intl v12 typed FormattedMessage",
+			source: `
+import { FormattedMessage } from "react-intl";
+
+export function Greeting() {
+  return (
+    <>
+      <FormattedMessage<{ who: string; onClick: () => void }>
+        id="msg.typed-jsx"
+        defaultMessage="Hello {who}"
+        values={{ who: "x", onClick: () => {} }}
+      />
+      <FormattedMessage<{ n: number }> id="msg.typed-jsx-children">Count</FormattedMessage>
+    </>
+  );
+}
+`,
+			want: map[string]extractCatalogMessage{
+				"msg.typed-jsx":          {DefaultMessage: "Hello {who}"},
+				"msg.typed-jsx-children": {DefaultMessage: "Count"},
+			},
+		},
+		{
+			name: "typed formatMessage with arrow function type",
+			source: `
+import { useIntl } from "react-intl";
+
+export function Label() {
+  const intl = useIntl();
+  return intl.formatMessage<{ b: (chunks: string) => string }>({
+    id: "msg.arrow-type",
+    defaultMessage: "<b>Bold</b>",
+  });
+}
+`,
+			want: map[string]extractCatalogMessage{
+				"msg.arrow-type": {DefaultMessage: "<b>Bold</b>"},
+			},
+		},
 	}
-	if got, want := catalog["5faw+pEI3P"].Description, "Account deletion survey: reason option"; got != want {
-		t.Fatalf("computed-key message description = %q, want %q", got, want)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Chdir(dir)
+
+			writeExtractTestFile(t, filepath.Join(dir, "src", "Messages.tsx"), tt.source)
+
+			cmd := newExtractCmd()
+			out := bytes.NewBuffer(nil)
+			cmd.SetOut(out)
+			cmd.SetArgs([]string{"src"})
+
+			if err := cmd.Execute(); err != nil {
+				t.Fatalf("execute extract command: %v", err)
+			}
+
+			assertExtractTestCatalog(t, out, tt.want)
+		})
 	}
 }
 
@@ -766,6 +1487,173 @@ func TestScanTemplateLiteralHandlesRegexWithQuotesInInterpolation(t *testing.T) 
 	}
 }
 
+func TestExtractReactIntlCallMessagesPreservesIdentifierBoundaries(t *testing.T) {
+	tests := []struct {
+		name    string
+		src     string
+		wantIDs []string
+	}{
+		{
+			name: "suffix formatMessage is ignored",
+			src: `myformatMessage({
+  id: "suffix.format",
+  defaultMessage: "Custom",
+});
+`,
+			wantIDs: nil,
+		},
+		{
+			name: "prefixed defineMessage is ignored",
+			src: `_defineMessage({
+  id: "suffix.define",
+  defaultMessage: "Hidden",
+});
+`,
+			wantIDs: nil,
+		},
+		{
+			name: "prefixed defineMessages is ignored",
+			src: `$defineMessages({
+  title: {
+    id: "suffix.defines",
+    defaultMessage: "Hidden",
+  },
+});
+`,
+			wantIDs: nil,
+		},
+		{
+			name: "identifier containing both d and f is ignored",
+			src: `undefinedMessage({
+  id: "suffix.undefined",
+  defaultMessage: "Hidden",
+});
+`,
+			wantIDs: nil,
+		},
+		{
+			name: "bare formatMessage is extracted",
+			src: `formatMessage({
+  id: "real.format",
+  defaultMessage: "Hello",
+});
+`,
+			wantIDs: []string{"real.format"},
+		},
+		{
+			name: "member formatMessage is extracted",
+			src: `intl.formatMessage({
+  id: "real.member",
+  defaultMessage: "Hello",
+});
+`,
+			wantIDs: []string{"real.member"},
+		},
+		{
+			name: "bare defineMessage is extracted",
+			src: `defineMessage({
+  id: "real.define",
+  defaultMessage: "Hello",
+});
+`,
+			wantIDs: []string{"real.define"},
+		},
+		{
+			name: "suffix calls do not hide later real calls",
+			src: `myformatMessage({
+  id: "suffix.format",
+  defaultMessage: "Custom",
+});
+_defineMessage({
+  id: "suffix.define",
+  defaultMessage: "Hidden",
+});
+formatMessage({
+  id: "real.after-suffix",
+  defaultMessage: "Hello",
+});
+`,
+			wantIDs: []string{"real.after-suffix"},
+		},
+		{
+			name: "real call after identifier that contains d and f",
+			src: `const unused = undefined;
+formatMessage({
+  id: "real.after-undefined",
+  defaultMessage: "Hello",
+});
+`,
+			wantIDs: []string{"real.after-undefined"},
+		},
+		{
+			name: "suffixed $t is ignored",
+			src: `a$t({
+  id: "suffix.dollar-t",
+  defaultMessage: "Hidden",
+});
+`,
+			wantIDs: nil,
+		},
+		{
+			name: "longer identifier starting with $t is ignored",
+			src: `$translate({
+  id: "prefix.dollar-t",
+  defaultMessage: "Hidden",
+});
+`,
+			wantIDs: nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			messages, err := extractMessagesFromReactIntlSource(tt.src, "boundary.ts")
+			if err != nil {
+				t.Fatalf("extractMessagesFromReactIntlSource: %v", err)
+			}
+
+			gotIDs := make([]string, 0, len(messages))
+			for _, message := range messages {
+				gotIDs = append(gotIDs, message.ID)
+			}
+			if len(gotIDs) != len(tt.wantIDs) {
+				t.Fatalf("ids = %v, want %v", gotIDs, tt.wantIDs)
+			}
+			for i, wantID := range tt.wantIDs {
+				if gotIDs[i] != wantID {
+					t.Fatalf("ids = %v, want %v", gotIDs, tt.wantIDs)
+				}
+			}
+		})
+	}
+}
+
+func TestStartsAtIdentifierBoundary(t *testing.T) {
+	tests := []struct {
+		name  string
+		src   string
+		index int
+		want  bool
+	}{
+		{name: "start of source", src: "formatMessage", index: 0, want: true},
+		{name: "after punctuation", src: ".formatMessage", index: 1, want: true},
+		{name: "after whitespace", src: " formatMessage", index: 1, want: true},
+		{name: "suffix of identifier", src: "myformatMessage", index: 2, want: false},
+		{name: "after underscore", src: "_defineMessage", index: 1, want: false},
+		{name: "after dollar", src: "$defineMessages", index: 1, want: false},
+		{name: "after digit", src: "x2formatMessage", index: 2, want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := startsAtIdentifierBoundary(tt.src, tt.index); got != tt.want {
+				t.Fatalf("startsAtIdentifierBoundary(%q, %d) = %t, want %t",
+					tt.src, tt.index, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestExtractMessagesFromSourceWithRegexInsideTemplateLiteral(t *testing.T) {
 	src := "\n" +
 		"function escapeCsv(field: string | number): string {\n" +
@@ -809,6 +1697,78 @@ func TestSkipRegexLiteralDistinguishesDivision(t *testing.T) {
 	}
 }
 
+func TestParseStaticMessageExpression(t *testing.T) {
+	tests := []struct {
+		name string
+		src  string
+		want string
+		ok   bool
+	}{
+		{name: "string", src: `"Hello"`, want: "Hello", ok: true},
+		{name: "concat", src: `"Hello " + "world"`, want: "Hello world", ok: true},
+		{name: "mixed quotes", src: `'Hello ' + "world"`, want: "Hello world", ok: true},
+		{name: "template concat", src: "`Hello ` + \"world\"", want: "Hello world", ok: true},
+		{name: "as const", src: `"Hello" as const`, want: "Hello", ok: true},
+		{name: "parens", src: `("Hello " + "world")`, want: "Hello world", ok: true},
+		{name: "paren then static concat", src: `("Hello ") + "world"`, want: "Hello world", ok: true},
+		{name: "array", src: `["Hello ", "world"]`, want: "Hello world", ok: true},
+		{name: "array concat elements", src: `["Hello ", "wo" + "rld"]`, want: "Hello world", ok: true},
+		{name: "dynamic concat", src: `"Hello " + name`, ok: false},
+		{name: "paren then dynamic concat", src: `("Hello ") + name`, ok: false},
+		{name: "array then dynamic concat", src: `["Hello "] + name`, ok: false},
+		{name: "interpolated template", src: "`Hello ${name}`", ok: false},
+		{name: "empty array", src: `[]`, ok: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, _, ok := parseStaticMessageExpression(tt.src, 0, len(tt.src))
+			if ok != tt.ok || got != tt.want {
+				t.Fatalf("parseStaticMessageExpression(%q) = (%q, %t), want (%q, %t)",
+					tt.src, got, ok, tt.want, tt.ok)
+			}
+		})
+	}
+}
+
+func TestReadObjectPropertyKey(t *testing.T) {
+	tests := []struct {
+		name string
+		src  string
+		want string
+		ok   bool
+	}{
+		{name: "identifier", src: "title:", want: "title", ok: true},
+		{name: "quoted", src: `"0":`, want: "0", ok: true},
+		{name: "decimal", src: "0:", want: "0", ok: true},
+		{name: "multi-digit", src: "12:", want: "12", ok: true},
+		{name: "separator", src: "10_000:", want: "10_000", ok: true},
+		{name: "hex", src: "0x10:", want: "0x10", ok: true},
+		{name: "binary", src: "0b10:", want: "0b10", ok: true},
+		{name: "octal", src: "0o17:", want: "0o17", ok: true},
+		{name: "hex bigint", src: "0x10n:", want: "0x10n", ok: true},
+		{name: "bigint", src: "0n:", want: "0n", ok: true},
+		{name: "unicode", src: "标题:", want: "标题", ok: true},
+		{name: "unicode combining marks", src: "शीर्षक:", want: "शीर्षक", ok: true},
+		{name: "computed", src: "[Enum.Value]:", want: "", ok: true},
+		{name: "invalid", src: ":", want: "", ok: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, next, ok := readObjectPropertyKey(tt.src, 0)
+			wantNext := 0
+			if colon := strings.IndexByte(tt.src, ':'); colon >= 0 {
+				wantNext = colon
+			}
+			if got != tt.want || next != wantNext || ok != tt.ok {
+				t.Fatalf("readObjectPropertyKey(%q) = (%q, %d, %t), want (%q, %d, %t)",
+					tt.src, got, next, ok, tt.want, wantNext, tt.ok)
+			}
+		})
+	}
+}
+
 func TestSkipStringLiteralHandlesNestedTemplateLiterals(t *testing.T) {
 	src := "`outer ${`inner`} tail` ;"
 	got := skipStringLiteral(src, 0)
@@ -823,6 +1783,359 @@ func TestUnescapeJavaScriptStringSupportsHighByteHexEscapes(t *testing.T) {
 	if !bytes.Equal(got, want) {
 		t.Fatalf("unescaped bytes = %v, want %v", got, want)
 	}
+}
+
+func TestParseStaticStringLiteral(t *testing.T) {
+	tests := []struct {
+		name     string
+		src      string
+		index    int
+		want     string
+		wantNext int
+		wantOK   bool
+	}{
+		{name: "double quoted", src: `"hello"`, want: "hello", wantNext: 7, wantOK: true},
+		{name: "single quoted", src: `'hello'`, want: "hello", wantNext: 7, wantOK: true},
+		{name: "template literal", src: "`hello`", want: "hello", wantNext: 7, wantOK: true},
+		{name: "empty double quoted", src: `""`, want: "", wantNext: 2, wantOK: true},
+		{name: "escaped double quote", src: `"say \"hi\""`, want: `say "hi"`, wantNext: 12, wantOK: true},
+		{name: "escaped single quote", src: `'it\'s fine'`, want: "it's fine", wantNext: 12, wantOK: true},
+		{name: "escaped backtick", src: "`say \\`hi\\``", want: "say `hi`", wantNext: 12, wantOK: true},
+		{name: "escaped backslash before close", src: `"foo\\"`, want: `foo\`, wantNext: 7, wantOK: true},
+		{name: "double escaped backslash", src: `"\\\\"`, want: `\\`, wantNext: 6, wantOK: true},
+		{name: "newline escape", src: `"one\ntwo"`, want: "one\ntwo", wantNext: 10, wantOK: true},
+		{name: "tab return escapes", src: `"a\tb\rc"`, want: "a\tb\rc", wantNext: 9, wantOK: true},
+		{name: "unicode escape", src: `"em\u2014dash"`, want: "em\u2014dash", wantNext: 14, wantOK: true},
+		{name: "braced unicode escape", src: `"hi\u{1F600}"`, want: "hi\U0001F600", wantNext: 13, wantOK: true},
+		{name: "hex escape", src: `"\x41BC"`, want: "ABC", wantNext: 8, wantOK: true},
+		{name: "line continuation lf", src: "\"foo\\\nbar\"", want: "foobar", wantNext: 10, wantOK: true},
+		{name: "prefix then literal", src: `xx"hello"yy`, index: 2, want: "hello", wantNext: 9, wantOK: true},
+		{name: "unterminated", src: `"hello`, wantOK: false, wantNext: 6},
+		{name: "trailing backslash", src: `"hello\`, wantOK: false, wantNext: 7},
+		{name: "not a quote", src: `hello`, wantOK: false, wantNext: 0},
+		{name: "template interpolation rejected", src: "`hello ${name}`", wantOK: false, wantNext: 15},
+		{name: "escaped interpolation still rejected", src: "`hello \\${name}`", wantOK: false, wantNext: 16},
+		{name: "quoted key then more", src: `"id": "value"`, want: "id", wantNext: 4, wantOK: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, next, ok := parseStaticStringLiteral(tt.src, tt.index)
+			if ok != tt.wantOK || got != tt.want || next != tt.wantNext {
+				t.Fatalf("parseStaticStringLiteral(%q, %d) = (%q, %d, %t), want (%q, %d, %t)",
+					tt.src, tt.index, got, next, ok, tt.want, tt.wantNext, tt.wantOK)
+			}
+		})
+	}
+}
+
+func TestReadStringLiteralContentSkipsEscapedQuotes(t *testing.T) {
+	tests := []struct {
+		name     string
+		src      string
+		want     string
+		wantNext int
+		wantOK   bool
+	}{
+		{name: "plain", src: `"abc"`, want: "abc", wantNext: 5, wantOK: true},
+		{name: "escaped quote mid literal", src: `"ab\"cd"`, want: `ab\"cd`, wantNext: 8, wantOK: true},
+		{name: "escaped quote then more text", src: `"ab\"cd\"ef"`, want: `ab\"cd\"ef`, wantNext: 12, wantOK: true},
+		{name: "escaped backslash then closer", src: `"ab\\"`, want: `ab\\`, wantNext: 6, wantOK: true},
+		{name: "unterminated after escape", src: `"ab\"`, wantOK: false, wantNext: 5},
+		{name: "lone backslash at eof", src: `"ab\`, wantOK: false, wantNext: 4},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, next, ok := readStringLiteralContent(tt.src, 0)
+			if ok != tt.wantOK || got != tt.want || next != tt.wantNext {
+				t.Fatalf("readStringLiteralContent(%q) = (%q, %d, %t), want (%q, %d, %t)",
+					tt.src, got, next, ok, tt.want, tt.wantNext, tt.wantOK)
+			}
+		})
+	}
+}
+
+func TestReadStringLiteralContentDoesNotAllocateRemainingSource(t *testing.T) {
+	prefix := strings.Repeat("x", 1<<20)
+	src := prefix + `"hello\"world"`
+	index := len(prefix)
+
+	allocs := testing.AllocsPerRun(50, func() {
+		got, next, ok := readStringLiteralContent(src, index)
+		if !ok || got != `hello\"world` || next != len(src) {
+			t.Fatalf("readStringLiteralContent = (%q, %d, %t)", got, next, ok)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("allocs = %v, want 0 for escaped literal scan", allocs)
+	}
+}
+
+func TestUnescapeJavaScriptString(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{name: "plain", raw: "hello", want: "hello"},
+		{name: "empty", raw: "", want: ""},
+		{name: "quotes", raw: `say \"hi\"`, want: `say "hi"`},
+		{name: "backslash", raw: `a\\b`, want: `a\b`},
+		{name: "common escapes", raw: `\b\f\n\r\t\v`, want: "\b\f\n\r\t\v"},
+		{name: "literal quote chars", raw: "\\'\\\"\\`", want: "'\"`"},
+		{name: "unknown escape", raw: `\q`, want: "q"},
+		{name: "trailing backslash", raw: `abc\`, want: `abc\`},
+		{name: "hex", raw: `\x41`, want: "A"},
+		{name: "invalid hex", raw: `\xZZ`, want: "xZZ"},
+		{name: "unicode", raw: `\u0041`, want: "A"},
+		{name: "invalid unicode", raw: `\uZZZZ`, want: "uZZZZ"},
+		{name: "braced unicode", raw: `\u{2E}`, want: "."},
+		{name: "line continuation lf", raw: "foo\\\nbar", want: "foobar"},
+		{name: "line continuation cr", raw: "foo\\\rbar", want: "foobar"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := unescapeJavaScriptString(tt.raw); got != tt.want {
+				t.Fatalf("unescapeJavaScriptString(%q) = %q, want %q", tt.raw, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestUnescapeJavaScriptStringClonesPlainLiterals(t *testing.T) {
+	src := `prefix-PLAIN-suffix`
+	raw := src[7:12]
+	got := unescapeJavaScriptString(raw)
+	if got != "PLAIN" {
+		t.Fatalf("unescaped = %q, want PLAIN", got)
+	}
+	if stringSharesBacking(got, src) {
+		t.Fatalf("plain unescape still shares backing with source")
+	}
+}
+
+func TestParseJSXAttributeValue(t *testing.T) {
+	tests := []struct {
+		name    string
+		src     string
+		want    string
+		wantOK  bool
+		wantErr bool
+	}{
+		{name: "double quoted", src: `"hello"`, want: "hello", wantOK: true},
+		{name: "single quoted", src: `'hello'`, want: "hello", wantOK: true},
+		{name: "html entity", src: `"Tom &amp; Jerry"`, want: "Tom & Jerry", wantOK: true},
+		{name: "numeric entity", src: `"&#39;quoted&#39;"`, want: "'quoted'", wantOK: true},
+		{name: "ampersand without entity", src: `"A & B"`, want: "A & B", wantOK: true},
+		{name: "expression string", src: `{"hello"}`, want: "hello", wantOK: true},
+		{name: "expression escaped", src: `{"say \"hi\""}`, want: `say "hi"`, wantOK: true},
+		{name: "non-static expression", src: `{name}`, wantOK: false},
+		{name: "unterminated quote", src: `"hello`, wantErr: true},
+		{name: "unterminated expression", src: `{"hello"`, wantErr: true},
+		{name: "empty quoted", src: `""`, want: "", wantOK: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, _, ok, err := parseJSXAttributeValue(tt.src, 0, len(tt.src), true)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got (%q, %t)", got, ok)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseJSXAttributeValue: %v", err)
+			}
+			if ok != tt.wantOK || got != tt.want {
+				t.Fatalf("parseJSXAttributeValue(%q) = (%q, %t), want (%q, %t)",
+					tt.src, got, ok, tt.want, tt.wantOK)
+			}
+		})
+	}
+}
+
+func TestParseJSXAttributeValueClonesPlainQuotedText(t *testing.T) {
+	src := `xx"plain"yy`
+	got, end, ok, err := parseJSXAttributeValue(src, 2, len(src), true)
+	if err != nil {
+		t.Fatalf("parseJSXAttributeValue: %v", err)
+	}
+	if !ok || got != "plain" || end != 9 {
+		t.Fatalf("parseJSXAttributeValue = (%q, %d, %t)", got, end, ok)
+	}
+	if stringSharesBacking(got, src) {
+		t.Fatalf("plain JSX attribute still shares backing with source")
+	}
+}
+
+func TestExtractedMessagesDoNotRetainSourceBacking(t *testing.T) {
+	src := `
+formatMessage({
+  id: "plain.id",
+  defaultMessage: "Plain text",
+  description: "Plain description",
+});
+
+formatMessage({
+  id: "escaped.id",
+  defaultMessage: "Say \"hello\"",
+  description: "Line one\nand two",
+});
+`
+	src += strings.Repeat("// padding keeps the source buffer large\n", 256)
+	src += `
+<FormattedMessage
+  id="jsx.plain"
+  defaultMessage="JSX plain"
+  description="JSX description"
+/>
+<FormattedMessage
+  id="jsx.entity"
+  defaultMessage="Tom &amp; Jerry"
+  description="Names"
+/>
+`
+
+	messages, err := extractMessagesFromReactIntlSource(src, "retain.tsx")
+	if err != nil {
+		t.Fatalf("extractMessagesFromReactIntlSource: %v", err)
+	}
+	if got, want := len(messages), 4; got != want {
+		t.Fatalf("message count = %d, want %d", got, want)
+	}
+
+	for _, message := range messages {
+		for _, field := range []struct {
+			name  string
+			value string
+		}{
+			{"id", message.ID},
+			{"defaultMessage", message.DefaultMessage},
+			{"description", message.Description},
+		} {
+			if stringSharesBacking(field.value, src) {
+				t.Fatalf("message %q field %s %q still shares backing with source",
+					message.ID, field.name, field.value)
+			}
+		}
+	}
+}
+
+func TestExtractMessagesFromEscapedStringLiterals(t *testing.T) {
+	src := `
+formatMessage({
+  id: "escaped.quotes",
+  defaultMessage: "Say \"hello\" and 'bye'",
+  description: "Quoted copy",
+});
+
+formatMessage({
+  id: "escaped.unicode",
+  defaultMessage: "Range\u2014end",
+  description: "Dash copy",
+});
+
+formatMessage({
+  id: 'escaped.newline',
+  defaultMessage: 'Line one\nLine two',
+});
+
+formatMessage({
+  id: "escaped.backslash",
+  defaultMessage: "C:\\Users\\name",
+});
+`
+	messages, err := extractMessagesFromReactIntlSource(src, "escaped.ts")
+	if err != nil {
+		t.Fatalf("extractMessagesFromReactIntlSource: %v", err)
+	}
+
+	got := map[string]extractMessage{}
+	for _, message := range messages {
+		got[message.ID] = message
+	}
+
+	want := map[string]extractCatalogMessage{
+		"escaped.quotes": {
+			DefaultMessage: `Say "hello" and 'bye'`,
+			Description:    "Quoted copy",
+		},
+		"escaped.unicode": {
+			DefaultMessage: "Range\u2014end",
+			Description:    "Dash copy",
+		},
+		"escaped.newline": {
+			DefaultMessage: "Line one\nLine two",
+		},
+		"escaped.backslash": {
+			DefaultMessage: `C:\Users\name`,
+		},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("message count = %d, want %d; ids=%v", len(got), len(want), got)
+	}
+	for id, wantMessage := range want {
+		gotMessage, ok := got[id]
+		if !ok {
+			t.Fatalf("missing message %q", id)
+		}
+		if gotMessage.DefaultMessage != wantMessage.DefaultMessage ||
+			gotMessage.Description != wantMessage.Description {
+			t.Fatalf("message %q = {%q, %q}, want {%q, %q}",
+				id, gotMessage.DefaultMessage, gotMessage.Description,
+				wantMessage.DefaultMessage, wantMessage.Description)
+		}
+	}
+}
+
+func TestExtractMessagesFromJSXAttributeEntities(t *testing.T) {
+	src := `
+<FormattedMessage
+  id="jsx.entities"
+  defaultMessage="Tom &amp; Jerry"
+  description="Cartoon names"
+/>
+<FormattedMessage
+  id={"jsx.expression"}
+  defaultMessage={"Say \"hello\""}
+  description={'Single quoted'}
+/>
+`
+	messages, err := extractMessagesFromReactIntlSource(src, "jsx-attrs.tsx")
+	if err != nil {
+		t.Fatalf("extractMessagesFromReactIntlSource: %v", err)
+	}
+
+	got := map[string]extractMessage{}
+	for _, message := range messages {
+		got[message.ID] = message
+	}
+
+	if got, want := len(got), 2; got != want {
+		t.Fatalf("message count = %d, want %d", got, want)
+	}
+	if message := got["jsx.entities"]; message.DefaultMessage != "Tom & Jerry" || message.Description != "Cartoon names" {
+		t.Fatalf("jsx.entities = {%q, %q}", message.DefaultMessage, message.Description)
+	}
+	if message := got["jsx.expression"]; message.DefaultMessage != `Say "hello"` || message.Description != "Single quoted" {
+		t.Fatalf("jsx.expression = {%q, %q}", message.DefaultMessage, message.Description)
+	}
+}
+
+func stringSharesBacking(value, src string) bool {
+	if len(value) == 0 || len(src) == 0 {
+		return false
+	}
+
+	valueStart := uintptr(unsafe.Pointer(unsafe.StringData(value)))
+	srcStart := uintptr(unsafe.Pointer(unsafe.StringData(src)))
+	srcEnd := srcStart + uintptr(len(src))
+	valueEnd := valueStart + uintptr(len(value))
+
+	return valueStart < srcEnd && srcStart < valueEnd
 }
 
 func TestExtractCommandSkipsFilesWithExtractionErrors(t *testing.T) {
@@ -915,4 +2228,28 @@ func decodeExtractTestCatalog(t *testing.T, content []byte) map[string]extractCa
 	}
 
 	return catalog
+}
+
+func assertExtractTestCatalog(t *testing.T, out *bytes.Buffer, want map[string]extractCatalogMessage) {
+	t.Helper()
+
+	got := decodeExtractTestCatalog(t, out.Bytes())
+	if len(got) != len(want) {
+		t.Fatalf("message count = %d, want %d; output=%s", len(got), len(want), out.String())
+	}
+	for id, wantMessage := range want {
+		gotMessage, ok := got[id]
+		if !ok {
+			t.Fatalf("missing message %q in output=%s", id, out.String())
+		}
+		if gotMessage != wantMessage {
+			t.Fatalf("message %q = %#v, want %#v", id, gotMessage, wantMessage)
+		}
+	}
+	if strings.Contains(out.String(), `"description": ""`) {
+		t.Fatalf("output should omit empty descriptions: %s", out.String())
+	}
+	if strings.Contains(out.String(), `"id":`) {
+		t.Fatalf("formatjs catalog should use ids as keys: %s", out.String())
+	}
 }

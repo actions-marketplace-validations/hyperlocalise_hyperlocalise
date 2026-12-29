@@ -17,6 +17,9 @@ import type {
   githubInstallations,
   glossaries,
   memories,
+  spellcheckDictionaries,
+  spellcheckDictionaryWords,
+  projectSpellcheckDictionaries,
   jobs,
   jobKindEnum,
   jobStatusEnum,
@@ -32,10 +35,6 @@ import type {
   providerSyncRunKindEnum,
   providerSyncRuns,
   providerSyncRunStatusEnum,
-  providerWebhookEventProcessingStatusEnum,
-  providerWebhookEvents,
-  providerWebhookSubscriptionStatusEnum,
-  providerWebhookSubscriptions,
   repositorySourceFiles,
   repositorySourceFileVersions,
   translationJobDetails,
@@ -48,15 +47,37 @@ import type {
   inboxItems,
   interactionRepositorySessions,
   interactionMessages,
+  slackConnectInvites,
   connectors,
   tmsLinks,
+  glossaryImportRuns,
+  glossaryImportReportEntries,
+  glossaryHistoryEvents,
+  otaDistributionFormatEnum,
+  otaReleaseStatusEnum,
+  organizationCdnDestinations,
+  otaDistributions,
+  otaExperimentBindings,
+  otaReleases,
 } from "@/lib/database/schema";
 
 export type Glossary = typeof glossaries.$inferSelect;
 export type NewGlossary = typeof glossaries.$inferInsert;
+export type GlossaryImportRun = typeof glossaryImportRuns.$inferSelect;
+export type NewGlossaryImportRun = typeof glossaryImportRuns.$inferInsert;
+export type GlossaryImportReportEntry = typeof glossaryImportReportEntries.$inferSelect;
+export type NewGlossaryImportReportEntry = typeof glossaryImportReportEntries.$inferInsert;
+export type GlossaryHistoryEvent = typeof glossaryHistoryEvents.$inferSelect;
+export type NewGlossaryHistoryEvent = typeof glossaryHistoryEvents.$inferInsert;
 
 export type Memory = typeof memories.$inferSelect;
 export type NewMemory = typeof memories.$inferInsert;
+
+export type SpellcheckDictionary = typeof spellcheckDictionaries.$inferSelect;
+export type NewSpellcheckDictionary = typeof spellcheckDictionaries.$inferInsert;
+export type SpellcheckDictionaryWord = typeof spellcheckDictionaryWords.$inferSelect;
+export type NewSpellcheckDictionaryWord = typeof spellcheckDictionaryWords.$inferInsert;
+export type ProjectSpellcheckDictionary = typeof projectSpellcheckDictionaries.$inferSelect;
 
 export type Project = typeof projects.$inferSelect;
 export type NewProject = typeof projects.$inferInsert;
@@ -97,14 +118,6 @@ export type ProviderSyncIntent = typeof providerSyncIntents.$inferSelect;
 export type NewProviderSyncIntent = typeof providerSyncIntents.$inferInsert;
 export type ProviderSyncIntentCause = (typeof providerSyncIntentCauseEnum.enumValues)[number];
 export type ProviderSyncIntentStatus = (typeof providerSyncIntentStatusEnum.enumValues)[number];
-export type ProviderWebhookSubscription = typeof providerWebhookSubscriptions.$inferSelect;
-export type NewProviderWebhookSubscription = typeof providerWebhookSubscriptions.$inferInsert;
-export type ProviderWebhookSubscriptionStatus =
-  (typeof providerWebhookSubscriptionStatusEnum.enumValues)[number];
-export type ProviderWebhookEvent = typeof providerWebhookEvents.$inferSelect;
-export type NewProviderWebhookEvent = typeof providerWebhookEvents.$inferInsert;
-export type ProviderWebhookEventProcessingStatus =
-  (typeof providerWebhookEventProcessingStatusEnum.enumValues)[number];
 export type Team = typeof teams.$inferSelect;
 export type NewTeam = typeof teams.$inferInsert;
 export type TeamMembership = typeof teamMemberships.$inferSelect;
@@ -121,7 +134,19 @@ export type InteractionRepositorySession = typeof interactionRepositorySessions.
 export type NewInteractionRepositorySession = typeof interactionRepositorySessions.$inferInsert;
 export type InteractionMessage = typeof interactionMessages.$inferSelect;
 export type NewInteractionMessage = typeof interactionMessages.$inferInsert;
+export type SlackConnectInvite = typeof slackConnectInvites.$inferSelect;
+export type NewSlackConnectInvite = typeof slackConnectInvites.$inferInsert;
 export type Connector = typeof connectors.$inferSelect;
 export type NewConnector = typeof connectors.$inferInsert;
 export type TmsLink = typeof tmsLinks.$inferSelect;
 export type NewTmsLink = typeof tmsLinks.$inferInsert;
+export type OrganizationCdnDestination = typeof organizationCdnDestinations.$inferSelect;
+export type NewOrganizationCdnDestination = typeof organizationCdnDestinations.$inferInsert;
+export type OtaDistribution = typeof otaDistributions.$inferSelect;
+export type NewOtaDistribution = typeof otaDistributions.$inferInsert;
+export type OtaRelease = typeof otaReleases.$inferSelect;
+export type NewOtaRelease = typeof otaReleases.$inferInsert;
+export type OtaDistributionFormat = (typeof otaDistributionFormatEnum.enumValues)[number];
+export type OtaExperimentBinding = typeof otaExperimentBindings.$inferSelect;
+export type NewOtaExperimentBinding = typeof otaExperimentBindings.$inferInsert;
+export type OtaReleaseStatus = (typeof otaReleaseStatusEnum.enumValues)[number];

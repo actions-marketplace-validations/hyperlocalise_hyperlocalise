@@ -36,6 +36,8 @@ type LocalStore interface {
 	ReadSnapshot(ctx context.Context, req LocalReadRequest) (storage.CatalogSnapshot, error)
 	ApplyPull(ctx context.Context, plan ApplyPullPlan) (ApplyResult, error)
 	BuildPushSnapshot(ctx context.Context, req LocalReadRequest) (storage.CatalogSnapshot, error)
+	// RecordSynced remembers that the TMS has these entries as they are in the local file.
+	RecordSynced(ctx context.Context, entries []storage.Entry) error
 }
 
 type Service struct {
@@ -88,12 +90,17 @@ func (s *Service) Pull(ctx context.Context, in PullInput) (Report, error) {
 		return Report{}, fmt.Errorf("read local snapshot: %w", err)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return Report{}, err
+	}
 	remoteResult, err := in.Adapter.Pull(ctx, in.Request)
 	if err != nil {
 		return Report{}, fmt.Errorf("pull remote snapshot: %w", err)
 	}
 
-	report := buildPullReport(localSnapshot, remoteResult.Snapshot, in.Options)
+	normal := normalText(in.Adapter)
+	keepLocalSpelling(normal, localSnapshot.Entries, remoteResult.Snapshot.Entries)
+	report := buildPullReport(localSnapshot, remoteResult.Snapshot, in.Options, normal)
 	report.Action = "pull"
 	report.Warnings = append(report.Warnings, remoteResult.Warnings...)
 
@@ -105,14 +112,18 @@ func (s *Service) Pull(ctx context.Context, in PullInput) (Report, error) {
 		return report, nil
 	}
 
+	if err := ctx.Err(); err != nil {
+		return report, err
+	}
 	apply, err := in.Local.ApplyPull(ctx, ApplyPullPlan{
-		Creates: report.Creates,
-		Updates: report.Updates,
+		Creates: withSyncedHash(report.Creates, normal),
+		Updates: withSyncedHash(report.Updates, normal),
 	})
 	if err != nil {
 		return report, fmt.Errorf("apply pull plan: %w", err)
 	}
 	report.Applied = apply.Applied
+	s.recordSynced(ctx, in.Local, withSyncedHash(pushedEntries(localSnapshot, report.Unchanged, nil), normal), &report)
 
 	return report, nil
 }
@@ -123,6 +134,9 @@ func (s *Service) Push(ctx context.Context, in PushInput) (Report, error) {
 		return Report{}, fmt.Errorf("build local push snapshot: %w", err)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return Report{}, err
+	}
 	remoteResult, err := in.Adapter.Pull(ctx, storage.PullRequest{
 		Locales:     in.Read.Locales,
 		KeyPrefixes: in.Read.KeyPrefixes,
@@ -131,7 +145,9 @@ func (s *Service) Push(ctx context.Context, in PushInput) (Report, error) {
 		return Report{}, fmt.Errorf("pull remote baseline: %w", err)
 	}
 
-	report, pushReq := buildPushReport(localSnapshot, remoteResult.Snapshot, in.Options)
+	normal := normalText(in.Adapter)
+	keepLocalSpelling(normal, localSnapshot.Entries, remoteResult.Snapshot.Entries)
+	report, pushReq := buildPushReport(localSnapshot, remoteResult.Snapshot, in.Options, normal)
 	report.Action = "push"
 	report.Warnings = append(report.Warnings, remoteResult.Warnings...)
 	if len(pushReq.Entries) > 0 && !in.Adapter.Capabilities().SupportsVersions {
@@ -144,10 +160,17 @@ func (s *Service) Push(ctx context.Context, in PushInput) (Report, error) {
 	if in.Options.FailOnConflict && len(report.Conflicts) > 0 {
 		return report, fmt.Errorf("push conflicts detected: %d", len(report.Conflicts))
 	}
-	if in.Options.DryRun || len(pushReq.Entries) == 0 {
+	if in.Options.DryRun {
+		return report, nil
+	}
+	if len(pushReq.Entries) == 0 {
+		s.recordSynced(ctx, in.Local, withSyncedHash(pushedEntries(localSnapshot, report.Unchanged, nil), normal), &report)
 		return report, nil
 	}
 
+	if err := ctx.Err(); err != nil {
+		return report, err
+	}
 	pushResult, err := in.Adapter.Push(ctx, pushReq)
 	report.Applied = append(report.Applied, pushResult.Applied...)
 	report.Skipped = append(report.Skipped, pushResult.Skipped...)
@@ -165,11 +188,30 @@ func (s *Service) Push(ctx context.Context, in PushInput) (Report, error) {
 	if len(verifyConflicts) > 0 {
 		return report, fmt.Errorf("post-push verification detected %d conflict(s)", len(verifyConflicts))
 	}
+	verified := report.Applied
+	if len(verifyWarnings) > 0 {
+		verified = nil
+	}
+	s.recordSynced(ctx, in.Local, withSyncedHash(pushedEntries(localSnapshot, report.Unchanged, verified), normal), &report)
 
 	return report, nil
 }
 
-func buildPullReport(local, remote storage.CatalogSnapshot, opts PullOptions) Report {
+// recordSynced only warns when it fails: the sync itself is done, and the next one asks about a
+// difference instead of settling it.
+func (s *Service) recordSynced(ctx context.Context, local LocalStore, entries []storage.Entry, report *Report) {
+	if len(entries) == 0 {
+		return
+	}
+	if err := local.RecordSynced(ctx, entries); err != nil {
+		report.Warnings = append(report.Warnings, storage.Warning{
+			Code:    "sync_state_not_saved",
+			Message: fmt.Sprintf("could not save what was synced: %v", err),
+		})
+	}
+}
+
+func buildPullReport(local, remote storage.CatalogSnapshot, opts PullOptions, normal func(string) string) Report {
 	localIndex := indexEntries(local.Entries)
 	remoteIndex := indexEntries(remote.Entries)
 	report := Report{}
@@ -186,7 +228,7 @@ func buildPullReport(local, remote storage.CatalogSnapshot, opts PullOptions) Re
 			continue
 		}
 
-		conflict, update := decidePullDiff(localEntry, remoteEntry, opts)
+		conflict, update := decidePullDiff(localEntry, remoteEntry, opts, normal)
 		if conflict != nil {
 			report.Conflicts = append(report.Conflicts, *conflict)
 			continue
@@ -219,7 +261,7 @@ func buildPullReport(local, remote storage.CatalogSnapshot, opts PullOptions) Re
 	return report
 }
 
-func buildPushReport(local, remote storage.CatalogSnapshot, opts PushOptions) (Report, storage.PushRequest) {
+func buildPushReport(local, remote storage.CatalogSnapshot, opts PushOptions, normal func(string) string) (Report, storage.PushRequest) {
 	localIndex := indexEntries(local.Entries)
 	remoteIndex := indexEntries(remote.Entries)
 	report := Report{}
@@ -255,6 +297,32 @@ func buildPushReport(local, remote storage.CatalogSnapshot, opts PushOptions) (R
 			continue
 		}
 
+		if changedSinceSync(localEntry.SyncedHash, normal(remoteEntry.Value)) && !opts.ForceConflicts {
+			report.Conflicts = append(report.Conflicts, storage.Conflict{
+				ID:          id,
+				Reason:      conflictReasonRemoteChanged,
+				LocalValue:  localEntry.Value,
+				RemoteValue: remoteEntry.Value,
+				LocalState:  localEntry.Provenance.State,
+				RemoteState: remoteEntry.Provenance.State,
+			})
+			continue
+		}
+
+		if isUnknownProvenance(localEntry.Provenance) {
+			if !opts.ForceConflicts {
+				report.Conflicts = append(report.Conflicts, storage.Conflict{
+					ID:          id,
+					Reason:      conflictReasonUnknownProvenance,
+					LocalValue:  localEntry.Value,
+					RemoteValue: remoteEntry.Value,
+					LocalState:  localEntry.Provenance.State,
+					RemoteState: remoteEntry.Provenance.State,
+				})
+				continue
+			}
+		}
+
 		if strings.EqualFold(localEntry.Provenance.State, storage.StateDraft) &&
 			strings.EqualFold(remoteEntry.Provenance.State, storage.StateCurated) {
 			if !opts.ForceConflicts {
@@ -279,7 +347,13 @@ func buildPushReport(local, remote storage.CatalogSnapshot, opts PushOptions) (R
 	return report, pushReq
 }
 
-func decidePullDiff(localEntry, remoteEntry storage.Entry, opts PullOptions) (*storage.Conflict, *storage.Entry) {
+func decidePullDiff(localEntry, remoteEntry storage.Entry, opts PullOptions, normal func(string) string) (*storage.Conflict, *storage.Entry) {
+	// Nobody touched the local text since the last sync, so there is nothing to lose.
+	if onlyRemoteChanged(localEntry, remoteEntry, normal) {
+		update := markRemoteCurated(remoteEntry)
+		return nil, &update
+	}
+
 	localState := strings.ToLower(strings.TrimSpace(localEntry.Provenance.State))
 	localOrigin := strings.ToLower(strings.TrimSpace(localEntry.Provenance.Origin))
 
@@ -292,6 +366,19 @@ func decidePullDiff(localEntry, remoteEntry storage.Entry, opts PullOptions) (*s
 		return &storage.Conflict{
 			ID:          localEntry.ID(),
 			Reason:      "curated_value_mismatch",
+			LocalValue:  localEntry.Value,
+			RemoteValue: remoteEntry.Value,
+			LocalState:  localEntry.Provenance.State,
+			RemoteState: storage.StateCurated,
+		}, nil
+	}
+
+	// Flat JSON without a sidecar is OriginUnknown. Conflict instead of silently
+	// overwriting handwritten local values on first TMS pull.
+	if isUnknownProvenance(localEntry.Provenance) {
+		return &storage.Conflict{
+			ID:          localEntry.ID(),
+			Reason:      conflictReasonUnknownProvenance,
 			LocalValue:  localEntry.Value,
 			RemoteValue: remoteEntry.Value,
 			LocalState:  localEntry.Provenance.State,
@@ -316,6 +403,11 @@ func decidePullDiff(localEntry, remoteEntry storage.Entry, opts PullOptions) (*s
 
 	update := markRemoteCurated(remoteEntry)
 	return nil, &update
+}
+
+func isUnknownProvenance(p storage.EntryProvenance) bool {
+	origin := strings.ToLower(strings.TrimSpace(p.Origin))
+	return origin == "" || origin == storage.OriginUnknown
 }
 
 func markRemoteCurated(entry storage.Entry) storage.Entry {
@@ -361,7 +453,10 @@ func verifyAppliedEntries(ctx context.Context, adapter storage.StorageAdapter, p
 		return nil, nil
 	}
 
-	verifyResult, err := adapter.Pull(ctx, storage.PullRequest{EntryIDs: append([]storage.EntryID(nil), applied...)})
+	verifyResult, err := adapter.Pull(ctx, storage.PullRequest{
+		EntryIDs: append([]storage.EntryID(nil), applied...),
+		Locales:  localesFromEntryIDs(applied),
+	})
 	if err != nil {
 		return nil, []storage.Warning{{
 			Code:    "post_push_verify_failed",
@@ -369,6 +464,7 @@ func verifyAppliedEntries(ctx context.Context, adapter storage.StorageAdapter, p
 		}}
 	}
 
+	keepLocalSpelling(normalText(adapter), pushedEntries, verifyResult.Snapshot.Entries)
 	pushedByID := make(map[storage.EntryID]storage.Entry, len(pushedEntries))
 	for _, entry := range pushedEntries {
 		pushedByID[entry.ID()] = entry
@@ -403,4 +499,22 @@ func verifyAppliedEntries(ctx context.Context, adapter storage.StorageAdapter, p
 	}
 
 	return conflicts, nil
+}
+
+func localesFromEntryIDs(ids []storage.EntryID) []string {
+	seen := make(map[string]struct{}, len(ids))
+	locales := make([]string, 0, len(ids))
+	for _, id := range ids {
+		locale := strings.TrimSpace(id.Locale)
+		if locale == "" {
+			continue
+		}
+		if _, ok := seen[locale]; ok {
+			continue
+		}
+		seen[locale] = struct{}{}
+		locales = append(locales, locale)
+	}
+	slices.Sort(locales)
+	return locales
 }

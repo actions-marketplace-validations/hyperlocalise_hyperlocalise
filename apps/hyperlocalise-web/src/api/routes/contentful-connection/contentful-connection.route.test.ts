@@ -15,6 +15,14 @@ import "dotenv/config";
 import { testClient } from "hono/testing";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
+// Activity events go to SQS; keep route tests off the network.
+vi.mock("@/lib/activity-log/integration-events", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/activity-log/integration-events")>()),
+  enqueueIntegrationConnectedActivity: vi.fn(async () => undefined),
+  enqueueIntegrationCredentialRotatedActivity: vi.fn(async () => undefined),
+  enqueueIntegrationDisconnectedActivity: vi.fn(async () => undefined),
+}));
+
 import type { ContentfulSpaceDiscovery } from "@/lib/contentful/types";
 
 const mocks = vi.hoisted(() => ({
@@ -40,11 +48,16 @@ vi.mock("@/lib/contentful/discover-contentful-space", () => ({
 }));
 
 import { createApp } from "@/api/app";
+import type { AppType } from "@/api/typed-app";
 import { createAuthTestFixture } from "@/api/test-auth.fixture";
+import {
+  createContentfulConnection,
+  listContentfulConnections,
+} from "@/lib/contentful/connections";
 import { db } from "@/lib/database/client";
 import { err, ok } from "@/lib/primitives/result/results";
 
-const client = testClient(createApp());
+const client = testClient<AppType>(createApp());
 const fixture = createAuthTestFixture();
 
 const successfulDiscovery: ContentfulSpaceDiscovery = {
@@ -257,6 +270,53 @@ describe("contentfulConnectionRoutes", () => {
       error: "contentful_discovery_invalid_credentials",
       message: "Contentful rejected the Management API token.",
     });
+  });
+
+  it("saves nothing when Contentful refuses a new token", async () => {
+    const identity = fixture.createWorkosIdentityWithRole("admin");
+    const headers = await fixture.authHeadersFor(identity);
+    const organizationSlug = identity.organization.slug ?? "missing-slug";
+    const organizationId = globalThis.__testApiAuthContext!.organization.localOrganizationId;
+    const connections = client.api.orgs[":organizationSlug"]["contentful-connections"];
+    const { connection } = await createContentfulConnection({
+      organizationId,
+      userId: globalThis.__testApiAuthContext!.user.localUserId,
+      displayName: "Help articles",
+      spaceId: "space-id",
+      environmentId: "master",
+      contentTypeIds: [],
+      fieldConfig: { fieldMode: "auto" },
+      accessToken: "cma_working_token",
+    });
+    mocks.discoverContentfulSpaceMock.mockResolvedValue(
+      err({ code: "contentful_discovery_invalid_credentials", message: "Refused." }),
+    );
+
+    const created = await connections.$post(
+      {
+        param: { organizationSlug },
+        json: {
+          displayName: "Second",
+          spaceId: "other-space",
+          environmentId: "master",
+          contentTypeIds: [],
+          fieldConfig: { fieldMode: "auto", overwriteDraftLocales: false },
+          enabled: true,
+          accessToken: "cma_wrong_token",
+        },
+      },
+      { headers },
+    );
+    const updated = await connections[":connectionId"].$patch(
+      {
+        param: { organizationSlug, connectionId: connection.id },
+        json: { accessToken: "cma_wrong_token" },
+      },
+      { headers },
+    );
+
+    expect([created.status, updated.status]).toEqual([401, 401]);
+    await expect(listContentfulConnections({ organizationId })).resolves.toEqual([connection]);
   });
 
   it("includes Contentful status details for unexpected discovery failures", async () => {

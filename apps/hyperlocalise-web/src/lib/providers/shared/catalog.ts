@@ -13,6 +13,7 @@
 import { z } from "zod";
 
 import type { LlmProvider } from "@/lib/database/types";
+import { curatedOpenAiNativeModels } from "@/lib/providers/shared/vercel-ai-gateway-openai-models";
 
 export const curatedLlmProviders = [
   "openai",
@@ -27,21 +28,14 @@ export const llmProviderSchema = z.enum(curatedLlmProviders);
 export const llmProviderContentEditoralog = {
   openai: {
     label: "OpenAI",
-    models: [
-      "gpt-5.6-sol",
-      "gpt-5.6-terra",
-      "gpt-5.6-luna",
-      "gpt-5.5",
-      "gpt-5.5-pro",
-      "gpt-5.4",
-      "gpt-5.4-mini",
-      "gpt-5.4-nano",
-      "gpt-5.4-pro",
-    ],
+    models: curatedOpenAiNativeModels,
   },
   anthropic: {
     label: "Anthropic",
     models: [
+      "claude-opus-5-5",
+      "claude-opus-5",
+      "claude-sonnet-5",
       "claude-sonnet-4-6",
       "claude-opus-4-8",
       "claude-opus-4-7",
@@ -54,7 +48,15 @@ export const llmProviderContentEditoralog = {
   gemini: {
     label: "Gemini",
     models: [
+      "gemini-4-neon",
+      "gemini-4-carbon",
+      "gemini-4-argon",
+      "gemini-4-hydrogen",
+      "gemini-3.8-flash",
+      "gemini-3.7-flash",
+      "gemini-3.6-flash",
       "gemini-3.5-flash",
+      "gemini-3.5-flash-lite",
       "gemini-3.1-pro-preview",
       "gemini-3.1-flash-lite",
       "gemini-3-flash",
@@ -80,6 +82,17 @@ export const defaultModelByProvider = Object.fromEntries(
     config.models[0],
   ]),
 ) as Record<LlmProvider, string>;
+
+/**
+ * Providers whose catalog models all take image input. Groq's Llama models and Mistral's are
+ * treated as text only: a request with an image part fails there.
+ */
+const imageInputProviders = new Set<LlmProvider>(["openai", "anthropic", "gemini"]);
+
+/** Whether a workspace's own model (BYOK) can be sent an image, such as a bound screenshot. */
+export function providerModelAcceptsImages(provider: LlmProvider, model: string) {
+  return imageInputProviders.has(provider) && isSupportedModelForProvider(provider, model);
+}
 
 export function isSupportedModelForProvider(provider: LlmProvider, model: string) {
   return (llmProviderContentEditoralog[provider].models as readonly string[]).includes(model);

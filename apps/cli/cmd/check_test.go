@@ -60,6 +60,93 @@ func TestCheckCommandPrefixIDAlignsSourceAndTargetKeys(t *testing.T) {
 	}
 }
 
+func TestCheckCommandResolvesPathsRelativeToConfigDirectory(t *testing.T) {
+	repoRoot := t.TempDir()
+	projectDir := filepath.Join(repoRoot, "nested-app")
+	configPath := filepath.Join(projectDir, "i18n.jsonc")
+	sourcePath := filepath.Join(projectDir, "src", "locales", "en", "common.json")
+	targetPath := filepath.Join(projectDir, "src", "locales", "fr", "common.json")
+
+	if err := os.MkdirAll(filepath.Dir(sourcePath), 0o755); err != nil {
+		t.Fatalf("create source dir: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
+		t.Fatalf("create target dir: %v", err)
+	}
+	if err := os.WriteFile(sourcePath, []byte(`{"hello":"Hello"}`), 0o600); err != nil {
+		t.Fatalf("write source file: %v", err)
+	}
+	if err := os.WriteFile(targetPath, []byte(`{"hello":"Bonjour"}`), 0o600); err != nil {
+		t.Fatalf("write target file: %v", err)
+	}
+	writeCheckConfigWithMappings(t, configPath, []checkConfigMapping{
+		{source: "src/locales/en/common.json", target: "src/locales/fr/common.json"},
+	}, []string{"fr"})
+
+	otherCWD := t.TempDir()
+	t.Chdir(otherCWD)
+
+	cmd := newRootCmd("")
+	out := bytes.NewBuffer(nil)
+	cmd.SetOut(out)
+	cmd.SetErr(out)
+	cmd.SetArgs([]string{"check", "--config", configPath})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("check command from repo root with nested config: %v", err)
+	}
+	if !strings.Contains(out.String(), "No problems.") {
+		t.Fatalf("expected no-findings stylish output, got %q", out.String())
+	}
+}
+
+func TestCheckDiffStdinMatchesConfigRelativeSourcePaths(t *testing.T) {
+	configPath, _, targetPath := setupNestedConfigLocaleProject(t)
+	if err := os.WriteFile(targetPath, []byte("{\n  \"hello\": \"\"\n}\n"), 0o600); err != nil {
+		t.Fatalf("write target file: %v", err)
+	}
+
+	otherCWD := t.TempDir()
+	t.Chdir(otherCWD)
+
+	report := executeCheckJSON(t, configPath, unifiedDiffForPath("src/locales/fr/common.json", `@@ -1,3 +1,3 @@
+ {
+-  "hello": "Bonjour"
++  "hello": ""
+ }
+`), "--diff-stdin", "--no-fail", "--check", checkNotLocalized)
+
+	if len(report.Findings) != 1 || report.Findings[0].Key != "hello" {
+		t.Fatalf("expected diff-stdin to match config-relative target path, got %+v", report.Findings)
+	}
+}
+
+func TestCheckCommandWithoutFindingsWritesEmptyListInJSON(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "i18n.jsonc")
+	sourcePath := filepath.Join(dir, "en.json")
+	targetPath := filepath.Join(dir, "fr.json")
+	for _, path := range []string{sourcePath, targetPath} {
+		if err := os.WriteFile(path, []byte(`{"title":"Menu 1"}`), 0o600); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+	}
+	writeCheckConfig(t, configPath, sourcePath, targetPath, []string{"fr"})
+
+	cmd := newRootCmd("")
+	out := bytes.NewBuffer(nil)
+	cmd.SetOut(out)
+	cmd.SetErr(out)
+	cmd.SetArgs([]string{"check", "--config", configPath, "--check", checkNotLocalized, "--format", "json"})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("check command: %v\noutput=%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), `"findings": []`) {
+		t.Fatalf("expected an empty list of findings, got %s", out.String())
+	}
+}
+
 func TestCheckCommandWithoutPrefixIDReportsPrefixedSourceMismatch(t *testing.T) {
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "i18n.jsonc")
@@ -652,6 +739,151 @@ func TestCheckCommandJSONReportIncludesDefaultFindings(t *testing.T) {
 	}
 }
 
+func TestCheckCommandRecognizesINIFiles(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "i18n.jsonc")
+	sourcePath := filepath.Join(dir, "locales", "en-US", "messages.ini")
+	targetPath := filepath.Join(dir, "locales", "fr-FR", "messages.ini")
+
+	for _, path := range []string{sourcePath, targetPath} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatalf("create dir for %s: %v", path, err)
+		}
+	}
+	if err := os.WriteFile(sourcePath, []byte("[Home]\nwelcome.message=Hello {0}\n"), 0o600); err != nil {
+		t.Fatalf("write source ini: %v", err)
+	}
+	if err := os.WriteFile(targetPath, []byte("[Home]\nwelcome.message=Bonjour\nextra=Ancien\n"), 0o600); err != nil {
+		t.Fatalf("write target ini: %v", err)
+	}
+	writeCheckConfig(t, configPath, sourcePath, targetPath, []string{"fr-FR"})
+
+	cmd := newRootCmd("")
+	out := bytes.NewBuffer(nil)
+	cmd.SetOut(out)
+	cmd.SetErr(out)
+	cmd.SetArgs([]string{"check", "--config", configPath, "--format", "json", "--no-fail"})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("check command: %v", err)
+	}
+	var report checkReport
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+		t.Fatalf("parse json output: %v\noutput=%s", err, out.String())
+	}
+	assertFindingType(t, report.Findings, checkPlaceholder)
+	assertFindingType(t, report.Findings, checkOrphanedKey)
+}
+
+func TestCheckCommandRecognizesRESWFiles(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "i18n.jsonc")
+	sourcePath := filepath.Join(dir, "Strings", "en-US", "Resources.resw")
+	targetPath := filepath.Join(dir, "Strings", "fr-FR", "Resources.resw")
+
+	for _, path := range []string{sourcePath, targetPath} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatalf("create dir for %s: %v", path, err)
+		}
+	}
+	if err := os.WriteFile(sourcePath, []byte(`<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <data name="welcome.message" xml:space="preserve">
+    <value>Hello {0}</value>
+  </data>
+</root>`), 0o600); err != nil {
+		t.Fatalf("write source resw: %v", err)
+	}
+	if err := os.WriteFile(targetPath, []byte(`<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <data name="welcome.message" xml:space="preserve">
+    <value>Bonjour</value>
+  </data>
+  <data name="extra" xml:space="preserve">
+    <value>Ancien</value>
+  </data>
+</root>`), 0o600); err != nil {
+		t.Fatalf("write target resw: %v", err)
+	}
+	writeCheckConfig(t, configPath, sourcePath, targetPath, []string{"fr-FR"})
+
+	cmd := newRootCmd("")
+	out := bytes.NewBuffer(nil)
+	cmd.SetOut(out)
+	cmd.SetErr(out)
+	cmd.SetArgs([]string{"check", "--config", configPath, "--format", "json", "--no-fail"})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("check command: %v", err)
+	}
+	var report checkReport
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+		t.Fatalf("parse json output: %v\noutput=%s", err, out.String())
+	}
+	assertFindingType(t, report.Findings, checkPlaceholder)
+	assertFindingType(t, report.Findings, checkOrphanedKey)
+}
+
+func TestCheckCommandRecognizesQtLinguistFiles(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "i18n.jsonc")
+	sourcePath := filepath.Join(dir, "translations", "app_en.ts")
+	targetPath := filepath.Join(dir, "translations", "app_fr.ts")
+
+	for _, path := range []string{sourcePath, targetPath} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatalf("create dir for %s: %v", path, err)
+		}
+	}
+	if err := os.WriteFile(sourcePath, []byte(`<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE TS>
+<TS version="2.1" language="en_US">
+<context>
+    <name>MainWindow</name>
+    <message>
+        <source>Hello %1</source>
+        <translation>Hello %1</translation>
+    </message>
+</context>
+</TS>`), 0o600); err != nil {
+		t.Fatalf("write source qt ts: %v", err)
+	}
+	if err := os.WriteFile(targetPath, []byte(`<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE TS>
+<TS version="2.1" language="fr_FR">
+<context>
+    <name>MainWindow</name>
+    <message>
+        <source>Hello %1</source>
+        <translation>Bonjour</translation>
+    </message>
+    <message>
+        <source>Extra</source>
+        <translation>Ancien</translation>
+    </message>
+</context>
+</TS>`), 0o600); err != nil {
+		t.Fatalf("write target qt ts: %v", err)
+	}
+	writeCheckConfig(t, configPath, sourcePath, targetPath, []string{"fr-FR"})
+
+	cmd := newRootCmd("")
+	out := bytes.NewBuffer(nil)
+	cmd.SetOut(out)
+	cmd.SetErr(out)
+	cmd.SetArgs([]string{"check", "--config", configPath, "--format", "json", "--no-fail"})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("check command: %v", err)
+	}
+	var report checkReport
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+		t.Fatalf("parse json output: %v\noutput=%s", err, out.String())
+	}
+	assertFindingType(t, report.Findings, checkPlaceholder)
+	assertFindingType(t, report.Findings, checkOrphanedKey)
+}
+
 func TestCheckCommandPropertiesFileRecognized(t *testing.T) {
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "i18n.jsonc")
@@ -688,8 +920,135 @@ func TestCheckCommandPropertiesFileRecognized(t *testing.T) {
 	assertFindingType(t, report.Findings, checkOrphanedKey)
 }
 
+func TestCheckCommandEscapedCharMismatch(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "i18n.jsonc")
+	sourcePath := filepath.Join(dir, "content", "en", "strings.json")
+	targetPath := filepath.Join(dir, "dist", "fr", "strings.json")
+
+	if err := os.MkdirAll(filepath.Dir(sourcePath), 0o755); err != nil {
+		t.Fatalf("create source dir: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
+		t.Fatalf("create target dir: %v", err)
+	}
+	if err := os.WriteFile(sourcePath, []byte(`{
+  "included": "Included",
+  "createdJob": "Created job",
+  "addToBoard": "Unable to add to Board",
+  "ok": "Save"
+}`), 0o600); err != nil {
+		t.Fatalf("write source file: %v", err)
+	}
+	if err := os.WriteFile(targetPath, []byte(`{
+  "included": "Inclus\\tgranted",
+  "createdJob": "已创建工作\tjob",
+  "addToBoard": "Không thể thêm vào Bảng\tl",
+  "ok": "Enregistrer"
+}`), 0o600); err != nil {
+		t.Fatalf("write target file: %v", err)
+	}
+	writeCheckConfig(t, configPath, sourcePath, targetPath, []string{"fr"})
+
+	cmd := newRootCmd("")
+	out := bytes.NewBuffer(nil)
+	cmd.SetOut(out)
+	cmd.SetErr(out)
+	cmd.SetArgs([]string{"check", "--config", configPath, "--format", "json", "--no-fail", "--check", checkEscapedChar})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("check command: %v", err)
+	}
+	var report checkReport
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+		t.Fatalf("parse json output: %v\noutput=%s", err, out.String())
+	}
+	if len(report.Findings) != 3 {
+		t.Fatalf("expected 3 escaped-char findings, got %+v", report.Findings)
+	}
+	for _, finding := range report.Findings {
+		if finding.Type != checkEscapedChar {
+			t.Fatalf("unexpected finding type: %+v", finding)
+		}
+		if finding.Severity != checkSeverityWarning {
+			t.Fatalf("expected warning severity, got %+v", finding)
+		}
+		if !strings.Contains(finding.Message, `\t`) {
+			t.Fatalf("expected \\t in message, got %+v", finding)
+		}
+	}
+}
+
+func TestCollectEntryCheckFindingsEscapedCharMismatch(t *testing.T) {
+	findings := collectEntryCheckFindings(
+		context.Background(),
+		&checkLocationResolver{},
+		"ui",
+		"fr",
+		"source.json",
+		"target.json",
+		map[string]string{
+			"included": "Included",
+			"ok":       "Save",
+		},
+		map[string]string{
+			"included": "Inclus\\tgranted",
+			"ok":       "Enregistrer",
+		},
+		map[string]struct{}{
+			checkEscapedChar: {},
+		},
+		checkSelection{},
+	)
+
+	if len(findings) != 1 {
+		t.Fatalf("expected 1 finding, got %+v", findings)
+	}
+	if findings[0].Type != checkEscapedChar || findings[0].Severity != checkSeverityWarning {
+		t.Fatalf("unexpected finding: %+v", findings[0])
+	}
+	if findings[0].Key != "included" {
+		t.Fatalf("expected included key, got %+v", findings[0])
+	}
+	if !strings.Contains(findings[0].Message, `\t`) {
+		t.Fatalf("expected \\t in message, got %q", findings[0].Message)
+	}
+}
+
+func TestCollectEntryCheckFindingsDecodedControlChars(t *testing.T) {
+	findings := collectEntryCheckFindings(
+		context.Background(),
+		&checkLocationResolver{},
+		"ui",
+		"fr",
+		"source.json",
+		"target.json",
+		map[string]string{
+			"included": "Included",
+		},
+		map[string]string{
+			"included": "Inclus\u0000granted",
+		},
+		map[string]struct{}{
+			checkEscapedChar: {},
+		},
+		checkSelection{},
+	)
+
+	if len(findings) != 1 {
+		t.Fatalf("expected 1 finding, got %+v", findings)
+	}
+	if findings[0].Type != checkEscapedChar {
+		t.Fatalf("unexpected finding: %+v", findings[0])
+	}
+	if !strings.Contains(findings[0].Message, `\u0000`) {
+		t.Fatalf("expected \\u0000 in message, got %q", findings[0].Message)
+	}
+}
+
 func TestCollectEntryCheckFindingsSkipsRedundantChecksForWhitespaceOnlyNotLocalizedValues(t *testing.T) {
 	findings := collectEntryCheckFindings(
+		context.Background(),
 		&checkLocationResolver{},
 		"ui",
 		"fr",
@@ -1450,6 +1809,44 @@ Bonjour
 	})
 }
 
+func TestCheckCommandUnreachablePluralAndLocaleSpecificCategories(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "i18n.jsonc")
+	sourcePath := filepath.Join(dir, "messages", "en.json")
+	targetPath := filepath.Join(dir, "messages", "ja.json")
+	if err := os.MkdirAll(filepath.Dir(sourcePath), 0o755); err != nil {
+		t.Fatalf("create dir: %v", err)
+	}
+	if err := os.WriteFile(sourcePath, []byte(`{"count":"{count, plural, one {# file} other {# files}}"}`), 0o600); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+	if err := os.WriteFile(targetPath, []byte(`{"count":"{count, plural, one {# 件} other {# 件}}"}`), 0o600); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+	writeCheckConfig(t, configPath, sourcePath, targetPath, []string{"ja"})
+
+	report := executeCheckJSON(t, configPath, "", "--no-fail")
+	assertFindingType(t, report.Findings, checkUnreachablePlural)
+	for _, finding := range report.Findings {
+		if finding.Type == checkUnreachablePlural && finding.Severity != checkSeverityWarning {
+			t.Fatalf("unreachable plural should be a warning: %+v", finding)
+		}
+		if finding.Type == checkICUShape {
+			t.Fatalf("did not expect icu_shape_mismatch for ja one/other: %+v", finding)
+		}
+	}
+
+	if err := os.WriteFile(targetPath, []byte(`{"count":"{count, plural, other {# 件}}"}`), 0o600); err != nil {
+		t.Fatalf("write other-only target: %v", err)
+	}
+	report = executeCheckJSON(t, configPath, "", "--no-fail")
+	for _, finding := range report.Findings {
+		if finding.Type == checkUnreachablePlural || finding.Type == checkICUShape {
+			t.Fatalf("other-only ja should pass: %+v", finding)
+		}
+	}
+}
+
 func TestResolveEnabledChecks(t *testing.T) {
 	t.Run("includes override excludes", func(t *testing.T) {
 		stderr := os.Stderr
@@ -1524,12 +1921,12 @@ func TestReadCheckTargetEntries(t *testing.T) {
 	if err := os.WriteFile(sourcePath, []byte(`{"hello":"Hello"}`), 0o600); err != nil {
 		t.Fatalf("write source file: %v", err)
 	}
-	if err := os.WriteFile(invalidTargetPath, []byte(`{"hello":1}`), 0o600); err != nil {
+	if err := os.WriteFile(invalidTargetPath, []byte(`{"hello":`), 0o600); err != nil {
 		t.Fatalf("write invalid target file: %v", err)
 	}
 
 	t.Run("missing target returns false without error", func(t *testing.T) {
-		entries, _, _, exists, err := readCheckTargetEntries(parser, sourcePath, missingTargetPath, "fr")
+		entries, exists, err := readCheckTargetEntries(parser, newCheckFileCache(), sourcePath, missingTargetPath, "fr")
 		if err != nil {
 			t.Fatalf("readCheckTargetEntries: %v", err)
 		}
@@ -1542,7 +1939,7 @@ func TestReadCheckTargetEntries(t *testing.T) {
 	})
 
 	t.Run("parse error is returned", func(t *testing.T) {
-		_, _, _, _, err := readCheckTargetEntries(parser, sourcePath, invalidTargetPath, "fr")
+		_, _, err := readCheckTargetEntries(parser, newCheckFileCache(), sourcePath, invalidTargetPath, "fr")
 		if err == nil {
 			t.Fatalf("expected parse error")
 		}
@@ -1563,6 +1960,9 @@ func TestCheckHelperFunctions(t *testing.T) {
 	t.Run("severityForCheck", func(t *testing.T) {
 		if got := severityForCheck(checkSameAsSource); got != checkSeverityWarning {
 			t.Fatalf("same_as_source severity: %q", got)
+		}
+		if got := severityForCheck(checkEscapedChar); got != checkSeverityWarning {
+			t.Fatalf("escaped_char_mismatch severity: %q", got)
 		}
 		if got := severityForCheck(checkNotLocalized); got != checkSeverityError {
 			t.Fatalf("not_localized severity: %q", got)

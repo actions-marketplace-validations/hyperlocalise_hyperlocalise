@@ -12,50 +12,71 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { HugeiconsIcon } from "@hugeicons/react";
-import { type FormEvent, useEffect, useRef, useState } from "react";
-import { SaveIcon, Settings01Icon } from "@hugeicons/core-free-icons";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useSearchParams } from "next/navigation";
+import { type ReactNode, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { FormattedMessage, useIntl } from "react-intl";
-import { toast } from "sonner";
 
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Field, FieldDescription, FieldError, FieldLabel } from "@/components/ui/field";
-import { Input } from "@/components/ui/input";
-import { Spinner } from "@/components/ui/spinner";
-import { Textarea } from "@/components/ui/textarea";
+import { useTextSetting } from "@/components/settings/use-text-setting";
+import { useFailureNotice } from "@/components/ui/failure-notice";
+import { Box } from "@/components/ui/layout/box";
+import { Rows } from "@/components/ui/layout/rows";
+import { PageActionsWhileShown } from "@/components/ui/page-actions";
+import { PageHeader } from "@/components/ui/page-header";
 import { TypographyP } from "@/components/ui/typography";
+import { readApiResponseError } from "@/lib/api-error";
 import { apiClient } from "@/lib/api-client-instance";
+import { withGoSvcErrorReason } from "@/lib/go-svc/go-svc-error";
+import { useGoSvcClient } from "@/lib/go-svc/use-go-svc-client";
 import { isEncodedProviderProjectId } from "@/lib/providers/jobs/tms-provider-resource-id";
-import { sanitizeExternalUrl } from "@/lib/security/safe-external-url";
-import { useAppShellHeaderAction } from "@/components/app-shell/store/use-app-shell-header-action";
 
 import {
-  createProjectFormFromRow,
-  projectFormHasErrors,
-  projectFormRequiresLocales,
-  toProjectPayload,
-  validateProjectForm,
-  type ProjectFormErrors,
-  type ProjectFormValues,
-} from "../../../_components/project-form";
-import type { ProjectListRow } from "../../../_components/project-list";
+  createEmptyProjectForm,
+  createProjectSettingsForm,
+  projectTextProblem,
+  toProjectLocalesPayload,
+  type ProjectUpdatePayload,
+} from "@/packages/projects/editing-projects/project-form";
+import { GeneralSettings } from "@/packages/projects/editing-project-settings/general-settings";
+import { LocalesSettings } from "@/packages/projects/editing-project-settings/locales-settings";
+import { ProjectSourceDetails } from "@/packages/projects/editing-project-settings/project-source-details";
+import { StyleGuideSettings } from "@/packages/projects/editing-project-settings/style-guide-settings";
+import { useLocalesSetting } from "@/packages/projects/editing-project-settings/use-locales-setting";
+import { useUnsavedChangesLeaveGuard } from "../../../../_components/unsaved-changes-leave-guard";
+import { WorkspaceProjectAvatar } from "../../../_components/workspace-project-avatar";
+import type { ProjectListRow } from "@/packages/projects/tracking-projects/project-list";
 import {
-  ProjectSourceLocalePicker,
-  ProjectTargetLocalesPicker,
-} from "../../../_components/project-locale-picker";
-import {
-  ProjectPageShell,
-  ProjectSectionHeader,
-  ProjectSectionTitle,
+  translationProjectQueryKey,
   useProjectPageQuery,
 } from "../../_components/project-page-shell";
+import { ProjectAiSwitch } from "./project-ai-switch";
+import { ProjectIconSetting } from "./project-icon-setting";
 import { ProjectIssueTemplatesPanel } from "./project-issue-templates-panel";
-import { ProjectNativeConnectCliPanel } from "./project-native-connect-cli-panel";
+import { ProjectTranslationMemoriesPanel } from "./project-translation-memories-panel";
+import { ProjectNativeConnectCliPanel } from "@/packages/projects/editing-project-settings/project-native-connect-cli-panel";
 import { ProjectIssueColumnsSettings } from "./project-issue-columns-settings";
 import { ProjectContentEditorBehaviorSettings } from "./project-content-editor-behavior-settings";
-import { projectSettingsPageContentMessages } from "./project-settings-page-content.messages";
+import { ProjectPretranslationSettings } from "./project-pretranslation-settings";
+import { ProjectPlaceholderPatternsSettings } from "./project-placeholder-patterns-settings";
+import { ProjectDefaultJobTemplateSettings } from "./project-default-job-template-settings";
+import { ProjectRepositoriesPanel } from "./project-repositories-panel";
+import {
+  ProjectSettingsNav,
+  type ProjectSettingsNavItemId,
+} from "@/packages/projects/editing-project-settings/project-settings-nav";
+import { projectSettingsNavMessages } from "@/packages/projects/editing-project-settings/project-settings-nav.messages";
+import {
+  SettingsLayoutFrame,
+  SettingsPageBody,
+} from "@/packages/workspace/browsing-settings/settings-layout";
+import { projectSettingsPageContentMessages } from "@/packages/projects/editing-project-settings/project-settings.messages";
+import {
+  SettingsMenuSkeleton,
+  SettingsPageSkeleton,
+} from "@/packages/workspace/loading-pages/page-skeleton";
+import { ProjectPeoplePanel } from "./project-people-panel";
+
+const SECTION_SEARCH_PARAM = "section";
 
 const providerLabels: Record<NonNullable<ProjectListRow["externalProviderKind"]>, string> = {
   crowdin: "Crowdin",
@@ -64,505 +85,320 @@ const providerLabels: Record<NonNullable<ProjectListRow["externalProviderKind"]>
   lokalise: "Lokalise",
 };
 
-const projectPageQueryKey = (organizationSlug: string, projectId: string) => [
-  "translation-project",
-  organizationSlug,
-  projectId,
-];
-
 const projectsQueryKey = (organizationSlug: string) => ["translation-projects", organizationSlug];
 
-async function readProjectError(response: Response, fallback: string) {
-  const body = await response.json().catch(() => null);
-
-  if (body && typeof body === "object") {
-    if ("message" in body && typeof body.message === "string") {
-      return body.message;
-    }
-    if ("error" in body && typeof body.error === "string") {
-      return body.error;
-    }
-  }
-
-  return fallback;
-}
-
-const PROJECT_FORM_FIELD_ORDER: (keyof ProjectFormValues)[] = [
-  "name",
-  "identifier",
-  "description",
-  "translationContext",
-  "sourceLocale",
-  "targetLocales",
-];
-
-const PROJECT_FORM_FIELD_FOCUS_IDS: Partial<Record<keyof ProjectFormValues, string>> = {
-  name: "project-name",
-  identifier: "project-identifier",
-  description: "project-description",
-  translationContext: "translation-context",
+/** What a project has while it loads. Its fields are not on screen yet. */
+const NO_PROJECT_YET = {
+  ...createEmptyProjectForm(),
+  sourceLocale: "",
+  targetLocales: [],
 };
 
-/** Stable fingerprint of server-backed form fields so refetches do not wipe edits. */
-function projectFormFingerprint(project: ProjectListRow) {
-  return [
-    project.id,
-    project.updated,
-    project.name,
-    project.identifier,
-    project.descriptionValue,
-    project.translationContextValue,
-    project.sourceLocale ?? "",
-    project.targetLocales.join(","),
-  ].join("\0");
-}
+/** Codes for an identifier that the server refused, whose message belongs at the field. */
+const REFUSED_IDENTIFIER_CODES = new Set(["identifier_taken", "invalid_identifier"]);
 
-function firstProjectFormErrorMessage(errors: ProjectFormErrors) {
-  for (const key of PROJECT_FORM_FIELD_ORDER) {
-    const message = errors[key];
-    if (message) {
-      return message;
-    }
-  }
-  return undefined;
-}
-
-function focusFirstProjectFormError(errors: ProjectFormErrors) {
-  for (const key of PROJECT_FORM_FIELD_ORDER) {
-    if (!errors[key]) {
-      continue;
-    }
-
-    const fieldId = PROJECT_FORM_FIELD_FOCUS_IDS[key];
-    if (fieldId) {
-      const element = document.getElementById(fieldId);
-      if (element) {
-        element.focus({ preventScroll: true });
-        element.scrollIntoView({ behavior: "smooth", block: "center" });
-        return;
-      }
-    }
-
-    const alert = document.querySelector<HTMLElement>("[data-slot=field-error]");
-    alert?.scrollIntoView({ behavior: "smooth", block: "center" });
-    return;
-  }
-}
-
-function DetailRow({ label, value }: { label: string; value: string | null }) {
-  const intl = useIntl();
-
-  return (
-    <div className="min-w-0">
-      <TypographyP className="text-xs font-medium tracking-[0.08em] text-muted-foreground uppercase">
-        {label}
-      </TypographyP>
-      <TypographyP className="mt-1 truncate text-sm text-subtle-foreground">
-        {value ?? intl.formatMessage(projectSettingsPageContentMessages.emptyValue)}
-      </TypographyP>
-    </div>
-  );
-}
-
-function ProjectSourceDetails({ project }: { project: ProjectListRow }) {
-  if (project.source === "native") {
-    return null;
-  }
-
-  const providerUrl = sanitizeExternalUrl(project.externalProjectUrl);
-
-  return (
-    <section className="rounded-lg border border-border bg-muted p-4">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <ProjectSectionTitle>
-            <FormattedMessage {...projectSettingsPageContentMessages.sourceConnectionTitle} />
-          </ProjectSectionTitle>
-          <TypographyP className="mt-1 text-sm text-muted-foreground">
-            <FormattedMessage {...projectSettingsPageContentMessages.sourceConnectionDescription} />
-          </TypographyP>
-        </div>
-        {project.externalProviderKind ? (
-          <Badge variant="outline">{providerLabels[project.externalProviderKind]}</Badge>
-        ) : null}
-      </div>
-      <div className="mt-4 grid gap-4 md:grid-cols-2">
-        <DetailRow label="External project ID" value={project.externalProjectId} />
-        <DetailRow label="Status" value={project.isActive ? "Active" : "Inactive"} />
-      </div>
-      {providerUrl ? (
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          className="mt-4"
-          nativeButton={false}
-          render={<a href={providerUrl} target="_blank" rel="noopener noreferrer" />}
-        >
-          <FormattedMessage {...projectSettingsPageContentMessages.openInProvider} />
-        </Button>
-      ) : null}
-    </section>
-  );
+function refusedIdentifier(error: unknown) {
+  if (!(error instanceof Error)) return null;
+  const { code } = (error.cause ?? error) as { code?: unknown };
+  return typeof code === "string" && REFUSED_IDENTIFIER_CODES.has(code) ? error.message : null;
 }
 
 export function ProjectSettingsPageContent({
   organizationSlug,
   projectId,
   canManageCatBehavior,
+  canManageSync = false,
+  canManageQueries = false,
 }: {
   organizationSlug: string;
   projectId: string;
   canManageCatBehavior: boolean;
+  canManageSync?: boolean;
+  /** Whether the person may change query columns and templates. go-svc refuses anyone else. */
+  canManageQueries?: boolean;
 }) {
   const intl = useIntl();
   const queryClient = useQueryClient();
+  const searchParams = useSearchParams();
+  const [requestedNavItem, setRequestedNavItem] = useState(
+    () => searchParams.get(SECTION_SEARCH_PARAM) ?? "general",
+  );
+  const { client: goSvcClient } = useGoSvcClient();
   const projectQuery = useProjectPageQuery(organizationSlug, projectId);
   const project = projectQuery.data;
-  const formRef = useRef<HTMLFormElement>(null);
-  const [values, setValues] = useState<ProjectFormValues | null>(null);
-  const [errors, setErrors] = useState<ProjectFormErrors>({});
-  const [syncedFingerprint, setSyncedFingerprint] = useState<string | null>(null);
+  const [patternsDirty, setPatternsDirty] = useState(false);
+  const [repositoriesDirty, setRepositoriesDirty] = useState(false);
+  const iconFailure = useFailureNotice();
 
-  useEffect(() => {
-    if (!project) {
-      return;
-    }
-
-    const fingerprint = projectFormFingerprint(project);
-    if (fingerprint === syncedFingerprint) {
-      return;
-    }
-
-    setValues(createProjectFormFromRow(project));
-    setErrors({});
-    setSyncedFingerprint(fingerprint);
-  }, [project, syncedFingerprint]);
-
-  const updateProject = useMutation({
-    mutationFn: async (nextValues: ProjectFormValues) => {
-      if (!project) {
-        throw new Error("Project is not loaded yet");
-      }
-
+  /** Sends only what changed, so it can't undo what somebody else changed meanwhile. */
+  async function updateProject(change: ProjectUpdatePayload) {
+    if (project?.source === "native") {
+      await withGoSvcErrorReason(goSvcClient.project.update(organizationSlug, projectId, change));
+    } else {
       const response = await apiClient.api.orgs[":organizationSlug"].projects[":projectId"].$patch({
         param: { organizationSlug, projectId },
-        json: toProjectPayload(nextValues, {
-          mode: "edit",
-          includeLocales: project.source === "native",
-          includeMetadata: project.source === "native",
-        }),
+        json: change,
       });
-
-      if (!response.ok) {
-        throw new Error(await readProjectError(response, "Unable to update project settings"));
-      }
-
-      return response.json();
-    },
-    onSuccess: async () => {
-      await Promise.all([
-        queryClient.invalidateQueries({
-          queryKey: projectPageQueryKey(organizationSlug, projectId),
-        }),
-        queryClient.invalidateQueries({ queryKey: projectsQueryKey(organizationSlug) }),
-      ]);
-      toast.success("Project settings saved");
-    },
-    onError: (error) => {
-      toast.error(error instanceof Error ? error.message : "Unable to update project settings");
-    },
-  });
-
-  const isSaving = updateProject.isPending;
-  const metadataEditable = project?.source === "native";
-  const formReady = Boolean(project && values && !projectQuery.isLoading);
-  useAppShellHeaderAction({
-    id: "project-settings-save",
-    visible: formReady,
-    render: () => (
-      <Button
-        type="button"
-        disabled={isSaving}
-        onClick={() => {
-          formRef.current?.requestSubmit();
-        }}
-      >
-        {isSaving ? (
-          <Spinner />
-        ) : (
-          <HugeiconsIcon icon={SaveIcon} className="size-4" strokeWidth={2} />
-        )}
-        {isSaving ? (
-          <FormattedMessage {...projectSettingsPageContentMessages.saving} />
-        ) : (
-          <FormattedMessage {...projectSettingsPageContentMessages.saveSettings} />
-        )}
-      </Button>
-    ),
-  });
-
-  function handleSubmit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!values || !project) return;
-
-    const nextErrors = validateProjectForm(values, {
-      requireLocales: projectFormRequiresLocales("edit", project.source),
-      requireIdentifier: true,
-      intl,
-    });
-    setErrors(nextErrors);
-
-    if (projectFormHasErrors(nextErrors)) {
-      const message = firstProjectFormErrorMessage(nextErrors);
-      if (message) {
-        toast.error(message);
-      }
-      focusFirstProjectFormError(nextErrors);
-      return;
+      if (!response.ok) throw await readApiResponseError(response, "");
     }
-
-    updateProject.mutate(values);
+    await Promise.all([
+      queryClient.invalidateQueries({
+        queryKey: translationProjectQueryKey(organizationSlug, projectId),
+      }),
+      queryClient.invalidateQueries({ queryKey: projectsQueryKey(organizationSlug) }),
+    ]);
   }
 
-  if (projectQuery.isLoading || !values) {
+  const saved = project ? createProjectSettingsForm(project) : NO_PROJECT_YET;
+  const failed = intl.formatMessage(projectSettingsPageContentMessages.saveFailed);
+  const name = useTextSetting({
+    saved: saved.name,
+    check: (value) => projectTextProblem("name", value, intl),
+    onSave: (value) => updateProject({ name: value }),
+    failed,
+  });
+  const identifier = useTextSetting({
+    saved: saved.identifier,
+    format: (value) => value.toUpperCase(),
+    clean: (value) => value.trim().toUpperCase(),
+    check: (value) => projectTextProblem("identifier", value, intl),
+    onSave: (value) => updateProject({ identifier: value }),
+    failed,
+    refusal: refusedIdentifier,
+  });
+  const description = useTextSetting({
+    saved: saved.description,
+    check: (value) => projectTextProblem("description", value, intl),
+    onSave: (value) => updateProject({ description: value }),
+    failed,
+  });
+  const styleGuide = useTextSetting({
+    saved: saved.translationContext,
+    check: (value) => projectTextProblem("translationContext", value, intl),
+    onSave: (value) => updateProject({ translationContext: value }),
+    failed,
+  });
+  const locales = useLocalesSetting({
+    saved: { sourceLocale: saved.sourceLocale, targetLocales: saved.targetLocales },
+    onSave: (value) => updateProject(toProjectLocalesPayload(value)),
+  });
+
+  const metadataEditable = project?.source === "native";
+
+  const generalDirty = name.isDirty || identifier.isDirty || description.isDirty;
+  // One guard for the page: only one can be active at a time.
+  const { leaveGuardDialog } = useUnsavedChangesLeaveGuard(
+    generalDirty || styleGuide.isDirty || locales.isDirty || patternsDirty || repositoriesDirty,
+  );
+
+  if (projectQuery.isLoading) {
     return (
-      <ProjectPageShell>
-        <TypographyP className="text-sm text-muted-foreground">
-          <FormattedMessage {...projectSettingsPageContentMessages.loading} />
-        </TypographyP>
-      </ProjectPageShell>
+      <SettingsLayoutFrame nav={<SettingsMenuSkeleton />}>
+        <SettingsPageSkeleton />
+      </SettingsLayoutFrame>
     );
   }
 
-  if (projectQuery.isError || !project) {
+  if (!project) {
     return (
-      <ProjectPageShell>
-        <TypographyP className="text-sm text-flame-100">
+      <SettingsMessage>
+        <TypographyP tone="critical" size="small">
           <FormattedMessage {...projectSettingsPageContentMessages.loadError} />
         </TypographyP>
-      </ProjectPageShell>
+      </SettingsMessage>
     );
   }
 
   const localesEditable = project.source === "native";
 
+  // Live (unsynced) external-TMS projects have no row in `projects` — id is an encoded
+  // "ext:provider:externalId" string — so issue templates and CAT policy have nowhere to persist.
+  const hasPersistedProjectRow = !isEncodedProviderProjectId(project.id);
+  const visibleNavItems = new Set<ProjectSettingsNavItemId>(["general", "locales"]);
+  if (canManageQueries) {
+    visibleNavItems.add("issue-columns");
+  }
+  if (metadataEditable) {
+    visibleNavItems.add("style-guide");
+    visibleNavItems.add("repositories");
+    visibleNavItems.add("cli");
+  }
+  if (hasPersistedProjectRow) {
+    visibleNavItems.add("people");
+    if (canManageQueries) {
+      visibleNavItems.add("issue-templates");
+    }
+    visibleNavItems.add("content-editor");
+    visibleNavItems.add("translation-memories");
+  }
+  const dirtyNavItems = new Set<ProjectSettingsNavItemId>();
+  if (generalDirty) dirtyNavItems.add("general");
+  if (styleGuide.isDirty) dirtyNavItems.add("style-guide");
+  if (locales.isDirty) dirtyNavItems.add("locales");
+  if (patternsDirty) dirtyNavItems.add("content-editor");
+  if (repositoriesDirty) dirtyNavItems.add("repositories");
+  const activeNavItem = [...visibleNavItems].find((item) => item === requestedNavItem) ?? "general";
+
+  function selectNavItem(item: ProjectSettingsNavItemId) {
+    setRequestedNavItem(item);
+    const url = new URL(window.location.href);
+    url.searchParams.set(SECTION_SEARCH_PARAM, item);
+    window.history.replaceState(null, "", url);
+  }
+
   return (
-    <ProjectPageShell>
-      <ProjectSectionHeader
-        icon={Settings01Icon}
-        section="Settings"
-        description={
-          metadataEditable
-            ? "Edit project metadata, translation guidance, locales, and source connection details."
-            : "View provider-managed project metadata, locales, and source connection details. You can still edit the issue identifier."
-        }
-      />
-
-      <form id="project-settings-form" ref={formRef} onSubmit={handleSubmit} className="grid gap-5">
-        <section className="grid gap-4 rounded-lg border border-border bg-muted p-4">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div>
-              <ProjectSectionTitle>
-                <FormattedMessage {...projectSettingsPageContentMessages.generalTitle} />
-              </ProjectSectionTitle>
-              <TypographyP className="mt-1 text-sm text-muted-foreground">
-                <FormattedMessage {...projectSettingsPageContentMessages.generalDescription} />
-              </TypographyP>
-            </div>
-            {!metadataEditable ? (
-              <Badge variant="outline">
-                <FormattedMessage {...projectSettingsPageContentMessages.readOnly} />
-              </Badge>
-            ) : null}
-          </div>
-          <Field className="gap-1.5">
-            <FieldLabel htmlFor="project-name">
-              <FormattedMessage {...projectSettingsPageContentMessages.nameLabel} />
-            </FieldLabel>
-            <Input
-              id="project-name"
-              value={values.name}
-              disabled={isSaving || !metadataEditable}
-              onChange={(event) =>
-                setValues((current) =>
-                  current ? { ...current, name: event.target.value } : current,
-                )
-              }
-              aria-invalid={Boolean(errors.name)}
-            />
-            <FieldError errors={errors.name ? [{ message: errors.name }] : undefined} />
-          </Field>
-          <Field className="gap-1.5">
-            <FieldLabel htmlFor="project-identifier">
-              <FormattedMessage {...projectSettingsPageContentMessages.identifierLabel} />
-            </FieldLabel>
-            <Input
-              id="project-identifier"
-              value={values.identifier}
-              disabled={isSaving}
-              className="font-mono uppercase"
-              onChange={(event) =>
-                setValues((current) =>
-                  current ? { ...current, identifier: event.target.value.toUpperCase() } : current,
-                )
-              }
-              aria-invalid={Boolean(errors.identifier)}
-            />
-            <FieldDescription>
-              <FormattedMessage {...projectSettingsPageContentMessages.identifierHelp} />
-            </FieldDescription>
-            <FieldError errors={errors.identifier ? [{ message: errors.identifier }] : undefined} />
-          </Field>
-          <Field className="gap-1.5">
-            <FieldLabel htmlFor="project-description">
-              <FormattedMessage {...projectSettingsPageContentMessages.descriptionLabel} />
-            </FieldLabel>
-            <Textarea
-              id="project-description"
-              value={values.description}
-              disabled={isSaving || !metadataEditable}
-              onChange={(event) =>
-                setValues((current) =>
-                  current ? { ...current, description: event.target.value } : current,
-                )
-              }
-              aria-invalid={Boolean(errors.description)}
-              className="min-h-24"
-            />
-            <FieldDescription>
-              <FormattedMessage {...projectSettingsPageContentMessages.descriptionHelp} />
-            </FieldDescription>
-            <FieldError
-              errors={errors.description ? [{ message: errors.description }] : undefined}
-            />
-          </Field>
-        </section>
-
-        {metadataEditable ? (
-          <section className="grid gap-4 rounded-lg border border-border bg-muted p-4">
-            <div>
-              <ProjectSectionTitle>
-                <FormattedMessage
-                  {...projectSettingsPageContentMessages.translationGuidanceTitle}
-                />
-              </ProjectSectionTitle>
-              <TypographyP className="mt-1 text-sm text-muted-foreground">
-                <FormattedMessage
-                  {...projectSettingsPageContentMessages.translationGuidanceDescription}
-                />
-              </TypographyP>
-            </div>
-            <Field className="gap-1.5">
-              <FieldLabel htmlFor="translation-context">
-                <FormattedMessage {...projectSettingsPageContentMessages.guidanceLabel} />
-              </FieldLabel>
-              <Textarea
-                id="translation-context"
-                value={values.translationContext}
-                disabled={isSaving}
-                onChange={(event) =>
-                  setValues((current) =>
-                    current ? { ...current, translationContext: event.target.value } : current,
+    <SettingsLayoutFrame
+      nav={
+        <ProjectSettingsNav
+          visibleItems={visibleNavItems}
+          activeItem={activeNavItem}
+          dirtyItems={dirtyNavItems}
+          onSelect={selectNavItem}
+        />
+      }
+    >
+      <SettingsPageBody width="settings" data-testid="page-project-settings">
+        <Rows spacing="4u">
+          {activeNavItem === "general" ? (
+            <>
+              <GeneralSettings
+                metadataEditable={metadataEditable}
+                icon={
+                  metadataEditable ? (
+                    <ProjectIconSetting
+                      organizationSlug={organizationSlug}
+                      project={project}
+                      failure={iconFailure}
+                    />
+                  ) : (
+                    <WorkspaceProjectAvatar project={project} />
                   )
                 }
-                aria-invalid={Boolean(errors.translationContext)}
-                className="min-h-36"
-                placeholder="Example: Keep product names in English. Use concise UI copy. Prefer informal tone for marketing pages."
+                iconFailure={iconFailure.notice}
+                name={name}
+                identifier={identifier}
+                description={description}
               />
-              <FieldError
-                errors={
-                  errors.translationContext ? [{ message: errors.translationContext }] : undefined
+              {metadataEditable ? (
+                <ProjectDefaultJobTemplateSettings
+                  organizationSlug={organizationSlug}
+                  projectId={projectId}
+                  defaultJobTemplateId={project.defaultJobTemplateId ?? null}
+                />
+              ) : null}
+              {metadataEditable ? (
+                <ProjectAiSwitch
+                  organizationSlug={organizationSlug}
+                  projectId={projectId}
+                  canManage={canManageCatBehavior}
+                />
+              ) : null}
+              <ProjectSourceDetails
+                project={project}
+                providerName={
+                  project.externalProviderKind ? providerLabels[project.externalProviderKind] : null
                 }
-              />
-            </Field>
-          </section>
-        ) : null}
-
-        <section className="grid gap-4 rounded-lg border border-border bg-muted p-4">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div>
-              <ProjectSectionTitle>
-                <FormattedMessage {...projectSettingsPageContentMessages.localesTitle} />
-              </ProjectSectionTitle>
-              <TypographyP className="mt-1 text-sm text-muted-foreground">
-                {localesEditable ? (
-                  <FormattedMessage
-                    {...projectSettingsPageContentMessages.localesEditableDescription}
-                  />
-                ) : (
-                  <FormattedMessage
-                    {...projectSettingsPageContentMessages.localesReadOnlyDescription}
-                  />
-                )}
-              </TypographyP>
-            </div>
-            {!localesEditable ? (
-              <Badge variant="outline">
-                <FormattedMessage {...projectSettingsPageContentMessages.readOnly} />
-              </Badge>
-            ) : null}
-          </div>
-          {localesEditable ? (
-            <>
-              <ProjectSourceLocalePicker
-                value={values.sourceLocale}
-                onChange={(sourceLocale) =>
-                  setValues((current) => (current ? { ...current, sourceLocale } : current))
-                }
-                disabled={isSaving}
-                error={errors.sourceLocale}
-              />
-              <ProjectTargetLocalesPicker
-                value={values.targetLocales}
-                sourceLocale={values.sourceLocale}
-                onChange={(targetLocales) =>
-                  setValues((current) => (current ? { ...current, targetLocales } : current))
-                }
-                disabled={isSaving}
-                error={errors.targetLocales}
               />
             </>
-          ) : (
-            <div className="grid gap-4 md:grid-cols-2">
-              <DetailRow label="Source locale" value={project.sourceLocale} />
-              <DetailRow
-                label="Target locales"
-                value={project.targetLocales.length > 0 ? project.targetLocales.join(", ") : null}
-              />
-            </div>
-          )}
-        </section>
+          ) : null}
 
-        <ProjectSourceDetails project={project} />
+          {activeNavItem === "style-guide" ? <StyleGuideSettings styleGuide={styleGuide} /> : null}
 
-        {/* Live (unsynced) external-TMS projects have no row in `projects` — id is an encoded
-            "ext:provider:externalId" string, not a real project — so there is nowhere to persist
-            a template config. Rendering the panel there would let an admin "save" a config that
-            silently never took effect. */}
-        {!isEncodedProviderProjectId(project.id) ? (
-          <ProjectIssueTemplatesPanel organizationSlug={organizationSlug} projectId={projectId} />
-        ) : null}
+          {activeNavItem === "locales" ? (
+            <LocalesSettings
+              project={project}
+              localesEditable={localesEditable}
+              locales={locales}
+            />
+          ) : null}
 
-        {project.source === "native" ? (
-          <ProjectNativeConnectCliPanel organizationSlug={organizationSlug} projectId={projectId} />
-        ) : null}
-      </form>
+          {activeNavItem === "issue-templates" ? (
+            <ProjectIssueTemplatesPanel organizationSlug={organizationSlug} projectId={projectId} />
+          ) : null}
 
-      {/* Live provider projects have no persisted project row for CAT policy. */}
-      {!isEncodedProviderProjectId(project.id) ? (
-        <div className="mt-5">
-          <ProjectContentEditorBehaviorSettings
-            organizationSlug={organizationSlug}
-            projectId={projectId}
-            canManage={canManageCatBehavior}
-          />
-        </div>
-      ) : null}
+          {activeNavItem === "issue-columns" ? (
+            <ProjectIssueColumnsSettings
+              organizationSlug={organizationSlug}
+              projectId={projectId}
+            />
+          ) : null}
 
-      <div className="mt-5">
-        <ProjectIssueColumnsSettings organizationSlug={organizationSlug} projectId={projectId} />
-      </div>
-    </ProjectPageShell>
+          {/* A section with text that isn't saved stays, so that the text does too. */}
+          {activeNavItem === "content-editor" || patternsDirty ? (
+            <Box hidden={activeNavItem !== "content-editor"}>
+              <Rows spacing="4u">
+                <PageHeader
+                  titleVisibility="visible"
+                  title={<FormattedMessage {...projectSettingsNavMessages.contentEditor} />}
+                />
+                <ProjectContentEditorBehaviorSettings
+                  organizationSlug={organizationSlug}
+                  projectId={projectId}
+                  canManage={canManageCatBehavior}
+                />
+                <ProjectPretranslationSettings
+                  organizationSlug={organizationSlug}
+                  projectId={projectId}
+                  canManage={canManageCatBehavior}
+                />
+                {metadataEditable ? (
+                  <ProjectPlaceholderPatternsSettings
+                    organizationSlug={organizationSlug}
+                    projectId={projectId}
+                    canManage={canManageCatBehavior}
+                    onDirtyChange={setPatternsDirty}
+                  />
+                ) : null}
+              </Rows>
+            </Box>
+          ) : null}
+
+          {activeNavItem === "repositories" || repositoriesDirty ? (
+            <Box hidden={activeNavItem !== "repositories"}>
+              <PageActionsWhileShown shown={activeNavItem === "repositories"}>
+                <ProjectRepositoriesPanel
+                  organizationSlug={organizationSlug}
+                  projectId={projectId}
+                  canManage={canManageSync}
+                  onDirtyChange={setRepositoriesDirty}
+                />
+              </PageActionsWhileShown>
+            </Box>
+          ) : null}
+
+          {activeNavItem === "cli" ? (
+            <ProjectNativeConnectCliPanel
+              projectId={projectId}
+              apiKeysLink={<a href={`/org/${organizationSlug}/settings/api-keys`} />}
+              sourceLocale={project.sourceLocale}
+              targetLocales={project.targetLocales ?? []}
+            />
+          ) : null}
+
+          {activeNavItem === "translation-memories" ? (
+            <ProjectTranslationMemoriesPanel
+              organizationSlug={organizationSlug}
+              projectId={projectId}
+              canManage={canManageCatBehavior}
+            />
+          ) : null}
+
+          {activeNavItem === "people" ? (
+            <ProjectPeoplePanel organizationSlug={organizationSlug} projectId={projectId} />
+          ) : null}
+        </Rows>
+      </SettingsPageBody>
+
+      {leaveGuardDialog}
+    </SettingsLayoutFrame>
+  );
+}
+
+/** Loading or a failure, where the page will be. */
+function SettingsMessage({ children }: { children: ReactNode }) {
+  return (
+    <SettingsLayoutFrame nav={null}>
+      <SettingsPageBody width="settings">{children}</SettingsPageBody>
+    </SettingsLayoutFrame>
   );
 }

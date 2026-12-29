@@ -18,33 +18,121 @@ export type DesignPageInfo = {
 };
 
 export type DesignSegment = {
-  key: string;
   pageIndex: number;
-  contentIndex: number;
-  regionIndex: number;
   text: string;
 };
 
 export type ExtractedDesignContent = {
   segments: DesignSegment[];
   pageIndices: number[];
-  preserveFormatting: boolean;
 };
 
-export type LocalizeRequest = {
-  connectionToken: string;
+export type CanvaPullEntry = {
+  key: string;
+  source: string;
+  target: string | null;
+  knownTexts: string[];
+};
+
+export type CanvaPullPage = {
+  pageIndex: number;
+  sourcePath?: string;
+  needsReupload: boolean;
+  entries: CanvaPullEntry[];
+};
+
+export type CanvaLocalePullResult = {
+  locale: string;
+  projectId: string;
+  pages: CanvaPullPage[];
+};
+
+export type ApplyResult = {
+  replaced: number;
+  alreadyApplied: number;
+  skipped: number;
+  untranslated: number;
+  /** Untranslated boxes put back to source because they showed another language. */
+  resetToSource: number;
+  pagesNeedingUpload: number[];
+  appliedPageIndices: number[];
+};
+
+export type CanvaJobStatusName =
+  | "queued"
+  | "running"
+  | "waiting_for_review"
+  | "succeeded"
+  | "failed"
+  | "cancelled";
+
+export type CanvaLocalePageStatus = {
+  pageIndex: number;
+  sourcePath: string;
+  jobId: string | null;
+  status: CanvaJobStatusName | "idle";
+  translated: number;
+  total: number;
+  translatedWords: number;
+  wordCount: number;
+  approved: number;
+  needsReupload: boolean;
+};
+
+export type CanvaLocaleStatus = {
+  locale: string;
+  isSource?: boolean;
+  status: CanvaJobStatusName | "idle";
+  translated: number;
+  total: number;
+  translatedWords: number;
+  wordCount: number;
+  percent: number;
+  approved: number;
+  approvedPercent: number;
+  canAdd: boolean;
+  pages: CanvaLocalePageStatus[];
+};
+
+export type CollectedCanvaPage = {
+  pageIndex: number;
+  sourcePath: string;
+  sourceFileId: string;
+  segmentCount: number;
+  wordCount: number;
+};
+
+export type CanvaDesignJob = {
+  jobId: string;
+  status: CanvaJobStatusName;
+  projectId: string;
+  sourcePath: string;
+  targetLocales: string[];
+  lastError: string | null;
+  translationsByLocale: Record<string, Record<string, string>>;
+};
+
+export type CanvaSessionProject = {
+  id: string;
+  name: string;
   sourceLocale: string;
   targetLocales: string[];
-  designToken: string;
-  segments: DesignSegment[];
-  projectId?: string;
-  preserveFormatting: boolean;
 };
 
-export type LocalizeResponse = {
-  jobId: string;
-  translationsByLocale: Record<string, Record<string, string>>;
-  mode: "hyperlocalise";
+export type CanvaSession = {
+  organization: {
+    id: string;
+    name: string;
+    slug: string | null;
+  };
+  project: CanvaSessionProject | null;
+  projects: CanvaSessionProject[];
+  connection: {
+    id: string;
+    displayName: string;
+    sourceLocale: string;
+    targetLocales: string[];
+  };
 };
 
 export type WorkflowStep =
@@ -56,10 +144,16 @@ export type WorkflowStep =
   | "done";
 
 export type AppSettings = {
-  connectionToken: string;
+  organizationSlug: string;
+  organizationName: string;
   projectId: string;
+  projectName: string;
   sourceLocale: string;
   targetLocales: string;
   preserveFormatting: boolean;
   selectedPageIndices: number[];
+  selectedLocale: string;
+  designId: string;
+  appliedLocaleByPage: Record<string, string>;
+  lastJobId: string;
 };

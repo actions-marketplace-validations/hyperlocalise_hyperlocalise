@@ -10,7 +10,7 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { and, eq, isNotNull, ne } from "drizzle-orm";
+import { and, eq, isNotNull } from "drizzle-orm";
 
 import { enrichAuthContextWithCapabilities } from "@/api/auth/policy";
 import { ownedProjectWhere } from "@/api/auth/team-access";
@@ -20,8 +20,9 @@ import {
   reconcileWorkosMembershipsForUser,
 } from "@/api/auth/workos-membership-reconcile";
 import { db, schema } from "@/lib/database/client";
-import { REPLACING_WORKOS_MEMBERSHIP_ID } from "@/lib/workos/constants";
+import { excludeReplacingWorkosMembershipSql } from "@/lib/workos/constants";
 import { resolveOrganizationMembershipAccessSource } from "@/lib/workos/membership-access";
+import { vendorTeamMemberSql } from "@/lib/workos/vendor-membership";
 
 /**
  * Rebuild the PAT owner's live organization membership, role, team scope, and
@@ -33,6 +34,8 @@ import { resolveOrganizationMembershipAccessSource } from "@/lib/workos/membersh
  * - WorkOS lookup failed and the last reconcile is stale
  * - no authoritative WorkOS membership (pending invite, replacing sentinel,
  *   removed member, or inactive local row)
+ * - the owner is a vendor: tokens, agents and plugin connections never act for a vendor,
+ *   and one made before the person became a vendor stops working while they are one
  *
  * A successful result is the access the owner would have interactively. Token
  * scopes subtract from it in `requireApiKeyPermission`; they never add.
@@ -98,6 +101,7 @@ export async function resolveApiKeyTeamAccessContext(input: {
       organizationSlug: schema.organizations.slug,
       workosMembershipId: schema.organizationMemberships.workosMembershipId,
       role: schema.organizationMemberships.role,
+      inVendorTeam: vendorTeamMemberSql(schema.users.id, schema.organizations.id),
     })
     .from(schema.organizationMemberships)
     .innerJoin(schema.users, eq(schema.organizationMemberships.userId, schema.users.id))
@@ -111,12 +115,13 @@ export async function resolveApiKeyTeamAccessContext(input: {
         eq(schema.organizationMemberships.organizationId, input.organizationId),
         eq(schema.organizations.lifecycleStatus, "active"),
         isNotNull(schema.organizationMemberships.workosMembershipId),
-        ne(schema.organizationMemberships.workosMembershipId, REPLACING_WORKOS_MEMBERSHIP_ID),
+        excludeReplacingWorkosMembershipSql(schema.organizationMemberships.workosMembershipId),
       ),
     )
     .limit(1);
 
-  if (!membership) {
+  // A token never acts for a vendor (`vendor-access.ts`).
+  if (!membership || membership.inVendorTeam) {
     return null;
   }
 

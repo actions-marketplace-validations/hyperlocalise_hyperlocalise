@@ -13,34 +13,46 @@
  * Version 2.0 or later.
  */
 import type { ReactNode } from "react";
+import { createElement, useState } from "react";
 import Image from "next/image";
+
+import { brandLogomarkSrc } from "@/lib/brand/brand-assets";
 import {
   BookOpenTextIcon,
-  Bookmark01Icon,
-  Chat01Icon,
-  CheckmarkCircle02Icon,
-  Copy01Icon,
+  BookmarkIcon,
+  XIcon,
+  ChatCircleIcon,
+  CheckCircleIcon,
+  CopyIcon,
   CreditCardIcon,
   CubeIcon,
-  CustomerSupportIcon,
-  DashboardSquare01Icon,
-  File01Icon,
-  FlashIcon,
-  InboxIcon,
-  Menu01Icon,
-  MinusSignCircleIcon,
-} from "@hugeicons/core-free-icons";
-import { HugeiconsIcon } from "@hugeicons/react";
+  HeadsetIcon,
+  SquaresFourIcon,
+  FileIcon,
+  LightningIcon,
+  TrayIcon,
+  ListIcon,
+  MinusCircleIcon,
+  type Icon,
+} from "@phosphor-icons/react";
 import { FormattedMessage, useIntl } from "react-intl";
 
 import { appShellClientMessages } from "@/components/app-shell/app-shell-client.messages";
-import { appShellFooterMessages } from "@/components/app-shell/app-shell-footer.messages";
 import { chatDockMessages } from "@/components/app-shell/chat-dock/chat-dock.messages";
 import { Button } from "@/components/ui/button";
+import { Box } from "@/components/ui/layout/box";
+import { Row } from "@/components/ui/layout/row";
+import { Text, Title } from "@/components/ui/typography";
+import { VisuallyHidden } from "@/components/ui/visually-hidden";
 import { Separator } from "@/components/ui/separator";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/primitives/cn";
 
-import { CONTENT_OPS_MOCK_SHELL_CLASSNAME } from "./content-ops-mock-stage.constants";
+import {
+  CONTENT_OPS_MOCK_SHELL_DEFAULT_HEIGHT_CLASSNAME,
+  CONTENT_OPS_MOCK_SHELL_SURFACE_CLASSNAME,
+  CONTENT_OPS_MOCK_SHELL_VIEWPORT_HEIGHT_CLASSNAME,
+} from "./content-ops-mock-stage.constants";
 import {
   contentOpsMockStageMessages,
   type ContentOpsMockTabId,
@@ -51,16 +63,16 @@ type MockNavId = "dashboard" | "inbox" | "issues" | "projects" | "automations" |
 type MockNavItem = {
   id: MockNavId;
   labelKey: keyof typeof contentOpsMockStageMessages;
-  icon: React.ComponentProps<typeof HugeiconsIcon>["icon"];
+  icon: Icon;
 };
 
 const NAV_ITEMS: MockNavItem[] = [
-  { id: "inbox", labelKey: "mockNavInbox", icon: InboxIcon },
-  { id: "issues", labelKey: "mockNavIssues", icon: Copy01Icon },
-  { id: "dashboard", labelKey: "mockNavDashboard", icon: DashboardSquare01Icon },
+  { id: "inbox", labelKey: "mockNavInbox", icon: TrayIcon },
+  { id: "issues", labelKey: "mockNavIssues", icon: CopyIcon },
+  { id: "dashboard", labelKey: "mockNavDashboard", icon: SquaresFourIcon },
   { id: "projects", labelKey: "mockNavProjects", icon: CubeIcon },
-  { id: "automations", labelKey: "mockNavAutomations", icon: FlashIcon },
-  { id: "knowledge", labelKey: "mockNavKnowledge", icon: Bookmark01Icon },
+  { id: "automations", labelKey: "mockNavAutomations", icon: LightningIcon },
+  { id: "knowledge", labelKey: "mockNavKnowledge", icon: BookmarkIcon },
 ];
 
 const ACTIVE_NAV_BY_TAB: Record<ContentOpsMockTabId, MockNavId> = {
@@ -68,7 +80,6 @@ const ACTIVE_NAV_BY_TAB: Record<ContentOpsMockTabId, MockNavId> = {
   campaign: "automations",
   "seo-blog": "automations",
   brand: "knowledge",
-  "brief-to-publish": "automations",
   editor: "projects",
 };
 
@@ -78,116 +89,332 @@ const BREADCRUMB_KEY_BY_TAB: Record<ContentOpsMockTabId, keyof typeof contentOps
     campaign: "mockBreadcrumbCampaign",
     "seo-blog": "mockBreadcrumbSeo",
     brand: "mockBreadcrumbBrand",
-    "brief-to-publish": "mockBreadcrumbWorkflow",
     editor: "mockBreadcrumbEditor",
   };
 
 function MockNavButton({ item, active }: { item: MockNavItem; active: boolean }) {
   const intl = useIntl();
+  const label = intl.formatMessage(contentOpsMockStageMessages[item.labelKey]);
 
   return (
-    <div
-      className={cn(
-        "flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm transition-colors",
-        active
-          ? "bg-sidebar-accent font-medium text-sidebar-accent-foreground"
-          : "text-sidebar-foreground/75",
-      )}
-      aria-current={active ? "page" : undefined}
-    >
-      <HugeiconsIcon icon={item.icon} strokeWidth={1.8} className="size-4 shrink-0" />
-      <span className="truncate">
-        {intl.formatMessage(contentOpsMockStageMessages[item.labelKey])}
-      </span>
-    </div>
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <div
+            className={cn(
+              "flex size-8 items-center justify-center overflow-hidden rounded-lg p-2 text-sm transition-colors",
+              active
+                ? "bg-sidebar-accent font-medium text-sidebar-accent-foreground"
+                : "text-sidebar-foreground/75",
+            )}
+            aria-current={active ? "page" : undefined}
+          />
+        }
+      >
+        {createElement(item.icon, { className: "size-4 shrink-0" })}
+        <VisuallyHidden>{label}</VisuallyHidden>
+      </TooltipTrigger>
+      <TooltipContent>{label}</TooltipContent>
+    </Tooltip>
   );
 }
 
-const FLUSH_CONTENT_TABS = new Set<ContentOpsMockTabId>(["editor"]);
+const FLUSH_CONTENT_TABS = new Set<ContentOpsMockTabId>(["triage", "seo-blog", "brand", "editor"]);
 
 const MOCK_EDITOR_GLOSSARY_PREFERRED = 1;
 const MOCK_EDITOR_GLOSSARY_NOT_RECOMMENDED = 1;
 const MOCK_EDITOR_OPEN_ISSUES = 2;
 
-function MockEditorFooter() {
+type MockEditorFooterPanel = "glossary" | "issues" | "chat";
+
+function MockFloatingFooterPanel({
+  title,
+  onClose,
+  children,
+  closeLabel,
+}: {
+  title: string;
+  onClose: () => void;
+  children: ReactNode;
+  closeLabel: string;
+}) {
   return (
-    <footer className="flex h-10 shrink-0 items-stretch border-t border-border px-2">
-      <div className="flex h-10 w-full min-w-0 items-center gap-2">
-        <Button type="button" variant="outline" size="xs" tabIndex={-1} className="shrink-0">
-          <HugeiconsIcon icon={CreditCardIcon} strokeWidth={2} data-icon="inline-start" />
-          <span className="max-w-40 truncate">
-            <FormattedMessage {...contentOpsMockStageMessages.mockShellPlanButton} />
-          </span>
+    <section className="absolute end-2 bottom-11 z-30 flex max-h-[min(16rem,42vh)] w-[min(24rem,calc(100%-1rem))] flex-col overflow-hidden rounded-xl border border-border bg-background shadow-floating">
+      <header className="flex h-10 shrink-0 items-center gap-2 border-b border-border px-3">
+        <Title
+          tagName="h3"
+          minWidth="0"
+          flexSize="grow"
+          lineClamp={1}
+          size="xxsmall"
+          weight="medium"
+          tone="content"
+        >
+          {title}
+        </Title>
+        <Button variant="quiet" size="icon-compact" aria-label={closeLabel} onClick={onClose}>
+          <XIcon className="size-3.5" />
         </Button>
+      </header>
+      <Box minHeight="0" flexSize="grow" overflow="scrollY">
+        {children}
+      </Box>
+    </section>
+  );
+}
 
-        <div className="ms-auto flex min-w-0 items-center gap-2 overflow-x-auto">
+function MockEditorGlossaryPanel({
+  onClose,
+  closeLabel,
+}: {
+  onClose: () => void;
+  closeLabel: string;
+}) {
+  const intl = useIntl();
+
+  const terms = [
+    {
+      term: intl.formatMessage(contentOpsMockStageMessages.editorGlossaryPreferredTerm),
+      note: intl.formatMessage(contentOpsMockStageMessages.editorGlossaryPreferredNote),
+      tone: "preferred" as const,
+    },
+    {
+      term: intl.formatMessage(contentOpsMockStageMessages.editorGlossaryNotRecommendedTerm),
+      note: intl.formatMessage(contentOpsMockStageMessages.editorGlossaryNotRecommendedNote),
+      tone: "not-recommended" as const,
+    },
+  ];
+
+  return (
+    <MockFloatingFooterPanel
+      title={intl.formatMessage(contentOpsMockStageMessages.editorGlossaryPanelTitle)}
+      onClose={onClose}
+      closeLabel={closeLabel}
+    >
+      <ul className="space-y-2 p-2">
+        {terms.map((entry) => (
+          <li
+            key={entry.term}
+            className="rounded-lg border border-border-faint bg-muted-faint px-3 py-2.5"
+          >
+            <Row spacing="1u" alignX="spaceBetween" alignY="start">
+              <Text tagName="span" size="small" weight="medium" tone="content">
+                {entry.term}
+              </Text>
+              {entry.tone === "preferred" ? (
+                <CheckCircleIcon className="size-4 shrink-0 text-success" aria-hidden />
+              ) : (
+                <MinusCircleIcon className="size-4 shrink-0 text-destructive" aria-hidden />
+              )}
+            </Row>
+            <p className="mt-1 text-[11px] text-muted-foreground">{entry.note}</p>
+          </li>
+        ))}
+      </ul>
+    </MockFloatingFooterPanel>
+  );
+}
+
+function MockEditorIssuesPanel({
+  onClose,
+  closeLabel,
+}: {
+  onClose: () => void;
+  closeLabel: string;
+}) {
+  const intl = useIntl();
+
+  const issues = [
+    {
+      id: "web-2",
+      identifier: "WEB-2",
+      title: intl.formatMessage(contentOpsMockStageMessages.issueWeb2Title),
+      detail: intl.formatMessage(contentOpsMockStageMessages.issueWeb2Detail),
+      status: intl.formatMessage(contentOpsMockStageMessages.statusInProgress),
+    },
+    {
+      id: "mob-1",
+      identifier: "MOB-1",
+      title: intl.formatMessage(contentOpsMockStageMessages.issueMob1Title),
+      detail: intl.formatMessage(contentOpsMockStageMessages.issueMob1Detail),
+      status: intl.formatMessage(contentOpsMockStageMessages.statusOpen),
+    },
+  ];
+
+  return (
+    <MockFloatingFooterPanel
+      title={intl.formatMessage(contentOpsMockStageMessages.editorIssuesPanelTitle)}
+      onClose={onClose}
+      closeLabel={closeLabel}
+    >
+      <ul className="space-y-2 p-2">
+        {issues.map((issue) => (
+          <li
+            key={issue.id}
+            className="rounded-lg border border-border-faint bg-muted-faint px-3 py-2.5"
+          >
+            <Row spacing="1u" alignX="spaceBetween" alignY="start">
+              <span className="font-mono text-[10px] font-medium text-muted-foreground">
+                {issue.identifier}
+              </span>
+              <span className="shrink-0 rounded-full bg-warning-muted px-2 py-0.5 text-[10px] font-medium text-warning">
+                {issue.status}
+              </span>
+            </Row>
+            <p className="mt-1 text-xs font-medium text-foreground">{issue.title}</p>
+            <p className="mt-0.5 text-[11px] text-muted-foreground">{issue.detail}</p>
+          </li>
+        ))}
+      </ul>
+    </MockFloatingFooterPanel>
+  );
+}
+
+function MockEditorChatPanel({ onClose, closeLabel }: { onClose: () => void; closeLabel: string }) {
+  const intl = useIntl();
+  const [started, setStarted] = useState(false);
+  const suggestion = intl.formatMessage(contentOpsMockStageMessages.editorChatSuggestion);
+  const answer = intl.formatMessage(contentOpsMockStageMessages.editorChatAnswer);
+
+  return (
+    <MockFloatingFooterPanel
+      title={intl.formatMessage(chatDockMessages.newChat)}
+      onClose={onClose}
+      closeLabel={closeLabel}
+    >
+      {started ? (
+        <Box display="flex" flexDirection="column" spacing="1.5u" padding="1.5u">
+          <div className="ms-auto max-w-[92%] rounded-2xl bg-muted px-3 py-2 text-pretty text-xs leading-5 text-foreground">
+            {suggestion}
+          </div>
+          <Text lineHeight="loose" wrapStyle="pretty" size="xsmall" tone="content">
+            {answer}
+          </Text>
+        </Box>
+      ) : (
+        <Box
+          display="flex"
+          flexDirection="column"
+          alignY="center"
+          spacing="1.5u"
+          paddingX="2u"
+          paddingY="3u"
+          textAlign="center"
+        >
+          <div className="flex size-9 items-center justify-center rounded-lg bg-muted text-muted-foreground">
+            <ChatCircleIcon className="size-4" />
+          </div>
+          <div className="max-w-xs space-y-1">
+            <Text size="small" weight="medium" tone="content">
+              <FormattedMessage {...chatDockMessages.emptyTitle} />
+            </Text>
+            <Text lineHeight="loose" wrapStyle="pretty" size="xsmall" tone="subtle">
+              <FormattedMessage {...chatDockMessages.emptySubtitle} />
+            </Text>
+          </div>
           <Button
             type="button"
-            variant="ghost"
-            size="xs"
-            tabIndex={-1}
-            className="shrink-0 gap-1.5 px-2"
+            variant="outline"
+            size="compact"
+            width="shrink"
+            height="content"
+            onClick={() => setStarted(true)}
           >
-            <HugeiconsIcon icon={BookOpenTextIcon} strokeWidth={2} className="size-3.5" />
-            <FormattedMessage {...appShellFooterMessages.glossaryGuidanceLabel} />
-            <span className="inline-flex items-center gap-0.5 text-xs font-medium text-emerald-500">
-              <HugeiconsIcon
-                icon={CheckmarkCircle02Icon}
-                strokeWidth={2}
-                className="size-4"
-                aria-hidden="true"
-              />
-              <span className="tabular-nums">{MOCK_EDITOR_GLOSSARY_PREFERRED}</span>
+            {suggestion}
+          </Button>
+        </Box>
+      )}
+    </MockFloatingFooterPanel>
+  );
+}
+
+function MockEditorFooter() {
+  const intl = useIntl();
+  const [openPanel, setOpenPanel] = useState<MockEditorFooterPanel | null>(null);
+  const closeLabel = intl.formatMessage(contentOpsMockStageMessages.editorFooterPanelClose);
+
+  const togglePanel = (panel: MockEditorFooterPanel) => {
+    setOpenPanel((current) => (current === panel ? null : panel));
+  };
+
+  return (
+    <>
+      {openPanel === "glossary" ? (
+        <MockEditorGlossaryPanel onClose={() => setOpenPanel(null)} closeLabel={closeLabel} />
+      ) : null}
+      {openPanel === "issues" ? (
+        <MockEditorIssuesPanel onClose={() => setOpenPanel(null)} closeLabel={closeLabel} />
+      ) : null}
+      {openPanel === "chat" ? (
+        <MockEditorChatPanel onClose={() => setOpenPanel(null)} closeLabel={closeLabel} />
+      ) : null}
+
+      <footer className="flex h-10 shrink-0 items-stretch border-t border-border px-2">
+        <div className="flex h-10 w-full min-w-0 items-center gap-2">
+          <Button type="button" variant="outline" size="xs" tabIndex={-1}>
+            <CreditCardIcon data-icon="inline-start" />
+            <span className="max-w-40 truncate">
+              <FormattedMessage {...contentOpsMockStageMessages.mockShellPlanButton} />
             </span>
-            <span className="inline-flex items-center gap-0.5 text-xs font-medium text-rose-500">
-              <HugeiconsIcon
-                icon={MinusSignCircleIcon}
-                strokeWidth={2}
-                className="size-4"
-                aria-hidden="true"
-              />
-              <span className="tabular-nums">{MOCK_EDITOR_GLOSSARY_NOT_RECOMMENDED}</span>
-            </span>
           </Button>
 
-          <Button
-            type="button"
-            variant="ghost"
-            size="xs"
-            tabIndex={-1}
-            className="shrink-0 gap-1.5 px-2"
-          >
-            <HugeiconsIcon icon={Copy01Icon} strokeWidth={2} className="size-3.5" />
-            <FormattedMessage {...appShellFooterMessages.issueGuidanceLabel} />
-            <span className="tabular-nums text-xs font-medium text-flame-900 dark:text-flame-100">
-              {MOCK_EDITOR_OPEN_ISSUES}
-            </span>
-          </Button>
+          <div className="ms-auto flex min-w-0 items-center gap-2 overflow-x-auto">
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              aria-expanded={openPanel === "glossary"}
+              onClick={() => togglePanel("glossary")}
+            >
+              <BookOpenTextIcon className="size-3.5" />
+              <FormattedMessage {...contentOpsMockStageMessages.mockFooterGlossary} />
+              <span className="inline-flex items-center gap-0.5 text-xs font-medium text-success">
+                <CheckCircleIcon className="size-4" aria-hidden="true" />
+                <Text tagName="span" numeric="tabular" size="inherit">
+                  {MOCK_EDITOR_GLOSSARY_PREFERRED}
+                </Text>
+              </span>
+              <span className="inline-flex items-center gap-0.5 text-xs font-medium text-destructive">
+                <MinusCircleIcon className="size-4" aria-hidden="true" />
+                <Text tagName="span" numeric="tabular" size="inherit">
+                  {MOCK_EDITOR_GLOSSARY_NOT_RECOMMENDED}
+                </Text>
+              </span>
+            </Button>
 
-          <Button
-            type="button"
-            variant="ghost"
-            size="xs"
-            tabIndex={-1}
-            className="shrink-0 gap-1.5 px-2"
-          >
-            <HugeiconsIcon icon={Chat01Icon} strokeWidth={2} className="size-3.5" />
-            <FormattedMessage {...chatDockMessages.newChat} />
-          </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              aria-expanded={openPanel === "issues"}
+              onClick={() => togglePanel("issues")}
+            >
+              <CopyIcon className="size-3.5" />
+              <FormattedMessage {...contentOpsMockStageMessages.mockFooterQueries} />
+              <Text tagName="span" numeric="tabular" size="xsmall" weight="medium" tone="critical">
+                {MOCK_EDITOR_OPEN_ISSUES}
+              </Text>
+            </Button>
 
-          <Button
-            type="button"
-            variant="ghost"
-            size="xs"
-            tabIndex={-1}
-            className="shrink-0 gap-1.5 px-2"
-          >
-            <HugeiconsIcon icon={CustomerSupportIcon} strokeWidth={2} className="size-3.5" />
-            <FormattedMessage {...appShellFooterMessages.supportLabel} />
-          </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              aria-expanded={openPanel === "chat"}
+              onClick={() => togglePanel("chat")}
+            >
+              <ChatCircleIcon className="size-3.5" />
+              <FormattedMessage {...chatDockMessages.newChat} />
+            </Button>
+
+            <Button type="button" variant="ghost" size="xs" tabIndex={-1}>
+              <HeadsetIcon className="size-3.5" />
+              <FormattedMessage {...contentOpsMockStageMessages.mockFooterSupport} />
+            </Button>
+          </div>
         </div>
-      </div>
-    </footer>
+      </footer>
+    </>
   );
 }
 
@@ -207,9 +434,14 @@ function MockDefaultFooter() {
 export function ContentOpsMockAppShell({
   activeTab,
   children,
+  className,
+  size = "default",
 }: {
   activeTab: ContentOpsMockTabId;
   children: ReactNode;
+  className?: string;
+  /** `viewport` fills up to 80% of the screen — used on the Multilingual Content Studio page. */
+  size?: "default" | "viewport";
 }) {
   const intl = useIntl();
   const activeNavId = ACTIVE_NAV_BY_TAB[activeTab];
@@ -217,65 +449,86 @@ export function ContentOpsMockAppShell({
     contentOpsMockStageMessages[BREADCRUMB_KEY_BY_TAB[activeTab]],
   );
 
+  const heightClassName =
+    size === "viewport"
+      ? CONTENT_OPS_MOCK_SHELL_VIEWPORT_HEIGHT_CLASSNAME
+      : CONTENT_OPS_MOCK_SHELL_DEFAULT_HEIGHT_CLASSNAME;
+
   return (
-    <div className={CONTENT_OPS_MOCK_SHELL_CLASSNAME} aria-hidden>
-      <div className="flex min-h-[min(42rem,78svh)] min-h-136">
-        <aside className="hidden w-[15rem] shrink-0 flex-col border-r border-sidebar-border bg-sidebar sm:flex">
-          <div className="flex items-center gap-2.5 border-b border-sidebar-border px-3 py-3">
+    <div
+      className={cn(CONTENT_OPS_MOCK_SHELL_SURFACE_CLASSNAME, heightClassName, className)}
+      aria-hidden
+    >
+      <Box display="flex" height="full" minHeight="0">
+        <aside
+          className="hidden w-12 shrink-0 flex-col overflow-hidden border-e border-sidebar-border bg-sidebar sm:flex"
+          data-state="collapsed"
+          data-collapsible="icon"
+        >
+          <div className="flex items-center justify-center border-b border-sidebar-border px-0 py-3">
             <Image
-              src="/images/logo.png"
+              src={brandLogomarkSrc}
               width={28}
               height={28}
               sizes="28px"
               alt={intl.formatMessage(appShellClientMessages.logoAlt)}
               className="size-7 shrink-0 rounded-lg"
             />
-            <span className="truncate text-sm font-medium text-sidebar-foreground">
-              <FormattedMessage {...appShellClientMessages.brandName} />
-            </span>
           </div>
 
-          <nav className="flex flex-1 flex-col gap-0.5 px-2 py-3">
+          <Box
+            tagName="nav"
+            display="flex"
+            flexSize="grow"
+            flexDirection="column"
+            alignY="center"
+            spacing="0.5u"
+            paddingX="1u"
+            paddingY="1.5u"
+          >
             {NAV_ITEMS.map((item) => (
               <MockNavButton key={item.id} item={item} active={item.id === activeNavId} />
             ))}
-          </nav>
+          </Box>
 
-          <div className="border-t border-sidebar-border px-3 py-3">
-            <div className="flex items-center gap-2 rounded-lg px-2 py-1.5">
-              <span className="flex size-7 shrink-0 items-center justify-center rounded-full bg-muted text-[10px] font-semibold text-muted-foreground">
-                AC
-              </span>
-              <div className="min-w-0">
-                <p className="truncate text-xs font-medium text-sidebar-foreground">
-                  <FormattedMessage {...contentOpsMockStageMessages.mockWorkspaceName} />
-                </p>
-                <p className="truncate text-[10px] text-sidebar-foreground/60">acme</p>
-              </div>
-            </div>
+          <div className="flex justify-center border-t border-sidebar-border px-0 py-3">
+            <span className="flex size-7 shrink-0 items-center justify-center rounded-full bg-muted text-[10px] font-semibold text-muted-foreground">
+              AC
+            </span>
           </div>
         </aside>
 
-        <div className="flex min-w-0 flex-1 flex-col bg-background">
+        <Box
+          position="relative"
+          display="flex"
+          minWidth="0"
+          flexSize="grow"
+          flexDirection="column"
+          background="canvas"
+        >
           <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border px-4 sm:px-5">
-            <div className="flex min-w-0 items-center gap-2">
+            <Row spacing="1u" alignY="center" width="auto" minWidth="0">
               <span className="inline-flex size-8 items-center justify-center rounded-md text-muted-foreground sm:hidden">
-                <HugeiconsIcon icon={Menu01Icon} strokeWidth={1.8} className="size-4" />
+                <ListIcon className="size-4" />
               </span>
-              <Separator orientation="vertical" className="hidden h-4 sm:block" />
-              <p className="truncate text-sm text-muted-foreground">{breadcrumb}</p>
-            </div>
-            <div className="flex shrink-0 items-center gap-2">
+              <Box hideBelow="small">
+                <Separator orientation="vertical" length="short" />
+              </Box>
+              <Text lineClamp={1} size="small" tone="subtle">
+                {breadcrumb}
+              </Text>
+            </Row>
+            <Box display="flex" flexSize="fixed" alignY="center" spacing="1u">
               {activeTab === "editor" ? (
-                <span className="hidden items-center gap-1.5 rounded-md border border-border/70 bg-muted/30 px-2 py-1 text-[10px] font-medium text-muted-foreground sm:inline-flex">
-                  <HugeiconsIcon icon={File01Icon} strokeWidth={1.8} className="size-3" />
+                <span className="hidden items-center gap-1.5 rounded-md border border-border-faint bg-muted-faint px-2 py-1 text-[10px] font-medium text-muted-foreground sm:inline-flex">
+                  <FileIcon className="size-3" />
                   hero-section.tsx
                 </span>
               ) : null}
               <span className="flex size-8 items-center justify-center rounded-full bg-muted text-[11px] font-medium text-muted-foreground">
                 MC
               </span>
-            </div>
+            </Box>
           </header>
 
           <main
@@ -288,8 +541,8 @@ export function ContentOpsMockAppShell({
           </main>
 
           {activeTab === "editor" ? <MockEditorFooter /> : <MockDefaultFooter />}
-        </div>
-      </div>
+        </Box>
+      </Box>
     </div>
   );
 }

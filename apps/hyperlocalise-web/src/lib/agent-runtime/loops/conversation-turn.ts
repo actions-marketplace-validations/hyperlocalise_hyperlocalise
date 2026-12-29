@@ -10,14 +10,27 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
+import {
+  additionalRepositoryPath,
+  buildAdditionalRepositoriesInstructions,
+  cloneAdditionalRepositories,
+  MAX_CONVERSATION_REPOSITORIES,
+} from "@/lib/agent-runtime/workspaces/additional-repositories";
+import { repositoryRefKey } from "@/lib/repositories/repository-ref";
 import type { ModelMessage } from "ai";
 
 import type {
   HyperlocaliseAgentSurface,
   HyperlocaliseAttachedProjectContext,
 } from "@/agents/hyperlocalise/agent/agent";
+import type { RepositoryAgentBitbucketContext } from "@/lib/agent-contracts/bitbucket-repository-task";
+import type { RepositoryAgentGitLabContext } from "@/lib/agent-contracts/gitlab-repository-task";
 import type { RepositoryAgentGitHubContext } from "@/lib/agent-contracts/repository-task";
 import type { RepositoryAgentTaskSource } from "@/lib/agent-contracts/repository-task";
+import {
+  appendChatPageContext,
+  type ChatPageContext,
+} from "@/lib/agent-contracts/chat-page-context";
 import type { ToolContext } from "@/lib/agent-contracts/tool-context";
 import * as schema from "@/lib/database/schema";
 import type { OrganizationMembershipRole } from "@/lib/database/types";
@@ -27,13 +40,32 @@ import {
   getOrganizationRepositoryConnectorConfig,
   resolveConversationRepositoryGitHubContext,
 } from "@/lib/agents/repository-context";
+import { createBitbucketRepositorySandbox } from "@/lib/bitbucket/bitbucket-repository-sandbox";
+import { resolveBitbucketCredentialOwner } from "@/lib/bitbucket/pipes";
+import {
+  buildRepositoryBitbucketContextInstructions,
+  keepBitbucketContextIfConnected,
+  resolveConversationRepositoryBitbucketContext,
+} from "@/lib/bitbucket/repository-context";
+import {
+  checkStoredGitLabContext,
+  keepGitLabContextIfCurrent,
+  resolveGitLabCredentialOwner,
+  type StoredGitLabContextCheck,
+} from "@/lib/gitlab/access";
+import { createGitlabRepositorySandbox } from "@/lib/gitlab/gitlab-repository-sandbox";
+import { resolveGitLabPipesWorkosUserId } from "@/lib/gitlab/pipes";
+import {
+  buildRepositoryGitLabContextInstructions,
+  resolveConversationRepositoryGitLabContext,
+} from "@/lib/gitlab/repository-context";
 import {
   createRepositorySandbox,
   isRepositorySandboxAvailable,
   stopRepositorySandbox,
 } from "@/lib/agent-runtime/workspaces/repository-sandbox";
 import { parseProviderProjectId } from "@/lib/providers/jobs/tms-provider-resource-id";
-import { supportedFileTranslationFileFormats } from "@/lib/translation/file-formats";
+import { availableFileTranslationFileFormats } from "@/lib/translation/file-formats";
 import {
   VIDEO_LOCALIZATION_MAX_DURATION_SECONDS,
   VIDEO_LOCALIZATION_MIN_DURATION_SECONDS,
@@ -52,11 +84,16 @@ import {
 } from "./hyperlocalise-agent";
 import { resolveOrganizationHasTmsIntegration } from "../skills/conversation-tms-integration";
 import {
+  getBitbucketRepositoryContextKey,
+  getGitlabRepositoryContextKey,
   getRepositoryContextKey,
   type ConversationRepositorySession,
 } from "./conversation-repository-session";
 import { resolveWorkspaceVisualMockFlag } from "@/lib/flags/workspace-flags";
 import { resolveHyperlocaliseAgentLanguageModel } from "@/lib/providers/organization-language-model";
+import type { ResolvedAgentLanguageModel } from "@/lib/providers/language-model";
+import { extractAiSdkTokenUsage } from "@/lib/billing/agent-runtime-usage";
+import type { AiTokenUsage } from "@/lib/billing/usage-control";
 
 const logger = createLogger("conversation-turn");
 
@@ -67,8 +104,8 @@ export function buildFileTranslationInstructions() {
   return [
     'When a message includes stored source file IDs, create file translation jobs with type "file", the provided sourceFileId and fileFormat, targetLocales, and sourceLocale.',
     'Use sourceLocale "auto" if the user did not specify a source locale.',
-    `Supported file job formats: ${supportedFileTranslationFileFormats.join(", ")}.`,
-    "For png, jpeg, webp, and mp4 attachments, still create a file translation job — the workflow localizes the image or video asset for each target locale.",
+    `Supported file job formats: ${availableFileTranslationFileFormats().join(", ")}.`,
+    "For png, jpeg, webp, and mp4 attachments, still create a file translation job. The workflow localizes the image or video asset for each target locale.",
     `mp4 clips should typically be ${VIDEO_LOCALIZATION_MIN_DURATION_SECONDS}–${VIDEO_LOCALIZATION_MAX_DURATION_SECONDS} seconds.`,
   ].join(" ");
 }
@@ -133,7 +170,7 @@ export function buildMissingRepositoryContextInstructions(followUp: string) {
   return [
     "Repository context is not available for this request.",
     `If the user asks where a string, message, copy, or localized text appears in code, ask this follow-up exactly: ${followUp}`,
-    "Do not invent a GitHub repository, pull request, branch, installation ID, path, or file contents.",
+    "Do not invent a GitHub, GitLab, or Bitbucket repository, pull request, merge request, branch, installation ID, path, or file contents.",
   ].join("\n");
 }
 
@@ -147,11 +184,38 @@ export function buildResolvedRepositoryContextInstructions(context: RepositoryAg
   ].join("\n");
 }
 
+export function buildResolvedGitLabRepositoryContextInstructions(
+  context: RepositoryAgentGitLabContext,
+) {
+  return [
+    buildRepositoryGitLabContextInstructions(context),
+    "Repository read tools are available for this request.",
+    "Use grep with the user's literal string or copy, then read for surrounding lines when needed.",
+    "Only explain where strings, messages, or copy appear and what nearby code implies.",
+    "Do not modify files, upload sources, commit, push, or create jobs from repository context alone.",
+  ].join("\n");
+}
+
+export function buildResolvedBitbucketRepositoryContextInstructions(
+  context: RepositoryAgentBitbucketContext,
+) {
+  return [
+    buildRepositoryBitbucketContextInstructions(context),
+    "Repository read tools are available for this request.",
+    "Use grep with the user's literal string or copy, then read for surrounding lines when needed.",
+    "Only explain where strings, messages, or copy appear and what nearby code implies.",
+    "Do not modify files, upload sources, commit, push, or create jobs from repository context alone.",
+  ].join("\n");
+}
+
 type ResolveRepositoryContextInput = {
   surface: HyperlocaliseAgentSurface;
   organizationId: string;
+  localUserId?: string | null;
+  workosUserId?: string | null;
   projectId: string | null;
   conversationText: string;
+  currentMessageText?: string;
   classification: ConversationClassification;
   repositorySession: ConversationRepositorySession | null;
   connectorConfig?: Record<string, unknown> | null;
@@ -160,27 +224,128 @@ type ResolveRepositoryContextInput = {
 
 export type ResolvedRepositoryContext = {
   context: RepositoryAgentGitHubContext | null;
+  gitlabContext: RepositoryAgentGitLabContext | null;
+  /** Omitted when the turn resolved no Bitbucket repository. */
+  bitbucketContext?: RepositoryAgentBitbucketContext | null;
   instructions: string | null;
   clarificationFollowUp: string | null;
+  /** Answers offered with the follow-up, such as the enabled repositories. */
+  clarificationOptions?: string[];
   updatedSession: ConversationRepositorySession | null;
+};
+
+function emptyRepositoryResolution(
+  repositorySession: ConversationRepositorySession | null,
+): ResolvedRepositoryContext {
+  return {
+    context: null,
+    gitlabContext: null,
+    instructions: null,
+    clarificationFollowUp: null,
+    updatedSession: repositorySession,
+  };
+}
+
+const DROPPED_GITLAB_CONTEXT_INSTRUCTIONS: Record<
+  NonNullable<StoredGitLabContextCheck<unknown>["dropped"]>,
+  string
+> = {
+  server_changed:
+    "The GitLab project used earlier in this conversation can't be used any more, because this workspace's GitLab connection has changed since. If the user asks about that repository, ask them to send a project link from the workspace's current GitLab server.",
+  token_unreadable:
+    "The GitLab project used earlier in this conversation can't be opened, because this workspace's saved GitLab token can't be read. If the user asks about that repository, tell them an admin or localization manager can check the GitLab connection under Integrations.",
 };
 
 export async function resolveConversationRepositoryContext(
   input: ResolveRepositoryContextInput,
 ): Promise<ResolvedRepositoryContext> {
+  const storedGitLab = await checkStoredGitLabContext({
+    localOrganizationId: input.organizationId,
+    context: input.repositorySession?.repositoryGitLabContext,
+  });
+  const storedBitbucketContext = await keepBitbucketContextIfConnected({
+    localOrganizationId: input.organizationId,
+    context: input.repositorySession?.repositoryBitbucketContext,
+  });
+  const resolution = forgetDisconnectedBitbucketContext(
+    input.repositorySession?.repositoryBitbucketContext,
+    storedBitbucketContext,
+    await resolveRepositoryContextWithStoredGitLab(
+      input,
+      storedGitLab.context,
+      storedBitbucketContext,
+    ),
+  );
+  if (!storedGitLab.dropped) {
+    return resolution;
+  }
+
+  // Forget the unusable project so later turns don't carry it, and explain once why it's gone.
+  const staleContext = input.repositorySession?.repositoryGitLabContext;
+  const updatedSession =
+    resolution.updatedSession?.repositoryGitLabContext === staleContext
+      ? { ...resolution.updatedSession, repositoryGitLabContext: undefined }
+      : resolution.updatedSession;
+  if (resolution.context || resolution.gitlabContext || resolution.bitbucketContext) {
+    return { ...resolution, updatedSession };
+  }
+  const droppedNote = DROPPED_GITLAB_CONTEXT_INSTRUCTIONS[storedGitLab.dropped];
+  return {
+    ...resolution,
+    instructions: resolution.instructions
+      ? `${resolution.instructions}\n\n${droppedNote}`
+      : droppedNote,
+    updatedSession,
+  };
+}
+
+/** A Bitbucket repository the workspace can no longer open isn't carried into later turns. */
+function forgetDisconnectedBitbucketContext(
+  storedContext: RepositoryAgentBitbucketContext | undefined,
+  keptContext: RepositoryAgentBitbucketContext | null,
+  resolution: ResolvedRepositoryContext,
+): ResolvedRepositoryContext {
+  if (
+    !storedContext ||
+    keptContext ||
+    resolution.updatedSession?.repositoryBitbucketContext !== storedContext
+  ) {
+    return resolution;
+  }
+  return {
+    ...resolution,
+    updatedSession: { ...resolution.updatedSession, repositoryBitbucketContext: undefined },
+  };
+}
+
+function resolvedBitbucketRepositoryContext(
+  context: RepositoryAgentBitbucketContext,
+  updatedSession: ConversationRepositorySession | null,
+): ResolvedRepositoryContext {
+  return {
+    context: null,
+    gitlabContext: null,
+    bitbucketContext: context,
+    instructions: buildResolvedBitbucketRepositoryContextInstructions(context),
+    clarificationFollowUp: null,
+    updatedSession,
+  };
+}
+
+async function resolveRepositoryContextWithStoredGitLab(
+  input: ResolveRepositoryContextInput,
+  storedGitLabContext: RepositoryAgentGitLabContext | null,
+  storedBitbucketContext: RepositoryAgentBitbucketContext | null,
+): Promise<ResolvedRepositoryContext> {
   const storedRepositoryContext = input.repositorySession?.repositoryGitHubContext ?? null;
   const shouldResolve = shouldAttemptRepositoryContextResolution({
     classification: input.classification,
-    storedRepositoryContext,
+    storedRepositoryContext:
+      storedRepositoryContext ?? storedGitLabContext ?? storedBitbucketContext,
   });
 
   if (!shouldResolve) {
-    return {
-      context: null,
-      instructions: null,
-      clarificationFollowUp: null,
-      updatedSession: input.repositorySession,
-    };
+    return emptyRepositoryResolution(input.repositorySession);
   }
 
   const connectorConfig =
@@ -189,16 +354,30 @@ export async function resolveConversationRepositoryContext(
       ? await getOrganizationRepositoryConnectorConfig(input.organizationId)
       : null);
 
-  const canReuseStoredRepositoryContext =
-    storedRepositoryContext !== null && !input.classification.currentMessageSpecifiesRepository;
+  const canReuseStoredRepositoryContext = !input.classification.currentMessageSpecifiesRepository;
 
-  if (canReuseStoredRepositoryContext) {
+  if (canReuseStoredRepositoryContext && storedRepositoryContext) {
     return {
       context: storedRepositoryContext,
+      gitlabContext: null,
       instructions: buildResolvedRepositoryContextInstructions(storedRepositoryContext),
       clarificationFollowUp: null,
       updatedSession: input.repositorySession,
     };
+  }
+
+  if (canReuseStoredRepositoryContext && storedGitLabContext) {
+    return {
+      context: null,
+      gitlabContext: storedGitLabContext,
+      instructions: buildResolvedGitLabRepositoryContextInstructions(storedGitLabContext),
+      clarificationFollowUp: null,
+      updatedSession: input.repositorySession,
+    };
+  }
+
+  if (canReuseStoredRepositoryContext && storedBitbucketContext) {
+    return resolvedBitbucketRepositoryContext(storedBitbucketContext, input.repositorySession);
   }
 
   const githubContextResolution = await resolveConversationRepositoryGitHubContext({
@@ -214,19 +393,62 @@ export async function resolveConversationRepositoryContext(
     const context = githubContextResolution.context;
     return {
       context,
+      gitlabContext: null,
       instructions: buildResolvedRepositoryContextInstructions(context),
       clarificationFollowUp: null,
       updatedSession: {
         ...input.repositorySession,
         repositoryGitHubContext: context,
+        repositoryGitLabContext: undefined,
+        repositoryBitbucketContext: undefined,
       },
     };
+  }
+
+  const gitlabContextResolution = await resolveConversationRepositoryGitLabContext({
+    organizationId: input.organizationId,
+    localUserId: input.localUserId,
+    workosUserId: input.workosUserId,
+    text: input.conversationText,
+    currentText: input.currentMessageText,
+  });
+
+  if (gitlabContextResolution.status === "resolved") {
+    return {
+      context: null,
+      gitlabContext: gitlabContextResolution.context,
+      instructions: buildResolvedGitLabRepositoryContextInstructions(
+        gitlabContextResolution.context,
+      ),
+      clarificationFollowUp: null,
+      updatedSession: {
+        ...input.repositorySession,
+        repositoryGitHubContext: undefined,
+        repositoryGitLabContext: gitlabContextResolution.context,
+        repositoryBitbucketContext: undefined,
+      },
+    };
+  }
+
+  const bitbucketContextResolution = await resolveConversationRepositoryBitbucketContext({
+    organizationId: input.organizationId,
+    text: input.conversationText,
+  });
+
+  if (bitbucketContextResolution.status === "resolved") {
+    return resolvedBitbucketRepositoryContext(bitbucketContextResolution.context, {
+      ...input.repositorySession,
+      repositoryGitHubContext: undefined,
+      repositoryGitLabContext: undefined,
+      repositoryBitbucketContext: bitbucketContextResolution.context,
+    });
   }
 
   if (githubContextResolution.status === "unresolved") {
     if (storedRepositoryContext && !input.classification.currentMessageSpecifiesRepository) {
       return {
         context: storedRepositoryContext,
+        gitlabContext: null,
         instructions: buildResolvedRepositoryContextInstructions(storedRepositoryContext),
         clarificationFollowUp: null,
         updatedSession: input.repositorySession,
@@ -245,18 +467,66 @@ export async function resolveConversationRepositoryContext(
 
     return {
       context: null,
+      gitlabContext: null,
+      instructions,
+      clarificationFollowUp,
+      clarificationOptions: clarificationFollowUp ? githubContextResolution.options : undefined,
+      updatedSession: input.repositorySession,
+    };
+  }
+
+  if (gitlabContextResolution.status === "unresolved") {
+    const instructions = buildMissingRepositoryContextInstructions(
+      gitlabContextResolution.followUp,
+    );
+    const clarificationFollowUp = shouldRequireRepositoryContextClarification(
+      input.classification,
+      { repositoryContextStatus: "unresolved" },
+    )
+      ? gitlabContextResolution.followUp
+      : null;
+
+    return {
+      context: null,
+      gitlabContext: null,
       instructions,
       clarificationFollowUp,
       updatedSession: input.repositorySession,
     };
   }
 
-  return {
-    context: null,
-    instructions: null,
-    clarificationFollowUp: null,
-    updatedSession: input.repositorySession,
-  };
+  if (bitbucketContextResolution.status === "unresolved") {
+    const clarificationFollowUp = shouldRequireRepositoryContextClarification(
+      input.classification,
+      { repositoryContextStatus: "unresolved" },
+    )
+      ? bitbucketContextResolution.followUp
+      : null;
+
+    return {
+      context: null,
+      gitlabContext: null,
+      instructions: buildMissingRepositoryContextInstructions(bitbucketContextResolution.followUp),
+      clarificationFollowUp,
+      updatedSession: input.repositorySession,
+    };
+  }
+
+  if (storedGitLabContext && !input.classification.currentMessageSpecifiesRepository) {
+    return {
+      context: null,
+      gitlabContext: storedGitLabContext,
+      instructions: buildResolvedGitLabRepositoryContextInstructions(storedGitLabContext),
+      clarificationFollowUp: null,
+      updatedSession: input.repositorySession,
+    };
+  }
+
+  if (storedBitbucketContext && !input.classification.currentMessageSpecifiesRepository) {
+    return resolvedBitbucketRepositoryContext(storedBitbucketContext, input.repositorySession);
+  }
+
+  return emptyRepositoryResolution(input.repositorySession);
 }
 
 export async function getOrCreateConversationRepositorySandbox(input: {
@@ -291,6 +561,8 @@ export async function getOrCreateConversationRepositorySandbox(input: {
       updatedSession: {
         ...input.repositorySession,
         repositoryGitHubContext: input.githubContext,
+        repositoryGitLabContext: undefined,
+        repositoryBitbucketContext: undefined,
         repositorySandboxSession: {
           ...sandboxSession,
           lastUsedAt: now,
@@ -304,7 +576,7 @@ export async function getOrCreateConversationRepositorySandbox(input: {
   log.info(
     {
       installationId: input.githubContext.installationId,
-      branch: input.githubContext.branch ?? null,
+      hasBranch: Boolean(input.githubContext.branch),
       commitSha: input.githubContext.commitSha ?? null,
     },
     "creating repository sandbox for conversation agent",
@@ -315,6 +587,8 @@ export async function getOrCreateConversationRepositorySandbox(input: {
   const updatedSession: ConversationRepositorySession = {
     ...input.repositorySession,
     repositoryGitHubContext: input.githubContext,
+    repositoryGitLabContext: undefined,
+    repositoryBitbucketContext: undefined,
     repositorySandboxSession: {
       sandboxId,
       repositoryContextKey,
@@ -326,6 +600,249 @@ export async function getOrCreateConversationRepositorySandbox(input: {
   const staleSandboxId = sandboxSession?.sandboxId ?? null;
 
   return { sandboxId, updatedSession, sandboxCreated: true, staleSandboxId };
+}
+
+export async function getOrCreateConversationGitlabRepositorySandbox(input: {
+  conversationId: string;
+  surface: HyperlocaliseAgentSurface;
+  gitlabContext: RepositoryAgentGitLabContext;
+  repositorySession: ConversationRepositorySession | null;
+  organizationId: string;
+  workosUserId?: string | null;
+  localUserId?: string | null;
+}): Promise<{
+  sandboxId: string;
+  updatedSession: ConversationRepositorySession;
+  sandboxCreated: boolean;
+  staleSandboxId: string | null;
+}> {
+  const log = logger.child({
+    conversationId: input.conversationId,
+    surface: input.surface,
+  });
+  const workosUserId = await resolveGitLabPipesWorkosUserId({
+    workosUserId: input.workosUserId,
+    localUserId: input.localUserId,
+  });
+  const credentialOwner = await resolveGitLabCredentialOwner({
+    localOrganizationId: input.organizationId,
+    workosUserId,
+  });
+  if (!credentialOwner) {
+    throw new Error("gitlab_not_connected");
+  }
+
+  const repositoryContextKey = getGitlabRepositoryContextKey(input.gitlabContext);
+  const sandboxSession = input.repositorySession?.repositorySandboxSession;
+  const now = new Date().toISOString();
+  const canReuseStoredSandbox =
+    sandboxSession != null &&
+    sandboxSession.repositoryContextKey === repositoryContextKey &&
+    sandboxSession.credentialOwnerWorkosUserId === credentialOwner;
+
+  if (canReuseStoredSandbox && (await isRepositorySandboxAvailable(sandboxSession.sandboxId))) {
+    log.info(
+      { sandboxId: sandboxSession.sandboxId },
+      "reusing stored gitlab repository sandbox for conversation agent",
+    );
+    return {
+      sandboxId: sandboxSession.sandboxId,
+      updatedSession: {
+        ...input.repositorySession,
+        repositoryGitHubContext: undefined,
+        repositoryGitLabContext: input.gitlabContext,
+        repositoryBitbucketContext: undefined,
+        repositorySandboxSession: {
+          ...sandboxSession,
+          lastUsedAt: now,
+        },
+      },
+      sandboxCreated: false,
+      staleSandboxId: null,
+    };
+  }
+
+  log.info(
+    {
+      projectId: input.gitlabContext.projectId,
+      revisionKind: input.gitlabContext.commitSha
+        ? "commit"
+        : input.gitlabContext.branch
+          ? "branch"
+          : "head",
+    },
+    "creating gitlab repository sandbox for conversation agent",
+  );
+  const sandboxId = await createGitlabRepositorySandbox({
+    localOrganizationId: input.organizationId,
+    workosUserId,
+    gitlabContext: input.gitlabContext,
+  });
+  log.info({ sandboxId }, "gitlab repository sandbox created for conversation agent");
+
+  const updatedSession: ConversationRepositorySession = {
+    ...input.repositorySession,
+    repositoryGitHubContext: undefined,
+    repositoryGitLabContext: input.gitlabContext,
+    repositoryBitbucketContext: undefined,
+    repositorySandboxSession: {
+      sandboxId,
+      repositoryContextKey,
+      credentialOwnerWorkosUserId: credentialOwner,
+      createdAt: now,
+      lastUsedAt: now,
+    },
+  };
+
+  const staleSandboxId = sandboxSession?.sandboxId ?? null;
+
+  return { sandboxId, updatedSession, sandboxCreated: true, staleSandboxId };
+}
+
+export async function getOrCreateConversationBitbucketRepositorySandbox(input: {
+  conversationId: string;
+  surface: HyperlocaliseAgentSurface;
+  bitbucketContext: RepositoryAgentBitbucketContext;
+  repositorySession: ConversationRepositorySession | null;
+  organizationId: string;
+}): Promise<{
+  sandboxId: string;
+  updatedSession: ConversationRepositorySession;
+  sandboxCreated: boolean;
+  staleSandboxId: string | null;
+}> {
+  const log = logger.child({
+    conversationId: input.conversationId,
+    surface: input.surface,
+  });
+  const credentialOwner = await resolveBitbucketCredentialOwner({
+    localOrganizationId: input.organizationId,
+  });
+  if (!credentialOwner) {
+    throw new Error("bitbucket_not_connected");
+  }
+
+  const repositoryContextKey = getBitbucketRepositoryContextKey(input.bitbucketContext);
+  const sandboxSession = input.repositorySession?.repositorySandboxSession;
+  const now = new Date().toISOString();
+  const sessionContexts = {
+    repositoryGitHubContext: undefined,
+    repositoryGitLabContext: undefined,
+    repositoryBitbucketContext: input.bitbucketContext,
+  };
+  const canReuseStoredSandbox =
+    sandboxSession != null &&
+    sandboxSession.repositoryContextKey === repositoryContextKey &&
+    sandboxSession.credentialOwnerWorkosUserId === credentialOwner;
+
+  if (canReuseStoredSandbox && (await isRepositorySandboxAvailable(sandboxSession.sandboxId))) {
+    log.info(
+      { sandboxId: sandboxSession.sandboxId },
+      "reusing stored bitbucket repository sandbox for conversation agent",
+    );
+    return {
+      sandboxId: sandboxSession.sandboxId,
+      updatedSession: {
+        ...input.repositorySession,
+        ...sessionContexts,
+        repositorySandboxSession: { ...sandboxSession, lastUsedAt: now },
+      },
+      sandboxCreated: false,
+      staleSandboxId: null,
+    };
+  }
+
+  log.info(
+    {
+      repositoryUuid: input.bitbucketContext.repositoryUuid,
+      revisionKind: input.bitbucketContext.branch ? "branch" : "head",
+    },
+    "creating bitbucket repository sandbox for conversation agent",
+  );
+  const sandboxId = await createBitbucketRepositorySandbox({
+    localOrganizationId: input.organizationId,
+    bitbucketContext: input.bitbucketContext,
+  });
+  log.info({ sandboxId }, "bitbucket repository sandbox created for conversation agent");
+
+  return {
+    sandboxId,
+    updatedSession: {
+      ...input.repositorySession,
+      ...sessionContexts,
+      repositorySandboxSession: {
+        sandboxId,
+        repositoryContextKey,
+        credentialOwnerWorkosUserId: credentialOwner,
+        createdAt: now,
+        lastUsedAt: now,
+      },
+    },
+    sandboxCreated: true,
+    staleSandboxId: sandboxSession?.sandboxId ?? null,
+  };
+}
+
+/**
+ * Clones the conversation's other selected repositories into its sandbox, once per sandbox, and
+ * returns instructions naming where each one is.
+ */
+export async function attachAdditionalConversationRepositories(input: {
+  sandboxId: string;
+  organizationId: string;
+  workosUserId: string | null;
+  localUserId?: string | null;
+  repositorySession: ConversationRepositorySession;
+}): Promise<{ updatedSession: ConversationRepositorySession; instructions: string | null }> {
+  const sandboxSession = input.repositorySession.repositorySandboxSession;
+  const wanted = (input.repositorySession.additionalRepositories ?? []).slice(
+    0,
+    MAX_CONVERSATION_REPOSITORIES - 1,
+  );
+  if (!sandboxSession || sandboxSession.sandboxId !== input.sandboxId || wanted.length === 0) {
+    return { updatedSession: input.repositorySession, instructions: null };
+  }
+
+  const attempted = new Set(sandboxSession.additionalRepositoryKeys ?? []);
+  const failed = new Set(sandboxSession.failedAdditionalRepositoryKeys ?? []);
+  const missing = wanted.filter((repository) => !attempted.has(repositoryRefKey(repository)));
+  if (missing.length > 0) {
+    const results = await cloneAdditionalRepositories({
+      sandboxId: input.sandboxId,
+      organizationId: input.organizationId,
+      workosUserId: input.workosUserId,
+      localUserId: input.localUserId,
+      repositories: missing,
+    });
+    for (const result of results) {
+      const key = repositoryRefKey(result.repository);
+      attempted.add(key);
+      if (result.status === "failed") {
+        failed.add(key);
+      } else {
+        failed.delete(key);
+      }
+    }
+  }
+
+  const cloned = wanted.flatMap((repository) => {
+    const path = additionalRepositoryPath(repository);
+    return path && !failed.has(repositoryRefKey(repository)) ? [{ repository, path }] : [];
+  });
+  return {
+    updatedSession: {
+      ...input.repositorySession,
+      repositorySandboxSession: {
+        ...sandboxSession,
+        additionalRepositoryKeys: [...attempted],
+        failedAdditionalRepositoryKeys: [...failed],
+      },
+    },
+    instructions: buildAdditionalRepositoriesInstructions(
+      cloned,
+      wanted.filter((repository) => failed.has(repositoryRefKey(repository))),
+    ),
+  };
 }
 
 export async function stopStaleRepositorySandbox(
@@ -349,9 +866,12 @@ export type PrepareConversationAgentTurnInput = {
   conversationId: string;
   organizationId: string;
   localUserId: string;
+  workosUserId?: string | null;
   membershipRole: OrganizationMembershipRole;
   projectId: string | null;
   messageText: string;
+  /** The string focused in the content editor when the message was sent. */
+  pageContext?: ChatPageContext;
   hasTranslationAttachments: boolean;
   knowledgeMemoryEnabled?: boolean;
   glossarySearchEnabled?: boolean;
@@ -363,6 +883,7 @@ export type PrepareConversationAgentTurnInput = {
   reportToolProgress?: ToolContext["reportToolProgress"];
   db: ToolContext["db"];
   reuseCommittedRepositorySandboxOnly?: boolean;
+  languageModel?: ResolvedAgentLanguageModel;
 };
 
 export type PrepareConversationAgentTurnResult = {
@@ -370,9 +891,13 @@ export type PrepareConversationAgentTurnResult = {
   agent: Awaited<ReturnType<typeof createConversationToolLoopAgent>>;
   chatMessages: ModelMessage[];
   clarificationFollowUp: string | null;
+  /** Answers the chat can offer as buttons with the follow-up. */
+  clarificationOptions?: string[];
   updatedRepositorySession: ConversationRepositorySession | null;
   staleSandboxId: string | null;
   repositorySandboxId: string | null;
+  languageModel: ResolvedAgentLanguageModel;
+  classificationTokenUsage: AiTokenUsage | null;
 };
 
 function resolveConversationActor(input: PrepareConversationAgentTurnInput): ToolContext["actor"] {
@@ -391,25 +916,45 @@ export async function prepareConversationAgentTurn(
   const chatMessages = await loadInteractionModelMessages(input.conversationId);
   const conversationText = getRecentUserConversationText(chatMessages, input.messageText);
   const storedRepositoryContext = input.repositorySession?.repositoryGitHubContext ?? null;
-  const languageModel = await resolveHyperlocaliseAgentLanguageModel({
-    organizationId: input.organizationId,
+  const storedGitLabContext = await keepGitLabContextIfCurrent({
+    localOrganizationId: input.organizationId,
+    context: input.repositorySession?.repositoryGitLabContext,
   });
+  const storedBitbucketContext = await keepBitbucketContextIfConnected({
+    localOrganizationId: input.organizationId,
+    context: input.repositorySession?.repositoryBitbucketContext,
+  });
+  const languageModel =
+    input.languageModel ??
+    (await resolveHyperlocaliseAgentLanguageModel({
+      organizationId: input.organizationId,
+      projectId: input.projectId,
+    }));
+  let classificationTokenUsage: AiTokenUsage | null = null;
 
   const classification = await classifyConversation({
     currentMessage: input.messageText,
     conversationText,
     hasFileAttachments: input.hasTranslationAttachments,
-    hasStoredRepositoryContext: Boolean(storedRepositoryContext),
+    hasStoredRepositoryContext: Boolean(
+      storedRepositoryContext ?? storedGitLabContext ?? storedBitbucketContext,
+    ),
     knowledgeMemoryEnabled: input.knowledgeMemoryEnabled === true,
     surface: input.surface,
     model: languageModel.model,
+    onUsage: (usage) => {
+      classificationTokenUsage = extractAiSdkTokenUsage(usage);
+    },
   });
 
   const repositoryResolution = await resolveConversationRepositoryContext({
     surface: input.surface,
     organizationId: input.organizationId,
+    localUserId: input.localUserId,
+    workosUserId: input.workosUserId,
     projectId: input.projectId,
     conversationText,
+    currentMessageText: input.messageText,
     classification,
     repositorySession: input.repositorySession ?? null,
     connectorConfig: input.connectorConfig,
@@ -420,6 +965,8 @@ export async function prepareConversationAgentTurn(
   let sandboxId: string | null = null;
   let staleSandboxId: string | null = null;
   let activeRepositoryContext = repositoryResolution.context;
+  let activeGitlabContext = repositoryResolution.gitlabContext;
+  let activeBitbucketContext = repositoryResolution.bitbucketContext ?? null;
   let repositoryInstructions = repositoryResolution.instructions;
   let clarificationFollowUp = repositoryResolution.clarificationFollowUp;
 
@@ -432,6 +979,8 @@ export async function prepareConversationAgentTurn(
     if (input.reuseCommittedRepositorySandboxOnly && !canReuseStoredSandbox) {
       updatedRepositorySession = input.repositorySession ?? null;
       activeRepositoryContext = null;
+      activeGitlabContext = null;
+      activeBitbucketContext = null;
       repositoryInstructions = null;
       clarificationFollowUp = REPOSITORY_ACCESS_CONTENTION_FOLLOW_UP;
     } else {
@@ -444,6 +993,72 @@ export async function prepareConversationAgentTurn(
       sandboxId = sandboxResult.sandboxId;
       updatedRepositorySession = sandboxResult.updatedSession;
       staleSandboxId = sandboxResult.staleSandboxId;
+    }
+  } else if (repositoryResolution.gitlabContext) {
+    const repositoryContextKey = getGitlabRepositoryContextKey(repositoryResolution.gitlabContext);
+    const storedSandboxSession = updatedRepositorySession?.repositorySandboxSession;
+    const canReuseStoredSandbox =
+      storedSandboxSession?.repositoryContextKey === repositoryContextKey;
+
+    if (input.reuseCommittedRepositorySandboxOnly && !canReuseStoredSandbox) {
+      updatedRepositorySession = input.repositorySession ?? null;
+      activeGitlabContext = null;
+      repositoryInstructions = null;
+      clarificationFollowUp = REPOSITORY_ACCESS_CONTENTION_FOLLOW_UP;
+    } else {
+      const sandboxResult = await getOrCreateConversationGitlabRepositorySandbox({
+        conversationId: input.conversationId,
+        surface: input.surface,
+        gitlabContext: repositoryResolution.gitlabContext,
+        repositorySession: updatedRepositorySession,
+        organizationId: input.organizationId,
+        workosUserId: input.workosUserId,
+        localUserId: input.localUserId,
+      });
+      sandboxId = sandboxResult.sandboxId;
+      updatedRepositorySession = sandboxResult.updatedSession;
+      staleSandboxId = sandboxResult.staleSandboxId;
+    }
+  } else if (repositoryResolution.bitbucketContext) {
+    const repositoryContextKey = getBitbucketRepositoryContextKey(
+      repositoryResolution.bitbucketContext,
+    );
+    const canReuseStoredSandbox =
+      updatedRepositorySession?.repositorySandboxSession?.repositoryContextKey ===
+      repositoryContextKey;
+
+    if (input.reuseCommittedRepositorySandboxOnly && !canReuseStoredSandbox) {
+      updatedRepositorySession = input.repositorySession ?? null;
+      activeBitbucketContext = null;
+      repositoryInstructions = null;
+      clarificationFollowUp = REPOSITORY_ACCESS_CONTENTION_FOLLOW_UP;
+    } else {
+      const sandboxResult = await getOrCreateConversationBitbucketRepositorySandbox({
+        conversationId: input.conversationId,
+        surface: input.surface,
+        bitbucketContext: repositoryResolution.bitbucketContext,
+        repositorySession: updatedRepositorySession,
+        organizationId: input.organizationId,
+      });
+      sandboxId = sandboxResult.sandboxId;
+      updatedRepositorySession = sandboxResult.updatedSession;
+      staleSandboxId = sandboxResult.staleSandboxId;
+    }
+  }
+
+  if (sandboxId && updatedRepositorySession?.additionalRepositories?.length) {
+    const attached = await attachAdditionalConversationRepositories({
+      sandboxId,
+      organizationId: input.organizationId,
+      workosUserId: input.workosUserId ?? null,
+      localUserId: input.localUserId,
+      repositorySession: updatedRepositorySession,
+    });
+    updatedRepositorySession = attached.updatedSession;
+    if (attached.instructions) {
+      repositoryInstructions = [repositoryInstructions, attached.instructions]
+        .filter(Boolean)
+        .join("\n\n");
     }
   }
 
@@ -461,7 +1076,12 @@ export async function prepareConversationAgentTurn(
     }),
   ]);
 
-  const preparedMessages = replaceLastUserMessage(chatMessages, input.messageText);
+  // Only the agent reads the focused string. Classification and repository matching read the
+  // person's own words: a file path in the context could pass for a repository name.
+  const preparedMessages = replaceLastUserMessage(
+    chatMessages,
+    appendChatPageContext(input.messageText, input.pageContext),
+  );
 
   const agent = await createConversationToolLoopAgent({
     surface: input.surface,
@@ -479,7 +1099,12 @@ export async function prepareConversationAgentTurn(
         ? {
             sandboxId,
             githubContext: activeRepositoryContext,
-            workMode: hasVisualMockSkill ? ("write" as const) : ("read_only" as const),
+            gitlabContext: activeGitlabContext,
+            bitbucketContext: activeBitbucketContext,
+            workMode:
+              hasVisualMockSkill && activeRepositoryContext
+                ? ("write" as const)
+                : ("read_only" as const),
             repositorySource: input.repositorySource ?? "chat_ui",
             actor: resolveConversationActor(input),
           }
@@ -500,8 +1125,14 @@ export async function prepareConversationAgentTurn(
     agent,
     chatMessages: preparedMessages,
     clarificationFollowUp,
+    clarificationOptions:
+      clarificationFollowUp && clarificationFollowUp === repositoryResolution.clarificationFollowUp
+        ? repositoryResolution.clarificationOptions
+        : undefined,
     updatedRepositorySession,
     staleSandboxId,
     repositorySandboxId: sandboxId,
+    languageModel,
+    classificationTokenUsage,
   };
 }

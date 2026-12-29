@@ -15,46 +15,72 @@
 import { defineMessages } from "react-intl";
 
 export const automationDetailPageContentMessages = defineMessages({
-  updateSuccess: {
-    defaultMessage: "Automation updated",
-    id: "TqKPfOkj7i",
-    description: "Toast when a workspace automation is saved successfully",
-  },
   updateError: {
-    defaultMessage: "Unable to save automation right now",
-    id: "YzNLnailQi",
+    defaultMessage: "Couldn't save the automation",
+    id: "m8dT+WkANJ",
     description: "Toast when saving a workspace automation fails",
   },
-  runQueued: {
-    defaultMessage: "Manual run queued",
-    id: "pMNkzc+47V",
-    description: "Toast when a manual automation run is queued successfully",
+  updateConflictDescription: {
+    defaultMessage:
+      "Someone else changed this automation while you were editing it. The form now shows their version. Undo brings your changes back.",
+    id: "dtdnbgTLdd",
+    description:
+      "Toast description when saving an automation that another person changed after it was opened",
   },
   runError: {
-    defaultMessage: "Unable to queue a manual run right now",
-    id: "6zAmu9E3FT",
+    defaultMessage: "Couldn't queue a manual run",
+    id: "gKBw3/A59v",
     description: "Toast when queueing a manual automation run fails",
   },
-  sourceFilesQueued: {
-    defaultMessage:
-      "{queued, plural, =0 {No automation runs queued} one {# automation run queued} other {# automation runs queued}}",
-    id: "Z9/shXBMll",
-    description: "Toast after existing source files are selected for automation runs",
-  },
   sourceFilesRunError: {
-    defaultMessage: "Unable to run the automation for the selected files",
-    id: "AM12LbMoJG",
+    defaultMessage: "Couldn't run the automation for the selected files",
+    id: "TEuBdFrmvu",
     description: "Toast when the automation cannot run for selected source files",
   },
-  loading: {
-    defaultMessage: "Loading automation...",
-    id: "YGyu9mb0BB",
-    description: "Loading state while an automation detail page is fetching",
+  loadFailed: {
+    defaultMessage: "Couldn't load this automation.",
+    id: "GIe2I6AVoV",
+    description: "Shown on an automation detail page when the automation fails to load",
+  },
+  loadFailedNotFound: {
+    defaultMessage: "This automation does not exist or you cannot open it.",
+    id: "5PlJwiMwv6",
+    description:
+      "Shown on an automation detail page when the automation is missing or not visible to the person",
   },
   runNow: {
     defaultMessage: "Run now",
     id: "P5eC/nlEOZ",
     description: "Button to queue a manual automation run",
+  },
+  runUnsavedTitle: {
+    defaultMessage: "You have unsaved changes",
+    id: "++7FbawqhB",
+    description:
+      "Title of the dialog shown when a run is started while the automation has unsaved changes",
+  },
+  runUnsavedDescription: {
+    defaultMessage:
+      "A run uses the automation as it was last saved. Save your changes to run with them, or discard them and run the saved automation.",
+    id: "zpXEO84HvX",
+    description:
+      "Body of the dialog shown when a run is started while the automation has unsaved changes",
+  },
+  runUnsavedCancel: {
+    defaultMessage: "Cancel",
+    id: "moIVxRz2ih",
+    description:
+      "Button that closes the unsaved changes run dialog without running or changing anything",
+  },
+  discardAndRun: {
+    defaultMessage: "Discard changes and run",
+    id: "loFFcMBn8p",
+    description: "Button that throws away the unsaved automation changes and then queues a run",
+  },
+  saveAndRun: {
+    defaultMessage: "Save and run",
+    id: "efAi5lrO4s",
+    description: "Button that saves the unsaved automation changes and then queues a run",
   },
   selectSourceFiles: {
     defaultMessage: "Select source files to run this automation",
@@ -70,6 +96,11 @@ export const automationDetailPageContentMessages = defineMessages({
     defaultMessage: "Choose one or more existing project files. Each file starts its own run.",
     id: "oAaG6RQRA7",
     description: "Description for the existing source-file selection dialog",
+  },
+  sourceFiles: {
+    defaultMessage: "Source files",
+    id: "q1jTCDZZ9n",
+    description: "Names the list of project files that an automation can run on",
   },
   searchSourceFilesPlaceholder: {
     defaultMessage: "Search files…",
@@ -87,8 +118,8 @@ export const automationDetailPageContentMessages = defineMessages({
     description: "Loading message in the source-file selection dialog",
   },
   loadSourceFilesError: {
-    defaultMessage: "Unable to load source files",
-    id: "wLreqnuDf7",
+    defaultMessage: "Couldn't load source files",
+    id: "maMQQzbaqE",
     description: "Error in the source-file selection dialog",
   },
   noSourceFiles: {
@@ -106,11 +137,6 @@ export const automationDetailPageContentMessages = defineMessages({
     id: "3M7qaHfyxJ",
     description: "Loading label while the next page of source files is fetched",
   },
-  cancelSourceFileSelection: {
-    defaultMessage: "Cancel",
-    id: "VYElnDXHUS",
-    description: "Button to close the source-file selection dialog",
-  },
   runSelectedSourceFiles: {
     defaultMessage: "Run {count, plural, one {# file} other {# files}}",
     id: "b+el1VIvgt",
@@ -121,15 +147,10 @@ export const automationDetailPageContentMessages = defineMessages({
     id: "+YUbta511H",
     description: "Button to open the public web chat for this automation",
   },
-  saving: {
-    defaultMessage: "Saving...",
-    id: "4mzmyHsHW0",
-    description: "Save button label while the automation update request is pending",
-  },
-  saveChanges: {
-    defaultMessage: "Save changes",
-    id: "F6jskX12It",
-    description: "Button to save automation detail changes",
+  moreActions: {
+    defaultMessage: "More actions",
+    id: "M0Sc0iJFfe",
+    description: "Accessible label for the automation detail overflow menu",
   },
   backToAutomations: {
     defaultMessage: "Back to automations",
@@ -142,28 +163,19 @@ export const automationDetailPageContentMessages = defineMessages({
     description: "Button to delete a workspace automation",
   },
   deleteTitle: {
-    defaultMessage: "Delete automation?",
-    id: "+G79JE1NJw",
+    defaultMessage: "Delete {automationName}?",
+    id: "DMJ04zXEPW",
     description: "Title of the delete automation confirmation dialog",
   },
   deleteDescription: {
-    defaultMessage: "{automationName} will be removed from this workspace and will no longer run.",
-    id: "jlepO5Bf/R",
+    defaultMessage:
+      "It stops running at once, and its run history goes with it. Work it already did stays.",
+    id: "FnhNEdVplz",
     description: "Delete automation confirmation describing the selected automation",
   },
-  deleteCancel: {
-    defaultMessage: "Cancel",
-    id: "5LQhHEkaW9",
-    description: "Cancel button in the delete automation dialog",
-  },
-  deleting: {
-    defaultMessage: "Deleting...",
-    id: "qPScSvuMGL",
-    description: "Delete button label while an automation is being deleted",
-  },
   deleteConfirm: {
-    defaultMessage: "Delete",
-    id: "nCW7Lueszj",
+    defaultMessage: "Delete automation",
+    id: "0XEGz1PS37",
     description: "Confirm button to delete a workspace automation",
   },
   deleteSuccess: {
@@ -172,8 +184,8 @@ export const automationDetailPageContentMessages = defineMessages({
     description: "Toast when a workspace automation is deleted successfully",
   },
   deleteError: {
-    defaultMessage: "Unable to delete automation right now",
-    id: "jqb6LSQ7FV",
+    defaultMessage: "Couldn't delete the automation",
+    id: "9cf7p713Af",
     description: "Toast when deleting a workspace automation fails",
   },
 });

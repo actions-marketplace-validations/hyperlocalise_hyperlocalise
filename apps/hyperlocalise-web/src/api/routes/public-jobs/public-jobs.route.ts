@@ -10,38 +10,87 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
+import { PROJECT_ARCHIVED_ERROR, projectIsArchived } from "@/lib/projects/archived-project";
+import {
+  differentReviewerColumns,
+  earlierOwnerUserIds,
+} from "@/lib/projects/jobs/different-reviewer";
 import { randomUUID } from "node:crypto";
 
-import { and, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
-import { Hono } from "hono";
+import { and, eq, sql } from "drizzle-orm";
+import { Hono, type Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { validator } from "hono/validator";
 
 import {
-  apiKeyAuthMiddleware,
+  publicApiActivityActor,
   requireApiKeyPermission,
+  storedOrganizationApiKeyId,
   type ApiKeyAuthVariables,
 } from "@/api/auth/api-key";
+import { publicApiAuthMiddleware } from "@/api/auth/workos-agent";
 import type { ApiAuthContext } from "@/api/auth/workos";
+import { isPretranslationApprovalOverrideAllowed } from "@/api/auth/capability-guards";
 import {
-  buildAccessibleJobsWhere,
   getAccessibleProjectIds,
   hasOrganizationWideProjectAccess,
+  storedFileConversationAccess,
 } from "@/api/auth/team-access";
-import { badRequestResponse } from "@/api/response.schema";
+import { badRequestResponse, conflictResponse } from "@/api/response.schema";
+import { forwardPublicRequestToGoSvc } from "@/api/go-svc-public-forward";
+import { invalidPublicBodyResponse } from "@/api/unknown-fields";
+import { targetLocaleLimitMessage } from "@/api/routes/project/job.schema";
+import { rejectIfTranslationUnavailable } from "@/api/billing/ai-features-response";
+import {
+  isFileAwaitingSourceReview,
+  SOURCE_REVIEW_PENDING_CODE,
+  SOURCE_REVIEW_PENDING_FILE_MESSAGE,
+} from "@/lib/projects/source-review/source-review";
+import { withoutCallerTranslationModel } from "@/lib/translation/translation-model-choice";
 import { db, schema } from "@/lib/database/client";
+import { insertJobs, updateJobs } from "@/lib/job-change-events/job-writes";
 import {
   formatUsageControlError,
   reserveUsageEvent,
   usageFeatureIds,
 } from "@/lib/billing/usage-control";
+import { canonicalizeLocale } from "@/lib/i18n/locales";
+import { createLogger } from "@/lib/log";
+import { safeErrorLogFields } from "@/lib/safe-error-log-fields";
 import { validateJobLocalesAgainstProject } from "@/lib/i18n/project-job-locales";
+import { overrideApprovesExactMatches } from "@/lib/projects/pretranslation-policy";
+import { pretranslationApprovalForbiddenResponse } from "@/api/routes/project/project.shared";
+import {
+  insertKeyJobKeys,
+  KeyJobSelectionFailure,
+  keyJobInputPayload,
+  keyJobSelectionDetails,
+  keyJobSelectionMessages,
+} from "@/lib/projects/jobs/key-job";
 import {
   ensureRepositorySourceFileVersionForStoredFile,
   getStoredFileForJobScope,
-  normalizeSourcePath,
 } from "@/lib/file-storage/records";
 import { isErr } from "@/lib/primitives/result/results";
+import { autoAssignTask } from "@/lib/projects/jobs/auto-assign-task";
+import { refuseVendorOwnerUnlessFileTask } from "@/lib/projects/jobs/job-owner";
+import {
+  replaceTaskAudience,
+  type TaskAudienceEntryInput,
+  validateTaskAudience,
+} from "@/lib/projects/jobs/task-audience";
+import { taskStepOfJob } from "@/lib/projects/jobs/person-task";
+import {
+  refuseTaskSharingStrings,
+  StringsInActiveTaskFailure,
+} from "@/lib/projects/jobs/task-overlap";
+import { statusForTaskAfter } from "@/lib/projects/jobs/waiting-task";
+import { startTaskAnalysis } from "@/lib/reporting/task-analysis-start";
+import {
+  enqueueJobCreatedActivity,
+  enqueueJobFailedActivity,
+  taskAssignmentSummary,
+} from "@/lib/activity-log/job-automation-events";
 import {
   assertOrganizationCanEnqueueTranslationJobInTransaction,
   OrganizationJobBudgetExceededError,
@@ -50,57 +99,46 @@ import { inferSupportedFileTranslationFileFormat } from "@/lib/translation/file-
 import type { JobQueue, TranslationJobEventData } from "@/lib/workflow/types";
 
 import {
+  canAccessStoredFileWithProjectScope,
+  type ApiKeyProjectAccessScope,
+} from "./public-jobs.access";
+import {
   createPublicJobBodySchema,
-  jobIdParamsSchema,
-  latestPublicJobQuerySchema,
+  hashPublicJobRequest,
+  publicJobIdempotencyKeySchema,
+  type CreatePublicJobBody,
+  type PublicTaskAssignee,
+  type PublicTaskStep,
 } from "./public-jobs.schema";
 import {
-  invalidJobPayloadResponse,
-  jobNotFoundResponse,
   sourceFileNotFoundResponse,
   unsupportedSourceFileFormatResponse,
   sourceFileFormatMismatchResponse,
   jobQueueUnavailableResponse,
   projectNotFoundResponse,
+  ownerNotFoundResponse,
+  invalidIdempotencyKeyResponse,
+  idempotencyKeyReusedResponse,
+  publicJobQueueUnavailableError,
 } from "./public-jobs.shared";
+
+const logger = createLogger("public-jobs");
 
 const validateCreateJobBody = validator("json", (value, c) => {
   const parsed = createPublicJobBodySchema.safeParse(value);
   if (!parsed.success) {
-    return invalidJobPayloadResponse(c);
-  }
-  return parsed.data;
-});
-
-const validateJobIdParams = validator("param", (value, c) => {
-  const parsed = jobIdParamsSchema.safeParse(value);
-  if (!parsed.success) {
-    return jobNotFoundResponse(c);
-  }
-  return parsed.data;
-});
-
-const validateLatestPublicJobQuery = validator("query", (value, c) => {
-  const parsed = latestPublicJobQuerySchema.safeParse(value);
-  if (!parsed.success) {
-    return invalidJobPayloadResponse(c);
+    return invalidPublicBodyResponse(
+      c,
+      "invalid_job_payload",
+      parsed.error,
+      targetLocaleLimitMessage(parsed.error) ?? "Invalid job payload",
+    );
   }
   return parsed.data;
 });
 
 type CreatePublicJobRoutesOptions = {
   jobQueue?: JobQueue<TranslationJobEventData>;
-};
-
-type PublicJobOutputFile = {
-  fileId: string;
-  locale: string;
-  filename: string;
-};
-
-type ApiKeyProjectAccessScope = {
-  organizationId: string;
-  accessibleProjectIds: string[] | null;
 };
 
 async function resolveApiKeyProjectAccessScope(
@@ -134,397 +172,787 @@ async function getProjectForAccessScope(scope: ApiKeyProjectAccessScope, project
   return project ?? null;
 }
 
-function canAccessStoredFileWithProjectScope(
-  teamAccess: ApiAuthContext,
-  scope: ApiKeyProjectAccessScope,
-  input: {
-    organizationId: string;
-    projectId: string | null;
-    createdByUserId?: string | null;
-  },
-) {
-  if (input.organizationId !== scope.organizationId) {
-    return false;
-  }
+/** Thrown inside the create transaction when another request already holds the idempotency key. */
+class PublicJobIdempotencyConflictError extends Error {}
 
-  if (input.projectId) {
-    return (
-      scope.accessibleProjectIds === null || scope.accessibleProjectIds.includes(input.projectId)
-    );
-  }
+/** Thrown inside the create transaction when `after` names no job of the project. */
+class AfterJobNotFoundError extends Error {}
 
-  if (scope.accessibleProjectIds === null) {
-    return true;
-  }
+const TASK_STEP_STORED: Record<PublicTaskStep, { step: string; titlePrefix: string }> = {
+  translate: { step: "translate", titlePrefix: "Translate" },
+  post_edit: { step: "edit", titlePrefix: "Post-edit" },
+  proofread: { step: "proofread", titlePrefix: "Proofread" },
+};
 
-  const uploaderId = input.createdByUserId ?? null;
-  if (uploaderId === null) {
-    return true;
-  }
-
-  return uploaderId === teamAccess.user.localUserId;
+/** A file job's stored input. A task for a person carries its step as an Assign task step does. */
+function fileJobInputPayload({
+  step,
+  after: _after,
+  differentReviewer: _differentReviewer,
+  ...input
+}: Extract<CreatePublicJobBody, { type: "file" }>["fileInput"]) {
+  return step
+    ? { ...input, metadata: { ...input.metadata, workflowTaskStep: TASK_STEP_STORED[step].step } }
+    : input;
 }
 
-function buildAccessibleJobsWhereFromProjectScope(scope: ApiKeyProjectAccessScope): SQL {
-  const organizationScope = eq(schema.jobs.organizationId, scope.organizationId);
+type PublicJobIdempotency = { key: string; requestHash: string };
 
-  if (scope.accessibleProjectIds === null) {
-    return organizationScope;
-  }
-
-  if (scope.accessibleProjectIds.length === 0) {
-    return sql`false`;
-  }
-
-  return and(organizationScope, inArray(schema.jobs.projectId, scope.accessibleProjectIds))!;
-}
-
-function hasValue(value: unknown): value is string {
-  return typeof value === "string" && value.trim() !== "";
-}
-
-function isPublicJobOutputFile(value: unknown): value is PublicJobOutputFile {
-  if (!value || typeof value !== "object") {
-    return false;
-  }
-
-  const candidate = value as Record<string, unknown>;
-  return hasValue(candidate.fileId) && hasValue(candidate.locale) && hasValue(candidate.filename);
-}
-
-function publicJobOutputFiles(input: {
-  type: string | null;
+type ReplayedPublicJob = {
+  id: string;
+  type: "string" | "file" | "keys";
+  status: string;
+  lastError: string | null;
   outcomeKind: string | null;
-  outcomePayload: unknown;
+};
+
+function publicJobCreateResult(job: {
+  id: string;
+  type: "string" | "file" | "keys";
+  status: string;
 }) {
-  if (input.type !== "file" || input.outcomeKind !== "file_result") {
+  return { id: job.id, type: job.type, status: job.status };
+}
+
+function isRecoverableQueueFailure(job: ReplayedPublicJob) {
+  return (
+    job.status === "failed" &&
+    job.lastError === publicJobQueueUnavailableError &&
+    job.outcomeKind == null
+  );
+}
+
+/**
+ * The job an earlier request with this idempotency key created: `replayed` when the body matches,
+ * `reused` when the key came with a different body, null when the key is new.
+ */
+async function findIdempotentPublicJob(organizationId: string, idempotency: PublicJobIdempotency) {
+  const [existing] = await db
+    .select({
+      requestHash: schema.publicJobIdempotencyKeys.requestHash,
+      id: schema.jobs.id,
+      status: schema.jobs.status,
+      type: schema.translationJobDetails.type,
+      lastError: schema.jobs.lastError,
+      outcomeKind: schema.translationJobDetails.outcomeKind,
+    })
+    .from(schema.publicJobIdempotencyKeys)
+    .innerJoin(schema.jobs, eq(schema.jobs.id, schema.publicJobIdempotencyKeys.jobId))
+    .innerJoin(schema.translationJobDetails, eq(schema.translationJobDetails.jobId, schema.jobs.id))
+    .where(
+      and(
+        eq(schema.publicJobIdempotencyKeys.organizationId, organizationId),
+        eq(schema.publicJobIdempotencyKeys.key, idempotency.key),
+      ),
+    )
+    .limit(1);
+
+  if (!existing) {
     return null;
   }
-
-  if (!input.outcomePayload || typeof input.outcomePayload !== "object") {
-    return null;
+  if (existing.requestHash !== idempotency.requestHash) {
+    return { kind: "reused" as const };
   }
+  return {
+    kind: "replayed" as const,
+    job: {
+      id: existing.id,
+      type: existing.type,
+      status: existing.status,
+      lastError: existing.lastError,
+      outcomeKind: existing.outcomeKind,
+    },
+  };
+}
 
-  const outputFiles = (input.outcomePayload as Record<string, unknown>).outputFiles;
-  if (!Array.isArray(outputFiles) || !outputFiles.every(isPublicJobOutputFile)) {
-    return null;
+/** Claims a failed create-time enqueue so only one retry re-queues the job. */
+async function reclaimPublicJobAfterQueueFailure(jobId: string) {
+  const [updated] = await updateJobs(db, {
+    set: {
+      status: "queued",
+      lastError: null,
+    },
+    where: and(
+      eq(schema.jobs.id, jobId),
+      eq(schema.jobs.status, "failed"),
+      eq(schema.jobs.lastError, publicJobQueueUnavailableError),
+    ),
+    returning: { id: schema.jobs.id },
+  });
+  return updated ?? null;
+}
+
+/**
+ * The project's own spelling of a locale it accepted without regard to case, so a task's
+ * languages match its translations exactly, as tasks made in the app do.
+ */
+function projectLocaleSpelling(projectLocales: string[], locale: string) {
+  const canonical = canonicalizeLocale(locale) ?? locale;
+  return (
+    projectLocales.find((entry) => entry.toLowerCase() === canonical.toLowerCase()) ?? canonical
+  );
+}
+
+/**
+ * The audience entries a client names, people by email. Null when an email is not a workspace
+ * member, answered as an unknown owner is.
+ */
+async function resolvePublicTaskAssignees(
+  organizationId: string,
+  assignees: PublicTaskAssignee[],
+): Promise<TaskAudienceEntryInput[] | null> {
+  const entries: TaskAudienceEntryInput[] = [];
+  for (const assignee of assignees) {
+    if ("teamId" in assignee) {
+      entries.push({ kind: "team", teamId: assignee.teamId, roles: assignee.roles ?? null });
+      continue;
+    }
+    const member = await findPublicJobOwner(organizationId, assignee.email);
+    if (!member) {
+      return null;
+    }
+    entries.push({ kind: "user", userId: member.id, roles: assignee.roles ?? null });
   }
+  return entries;
+}
 
-  return outputFiles.map((outputFile) => ({
-    fileId: outputFile.fileId,
-    locale: outputFile.locale,
-    filename: outputFile.filename,
-  }));
+/** Finds the workspace member a client names as the job's owner, matching email without case. */
+async function findPublicJobOwner(organizationId: string, email: string) {
+  const [owner] = await db
+    .select({ id: schema.users.id })
+    .from(schema.users)
+    .innerJoin(
+      schema.organizationMemberships,
+      eq(schema.organizationMemberships.userId, schema.users.id),
+    )
+    .where(
+      and(
+        sql`lower(${schema.users.email}) = lower(${email})`,
+        eq(schema.organizationMemberships.organizationId, organizationId),
+      ),
+    )
+    .limit(1);
+  return owner ?? null;
 }
 
 export function createPublicJobRoutes(options: CreatePublicJobRoutesOptions = {}) {
-  return new Hono<{ Variables: ApiKeyAuthVariables }>()
-    .use("*", apiKeyAuthMiddleware)
-    .post(
-      "/",
-      requireApiKeyPermission("jobs:write"),
-      bodyLimit({
-        maxSize: 1024 * 1024, // 1MB
-        onError: (c) => c.json({ error: "payload_too_large" }, 413),
-      }),
-      validateCreateJobBody,
-      async (c) => {
-        const payload = c.req.valid("json");
-        const organizationId = c.var.auth.organization.localOrganizationId;
-        const projectAccessScope = await resolveApiKeyProjectAccessScope(c.var.auth.teamAccess);
+  async function enqueueCreatedPublicJob(input: {
+    actor: ReturnType<typeof publicApiActivityActor>;
+    jobId: string;
+    kind: string;
+    organizationId: string;
+    projectId: string;
+    type: Exclude<CreatePublicJobBody["type"], "keys">;
+  }) {
+    if (!options.jobQueue) {
+      return true;
+    }
+    try {
+      await options.jobQueue.enqueue({
+        kind: "translation",
+        jobId: input.jobId,
+        projectId: input.projectId,
+        type: input.type,
+      });
+      return true;
+    } catch (error) {
+      logger.error(
+        { jobId: input.jobId, projectId: input.projectId, ...safeErrorLogFields(error) },
+        "public API job could not be queued",
+      );
+      await updateJobs(db, {
+        set: {
+          status: "failed",
+          lastError: publicJobQueueUnavailableError,
+        },
+        where: eq(schema.jobs.id, input.jobId),
+      });
 
-        const project = await getProjectForAccessScope(projectAccessScope, payload.projectId);
+      await enqueueJobFailedActivity({
+        ...input.actor,
+        errorCode: "queue_unavailable",
+        jobId: input.jobId,
+        kind: input.kind,
+        organizationId: input.organizationId,
+        projectId: input.projectId,
+        status: "failed",
+      });
+      return false;
+    }
+  }
 
-        if (!project) {
-          return projectNotFoundResponse(c);
-        }
-
-        const inputPayload = payload.type === "string" ? payload.stringInput : payload.fileInput;
-
-        const localeValidation = validateJobLocalesAgainstProject(project, {
-          sourceLocale: inputPayload.sourceLocale,
-          targetLocales: inputPayload.targetLocales,
+  async function replayIdempotentPublicJob(
+    c: Context<{ Variables: ApiKeyAuthVariables }>,
+    earlier: ReplayedPublicJob,
+    payload: CreatePublicJobBody,
+    organizationId: string,
+    idempotency: PublicJobIdempotency,
+  ) {
+    if (payload.type !== "keys" && isRecoverableQueueFailure(earlier)) {
+      const claimed = await reclaimPublicJobAfterQueueFailure(earlier.id);
+      if (claimed) {
+        const enqueued = await enqueueCreatedPublicJob({
+          actor: publicApiActivityActor(c.var.auth),
+          jobId: earlier.id,
+          kind: "translation",
+          organizationId,
+          projectId: payload.projectId,
+          type: payload.type,
         });
-        if (isErr(localeValidation)) {
-          return badRequestResponse(c, localeValidation.error.code, localeValidation.error.message);
+        if (!enqueued) {
+          return jobQueueUnavailableResponse(c);
         }
-
-        if (payload.type === "file") {
-          const sourceFile = await getStoredFileForJobScope({
-            organizationId,
-            projectId: payload.projectId,
-            fileId: payload.fileInput.sourceFileId,
-          });
-
-          if (
-            !sourceFile ||
-            !canAccessStoredFileWithProjectScope(c.var.auth.teamAccess, projectAccessScope, {
-              organizationId: sourceFile.organizationId,
-              projectId: sourceFile.projectId,
-              createdByUserId: sourceFile.createdByUserId,
-            })
-          ) {
-            return sourceFileNotFoundResponse(c);
-          }
-
-          const inferredFileFormat = inferSupportedFileTranslationFileFormat(sourceFile.filename);
-          if (!inferredFileFormat) {
-            return unsupportedSourceFileFormatResponse(c);
-          }
-
-          if (inferredFileFormat !== payload.fileInput.fileFormat) {
-            return sourceFileFormatMismatchResponse(c, inferredFileFormat);
-          }
-        }
-
-        const jobId = `job_${randomUUID()}`;
-        let job;
-        try {
-          [job] = await db.transaction(async (tx) => {
-            const jobBudget = await assertOrganizationCanEnqueueTranslationJobInTransaction(
-              tx,
-              organizationId,
-            );
-            if (isErr(jobBudget)) {
-              throw new OrganizationJobBudgetExceededError(jobBudget.error);
-            }
-
-            const sourceFileVersion =
-              payload.type === "file"
-                ? await ensureRepositorySourceFileVersionForStoredFile({
-                    db: tx,
-                    organizationId,
-                    projectId: payload.projectId,
-                    fileId: payload.fileInput.sourceFileId,
-                  })
-                : null;
-
-            const [createdJob] = await tx
-              .insert(schema.jobs)
-              .values({
-                id: jobId,
-                organizationId,
-                projectId: payload.projectId,
-                kind: "translation",
-                status: "queued",
-                inputPayload,
-                apiKeyId: c.var.auth.apiKey.id,
-              })
-              .returning();
-
-            const [details] = await tx
-              .insert(schema.translationJobDetails)
-              .values({
-                jobId,
-                type: payload.type,
-                sourceFileVersionId: sourceFileVersion?.id ?? null,
-              })
-              .returning();
-
-            const usageEventResult = await reserveUsageEvent({
-              db: tx,
-              organizationId,
-              featureId: usageFeatureIds.translationJobs,
-              operationKey: `job:${jobId}:translation_jobs`,
-              source: "translation_job_create",
-              jobId,
-              quantity: 1,
-            });
-            if (isErr(usageEventResult)) {
-              throw new Error(formatUsageControlError(usageEventResult.error));
-            }
-
-            return [{ ...createdJob, type: details.type }];
-          });
-        } catch (error) {
-          if (error instanceof OrganizationJobBudgetExceededError) {
-            return c.json(
-              { error: error.budgetError.code, message: error.budgetError.message },
-              429,
-            );
-          }
-          throw error;
-        }
-
-        if (options.jobQueue) {
-          try {
-            await options.jobQueue.enqueue({
-              kind: "translation",
-              jobId: job.id,
-              projectId: payload.projectId,
-              type: payload.type,
-            });
-          } catch (error) {
-            await db
-              .update(schema.jobs)
-              .set({
-                status: "failed",
-                lastError:
-                  error instanceof Error ? error.message : "translation job queue unavailable",
-              })
-              .where(eq(schema.jobs.id, job.id));
-
-            return jobQueueUnavailableResponse(c);
-          }
-        }
-
-        return c.json({ job: { id: job.id, type: payload.type, status: "queued" } }, 201);
-      },
-    )
-    .get(
-      "/latest",
-      requireApiKeyPermission("jobs:read"),
-      validateLatestPublicJobQuery,
-      async (c) => {
-        const query = c.req.valid("query");
-        const organizationId = c.var.auth.organization.localOrganizationId;
-        const sourcePath = normalizeSourcePath(query.sourcePath);
-        const projectAccessScope = await resolveApiKeyProjectAccessScope(c.var.auth.teamAccess);
-        const project = await getProjectForAccessScope(projectAccessScope, query.projectId);
-
-        if (!project) {
-          return projectNotFoundResponse(c);
-        }
-
-        const accessibleJobsWhere = buildAccessibleJobsWhereFromProjectScope(projectAccessScope);
-
-        const [job] = await db
-          .select({
-            id: schema.jobs.id,
-            projectId: schema.jobs.projectId,
-            type: schema.translationJobDetails.type,
-            status: schema.jobs.status,
-            outcomeKind: schema.translationJobDetails.outcomeKind,
-            outcomePayload: schema.jobs.outcomePayload,
-            lastError: schema.jobs.lastError,
-            createdAt: schema.jobs.createdAt,
-            updatedAt: schema.jobs.updatedAt,
-            completedAt: schema.jobs.completedAt,
-          })
-          .from(schema.repositorySourceFileVersions)
-          .innerJoin(
-            schema.translationJobDetails,
-            eq(
-              schema.translationJobDetails.sourceFileVersionId,
-              schema.repositorySourceFileVersions.id,
-            ),
-          )
-          .innerJoin(schema.jobs, eq(schema.jobs.id, schema.translationJobDetails.jobId))
-          .where(
-            and(
-              eq(schema.repositorySourceFileVersions.organizationId, organizationId),
-              eq(schema.repositorySourceFileVersions.projectId, project.id),
-              eq(schema.repositorySourceFileVersions.sourcePath, sourcePath),
-              accessibleJobsWhere,
-              eq(schema.jobs.kind, "translation"),
-              eq(schema.jobs.status, "succeeded"),
-              eq(schema.translationJobDetails.type, "file"),
-              eq(schema.translationJobDetails.outcomeKind, "file_result"),
-            ),
-          )
-          .orderBy(desc(schema.repositorySourceFileVersions.createdAt), desc(schema.jobs.createdAt))
-          .limit(1);
-
-        if (!job) {
-          return jobNotFoundResponse(c);
-        }
-
+        c.header("Idempotent-Replayed", "true");
         return c.json(
-          {
-            job: {
-              id: job.id,
-              projectId: job.projectId,
-              type: job.type,
-              status: job.status,
-              createdAt: job.createdAt,
-              updatedAt: job.updatedAt,
-              completedAt: job.completedAt,
-              lastError: job.lastError,
-              outputFiles: publicJobOutputFiles(job),
-            },
-          },
+          { job: publicJobCreateResult({ id: earlier.id, type: earlier.type, status: "queued" }) },
           200,
         );
-      },
-    )
-    .get("/:jobId", requireApiKeyPermission("jobs:read"), validateJobIdParams, async (c) => {
-      const params = c.req.valid("param");
-      const accessibleJobsWhere = await buildAccessibleJobsWhere(c.var.auth.teamAccess);
-
-      const [job] = await db
-        .select({
-          id: schema.jobs.id,
-          organizationId: schema.jobs.organizationId,
-          projectId: schema.jobs.projectId,
-          kind: schema.jobs.kind,
-          status: schema.jobs.status,
-          type: schema.translationJobDetails.type,
-          inputPayload: schema.jobs.inputPayload,
-          outcomeKind: schema.translationJobDetails.outcomeKind,
-          outcomePayload: schema.jobs.outcomePayload,
-          lastError: schema.jobs.lastError,
-          workflowRunId: schema.jobs.workflowRunId,
-          createdAt: schema.jobs.createdAt,
-          updatedAt: schema.jobs.updatedAt,
-          completedAt: schema.jobs.completedAt,
-        })
-        .from(schema.jobs)
-        .leftJoin(
-          schema.translationJobDetails,
-          eq(schema.translationJobDetails.jobId, schema.jobs.id),
-        )
-        .where(and(eq(schema.jobs.id, params.jobId), accessibleJobsWhere))
-        .limit(1);
-
-      if (!job) {
-        return jobNotFoundResponse(c);
       }
+      const current = await findIdempotentPublicJob(organizationId, idempotency);
+      if (current?.kind === "replayed") {
+        c.header("Idempotent-Replayed", "true");
+        return c.json({ job: publicJobCreateResult(current.job) }, 200);
+      }
+    }
 
-      return c.json(
-        {
-          job: {
-            id: job.id,
+    c.header("Idempotent-Replayed", "true");
+    return c.json({ job: publicJobCreateResult(earlier) }, 200);
+  }
+
+  return (
+    new Hono<{ Variables: ApiKeyAuthVariables }>()
+      .use("*", publicApiAuthMiddleware)
+      .post(
+        "/",
+        requireApiKeyPermission("jobs:write"),
+        bodyLimit({
+          maxSize: 1024 * 1024, // 1MB
+          onError: (c) => c.json({ error: "payload_too_large" }, 413),
+        }),
+        validateCreateJobBody,
+        async (c) => {
+          const payload = c.req.valid("json");
+          const organizationId = c.var.auth.organization.localOrganizationId;
+
+          let idempotency: PublicJobIdempotency | null = null;
+          const idempotencyKeyHeader = c.req.header("idempotency-key");
+          if (idempotencyKeyHeader !== undefined) {
+            const parsedKey = publicJobIdempotencyKeySchema.safeParse(idempotencyKeyHeader);
+            if (!parsedKey.success) {
+              return invalidIdempotencyKeyResponse(c);
+            }
+            idempotency = { key: parsedKey.data, requestHash: hashPublicJobRequest(payload) };
+          }
+          if (
+            payload.type === "file" &&
+            overrideApprovesExactMatches(payload.fileInput.pretranslation) &&
+            !isPretranslationApprovalOverrideAllowed(
+              c.var.auth.teamAccess.organization.membership.role,
+            )
+          ) {
+            return pretranslationApprovalForbiddenResponse(c);
+          }
+          const projectAccessScope = await resolveApiKeyProjectAccessScope(c.var.auth.teamAccess);
+
+          const project = await getProjectForAccessScope(projectAccessScope, payload.projectId);
+
+          if (!project) {
+            return projectNotFoundResponse(c);
+          }
+          if (payload.type === "keys" && project.source !== "native") {
+            return c.json(
+              {
+                error: "project_not_native",
+                message: "Jobs made of strings are for native projects",
+              },
+              409,
+            );
+          }
+
+          // A matching body names the same project, so the access check above covers a replay too.
+          if (idempotency) {
+            const earlier = await findIdempotentPublicJob(organizationId, idempotency);
+            if (earlier?.kind === "reused") {
+              return idempotencyKeyReusedResponse(c);
+            }
+            if (earlier?.kind === "replayed") {
+              return replayIdempotentPublicJob(
+                c,
+                earlier.job,
+                payload,
+                organizationId,
+                idempotency,
+              );
+            }
+          }
+
+          if (await projectIsArchived(project.id)) {
+            return conflictResponse(c, PROJECT_ARCHIVED_ERROR.code, PROJECT_ARCHIVED_ERROR.message);
+          }
+
+          // Callers cannot pin a model through metadata: the workspace preference decides it.
+          const baseInputPayload = withoutCallerTranslationModel(
+            payload.type === "string"
+              ? payload.stringInput
+              : payload.type === "file"
+                ? fileJobInputPayload(payload.fileInput)
+                : keyJobInputPayload({
+                    ...payload.keysInput,
+                    sourceLocale: projectLocaleSpelling(
+                      project.sourceLocale ? [project.sourceLocale] : [],
+                      payload.keysInput.sourceLocale,
+                    ),
+                    targetLocales: payload.keysInput.targetLocales.map((locale) =>
+                      projectLocaleSpelling(project.targetLocales, locale),
+                    ),
+                  }),
+          );
+          // A key job, or a file job with a step, is a task for people: no AI call, no usage, and
+          // never started.
+          const isKeyJob = payload.type === "keys";
+          const taskStep = payload.type === "file" ? payload.fileInput.step : undefined;
+          const isPersonTask = isKeyJob || taskStep !== undefined;
+          const title = payload.title?.trim();
+          const description = payload.description?.trim();
+          // Title and description live in metadata, where the in-app job editor keeps them.
+          let inputPayload =
+            title || description
+              ? {
+                  ...baseInputPayload,
+                  metadata: {
+                    ...baseInputPayload.metadata,
+                    ...(title ? { title } : {}),
+                    ...(description ? { description } : {}),
+                  },
+                }
+              : baseInputPayload;
+
+          const localeValidation = validateJobLocalesAgainstProject(project, {
+            sourceLocale: inputPayload.sourceLocale,
+            targetLocales: inputPayload.targetLocales,
+          });
+          if (isErr(localeValidation)) {
+            return badRequestResponse(
+              c,
+              localeValidation.error.code,
+              localeValidation.error.message,
+            );
+          }
+
+          const aiFeaturesDenied = isPersonTask
+            ? null
+            : await rejectIfTranslationUnavailable(c, {
+                organizationId,
+                projectId: project.id,
+                targetLocales: inputPayload.targetLocales,
+              });
+          if (aiFeaturesDenied) {
+            return aiFeaturesDenied;
+          }
+
+          if (payload.assignment && !payload.assignees) {
+            return badRequestResponse(
+              c,
+              "invalid_job_assignees",
+              "Name the assignees to give the job to",
+            );
+          }
+          let audience: TaskAudienceEntryInput[] | null = null;
+          if (payload.assignees) {
+            if (payload.ownerEmail) {
+              return badRequestResponse(
+                c,
+                "invalid_job_assignees",
+                "Give the job an owner or assignees, not both",
+              );
+            }
+            if (!(payload.type === "file" && taskStep !== undefined)) {
+              return badRequestResponse(
+                c,
+                "invalid_job_assignees",
+                "Only a file job with a step can be given to several people",
+              );
+            }
+            const resolved = await resolvePublicTaskAssignees(organizationId, payload.assignees);
+            if (!resolved) {
+              return ownerNotFoundResponse(c);
+            }
+            const validated = await validateTaskAudience({ organizationId, entries: resolved });
+            if (isErr(validated)) {
+              return badRequestResponse(c, validated.error.code, validated.error.message);
+            }
+            audience = validated.value;
+          }
+          const assignmentMode = payload.assignment?.mode ?? "claim";
+
+          let ownerUserId: string | null = null;
+          if (payload.ownerEmail) {
+            const owner = await findPublicJobOwner(organizationId, payload.ownerEmail);
+            if (!owner) {
+              return ownerNotFoundResponse(c);
+            }
+            const vendorAllowed = await refuseVendorOwnerUnlessFileTask({
+              organizationId,
+              ownerUserId: owner.id,
+              fileTask: payload.type === "file" && taskStep !== undefined,
+            });
+            if (isErr(vendorAllowed)) {
+              return badRequestResponse(c, vendorAllowed.error.code, vendorAllowed.error.message);
+            }
+            ownerUserId = owner.id;
+          }
+
+          // A named owner who did an earlier step would review their own work.
+          if (ownerUserId && payload.type === "file" && payload.fileInput.after) {
+            const earlierOwners = await earlierOwnerUserIds(db, {
+              organizationId,
+              afterJobId: payload.fileInput.after,
+              differentReviewer: payload.fileInput.differentReviewer,
+            });
+            if (earlierOwners.includes(ownerUserId)) {
+              return badRequestResponse(
+                c,
+                "assignee_same_as_previous_review",
+                "The owner owns an earlier job this one comes after. Choose someone else.",
+              );
+            }
+          }
+
+          if (payload.type === "file") {
+            const sourceFile = await getStoredFileForJobScope({
+              organizationId,
+              projectId: payload.projectId,
+              fileId: payload.fileInput.sourceFileId,
+            });
+
+            if (
+              !sourceFile ||
+              !canAccessStoredFileWithProjectScope(c.var.auth.teamAccess, projectAccessScope, {
+                organizationId: sourceFile.organizationId,
+                projectId: sourceFile.projectId,
+                createdByUserId: sourceFile.createdByUserId,
+              }) ||
+              (await storedFileConversationAccess(c.var.auth.teamAccess, sourceFile)) === "hidden"
+            ) {
+              return sourceFileNotFoundResponse(c);
+            }
+
+            const inferredFileFormat = inferSupportedFileTranslationFileFormat(sourceFile.filename);
+            if (!inferredFileFormat) {
+              return unsupportedSourceFileFormatResponse(c);
+            }
+
+            if (inferredFileFormat !== payload.fileInput.fileFormat) {
+              return sourceFileFormatMismatchResponse(c, inferredFileFormat);
+            }
+
+            if (
+              !isPersonTask &&
+              (await isFileAwaitingSourceReview({
+                projectId: payload.projectId,
+                storedFileId: payload.fileInput.sourceFileId,
+                branchName: payload.fileInput.branch,
+              }))
+            ) {
+              return conflictResponse(
+                c,
+                SOURCE_REVIEW_PENDING_CODE,
+                SOURCE_REVIEW_PENDING_FILE_MESSAGE,
+              );
+            }
+
+            if (taskStep && !title) {
+              // As an Assign task step names its tasks, so two steps on one file can be told apart.
+              inputPayload = {
+                ...inputPayload,
+                metadata: {
+                  ...inputPayload.metadata,
+                  title: `${TASK_STEP_STORED[taskStep].titlePrefix}: ${sourceFile.filename}`,
+                },
+              };
+            }
+          }
+
+          const jobId = `job_${randomUUID()}`;
+          let job;
+          try {
+            [job] = await db.transaction(async (tx) => {
+              const jobBudget = await assertOrganizationCanEnqueueTranslationJobInTransaction(
+                tx,
+                organizationId,
+                { isPersonTask },
+              );
+              if (isErr(jobBudget)) {
+                throw new OrganizationJobBudgetExceededError(jobBudget.error);
+              }
+
+              const sourceFileVersion =
+                payload.type === "file"
+                  ? await ensureRepositorySourceFileVersionForStoredFile({
+                      db: tx,
+                      organizationId,
+                      projectId: payload.projectId,
+                      fileId: payload.fileInput.sourceFileId,
+                      branchName: payload.fileInput.branch,
+                    })
+                  : null;
+
+              // A task that comes after an unfinished job starts as waiting (`queued`).
+              const afterJobId = payload.type === "file" ? payload.fileInput.after : undefined;
+              const taskStatus = afterJobId
+                ? await statusForTaskAfter(tx, {
+                    organizationId,
+                    projectId: payload.projectId,
+                    afterJobId,
+                  })
+                : "waiting_for_review";
+              if (!taskStatus) {
+                throw new AfterJobNotFoundError();
+              }
+
+              const [createdJob] = await insertJobs(tx, {
+                values: {
+                  id: jobId,
+                  organizationId,
+                  projectId: payload.projectId,
+                  kind:
+                    isPersonTask &&
+                    !(payload.type === "file" && payload.fileInput.step === "translate")
+                      ? "proofread"
+                      : "translation",
+                  status: isPersonTask ? taskStatus : "queued",
+                  inputPayload,
+                  apiKeyId: storedOrganizationApiKeyId(c.var.auth),
+                  ownerUserId,
+                  assigneeType: ownerUserId ? "user" : null,
+                  dueAt: payload.dueAt ? new Date(payload.dueAt) : null,
+                  afterJobId: afterJobId ?? null,
+                  ...differentReviewerColumns(
+                    payload.type === "file" ? payload.fileInput.differentReviewer : undefined,
+                    afterJobId,
+                  ),
+                  ...(audience
+                    ? {
+                        assignmentMode,
+                        autoStrategy:
+                          assignmentMode === "auto"
+                            ? (payload.assignment?.strategy ?? "least_busy")
+                            : null,
+                        claimWithinHours: payload.assignment?.claimWithinHours ?? null,
+                      }
+                    : {}),
+                },
+                returning: "all",
+              });
+              if (audience) {
+                await replaceTaskAudience(tx, { organizationId, jobId, entries: audience });
+              }
+
+              if (idempotency) {
+                // A concurrent request with the same key waits here until the first commits, then
+                // finds the key taken and rolls back its own job.
+                const [claimed] = await tx
+                  .insert(schema.publicJobIdempotencyKeys)
+                  .values({
+                    organizationId,
+                    key: idempotency.key,
+                    requestHash: idempotency.requestHash,
+                    jobId,
+                  })
+                  .onConflictDoNothing()
+                  .returning({ jobId: schema.publicJobIdempotencyKeys.jobId });
+                if (!claimed) {
+                  throw new PublicJobIdempotencyConflictError();
+                }
+              }
+
+              const [details] = await tx
+                .insert(schema.translationJobDetails)
+                .values({
+                  jobId,
+                  type: payload.type,
+                  sourceFileVersionId: sourceFileVersion?.id ?? null,
+                })
+                .returning();
+
+              if (payload.type === "keys") {
+                const linked = await insertKeyJobKeys(tx, {
+                  organizationId,
+                  projectId: payload.projectId,
+                  jobId,
+                  selection: payload.keysInput,
+                  refuseUnknownKeys: true,
+                  translatesByAi: !isPersonTask,
+                });
+                if (isErr(linked)) {
+                  throw new KeyJobSelectionFailure(linked.error);
+                }
+              }
+              // One unfinished task per string, step and language (`task-overlap.ts`).
+              if (isPersonTask) {
+                await refuseTaskSharingStrings(tx, {
+                  organizationId,
+                  projectId: payload.projectId,
+                  jobId,
+                });
+              }
+              if (payload.type === "keys") {
+                return [{ ...createdJob, type: details.type, repositorySourceFileId: null }];
+              }
+              const repositorySourceFileId = sourceFileVersion?.repositorySourceFileId ?? null;
+              if (taskStep) {
+                return [{ ...createdJob, type: details.type, repositorySourceFileId }];
+              }
+
+              const usageEventResult = await reserveUsageEvent({
+                db: tx,
+                organizationId,
+                featureId: usageFeatureIds.translationJobs,
+                operationKey: `job:${jobId}:translation_jobs`,
+                source: "translation_job_create",
+                jobId,
+                quantity: 1,
+              });
+              if (isErr(usageEventResult)) {
+                throw new Error(formatUsageControlError(usageEventResult.error));
+              }
+
+              return [{ ...createdJob, type: details.type, repositorySourceFileId }];
+            });
+          } catch (error) {
+            if (error instanceof OrganizationJobBudgetExceededError) {
+              return c.json(
+                { error: error.budgetError.code, message: error.budgetError.message },
+                429,
+              );
+            }
+            if (error instanceof KeyJobSelectionFailure) {
+              const { selectionError } = error;
+              return badRequestResponse(
+                c,
+                selectionError.code,
+                keyJobSelectionMessages[selectionError.code],
+                keyJobSelectionDetails(selectionError),
+              );
+            }
+            if (error instanceof AfterJobNotFoundError) {
+              return badRequestResponse(
+                c,
+                "after_job_not_found",
+                "after must be a job in the same project",
+              );
+            }
+            if (error instanceof StringsInActiveTaskFailure) {
+              const failure = error.toError();
+              return conflictResponse(c, failure.code, failure.message, failure.details);
+            }
+            if (error instanceof PublicJobIdempotencyConflictError && idempotency) {
+              const earlier = await findIdempotentPublicJob(organizationId, idempotency);
+              if (earlier?.kind === "replayed") {
+                return replayIdempotentPublicJob(
+                  c,
+                  earlier.job,
+                  payload,
+                  organizationId,
+                  idempotency,
+                );
+              }
+              return idempotencyKeyReusedResponse(c);
+            }
+            throw error;
+          }
+
+          await enqueueJobCreatedActivity({
+            ...publicApiActivityActor(c.var.auth),
+            jobId: job.id,
+            kind: job.kind,
+            organizationId,
             projectId: job.projectId,
-            type: job.type,
             status: job.status,
-            createdAt: job.createdAt,
-            updatedAt: job.updatedAt,
-            completedAt: job.completedAt,
-            lastError: job.lastError,
-            outputFiles: publicJobOutputFiles(job),
-          },
+            taskStep: taskStepOfJob(job),
+            assignment: audience
+              ? taskAssignmentSummary({ mode: assignmentMode, entries: audience })
+              : null,
+          });
+
+          // An `auto` task made open is given out now; a waiting one when it opens.
+          if (audience && assignmentMode === "auto" && job.status === "waiting_for_review") {
+            await autoAssignTask({ organizationId, jobId: job.id });
+          }
+
+          if (payload.type === "keys") {
+            // A task for people runs no agent, so Reports records its strings now, as in the app.
+            await startTaskAnalysis({
+              organizationId,
+              projectId: payload.projectId,
+              jobId: job.id,
+              step: "review",
+              sourceLocale: inputPayload.sourceLocale,
+              targetLocales: inputPayload.targetLocales,
+              repositorySourceFileId: null,
+            });
+            return c.json(
+              { job: { id: job.id, type: payload.type, status: "waiting_for_review" } },
+              201,
+            );
+          }
+
+          if (taskStep) {
+            // A task for people runs no agent, so Reports records its strings now, as in the app.
+            if (job.repositorySourceFileId) {
+              await startTaskAnalysis({
+                organizationId,
+                projectId: payload.projectId,
+                jobId: job.id,
+                step: "review",
+                sourceLocale: inputPayload.sourceLocale,
+                targetLocales: inputPayload.targetLocales,
+                repositorySourceFileId: job.repositorySourceFileId,
+              });
+            }
+            return c.json({ job: { id: job.id, type: payload.type, status: job.status } }, 201);
+          }
+
+          const enqueued = await enqueueCreatedPublicJob({
+            actor: publicApiActivityActor(c.var.auth),
+            jobId: job.id,
+            kind: job.kind,
+            organizationId,
+            projectId: payload.projectId,
+            type: payload.type,
+          });
+          if (!enqueued) {
+            return jobQueueUnavailableResponse(c);
+          }
+
+          return c.json({ job: { id: job.id, type: payload.type, status: "queued" } }, 201);
         },
-        200,
-      );
-    })
-    .get("/:jobId/status", requireApiKeyPermission("jobs:read"), validateJobIdParams, async (c) => {
-      const params = c.req.valid("param");
-      const accessibleJobsWhere = await buildAccessibleJobsWhere(c.var.auth.teamAccess);
-
-      const [job] = await db
-        .select({
-          id: schema.jobs.id,
-          projectId: schema.jobs.projectId,
-          kind: schema.jobs.kind,
-          type: schema.translationJobDetails.type,
-          status: schema.jobs.status,
-          createdAt: schema.jobs.createdAt,
-          updatedAt: schema.jobs.updatedAt,
-          completedAt: schema.jobs.completedAt,
-          lastError: schema.jobs.lastError,
-        })
-        .from(schema.jobs)
-        .leftJoin(
-          schema.translationJobDetails,
-          eq(schema.translationJobDetails.jobId, schema.jobs.id),
-        )
-        .where(and(eq(schema.jobs.id, params.jobId), accessibleJobsWhere))
-        .limit(1);
-
-      if (!job) {
-        return jobNotFoundResponse(c);
-      }
-
-      return c.json({ job }, 200);
-    });
+      )
+      // Claim, complete, release and analyse again are served by go-svc (HL-920), with the same
+      // rules as the app. This host hands them over so existing clients keep working.
+      .post("/:jobId/complete", requireApiKeyPermission("jobs:write"), (c) =>
+        forwardPublicRequestToGoSvc(
+          c,
+          `/v1/jobs/${encodeURIComponent(c.req.param("jobId"))}/complete`,
+        ),
+      )
+      .post("/:jobId/claim", requireApiKeyPermission("jobs:write"), (c) =>
+        forwardPublicRequestToGoSvc(
+          c,
+          `/v1/jobs/${encodeURIComponent(c.req.param("jobId"))}/claim`,
+        ),
+      )
+      .post("/:jobId/release", requireApiKeyPermission("jobs:write"), (c) =>
+        forwardPublicRequestToGoSvc(
+          c,
+          `/v1/jobs/${encodeURIComponent(c.req.param("jobId"))}/release`,
+        ),
+      )
+      .post("/:jobId/analysis", requireApiKeyPermission("jobs:write"), (c) =>
+        forwardPublicRequestToGoSvc(
+          c,
+          `/v1/jobs/${encodeURIComponent(c.req.param("jobId"))}/analysis`,
+        ),
+      )
+  );
 }

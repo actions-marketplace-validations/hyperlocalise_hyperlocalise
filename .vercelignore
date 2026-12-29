@@ -1,24 +1,25 @@
-# Project-root ignore for Vercel Services (Root Directory = repo root).
-# See https://vercel.com/docs/deployments/vercel-ignore
-# Vercel already ignores node_modules, .next, .git, and .env* by default.
-#
-# Keep apps/hyperlocalise-web/.vercelignore in sync as a fallback when the
-# dashboard Root Directory is the web app.
+# Legacy project-root ignore (unused when Vercel Root Directory is apps/hyperlocalise-web).
+# Canonical deploy config: apps/hyperlocalise-web/vercel.json and .vercelignore.
 
 # Storybook
 .storybook
 storybook-static
 
-# Tests, MSW handlers, and stories (not imported by production code)
+# Tests, fixtures, MSW handlers, stories, and story views (not imported by production code)
 **/*.test.ts
 **/*.test.tsx
 **/*.test.js
 **/*.test.jsx
+**/*.fixture.ts
+**/*.fixture.tsx
+**/*.fixture.js
 **/*-msw-handlers.ts
 **/*.stories.ts
 **/*.stories.tsx
 **/*.stories.js
 **/*.stories.jsx
+**/*.story-view.ts
+**/*.story-view.tsx
 
 # Test output
 coverage

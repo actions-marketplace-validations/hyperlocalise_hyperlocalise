@@ -11,34 +11,13 @@
  * Version 2.0 or later.
  */
 import type { IssueNotificationType } from "@/lib/database/schema/issue-sheet";
-import type { createApiClient } from "@/lib/api-client";
-import { readApiResponseError } from "@/lib/api-error";
+import type { GoSvcInboxApi } from "@/lib/go-svc/go-svc-inbox-api";
+import { GoSvcClientError } from "@/lib/go-svc/go-svc-request";
 
-export type InboxIssueNotification = {
-  id: string;
-  organizationId: string;
-  projectId: string;
-  issueId: string;
-  type: IssueNotificationType;
-  payload: {
-    issueTitle: string;
-    projectId: string;
-    commentId?: string;
-    commentExcerpt?: string;
-    previousStatus?: string;
-    nextStatus?: string;
-    previousAssigneeUserId?: string | null;
-    nextAssigneeUserId?: string | null;
-  };
-  actor: {
-    userId: string;
-    displayName: string;
-    email: string | null;
-    avatarUrl: string | null;
-  } | null;
-  readAt: string | null;
-  createdAt: string;
-};
+import type { InboxIssueNotification } from "@/packages/inbox/browsing-inbox/inbox-notification";
+
+/** As go-svc sends it. A kind the Inbox doesn't know yet fails the type check below. */
+type StoredNotification = Omit<InboxIssueNotification, "type"> & { type: IssueNotificationType };
 
 export type InboxNotificationsApi = {
   list(
@@ -51,80 +30,57 @@ export type InboxNotificationsApi = {
     notificationId: string,
   ): Promise<{ id: string; readAt: string | null }>;
   markAllRead(organizationSlug: string): Promise<number>;
-  getById(organizationSlug: string, notificationId: string): Promise<InboxIssueNotification>;
+  /** Null when the notification does not exist, or its reader can no longer open what it is about. */
+  getById(organizationSlug: string, notificationId: string): Promise<InboxIssueNotification | null>;
 };
 
-type ApiClient = ReturnType<typeof createApiClient>;
-
-export function createInboxNotificationsApi(client: ApiClient): InboxNotificationsApi {
-  const notifications = client.api.orgs[":organizationSlug"].notifications;
-
+export function createInboxNotificationsApi(client: GoSvcInboxApi): InboxNotificationsApi {
   return {
     async list(organizationSlug, options = {}) {
-      const response = await notifications.$get({
-        param: { organizationSlug },
-        query: {
-          limit: String(options.limit ?? 50),
-          offset: String(options.offset ?? 0),
-          ...(options.unreadOnly ? { unreadOnly: "true" } : {}),
-        },
-      } as never);
-      if (response.status !== 200) {
-        throw await readApiResponseError(response, "Failed to load notifications");
-      }
-      return response.json();
+      return client.listNotifications<StoredNotification>(organizationSlug, {
+        limit: options.limit ?? 50,
+        offset: options.offset ?? 0,
+        ...(options.unreadOnly ? { unreadOnly: true } : {}),
+      });
     },
 
     async unreadCount(organizationSlug) {
-      const response = await notifications["unread-count"].$get({
-        param: { organizationSlug },
-      });
-      if (response.status !== 200) {
-        throw await readApiResponseError(response, "Failed to load unread notification count");
-      }
-      const body = await response.json();
+      const body = await client.unreadCount(organizationSlug);
       return body.unreadCount;
     },
 
     async markRead(organizationSlug, notificationId) {
-      const response = await notifications[":notificationId"].read.$post({
-        param: { organizationSlug, notificationId },
-      } as never);
-      if (response.status !== 200) {
-        throw await readApiResponseError(response, "Failed to mark notification as read");
-      }
-      const body = await response.json();
+      const body = await client.markNotificationRead<{ id: string; readAt: string | null }>(
+        organizationSlug,
+        notificationId,
+      );
       return body.notification;
     },
 
     async markAllRead(organizationSlug) {
-      const response = await notifications["read-all"].$post({
-        param: { organizationSlug },
-      });
-      if (response.status !== 200) {
-        throw await readApiResponseError(response, "Failed to mark all notifications as read");
-      }
-      const body = await response.json();
+      const body = await client.markAllNotificationsRead(organizationSlug);
       return body.markedCount;
     },
 
     async getById(organizationSlug, notificationId) {
-      const response = await notifications[":notificationId"].$get({
-        param: { organizationSlug, notificationId },
-      } as never);
-      if (response.status !== 200) {
-        throw await readApiResponseError(response, "Failed to load notification");
+      try {
+        const body = await client.getNotification<StoredNotification>(
+          organizationSlug,
+          notificationId,
+        );
+        return body.notification;
+      } catch (error) {
+        // 400: the id in the URL is not an id at all. 404: gone, or no longer the reader's to see.
+        if (error instanceof GoSvcClientError && (error.status === 400 || error.status === 404)) {
+          return null;
+        }
+        throw error;
       }
-      const body = await response.json();
-      return body.notification;
     },
   };
 }
 
-export function notificationsQueryKey(organizationSlug: string) {
-  return ["issue-notifications", organizationSlug] as const;
-}
-
-export function notificationsUnreadCountQueryKey(organizationSlug: string) {
-  return ["issue-notifications-unread-count", organizationSlug] as const;
-}
+export {
+  notificationsQueryKey,
+  notificationsUnreadCountQueryKey,
+} from "@/lib/notifications/inbox-query-keys";

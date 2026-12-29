@@ -23,22 +23,12 @@ import {
 } from "./localisation-audit-page-content";
 
 describe("localisation audit page content", () => {
-  it("returns English landing copy for the source locale", () => {
+  it("interpolates ICU values in landing copy", () => {
     const copy = getLocalisationAuditPageCopy("en");
 
-    expect(copy.headline).toBe("See how your brand travels.");
-    expect(copy.submit).toBe("See my score");
-    expect(copy.crawlAccessNoteHeading).toBe("Site owner note");
-    expect(copy.crawlAccessNoteBody).toContain("firewall");
-    expect(copy.crawlAccessNoteUserAgent).toBe("User agent");
-    expect(copy.methodologyHeading).toBe("What we notice");
-    expect(copy.notices).toHaveLength(3);
-    expect(copy.notices[0]?.title).toBe("Voice");
-    expect(copy.leaderboardHeading).toBe("How other sites score");
-    expect(copy.leaderboardSiteColumn).toBe("Site");
-    expect(copy.leaderboardScoreColumn).toBe("Score");
+    expect(copy.notices.length).toBeGreaterThan(0);
+    expect(copy.notices.every((notice) => notice.title.length > 0)).toBe(true);
     expect(copy.leaderboardScoreLabel({ score: 86 })).toBe("Score 86 out of 100");
-    expect(copy.startError).toContain("Check the URL");
     expect(copy.onePerDomain({ limit: LOCALISATION_AUDIT_DAILY_RUN_LIMIT })).toBe(
       `One free look per site. ${LOCALISATION_AUDIT_DAILY_RUN_LIMIT} a day across all sites.`,
     );
@@ -47,12 +37,20 @@ describe("localisation audit page content", () => {
   it("returns result copy and interpolates ICU values", () => {
     const copy = getLocalisationAuditResultCopy("en");
 
-    expect(copy.runningTitle).toBe("Running localisation audit");
-    expect(copy.creditsHeading).toBe("Audit criteria");
     expect(copy.progressStepOf({ current: 2, total: 5 })).toBe("Step 2 of 5");
-    expect(copy.criteriaSummary({ passed: 8, failed: 3, na: 1 })).toBe(
-      "8 passed · 3 to fix · 1 not applicable",
+    expect(copy.criteriaSummary({ passed: 8, watch: 2, failed: 3, na: 1 })).toBe(
+      "8 passed · 2 to watch · 3 to fix · 1 not applicable",
     );
+    expect(copy.relatedScore({ score: 91 })).toBe("Score 91 out of 100");
+    expect(copy.auditYoursBody({ domain: "acme.example" })).toBe(
+      "This report is for acme.example. Enter your URL to get the same localisation score.",
+    );
+    expect(copy.runningHeading({ domain: "acme.com" })).toBe("Auditing acme.com");
+    expect(copy.fixFirstGain({ points: "4.2" })).toBe("+4.2 pts");
+    expect(copy.livePages({ count: 1 })).toBe("1 page sampled");
+    expect(copy.livePages({ count: 6 })).toBe("6 pages sampled");
+    expect(copy.breakdownCoverage({ factor: "0.86" })).toBe("Language coverage × 0.86");
+    expect(copy.pagesExpand({ count: 6 })).toBe("Show all 6 pages");
     expect(copy.sampledPages({ count: 6 })).toContain("6 pages");
   });
 

@@ -65,9 +65,18 @@ export function getNativeLocaleDisplayName(locale: AppLocale): string {
 const APP_LOCALE_FLAG_EMOJI = {
   en: "🇺🇸",
   "zh-CN": "🇨🇳",
-  "vi-VN": "🇻🇳",
-  "de-DE": "🇩🇪",
+  "da-DK": "🇩🇰",
+  "nl-NL": "🇳🇱",
+  "fil-PH": "🇵🇭",
   "fr-FR": "🇫🇷",
+  "de-DE": "🇩🇪",
+  "it-IT": "🇮🇹",
+  "ja-JP": "🇯🇵",
+  "ko-KR": "🇰🇷",
+  "pt-BR": "🇧🇷",
+  "es-ES": "🇪🇸",
+  "th-TH": "🇹🇭",
+  "vi-VN": "🇻🇳",
 } as const satisfies Record<AppLocale, string>;
 
 export function getAppLocaleFlagEmoji(locale: AppLocale): string {

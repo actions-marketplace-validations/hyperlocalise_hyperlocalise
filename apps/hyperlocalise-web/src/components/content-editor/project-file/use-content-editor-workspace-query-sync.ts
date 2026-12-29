@@ -12,25 +12,31 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { usePathname, useSearchParams } from "next/navigation";
 import { useEffect, useRef } from "react";
 
 import type {
   ContentEditorQueueFilter,
   ContentEditorQueueSort,
-} from "@/components/content-editor/queue/content-editor-queue-filter";
+} from "@/packages/content-editor/filtering-strings/queue-filter";
+import { contentEditorSegmentShareParam } from "@/packages/strings/describing-strings/share-link";
 import { applyCatWorkspaceQueryParams } from "@/lib/projects/content-editor/content-editor-workspace-query-params";
+import type { ContentEditorAdvancedQueueFilter } from "@/lib/projects/content-editor/content-editor-advanced-queue-filter";
 
 /**
  * Keeps queueFilter + queueSort + search in the URL so locale/file remounts restore them.
+ * Drops a string link's `segment` once the person has left that string, so a reload keeps their
+ * own search instead of opening the string again.
  */
 export function useContentEditorWorkspaceQuerySync(input: {
   queueFilter: ContentEditorQueueFilter;
   queueSort: ContentEditorQueueSort;
   search: string;
   debouncedSearch: string;
+  queueFilterQualifier?: string;
+  queueAdvanced?: ContentEditorAdvancedQueueFilter;
+  dropSegmentLink?: boolean;
 }) {
-  const router = useRouter();
   const pathname = usePathname();
   const searchParams = useSearchParams();
   const searchParamsString = searchParams.toString();
@@ -46,19 +52,30 @@ export function useContentEditorWorkspaceQuerySync(input: {
       queueFilter: input.queueFilter,
       queueSort: input.queueSort,
       search: input.debouncedSearch,
+      queueFilterQualifier: input.queueFilterQualifier ?? null,
+      queueAdvanced: input.queueAdvanced ?? null,
     });
+    if (input.dropSegmentLink) {
+      next.delete(contentEditorSegmentShareParam);
+    }
     const nextString = next.toString();
     if (nextString === searchParamsString) {
       return;
     }
 
-    router.replace(nextString ? `${pathname}?${nextString}` : pathname, { scroll: false });
+    window.history.replaceState(
+      null,
+      "",
+      `${nextString ? `${pathname}?${nextString}` : pathname}${window.location.hash}`,
+    );
   }, [
     input.debouncedSearch,
     input.queueFilter,
     input.queueSort,
+    input.queueFilterQualifier,
+    input.queueAdvanced,
+    input.dropSegmentLink,
     pathname,
-    router,
     searchParamsString,
   ]);
 }

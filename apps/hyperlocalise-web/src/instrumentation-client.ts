@@ -11,6 +11,31 @@
  * Version 2.0 or later.
  */
 import { initBotId } from "botid/client/core";
+import posthog from "posthog-js";
+
+import {
+  POSTHOG_INGEST_PATH,
+  posthogProjectToken,
+  posthogUiHost,
+} from "@/lib/analytics/posthog-config";
+import { pageOpening } from "@/lib/connection/connection-events";
+
+const posthogToken = posthogProjectToken();
+if (posthogToken) {
+  posthog.init(posthogToken, {
+    api_host: POSTHOG_INGEST_PATH,
+    ui_host: posthogUiHost(),
+    defaults: "2026-08-30",
+    autocapture: false,
+    capture_exceptions: {
+      capture_unhandled_errors: true,
+      capture_unhandled_rejections: true,
+      capture_console_errors: false,
+    },
+    disable_session_recording: true,
+    person_profiles: "identified_only",
+  });
+}
 
 initBotId({
   protect: [
@@ -23,6 +48,10 @@ initBotId({
       method: "POST",
     },
     {
+      path: "/api/public/web-chat/*/*/uploads",
+      method: "POST",
+    },
+    {
       path: "/api/public/web-chat/*/*/messages",
       method: "POST",
     },
@@ -32,3 +61,8 @@ initBotId({
     },
   ],
 });
+
+/** Next.js calls this when it starts to open a page. */
+export function onRouterTransitionStart(address: string) {
+  pageOpening(address);
+}

@@ -13,12 +13,20 @@
  * Version 2.0 or later.
  */
 import { Button } from "@/components/ui/button";
+import { Box } from "@/components/ui/layout/box";
+import { Row } from "@/components/ui/layout/row";
 import { SheetClose } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 import Link from "next/link";
 import { FormattedMessage } from "react-intl";
 
-import { REQUEST_DEMO_URL } from "@/components/marketing/request-demo";
+import {
+  DownloadIrisButton,
+  DownloadIrisLabel,
+  useDownloadIrisClick,
+  useDownloadIrisLinkElement,
+} from "@/components/marketing/iris/download-iris-button";
+import { trackMarketingCtaClick } from "@/lib/analytics/marketing-cta";
 import type { AppLocale } from "@/lib/app-i18n/locales";
 import { rewriteAppLocalePath } from "@/lib/app-i18n/rewrite-app-locale-path";
 
@@ -41,19 +49,16 @@ export function NavbarDesktopAuthActions({
 }) {
   if (auth.loading) {
     return (
-      <div className="flex items-center gap-2" aria-hidden="true">
-        <Skeleton className="h-9 w-20 rounded-md" />
-        <Skeleton className="h-9 w-28 rounded-md" />
-      </div>
+      <Row spacing="1u" alignY="center" width="auto" aria-hidden="true">
+        <Skeleton shape="tile" height={9} width={20} />
+        <Skeleton shape="tile" height={9} width={28} />
+      </Row>
     );
   }
 
   if (auth.isAuthenticated) {
     return (
-      <Button
-        nativeButton={false}
-        render={<Link href={rewriteAppLocalePath(dashboardHref, locale)} />}
-      >
+      <Button render={<Link href={rewriteAppLocalePath(dashboardHref, locale)} />}>
         <FormattedMessage {...navbarMessages.dashboard} />
       </Button>
     );
@@ -63,17 +68,12 @@ export function NavbarDesktopAuthActions({
     <>
       <Button
         variant="ghost"
-        nativeButton={false}
         render={<Link href={signInHref} prefetch={false} />}
+        onClick={() => trackMarketingCtaClick("sign_in", "navbar")}
       >
         <FormattedMessage {...navbarMessages.signIn} />
       </Button>
-      <Button
-        nativeButton={false}
-        render={<a href={REQUEST_DEMO_URL} target="_blank" rel="noopener noreferrer" />}
-      >
-        <FormattedMessage {...navbarMessages.joinWaitlist} />
-      </Button>
+      <DownloadIrisButton source="navbar" />
     </>
   );
 }
@@ -86,30 +86,18 @@ export function NavbarMobileAuthCta({
   locale: AppLocale;
 }) {
   if (auth.loading) {
-    return <Skeleton className="h-9 w-24 rounded-md" aria-hidden="true" />;
+    return <Skeleton shape="tile" height={9} width={24} aria-hidden="true" />;
   }
 
   if (auth.isAuthenticated) {
     return (
-      <Button
-        className="px-3.5"
-        nativeButton={false}
-        render={<Link href={rewriteAppLocalePath(dashboardHref, locale)} />}
-      >
+      <Button render={<Link href={rewriteAppLocalePath(dashboardHref, locale)} />}>
         <FormattedMessage {...navbarMessages.dashboard} />
       </Button>
     );
   }
 
-  return (
-    <Button
-      className="px-3.5"
-      nativeButton={false}
-      render={<a href={REQUEST_DEMO_URL} target="_blank" rel="noopener noreferrer" />}
-    >
-      <FormattedMessage {...navbarMessages.joinWaitlist} />
-    </Button>
-  );
+  return <DownloadIrisButton showBadge={false} source="navbar_mobile" />;
 }
 
 export function NavbarMobileAuthFooter({
@@ -119,22 +107,22 @@ export function NavbarMobileAuthFooter({
   auth: NavbarAuthState;
   locale: AppLocale;
 }) {
+  const downloadIrisLink = useDownloadIrisLinkElement();
+  const handleDownloadIrisClick = useDownloadIrisClick("navbar_mobile_menu");
+
   if (auth.loading) {
     return (
-      <div className="flex w-full flex-col gap-2" aria-hidden="true">
-        <Skeleton className="h-11 w-full rounded-md" />
-        <Skeleton className="h-11 w-full rounded-md" />
-      </div>
+      <Box display="flex" width="full" flexDirection="column" spacing="1u" aria-hidden="true">
+        <Skeleton shape="tile" height={11} width="full" />
+        <Skeleton shape="tile" height={11} width="full" />
+      </Box>
     );
   }
 
   if (auth.isAuthenticated) {
     return (
-      <SheetClose
-        render={<Link href={rewriteAppLocalePath(dashboardHref, locale)} />}
-        className="w-full"
-      >
-        <Button size="lg" className="w-full" nativeButton={false} render={<span />}>
+      <SheetClose render={<Link href={rewriteAppLocalePath(dashboardHref, locale)} />}>
+        <Button size="lg" width="full" render={<span />}>
           <FormattedMessage {...navbarMessages.dashboard} />
         </Button>
       </SheetClose>
@@ -143,17 +131,17 @@ export function NavbarMobileAuthFooter({
 
   return (
     <>
-      <SheetClose render={<Link href={signInHref} prefetch={false} />} className="w-full">
-        <Button variant="ghost" size="lg" className="w-full" nativeButton={false} render={<span />}>
+      <SheetClose
+        render={<Link href={signInHref} prefetch={false} />}
+        onClick={() => trackMarketingCtaClick("sign_in", "navbar")}
+      >
+        <Button variant="ghost" size="lg" width="full" render={<span />}>
           <FormattedMessage {...navbarMessages.signIn} />
         </Button>
       </SheetClose>
-      <SheetClose
-        render={<a href={REQUEST_DEMO_URL} target="_blank" rel="noopener noreferrer" />}
-        className="w-full"
-      >
-        <Button size="lg" className="w-full" nativeButton={false} render={<span />}>
-          <FormattedMessage {...navbarMessages.joinWaitlist} />
+      <SheetClose render={downloadIrisLink} onClick={handleDownloadIrisClick}>
+        <Button size="lg" width="full" render={<span />}>
+          <DownloadIrisLabel />
         </Button>
       </SheetClose>
     </>

@@ -10,13 +10,29 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { Suspense } from "react";
-
 import { hasCapability } from "@/api/auth/policy";
+import { decodeGlossaryRouteId } from "@/lib/glossary/glossary-detail-id";
 import { requireAppAuthContext } from "@/lib/workos/app-auth";
-import { GlossaryDetailPageContent } from "../../_components/glossary-detail-page-content";
+import { generateAuthenticatedPageMetadata } from "@/lib/seo/authenticated-page-metadata";
+import { GlossaryConceptDetail } from "../../_components/glossary-concept-detail";
 
-export default async function GlossaryConceptPage({
+export async function generateMetadata({ params }: { params: Promise<{ lang: string }> }) {
+  return generateAuthenticatedPageMetadata(params, "glossaryConcept");
+}
+
+export default function GlossaryConceptPage({
+  params,
+}: {
+  params: Promise<{
+    organizationSlug: string;
+    glossaryId: string;
+    conceptId: string;
+  }>;
+}) {
+  return <GlossaryConceptPageLoader params={params} />;
+}
+
+async function GlossaryConceptPageLoader({
   params,
 }: {
   params: Promise<{
@@ -29,13 +45,11 @@ export default async function GlossaryConceptPage({
   const auth = await requireAppAuthContext({ organizationSlug });
 
   return (
-    <Suspense fallback={null}>
-      <GlossaryDetailPageContent
-        organizationSlug={organizationSlug}
-        glossaryId={glossaryId}
-        conceptId={conceptId}
-        canManageGlossaries={hasCapability(auth.membership.role, "glossaries:write")}
-      />
-    </Suspense>
+    <GlossaryConceptDetail
+      organizationSlug={organizationSlug}
+      glossaryId={decodeGlossaryRouteId(glossaryId)}
+      conceptId={conceptId}
+      canManageGlossaries={hasCapability(auth.membership.role, "glossaries:write")}
+    />
   );
 }

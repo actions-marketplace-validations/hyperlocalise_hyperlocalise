@@ -1,24 +1,27 @@
 package cmd
 
 import (
+	"cmp"
 	"context"
 	"encoding/csv"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
-	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 
 	"github.com/hyperlocalise/hyperlocalise/apps/cli/internal/i18n/pathresolver"
 	"github.com/hyperlocalise/hyperlocalise/apps/cli/internal/i18n/syncsvc"
 	"github.com/hyperlocalise/hyperlocalise/internal/csvsafe"
+	"github.com/hyperlocalise/hyperlocalise/internal/i18n/pseudo"
 	"github.com/hyperlocalise/hyperlocalise/internal/i18n/storage"
 	"github.com/hyperlocalise/hyperlocalise/internal/i18n/translationfileparser"
+	"github.com/hyperlocalise/hyperlocalise/internal/pathguard"
 	"github.com/hyperlocalise/hyperlocalise/pkg/i18nconfig"
 	"github.com/spf13/cobra"
+	"golang.org/x/sync/errgroup"
 )
 
 const statusSourceValueMetadataKey = "status_source_value"
@@ -51,7 +54,7 @@ Status values:
   - untranslated: empty translation value`,
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, err := config.Load(o.configPath)
+			cfg, err := config.LoadForCLI(o.configPath)
 			if err != nil {
 				return fmt.Errorf("load config: %w", err)
 			}
@@ -69,9 +72,14 @@ Status values:
 				return err
 			}
 
-			entries, err := collectStatusEntries(context.Background(), cfg, syncsvc.LocalReadRequest{
+			configRoot, err := config.ConfigDirectory(o.configPath)
+			if err != nil {
+				return fmt.Errorf("resolve config directory: %w", err)
+			}
+
+			entries, err := collectStatusEntries(cmd.Context(), cfg, syncsvc.LocalReadRequest{
 				Locales: locales,
-			}, buckets)
+			}, buckets, configRoot)
 			if err != nil {
 				return fmt.Errorf("read local translations: %w", err)
 			}
@@ -198,157 +206,247 @@ func statusBucketFiles(cfg *config.I18NConfig, bucket string) (map[string]struct
 	return files, nil
 }
 
-func collectStatusEntries(_ context.Context, cfg *config.I18NConfig, req syncsvc.LocalReadRequest, buckets []string) ([]storage.Entry, error) {
-	parser := translationfileparser.NewDefaultStrategy()
+// statusSourceJob is one resolved source file and the bucket file mapping it came from.
+type statusSourceJob struct {
+	file          config.BucketFileMapping
+	sourcePattern string
+	sourcePath    string
+	// localeMapping is locales.mapping, applied to target paths.
+	localeMapping map[string]string
+}
+
+func collectStatusEntries(ctx context.Context, cfg *config.I18NConfig, req syncsvc.LocalReadRequest, buckets []string, configRoot string) ([]storage.Entry, error) {
 	locales := req.Locales
 	if len(locales) == 0 {
 		locales = append([]string(nil), cfg.Locales.Targets...)
 	}
 
-	entries := make([]storage.Entry, 0)
+	var jobs []statusSourceJob
 	for _, bucketName := range buckets {
 		bucket := cfg.Buckets[bucketName]
 		for _, file := range bucket.Files {
 			sourcePattern := pathresolver.ResolveSourcePath(file.From, cfg.Locales.Source)
-			sourcePaths, err := resolveSourcePathsForStatus(sourcePattern)
+			sourcePaths, err := resolveSourcePathsForStatus(configRoot, sourcePattern)
 			if err != nil {
 				return nil, fmt.Errorf("resolve source paths for %q: %w", sourcePattern, err)
 			}
 			for _, sourcePath := range sourcePaths {
-				if shouldIgnoreSourcePathForStatus(sourcePath, cfg.Locales.Targets) {
+				if shouldIgnoreSourcePathForStatus(sourcePath, configRoot, targetLocaleDirNames(cfg.Locales.Targets, cfg.Locales.Mapping)) {
 					continue
 				}
-
-				sourceEntries, err := readEntriesForStatus(parser, sourcePath)
-				sourceMissing := false
-				if err != nil {
-					if os.IsNotExist(err) {
-						sourceMissing = true
-						sourceEntries = map[string]string{}
-					} else {
-						return nil, err
-					}
-				}
-				sourceStatusEntries, err := readSourceEntriesForStatus(parser, sourcePath)
-				if err != nil {
-					if !os.IsNotExist(err) {
-						return nil, err
-					}
-					sourceStatusEntries = map[string]string{}
-				}
-
-				targetByLocale := make(map[string]map[string]string, len(locales))
-				keySet := make(map[string]struct{}, len(sourceEntries))
-				for key := range sourceEntries {
-					keySet[key] = struct{}{}
-				}
-
-				for _, locale := range locales {
-					targetPattern := pathresolver.ResolveTargetPath(file.To, cfg.Locales.Source, locale)
-					targetPath, err := resolveTargetPathForStatus(sourcePattern, targetPattern, sourcePath)
-					if err != nil {
-						return nil, fmt.Errorf("resolve target path for source %q: %w", sourcePath, err)
-					}
-					targetEntries, err := readTargetEntriesForStatus(parser, sourcePath, targetPath, locale)
-					if err != nil {
-						if !os.IsNotExist(err) {
-							return nil, err
-						}
-						targetEntries = map[string]string{}
-					}
-					targetByLocale[locale] = targetEntries
-					if sourceMissing {
-						for key := range targetEntries {
-							keySet[key] = struct{}{}
-						}
-					}
-				}
-
-				keys := make([]string, 0, len(keySet))
-				for key := range keySet {
-					keys = append(keys, key)
-				}
-				slices.Sort(keys)
-
-				for _, locale := range locales {
-					targetEntries := targetByLocale[locale]
-					for _, key := range keys {
-						metadata := map[string]string(nil)
-						if shouldTrackSourceValueForStatus(sourcePath) {
-							metadata = map[string]string{
-								statusSourceValueMetadataKey: sourceStatusEntries[key],
-							}
-						}
-						entries = append(entries, storage.Entry{
-							Key:       key,
-							Namespace: file.From,
-							Locale:    locale,
-							Value:     targetEntries[key],
-							Metadata:  metadata,
-							Provenance: storage.EntryProvenance{
-								Origin: storage.OriginUnknown,
-							},
-						})
-					}
-				}
+				jobs = append(jobs, statusSourceJob{file: file, sourcePattern: sourcePattern, sourcePath: sourcePath, localeMapping: cfg.Locales.Mapping})
 			}
 		}
 	}
 
+	parser := translationfileparser.NewDefaultStrategy()
+	files := newCheckFileCache()
+	results := make([][]storage.Entry, len(jobs))
+	group, groupCtx := errgroup.WithContext(ctx)
+	group.SetLimit(runtime.GOMAXPROCS(0))
+	for i, job := range jobs {
+		group.Go(func() error {
+			if err := groupCtx.Err(); err != nil {
+				return err
+			}
+			entries, err := collectStatusSourceEntries(parser, files, cfg.Locales.Source, locales, configRoot, job)
+			if err != nil {
+				return err
+			}
+			results[i] = entries
+			return nil
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return nil, checkContextError(ctx, err)
+	}
+
+	total := 0
+	for _, result := range results {
+		total += len(result)
+	}
+	entries := make([]storage.Entry, 0, total)
+	for _, result := range results {
+		entries = append(entries, result...)
+	}
 	return entries, nil
 }
 
-func readEntriesForStatus(parser *translationfileparser.Strategy, path string) (map[string]string, error) {
-	content, err := os.ReadFile(path)
+// collectStatusSourceEntries returns one entry per key and locale for a single source file.
+func collectStatusSourceEntries(parser *translationfileparser.Strategy, files *checkFileCache, sourceLocale string, locales []string, configRoot string, job statusSourceJob) ([]storage.Entry, error) {
+	sourcePath := job.sourcePath
+	sourceEntries, err := readEntriesForStatus(parser, files, sourcePath, sourceLocale)
+	sourceMissing := false
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return nil, err
+		}
+		sourceMissing = true
+		sourceEntries = map[string]string{}
+	}
+	trackSourceValue := shouldTrackSourceValueForStatus(sourcePath)
+	var sourceStatusEntries map[string]string
+	if trackSourceValue {
+		sourceStatusEntries, err = readSourceEntriesForStatus(parser, files, sourcePath, sourceLocale)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				return nil, err
+			}
+			sourceStatusEntries = map[string]string{}
+		}
+	}
+
+	targetByLocale := make(map[string]map[string]string, len(locales))
+	keySet := make(map[string]struct{}, len(sourceEntries))
+	for key := range sourceEntries {
+		keySet[key] = struct{}{}
+	}
+
+	for _, locale := range locales {
+		targetPattern := pathresolver.ResolveTargetPathMapped(job.file.To, sourceLocale, locale, job.localeMapping)
+		targetPath, err := resolveTargetPathForStatus(configRoot, job.sourcePattern, targetPattern, sourcePath)
+		if err != nil {
+			return nil, fmt.Errorf("resolve target path for source %q: %w", sourcePath, err)
+		}
+		targetEntries, err := readTargetEntriesForStatus(parser, files, sourcePath, targetPath, locale)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				return nil, err
+			}
+			targetEntries = map[string]string{}
+		}
+		targetByLocale[locale] = targetEntries
+		if sourceMissing {
+			for key := range targetEntries {
+				keySet[key] = struct{}{}
+			}
+		}
+	}
+
+	keys := make([]string, 0, len(keySet))
+	for key := range keySet {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+
+	// Every locale's entry for a key shares one read-only metadata map.
+	var metadataByKey []map[string]string
+	if trackSourceValue {
+		metadataByKey = make([]map[string]string, len(keys))
+		for i, key := range keys {
+			metadataByKey[i] = map[string]string{statusSourceValueMetadataKey: sourceStatusEntries[key]}
+		}
+	}
+
+	var entries []storage.Entry
+	for _, locale := range locales {
+		targetEntries := targetByLocale[locale]
+		for i, key := range keys {
+			var metadata map[string]string
+			if trackSourceValue {
+				metadata = metadataByKey[i]
+			}
+			entries = append(entries, storage.Entry{
+				Key:       key,
+				Namespace: job.file.From,
+				Locale:    locale,
+				Value:     targetEntries[key],
+				Metadata:  metadata,
+				Provenance: storage.EntryProvenance{
+					Origin: storage.OriginUnknown,
+				},
+			})
+		}
+	}
+	return entries, nil
+}
+
+func readEntriesForStatus(parser *translationfileparser.Strategy, files *checkFileCache, path, locale string) (map[string]string, error) {
+	content, err := files.read(path)
 	if err != nil {
 		return nil, err
 	}
-	entries, err := parser.Parse(path, content)
+	entries, _, err := parser.ParseSource(path, content, locale)
 	if err != nil {
 		return nil, fmt.Errorf("parse translation file %q: %w", path, err)
 	}
 	return entries, nil
 }
 
-func readSourceEntriesForStatus(parser *translationfileparser.Strategy, path string) (map[string]string, error) {
+func readSourceEntriesForStatus(parser *translationfileparser.Strategy, files *checkFileCache, path, locale string) (map[string]string, error) {
 	ext := strings.ToLower(filepath.Ext(path))
 	if ext == ".md" || ext == ".mdx" {
-		content, err := os.ReadFile(path)
+		doc, err := files.markdownDocument(path, ext == ".mdx")
 		if err != nil {
 			return nil, err
 		}
-		mdx := ext == ".mdx"
-		return translationfileparser.AlignMarkdownTargetToSource(content, content, mdx), nil
+		return doc.AlignTargetDocument(doc), nil
 	}
-	return readEntriesForStatus(parser, path)
+	if translationfileparser.IsAsciiDocDocumentExtension(path) {
+		doc, err := files.asciiDocDocument(path)
+		if err != nil {
+			return nil, err
+		}
+		return doc.AlignTargetDocument(doc), nil
+	}
+	if translationfileparser.IsPlainTextDocumentExtension(path) {
+		content, err := files.read(path)
+		if err != nil {
+			return nil, err
+		}
+		return translationfileparser.AlignPlainTextTargetToSource(content, content), nil
+	}
+	return readEntriesForStatus(parser, files, path, locale)
 }
 
-func readTargetEntriesForStatus(parser *translationfileparser.Strategy, sourcePath, targetPath, locale string) (map[string]string, error) {
+func readTargetEntriesForStatus(parser *translationfileparser.Strategy, files *checkFileCache, sourcePath, targetPath, locale string) (map[string]string, error) {
 	ext := strings.ToLower(filepath.Ext(targetPath))
 	if ext == ".md" || ext == ".mdx" {
-		sourceContent, err := os.ReadFile(sourcePath)
+		mdx := ext == ".mdx"
+		sourceDoc, err := files.markdownDocument(sourcePath, mdx)
 		if err != nil {
 			return nil, err
 		}
-		targetContent, err := os.ReadFile(targetPath)
+		targetDoc, err := files.markdownDocument(targetPath, mdx)
 		if err != nil {
 			return nil, err
 		}
-		mdx := strings.ToLower(filepath.Ext(targetPath)) == ".mdx"
-		return translationfileparser.AlignMarkdownTargetToSource(sourceContent, targetContent, mdx), nil
+		return sourceDoc.AlignTargetDocument(targetDoc), nil
 	}
-	if ext == ".xcstrings" {
-		content, err := os.ReadFile(targetPath)
+	if translationfileparser.IsAsciiDocDocumentExtension(targetPath) {
+		sourceDoc, err := files.asciiDocDocument(sourcePath)
 		if err != nil {
 			return nil, err
 		}
-		entries, err := translationfileparser.ParseXCStringsLocale(content, locale)
+		targetDoc, err := files.asciiDocDocument(targetPath)
+		if err != nil {
+			return nil, err
+		}
+		return sourceDoc.AlignTargetDocument(targetDoc), nil
+	}
+	if translationfileparser.IsPlainTextDocumentExtension(targetPath) {
+		sourceContent, err := files.read(sourcePath)
+		if err != nil {
+			return nil, err
+		}
+		targetContent, err := files.read(targetPath)
+		if err != nil {
+			return nil, err
+		}
+		return translationfileparser.AlignPlainTextTargetToSource(sourceContent, targetContent), nil
+	}
+	if ext == ".xcstrings" || ext == ".csv" || ext == ".tsv" {
+		content, err := files.read(targetPath)
+		if err != nil {
+			return nil, err
+		}
+		entries, err := parser.ParseWithLocale(targetPath, content, locale)
 		if err != nil {
 			return nil, fmt.Errorf("parse translation file %q: %w", targetPath, err)
 		}
 		return entries, nil
 	}
-	return readEntriesForStatus(parser, targetPath)
+	return readEntriesForStatus(parser, files, targetPath, "")
 }
 
 func filterByLocale(entries []storage.Entry, locales []string) []storage.Entry {
@@ -379,8 +477,20 @@ func filterByLocaleAndBucket(entries []storage.Entry, locales []string, bucket s
 	return withBucket
 }
 
-func shouldIgnoreSourcePathForStatus(sourcePath string, targetLocales []string) bool {
-	normalized := filepath.ToSlash(sourcePath)
+func shouldIgnoreSourcePathForStatus(sourcePath, configRoot string, targetLocales []string) bool {
+	pathForScan := sourcePath
+	configRelative := false
+	if root := strings.TrimSpace(configRoot); root != "" {
+		if rel, err := filepath.Rel(root, sourcePath); err == nil {
+			rel = filepath.ToSlash(rel)
+			if rel != ".." && !strings.HasPrefix(rel, "../") {
+				pathForScan = rel
+				configRelative = true
+			}
+		}
+	}
+
+	normalized := filepath.ToSlash(pathForScan)
 	segments := strings.Split(normalized, "/")
 	if len(segments) < 2 {
 		return false
@@ -391,123 +501,186 @@ func shouldIgnoreSourcePathForStatus(sourcePath string, targetLocales []string) 
 		targets[locale] = struct{}{}
 	}
 
-	for i := 1; i < len(segments)-1; i++ {
-		if _, ok := targets[segments[i]]; ok {
+	start := 1
+	if configRelative {
+		start = 0
+	}
+	for i := start; i < len(segments)-1; i++ {
+		if _, ok := targets[segments[i]]; ok || pseudo.IsLocale(segments[i]) {
 			return true
 		}
 	}
 	return false
 }
 
-func resolveSourcePathsForStatus(sourcePattern string) ([]string, error) {
-	if !strings.ContainsAny(sourcePattern, "*?[") {
-		return []string{sourcePattern}, nil
+func resolveConfigRelativePath(configRoot, path string) (string, error) {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return "", fmt.Errorf("path is empty")
 	}
-	if !strings.Contains(sourcePattern, "**") {
-		matches, err := filepath.Glob(sourcePattern)
-		if err != nil {
-			return nil, err
-		}
-		slices.Sort(matches)
-		return matches, nil
+	if filepath.IsAbs(trimmed) {
+		return filepath.Clean(trimmed), nil
 	}
-
-	normalizedPattern := filepath.ToSlash(sourcePattern)
-	re, err := globToRegexForStatus(normalizedPattern)
-	if err != nil {
-		return nil, err
+	root := strings.TrimSpace(configRoot)
+	if root == "" {
+		return filepath.Clean(trimmed), nil
 	}
-
-	baseDir := baseDirForDoublestarForStatus(sourcePattern)
-	matches := make([]string, 0)
-	err = filepath.WalkDir(baseDir, func(candidate string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if d.IsDir() {
-			return nil
-		}
-		if re.MatchString(filepath.ToSlash(candidate)) {
-			matches = append(matches, candidate)
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	slices.Sort(matches)
-	return matches, nil
+	return filepath.Join(root, trimmed), nil
 }
 
-func resolveTargetPathForStatus(sourcePattern, targetPattern, sourcePath string) (string, error) {
-	if !strings.ContainsAny(sourcePattern, "*?[") {
-		return targetPattern, nil
+func relativizeConfigPath(configRoot, path string) (string, error) {
+	root := strings.TrimSpace(configRoot)
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return "", fmt.Errorf("path is empty")
 	}
-	if !strings.ContainsAny(targetPattern, "*?[") {
-		return "", fmt.Errorf("target pattern %q must include glob tokens when source pattern %q includes globs", targetPattern, sourcePattern)
+	if root == "" {
+		return filepath.Clean(trimmed), nil
 	}
-	sourceBase := globBaseDirForStatus(sourcePattern)
-	targetBase := globBaseDirForStatus(targetPattern)
-	relative, err := filepath.Rel(sourceBase, sourcePath)
+	abs, err := resolveConfigRelativePath(root, trimmed)
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(targetBase, relative), nil
+	rel, err := filepath.Rel(root, abs)
+	if err != nil {
+		return "", fmt.Errorf("relativize path %q against config root: %w", trimmed, err)
+	}
+	rel = filepath.ToSlash(rel)
+	if rel == ".." || strings.HasPrefix(rel, "../") {
+		return "", fmt.Errorf("path %q escapes config root %q", trimmed, root)
+	}
+	return rel, nil
 }
 
-func baseDirForDoublestarForStatus(pattern string) string {
-	normalized := filepath.ToSlash(pattern)
-	idx := strings.Index(normalized, "**")
-	if idx == -1 {
-		return filepath.Dir(pattern)
+func checkPathLookupCandidates(configRoot, path string) []string {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return nil
 	}
-	prefix := strings.TrimSuffix(normalized[:idx], "/")
-	if prefix == "" {
-		return "."
+
+	seen := make(map[string]struct{})
+	add := func(candidate string) {
+		candidate = filepath.Clean(candidate)
+		if candidate == "" {
+			return
+		}
+		if _, ok := seen[candidate]; ok {
+			return
+		}
+		seen[candidate] = struct{}{}
 	}
-	return filepath.FromSlash(prefix)
+
+	add(trimmed)
+	if abs, err := filepath.Abs(trimmed); err == nil {
+		add(abs)
+	}
+	if root := strings.TrimSpace(configRoot); root != "" {
+		if resolved, err := resolveConfigRelativePath(root, trimmed); err == nil {
+			add(resolved)
+		}
+		if rel, err := relativizeConfigPath(root, trimmed); err == nil {
+			add(rel)
+		}
+	}
+
+	candidates := make([]string, 0, len(seen))
+	for candidate := range seen {
+		candidates = append(candidates, candidate)
+	}
+	slices.Sort(candidates)
+	return candidates
+}
+
+func lookupCheckSourceDescriptor(index *checkConfigIndex, configRoot, path string) (checkSourceDescriptor, bool) {
+	for _, candidate := range checkPathLookupCandidates(configRoot, path) {
+		if desc, ok := index.sourceByPath[candidate]; ok {
+			return desc, true
+		}
+	}
+	return checkSourceDescriptor{}, false
+}
+
+func lookupCheckTargetLookup(index *checkConfigIndex, configRoot, path string) (checkTargetLookup, bool) {
+	for _, candidate := range checkPathLookupCandidates(configRoot, path) {
+		if lookup, ok := index.targetToSource[candidate]; ok {
+			return lookup, true
+		}
+	}
+	return checkTargetLookup{}, false
+}
+
+func resolveSourcePathsForStatus(configRoot, sourcePattern string) ([]string, error) {
+	resolvedPattern, err := resolveConfigRelativePath(configRoot, sourcePattern)
+	if err != nil {
+		return nil, err
+	}
+
+	matches, err := pathresolver.ResolveGlob(resolvedPattern)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := ensureStatusPathsUnderConfigRoot(configRoot, matches); err != nil {
+		return nil, err
+	}
+	return matches, nil
+}
+
+func ensureStatusPathsUnderConfigRoot(configRoot string, paths []string) error {
+	root := strings.TrimSpace(configRoot)
+	if root == "" {
+		return nil
+	}
+	for _, path := range paths {
+		if err := pathguard.EnsureUnderRoot(root, path); err != nil {
+			return fmt.Errorf("resolved path %q: %w", path, err)
+		}
+	}
+	return nil
+}
+
+func resolveTargetPathForStatus(configRoot, sourcePattern, targetPattern, sourcePath string) (string, error) {
+	resolvedSourcePattern, err := resolveConfigRelativePath(configRoot, sourcePattern)
+	if err != nil {
+		return "", err
+	}
+	resolvedTargetPattern, err := resolveConfigRelativePath(configRoot, targetPattern)
+	if err != nil {
+		return "", err
+	}
+	resolvedSourcePath, err := resolveConfigRelativePath(configRoot, sourcePath)
+	if err != nil {
+		return "", err
+	}
+
+	var targetPath string
+	if !strings.ContainsAny(resolvedSourcePattern, "*?[") {
+		targetPath = resolvedTargetPattern
+	} else {
+		if !strings.ContainsAny(resolvedTargetPattern, "*?[") {
+			return "", fmt.Errorf("target pattern %q must include glob tokens when source pattern %q includes globs", resolvedTargetPattern, resolvedSourcePattern)
+		}
+		sourceBase := globBaseDirForStatus(resolvedSourcePattern)
+		targetBase := globBaseDirForStatus(resolvedTargetPattern)
+		relative, err := filepath.Rel(sourceBase, resolvedSourcePath)
+		if err != nil {
+			return "", err
+		}
+		parentPrefix := ".." + string(filepath.Separator)
+		if relative == ".." || strings.HasPrefix(relative, parentPrefix) {
+			return "", fmt.Errorf("source path %q escapes source base %q", resolvedSourcePath, sourceBase)
+		}
+		targetPath = filepath.Join(targetBase, relative)
+	}
+
+	if err := ensureStatusPathsUnderConfigRoot(configRoot, []string{targetPath}); err != nil {
+		return "", err
+	}
+	return targetPath, nil
 }
 
 func globBaseDirForStatus(pattern string) string {
-	idx := strings.IndexAny(filepath.ToSlash(pattern), "*?[")
-	if idx == -1 {
-		return filepath.Dir(pattern)
-	}
-	prefix := filepath.ToSlash(pattern)[:idx]
-	prefix = strings.TrimSuffix(prefix, "/")
-	if prefix == "" {
-		return "."
-	}
-	return filepath.FromSlash(prefix)
-}
-
-func globToRegexForStatus(pattern string) (*regexp.Regexp, error) {
-	var b strings.Builder
-	b.WriteString("^")
-	for i := 0; i < len(pattern); {
-		switch pattern[i] {
-		case '*':
-			if i+1 < len(pattern) && pattern[i+1] == '*' {
-				if i+2 < len(pattern) && pattern[i+2] == '/' {
-					b.WriteString("(?:.*/)?")
-					i += 3
-					continue
-				}
-				b.WriteString(".*")
-				i += 2
-				continue
-			}
-			b.WriteString("[^/]*")
-		case '?':
-			b.WriteString("[^/]")
-		default:
-			b.WriteString(regexp.QuoteMeta(pattern[i : i+1]))
-		}
-		i++
-	}
-	b.WriteString("$")
-	return regexp.Compile(b.String())
+	return pathresolver.GlobBaseDir(pattern)
 }
 
 func computeStatus(entry storage.Entry) string {
@@ -527,59 +700,56 @@ func computeStatus(entry storage.Entry) string {
 
 func shouldTrackSourceValueForStatus(path string) bool {
 	switch strings.ToLower(filepath.Ext(path)) {
-	case ".md", ".mdx":
+	case ".md", ".mdx", ".adoc", ".asciidoc", ".asc":
 		return true
 	default:
 		return false
 	}
 }
 
-func sortedLocales(entries map[string]storage.Entry) []string {
-	locales := make([]string, 0, len(entries))
-	for locale := range entries {
-		locales = append(locales, locale)
-	}
-	slices.Sort(locales)
-	return locales
-}
-
 func writeStatusCSV(w io.Writer, entries []storage.Entry, _ string) error {
-	records := [][]string{
-		{"key", "namespace", "locale", "status", "origin", "state"},
+	// Order rows by namespace, key, then locale. The stable sort keeps duplicates of one
+	// namespace/key/locale in input order, and only the last of them is written.
+	order := make([]int, len(entries))
+	for i := range order {
+		order[i] = i
 	}
-
-	byNamespaceKeyLocale := make(map[string]map[string]storage.Entry)
-	for _, e := range entries {
-		composite := e.Namespace + "\x1f" + e.Key
-		if byNamespaceKeyLocale[composite] == nil {
-			byNamespaceKeyLocale[composite] = make(map[string]storage.Entry)
+	slices.SortStableFunc(order, func(a, b int) int {
+		ea, eb := &entries[a], &entries[b]
+		if c := cmp.Compare(ea.Namespace, eb.Namespace); c != 0 {
+			return c
 		}
-		byNamespaceKeyLocale[composite][e.Locale] = e
-	}
-
-	compositeKeys := make([]string, 0, len(byNamespaceKeyLocale))
-	for k := range byNamespaceKeyLocale {
-		compositeKeys = append(compositeKeys, k)
-	}
-	slices.Sort(compositeKeys)
-
-	for _, composite := range compositeKeys {
-		byLocale := byNamespaceKeyLocale[composite]
-		for _, locale := range sortedLocales(byLocale) {
-			entry := byLocale[locale]
-			records = append(records, []string{
-				csvsafe.EscapeFormula(entry.Key),
-				csvsafe.EscapeFormula(entry.Namespace),
-				csvsafe.EscapeFormula(entry.Locale),
-				csvsafe.EscapeFormula(computeStatus(entry)),
-				csvsafe.EscapeFormula(entry.Provenance.Origin),
-				csvsafe.EscapeFormula(entry.Provenance.State),
-			})
+		if c := cmp.Compare(ea.Key, eb.Key); c != 0 {
+			return c
 		}
-	}
+		return cmp.Compare(ea.Locale, eb.Locale)
+	})
 
 	csvWriter := csv.NewWriter(w)
-	if err := csvWriter.WriteAll(records); err != nil {
+	if err := csvWriter.Write([]string{"key", "namespace", "locale", "status", "origin", "state"}); err != nil {
+		return fmt.Errorf("write csv: %w", err)
+	}
+	record := make([]string, 6)
+	for i, idx := range order {
+		entry := &entries[idx]
+		if i+1 < len(order) {
+			next := &entries[order[i+1]]
+			if next.Namespace == entry.Namespace && next.Key == entry.Key && next.Locale == entry.Locale {
+				continue
+			}
+		}
+		record[0] = csvsafe.EscapeFormula(entry.Key)
+		record[1] = csvsafe.EscapeFormula(entry.Namespace)
+		record[2] = csvsafe.EscapeFormula(entry.Locale)
+		record[3] = csvsafe.EscapeFormula(computeStatus(*entry))
+		record[4] = csvsafe.EscapeFormula(entry.Provenance.Origin)
+		record[5] = csvsafe.EscapeFormula(entry.Provenance.State)
+		if err := csvWriter.Write(record); err != nil {
+			return fmt.Errorf("write csv: %w", err)
+		}
+	}
+	csvWriter.Flush()
+	if err := csvWriter.Error(); err != nil {
 		return fmt.Errorf("write csv: %w", err)
 	}
 

@@ -21,36 +21,36 @@ import { createProjectFileRecord } from "@/app/[lang]/(authenticated)/org/[organ
 
 const {
   useProjectPageQueryMock,
-  useAppShellSidebarMock,
   loadJobContentEditorTargetFileMock,
   loadJobContentEditorProviderJobFilesMock,
   loadJobContentEditorJobSourceFilesMock,
   loadJobContentEditorSelectableTargetLocalesMock,
+  routerPushMock,
   routerReplaceMock,
   repositoriesGetMock,
   ProjectFileContentEditorWorkspaceMock,
 } = vi.hoisted(() => ({
   useProjectPageQueryMock: vi.fn(),
-  useAppShellSidebarMock: vi.fn(),
   loadJobContentEditorTargetFileMock: vi.fn(),
   loadJobContentEditorProviderJobFilesMock: vi.fn(),
   loadJobContentEditorJobSourceFilesMock: vi.fn(),
   loadJobContentEditorSelectableTargetLocalesMock: vi.fn(),
+  routerPushMock: vi.fn(),
   routerReplaceMock: vi.fn(),
   repositoriesGetMock: vi.fn(),
   ProjectFileContentEditorWorkspaceMock: vi.fn(
     ({
-      repositoryFullName,
+      repositoryScope,
       sourcePath,
       initialQueueFilter,
     }: {
-      repositoryFullName?: string | null;
+      repositoryScope?: { provider: string; fullName: string }[] | null;
       sourcePath: string;
       initialQueueFilter?: string;
     }) => (
       <div
         data-testid="content-editor-workspace"
-        data-repo={repositoryFullName ?? ""}
+        data-repo={(repositoryScope ?? []).map((repository) => repository.fullName).join(",")}
         data-source-path={sourcePath}
         data-initial-queue-filter={initialQueueFilter ?? ""}
       />
@@ -58,9 +58,12 @@ const {
   ),
 }));
 
+vi.mock("@/components/app-shell/store/use-app-shell-breadcrumb", () => ({
+  useAppShellBreadcrumbOverride: () => undefined,
+}));
 vi.mock("next/navigation", () => ({
   useRouter: () => ({
-    push: vi.fn(),
+    push: routerPushMock,
     replace: routerReplaceMock,
   }),
 }));
@@ -73,10 +76,6 @@ vi.mock("../../../../_components/project-page-shell", async (importOriginal) => 
     useProjectPageQuery: (...args: unknown[]) => useProjectPageQueryMock(...args),
   };
 });
-
-vi.mock("@/components/app-shell/store/use-app-shell-sidebar", () => ({
-  useAppShellSidebar: (...args: unknown[]) => useAppShellSidebarMock(...args),
-}));
 
 vi.mock("./load-job-content-editor-files", () => ({
   loadJobContentEditorTargetFile: (...args: unknown[]) =>
@@ -94,9 +93,11 @@ vi.mock("@/lib/api-client-instance", () => ({
     api: {
       orgs: {
         ":organizationSlug": {
-          "github-installation": {
-            repositories: {
-              $get: (...args: unknown[]) => repositoriesGetMock(...args),
+          projects: {
+            ":projectId": {
+              repositories: {
+                $get: (...args: unknown[]) => repositoriesGetMock(...args),
+              },
             },
           },
         },
@@ -107,10 +108,22 @@ vi.mock("@/lib/api-client-instance", () => ({
 
 vi.mock("@/components/content-editor/project-file/project-file-content-editor-workspace", () => ({
   ProjectFileContentEditorWorkspace: (props: {
-    repositoryFullName?: string | null;
+    repositoryScope?: { provider: string; fullName: string }[] | null;
     sourcePath: string;
+    branch?: string | null;
     initialQueueFilter?: string;
   }) => ProjectFileContentEditorWorkspaceMock(props),
+}));
+
+vi.mock("@/lib/go-svc/use-go-svc-client", () => ({
+  useGoSvcClient: () => ({
+    client: {
+      cat: {
+        activityLogs: vi.fn().mockResolvedValue({ activityLogs: [], nextCursor: null }),
+      },
+    },
+    loading: false,
+  }),
 }));
 
 import { JobContentEditorPageContent } from "./job-content-editor-page-content";
@@ -160,7 +173,22 @@ function mockRepositories(
 ) {
   repositoriesGetMock.mockResolvedValue({
     ok: true,
-    json: async () => ({ repositories }),
+    status: 200,
+    json: async () => ({
+      projectRepositories: {
+        source: "workspace",
+        editable: true,
+        repositories: repositories
+          .filter((repository) => repository.enabled && !repository.archived)
+          .map((repository, position) => ({
+            provider: "github",
+            fullName: repository.fullName,
+            label: null,
+            pathHint: null,
+            position,
+          })),
+      },
+    }),
   });
 }
 
@@ -205,7 +233,7 @@ describe("JobContentEditorPageContent guard ordering", () => {
       );
     });
     expect(
-      screen.queryByText("This project does not have a source locale."),
+      screen.queryByText("This project does not have a source language."),
     ).not.toBeInTheDocument();
   });
 
@@ -240,7 +268,7 @@ describe("JobContentEditorPageContent guard ordering", () => {
       );
     });
     expect(
-      screen.queryByText("This project does not have a source locale."),
+      screen.queryByText("This project does not have a source language."),
     ).not.toBeInTheDocument();
   });
 
@@ -269,7 +297,7 @@ describe("JobContentEditorPageContent guard ordering", () => {
 
     expect(useProjectPageQueryMock).toHaveBeenCalledWith("acme", "proj_1", { enabled: false });
     expect(
-      screen.queryByText("This project does not have a source locale."),
+      screen.queryByText("This project does not have a source language."),
     ).not.toBeInTheDocument();
   });
 
@@ -297,9 +325,7 @@ describe("JobContentEditorPageContent guard ordering", () => {
       </ContentEditorTestProviders>,
     );
 
-    expect(
-      await screen.findByText("No target locale is specified for this task."),
-    ).toBeInTheDocument();
+    expect(await screen.findByText("This job has no target language.")).toBeInTheDocument();
     expect(routerReplaceMock).not.toHaveBeenCalled();
   });
 });
@@ -313,6 +339,7 @@ describe("JobContentEditorPageContent CAT shell", () => {
     ]);
     loadJobContentEditorSelectableTargetLocalesMock.mockResolvedValue(["vi", "de-DE"]);
     ProjectFileContentEditorWorkspaceMock.mockClear();
+    routerPushMock.mockClear();
     vi.stubGlobal("localStorage", createLocalStorageMock());
   });
 
@@ -338,8 +365,8 @@ describe("JobContentEditorPageContent CAT shell", () => {
     );
 
     await waitFor(() => {
-      expect(screen.getByLabelText("Source file")).toHaveTextContent("home.json");
-      expect(screen.getByLabelText("Target locale")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /^Source file/ })).toHaveTextContent("home.json");
+      expect(screen.getByLabelText("Target language")).toBeInTheDocument();
       expect(screen.getByTestId("content-editor-workspace")).toHaveAttribute(
         "data-source-path",
         "crowdin/home.json",
@@ -349,10 +376,35 @@ describe("JobContentEditorPageContent CAT shell", () => {
         "untranslated",
       );
     });
-    expect(screen.queryByLabelText("GitHub repository")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Code repositories for string context")).toBeInTheDocument();
 
-    await user.click(screen.getByLabelText("Source file"));
-    expect(await screen.findByLabelText("GitHub repository")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /^Source file/ }));
+    expect(screen.getByRole("button", { name: /^Code repository/ })).toBeInTheDocument();
+  });
+
+  it("routes All Files selection from a single-file workspace", async () => {
+    const user = userEvent.setup();
+    loadJobContentEditorTargetFileMock.mockResolvedValue({ status: "found", file: providerFile });
+    loadJobContentEditorProviderJobFilesMock.mockResolvedValue([providerFile]);
+
+    render(
+      <ContentEditorTestProviders>
+        <JobContentEditorPageContent
+          organizationSlug="acme"
+          projectId="proj_1"
+          jobId="job_1"
+          sourcePath="crowdin/home.json"
+          targetLocale="vi"
+          contentEditorAllFilesEnabled
+        />
+      </ContentEditorTestProviders>,
+    );
+
+    await user.click(await screen.findByRole("button", { name: "All Files" }));
+
+    expect(routerPushMock).toHaveBeenCalledWith(
+      "/org/acme/projects/proj_1/jobs/job_1/strings?sourcePath=*&sourcePaths=crowdin%2Fhome.json&targetLocale=vi",
+    );
   });
 
   it("opens with needs_review queue filter when provided", async () => {
@@ -426,7 +478,7 @@ describe("JobContentEditorPageContent CAT shell", () => {
     );
 
     await waitFor(() => {
-      expect(screen.getByLabelText("Source file")).toHaveTextContent("en-US.json");
+      expect(screen.getByRole("button", { name: /^Source file/ })).toHaveTextContent("en-US.json");
       expect(screen.getByTestId("content-editor-workspace")).toHaveAttribute(
         "data-repo",
         "acme/web",
@@ -436,10 +488,104 @@ describe("JobContentEditorPageContent CAT shell", () => {
         "en-US.json",
       );
     });
-    expect(screen.queryByLabelText("GitHub repository")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Code repositories for string context")).toHaveTextContent(
+      "acme/web",
+    );
   });
 
-  it("prompts for a repository on native task CAT when multiple repos are enabled", async () => {
+  it("never shows a storage id when the missing file has no name", async () => {
+    loadJobContentEditorTargetFileMock.mockResolvedValue({
+      status: "not_found",
+      reference: "file_ff7a144b-4b76-4ac8-8fb5-c3f9f278f647",
+      filename: "file",
+    });
+
+    render(
+      <ContentEditorTestProviders>
+        <JobContentEditorPageContent
+          organizationSlug="acme"
+          projectId="proj_1"
+          jobId="job_1"
+          sourcePath={null}
+          storedFileId="file_ff7a144b-4b76-4ac8-8fb5-c3f9f278f647"
+          targetLocale="vi"
+        />
+      </ContentEditorTestProviders>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Back to job")).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/file_ff7a144b/)).not.toBeInTheDocument();
+    expect(screen.queryByText("file")).not.toBeInTheDocument();
+  });
+
+  it("opens a native task file on the branch the task is on", async () => {
+    loadJobContentEditorTargetFileMock.mockResolvedValue({
+      status: "found",
+      file: nativeFile,
+      branch: "release/2027",
+    });
+
+    render(
+      <ContentEditorTestProviders>
+        <JobContentEditorPageContent
+          organizationSlug="acme"
+          projectId="proj_1"
+          jobId="job_1"
+          sourcePath={null}
+          storedFileId="en-US.json"
+          targetLocale="vi"
+        />
+      </ContentEditorTestProviders>,
+    );
+
+    await waitFor(() => {
+      expect(ProjectFileContentEditorWorkspaceMock).toHaveBeenCalledWith(
+        expect.objectContaining({ sourcePath: "en-US.json", branch: "release/2027" }),
+      );
+    });
+  });
+
+  it("names the source file instead of its stored id when the task file is gone", async () => {
+    loadJobContentEditorTargetFileMock.mockResolvedValue({
+      status: "not_found",
+      reference: "file_ff7a144b",
+      filename: "en-US.json",
+    });
+
+    render(
+      <ContentEditorTestProviders>
+        <JobContentEditorPageContent
+          organizationSlug="acme"
+          projectId="proj_1"
+          jobId="job_1"
+          sourcePath={null}
+          storedFileId="file_ff7a144b"
+          targetLocale="vi"
+        />
+      </ContentEditorTestProviders>,
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          "This job's file is no longer in the project. It may have been deleted, or moved to a new path.",
+        ),
+      ).toBeInTheDocument();
+    });
+    expect(screen.getByText("en-US.json")).toBeInTheDocument();
+    expect(screen.queryByText("file_ff7a144b")).not.toBeInTheDocument();
+    expect(screen.getByText("Back to job").closest("a")).toHaveAttribute(
+      "href",
+      "/org/acme/projects/proj_1/jobs/job_1",
+    );
+    expect(loadJobContentEditorTargetFileMock).toHaveBeenCalledWith(
+      expect.objectContaining({ jobId: "job_1", storedFileId: "file_ff7a144b" }),
+    );
+  });
+
+  it("searches every repository on native task CAT when several are linked", async () => {
     loadJobContentEditorTargetFileMock.mockResolvedValue({ status: "found", file: nativeFile });
 
     render(
@@ -456,15 +602,13 @@ describe("JobContentEditorPageContent CAT shell", () => {
     );
 
     await waitFor(() => {
-      expect(
-        screen.getByText(
-          "Choose a GitHub repository in the source file picker to look up string context.",
-        ),
-      ).toBeInTheDocument();
+      expect(screen.getByLabelText("Code repositories for string context")).toHaveTextContent(
+        "All repositories (2)",
+      );
     });
   });
 
-  it("shows the saved GitHub repository when viewing All Files", async () => {
+  it("shows the saved repository when viewing All Files", async () => {
     localStorage.setItem("job-content-editor-repository:acme:proj_1:*", "acme/docs");
     loadJobContentEditorJobSourceFilesMock.mockResolvedValue([providerFile]);
     loadJobContentEditorProviderJobFilesMock.mockResolvedValue([providerFile]);
@@ -494,7 +638,9 @@ describe("JobContentEditorPageContent CAT shell", () => {
         "*",
       );
     });
-    expect(screen.getByLabelText("Source file")).toHaveTextContent("All Files");
-    expect(screen.queryByLabelText("GitHub repository")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Source file/ })).toHaveTextContent("All Files");
+    expect(screen.getByLabelText("Code repositories for string context")).toHaveTextContent(
+      "acme/docs",
+    );
   });
 });

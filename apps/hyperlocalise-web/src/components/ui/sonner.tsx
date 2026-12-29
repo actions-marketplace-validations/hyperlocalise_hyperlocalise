@@ -12,50 +12,87 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
+import { bindPersistentLayer } from "@ui-sdk/core";
 import { useTheme } from "next-themes";
 import { Toaster as Sonner, type ToasterProps } from "sonner";
-import { HugeiconsIcon } from "@hugeicons/react";
 import {
-  CheckmarkCircle02Icon,
-  InformationCircleIcon,
-  Alert02Icon,
-  MultiplicationSignCircleIcon,
-  Loading03Icon,
-} from "@hugeicons/core-free-icons";
+  CheckCircleIcon,
+  InfoIcon,
+  WarningIcon,
+  XCircleIcon,
+  CircleNotchIcon,
+} from "@phosphor-icons/react";
 
+import { useDirection } from "@/components/ui/direction";
+
+/**
+ * Keeps toasts above every open dialog, and clickable: modals cover the rest of the page and make
+ * it inert. The wrapper takes no space, so only the toasts themselves take presses.
+ */
+function keepAboveModals(element: HTMLDivElement | null) {
+  // Browsers from before popovers, and the DOM in unit tests.
+  if (!element || typeof element.showPopover !== "function") return;
+  element.popover = "manual";
+  element.showPopover();
+  const release = bindPersistentLayer(element);
+  return () => {
+    release();
+    if (element.isConnected) element.hidePopover();
+  };
+}
+
+/**
+ * Shows the messages of `toast`, for the result of something a person just did. The app mounts it
+ * once. For a message that stays on the page, use `Alert`, and for work that takes a while,
+ * `OperationProgress`.
+ */
 const Toaster = ({ ...props }: ToasterProps) => {
   const { theme = "system" } = useTheme();
 
+  const direction = useDirection();
+
   return (
-    <Sonner
-      theme={theme as ToasterProps["theme"]}
-      className="toaster group"
-      icons={{
-        success: <HugeiconsIcon icon={CheckmarkCircle02Icon} strokeWidth={2} className="size-4" />,
-        info: <HugeiconsIcon icon={InformationCircleIcon} strokeWidth={2} className="size-4" />,
-        warning: <HugeiconsIcon icon={Alert02Icon} strokeWidth={2} className="size-4" />,
-        error: (
-          <HugeiconsIcon icon={MultiplicationSignCircleIcon} strokeWidth={2} className="size-4" />
-        ),
-        loading: (
-          <HugeiconsIcon icon={Loading03Icon} strokeWidth={2} className="size-4 animate-spin" />
-        ),
-      }}
-      style={
-        {
-          "--normal-bg": "var(--popover)",
-          "--normal-text": "var(--popover-foreground)",
-          "--normal-border": "var(--border)",
-          "--border-radius": "var(--radius)",
-        } as React.CSSProperties
-      }
-      toastOptions={{
-        classNames: {
-          toast: "cn-toast",
-        },
-      }}
-      {...props}
-    />
+    <div
+      ref={keepAboveModals}
+      className="above-view-transitions inset-auto m-0 size-0 overflow-visible border-0 bg-transparent p-0"
+    >
+      <Sonner
+        dir={direction}
+        position={direction === "rtl" ? "bottom-left" : "bottom-right"}
+        theme={theme as ToasterProps["theme"]}
+        className="toaster group"
+        closeButton
+        gap={10}
+        icons={{
+          success: <CheckCircleIcon size={16} weight="regular" />,
+          info: <InfoIcon size={16} weight="regular" />,
+          warning: <WarningIcon size={16} weight="regular" />,
+          error: <XCircleIcon size={16} weight="regular" />,
+          loading: (
+            <CircleNotchIcon
+              size={16}
+              weight="regular"
+              className="animate-spin motion-reduce:animate-pulse"
+            />
+          ),
+        }}
+        style={
+          {
+            "--normal-bg": "var(--card)",
+            "--normal-text": "var(--foreground)",
+            "--normal-border": "var(--border)",
+            "--border-radius": "var(--radius-xl)",
+            "--width": "300px",
+          } as React.CSSProperties
+        }
+        toastOptions={{
+          classNames: {
+            toast: "cn-toast",
+          },
+        }}
+        {...props}
+      />
+    </div>
   );
 };
 

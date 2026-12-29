@@ -15,20 +15,15 @@
 import { defineMessages } from "react-intl";
 
 export const jobDetailLayoutHelpersMessages = defineMessages({
-  providerTaskMetric: {
-    defaultMessage: "{providerName} task",
-    id: "yU1JjWL9rR",
-    description: "Metric label identifying a TMS provider-backed job task",
-  },
-  nativeTaskMetric: {
-    defaultMessage: "{kind} task",
-    id: "ysf+RB1d04",
-    description: "Metric label identifying a native Hyperlocalise job kind",
-  },
   loadingProgress: {
     defaultMessage: "Loading progress…",
     id: "M+N6SmzTI9",
     description: "Metric and property value while locale readiness is loading",
+  },
+  keyJobStrings: {
+    defaultMessage: "{count, plural, one {# string} other {# strings}}",
+    id: "sXWeKaV7cz",
+    description: "Metric on a key job: how many strings the job holds",
   },
   sourceFilesLinked: {
     defaultMessage: "Source files linked",
@@ -46,6 +41,16 @@ export const jobDetailLayoutHelpersMessages = defineMessages({
     description:
       "Progress property fallback when readiness has a percentage but no formatted label",
   },
+  percentApproved: {
+    defaultMessage: "{progress}% approved",
+    id: "8aaBMcPXfN",
+    description: "How much of a job of a connected TMS is approved. The number can be <1",
+  },
+  percentTranslatedAndApproved: {
+    defaultMessage: "{translated}% translated · {approved}% approved",
+    id: "WUKUoEZkWu",
+    description: "How far a job of a connected TMS is. The numbers can be <1",
+  },
   providerStatus: {
     defaultMessage: "Provider status: {status}",
     id: "BMoL51WOJW",
@@ -55,6 +60,11 @@ export const jobDetailLayoutHelpersMessages = defineMessages({
     defaultMessage: "Status",
     id: "WPDWJsbAQo",
     description: "Job property row label for status",
+  },
+  labelFollowUpJob: {
+    defaultMessage: "Retry job",
+    id: "b7mlRb+8CA",
+    description: "Job property row label for the automatic follow-up translation job",
   },
   labelProgress: {
     defaultMessage: "Progress",
@@ -67,13 +77,13 @@ export const jobDetailLayoutHelpersMessages = defineMessages({
     description: "Job property row label for TMS provider name",
   },
   labelTaskType: {
-    defaultMessage: "Task type",
-    id: "KkmE6ygIj4",
-    description: "Job property row label for task type",
+    defaultMessage: "Job type",
+    id: "zAXTnR3yOK",
+    description: "Job property row label for job type",
   },
   labelTargetLocales: {
-    defaultMessage: "Target locales",
-    id: "sNPTwegSVn",
+    defaultMessage: "Target languages",
+    id: "9P2NBUQCQ5",
     description: "Job property row label for target locales",
   },
   labelAssignees: {
@@ -111,9 +121,34 @@ export const jobDetailLayoutHelpersMessages = defineMessages({
     id: "fUojJ4Vzcu",
     description: "Secondary job property row label for external task ID",
   },
-  emptyValue: {
-    defaultMessage: "—",
-    id: "GpsLS8ojw/",
-    description: "Placeholder when a job layout property value is empty",
+  kindTranslation: {
+    defaultMessage: "Translation",
+    id: "Jzmk4K6lBs",
+    description: "Job job type label for translation jobs",
+  },
+  kindResearch: {
+    defaultMessage: "Research",
+    id: "RAPX9kjVou",
+    description: "Job job type label for research jobs",
+  },
+  kindReview: {
+    defaultMessage: "Review",
+    id: "fRsV8Fx+uI",
+    description: "Job job type label for review jobs",
+  },
+  kindProofread: {
+    defaultMessage: "Proofread",
+    id: "FU2e5lizpy",
+    description: "Job job type label for proofreading jobs",
+  },
+  kindSync: {
+    defaultMessage: "Sync",
+    id: "anH0E0lWpg",
+    description: "Job job type label for sync jobs",
+  },
+  kindAssetManagement: {
+    defaultMessage: "Asset management",
+    id: "RezYtJo4B0",
+    description: "Job job type label for asset management jobs",
   },
 });

@@ -361,7 +361,7 @@ func protectMarkdownInlineSyntax(segment string) (string, map[string]string, str
 		var sb strings.Builder
 		sb.Grow(32)
 		sb.WriteString("\x1eHLMDPH_")
-		for i := 0; i < 6; i++ {
+		for i := range 6 {
 			b := sum[i]
 			sb.WriteByte(hexDigits[b>>4])
 			sb.WriteByte(hexDigits[b&0x0f])
@@ -441,6 +441,10 @@ func protectMarkdownInlineSyntax(segment string) (string, map[string]string, str
 				continue
 			}
 			end := idx + 2 + closeIdx + 1
+			appendPlaceholder(segment[idx:end])
+			idx = end
+		case intercomHeadingIDEnd(segment, idx) > idx:
+			end := intercomHeadingIDEnd(segment, idx)
 			appendPlaceholder(segment[idx:end])
 			idx = end
 		case segment[idx] == '{':
@@ -811,6 +815,13 @@ func renderMarkdownPartWithDiagnostics(part markdownPart, translated string, dia
 		placeholderErr := ValidateMarkdownInternalPlaceholders(part.source, rendered)
 		canRecoverSingle := len(part.placeholders) == 1 && len(MarkdownInternalPlaceholderTokens(rendered)) == 1
 		linkOrderValid := markdownLinkPlaceholderOrderValid(part.source, rendered, part.placeholders)
+		if placeholderErr != nil {
+			// The translation may link to pages in its own language.
+			expanded := expandMarkdownPlaceholders(rendered, part.placeholders)
+			if kept, err := RecoverMarkdownPlaceholdersKeepingOwnLinks(part.source, expanded); err == nil {
+				rendered, placeholderErr, linkOrderValid = kept, nil, true
+			}
+		}
 		if (placeholderErr != nil || !linkOrderValid) && !canRecoverSingle {
 			if diags != nil && part.key != "" {
 				diags.SourceFallbackKeys = append(diags.SourceFallbackKeys, part.key)
@@ -1071,15 +1082,18 @@ func normalizeMarkdownTableRowBoundaries(part markdownPart, rendered string) str
 }
 
 func normalizeUnexpectedMarkdownLinkClosers(part markdownPart, rendered string) string {
-	for placeholder, original := range part.placeholders {
+	source := expandMarkdownPlaceholders(part.source, part.placeholders)
+	for _, original := range part.placeholders {
 		if !strings.HasPrefix(original, "](") && !strings.HasPrefix(original, "][") {
 			continue
 		}
-		if strings.Contains(part.source, placeholder+"]") {
-			continue
+		// An image inside a link, such as [![Build](badge.svg)](https://ci.example.com), has
+		// a bracket after the image that closes the link.
+		for _, closer := range []string{"]", " ]"} {
+			if !strings.Contains(source, original+closer) {
+				rendered = strings.ReplaceAll(rendered, original+closer, original)
+			}
 		}
-		rendered = strings.ReplaceAll(rendered, original+"]", original)
-		rendered = strings.ReplaceAll(rendered, original+" ]", original)
 	}
 	return rendered
 }
@@ -1217,9 +1231,10 @@ func MarshalMarkdown(template []byte, values map[string]string, mdx bool) []byte
 }
 
 func MarshalMarkdownWithDiagnostics(template []byte, values map[string]string, mdx bool) ([]byte, MarkdownRenderDiagnostics) {
-	stripped := stripBOM(template)
-	doc, _ := parseMarkdownDocument(stripped, mdx)
-	return doc.render(values)
+	plain, layout := splitTextLayout(template)
+	doc, _ := parseMarkdownDocument(plain, mdx)
+	content, diags := doc.render(values)
+	return layout.restore(content), diags
 }
 
 func isThematicBreak(s string) bool {
@@ -1318,9 +1333,15 @@ func MarshalMarkdownWithTargetFallback(sourceTemplate, targetTemplate []byte, va
 }
 
 func MarshalMarkdownWithTargetFallbackDiagnostics(sourceTemplate, targetTemplate []byte, values map[string]string, mdx bool) ([]byte, MarkdownRenderDiagnostics) {
-	strippedSource := stripBOM(sourceTemplate)
-	sourceDoc, sourceEntries := parseMarkdownDocument(strippedSource, mdx)
-	targetDoc, _ := parseMarkdownDocument(stripBOM(targetTemplate), mdx)
+	source, _ := splitTextLayout(sourceTemplate)
+	target, layout := splitTextLayout(targetTemplate)
+	content, diags := renderMarkdownWithTargetFallback(source, target, values, mdx)
+	return layout.restore(content), diags
+}
+
+func renderMarkdownWithTargetFallback(sourceTemplate, targetTemplate []byte, values map[string]string, mdx bool) ([]byte, MarkdownRenderDiagnostics) {
+	sourceDoc, sourceEntries := parseMarkdownDocument(sourceTemplate, mdx)
+	targetDoc, _ := parseMarkdownDocument(targetTemplate, mdx)
 	targetContexts := targetDoc.keyContexts()
 	targetPartUsed := make([]bool, len(targetDoc.parts))
 	targetContextsByPath := indexMarkdownContextsByPath(targetContexts)
@@ -1371,7 +1392,7 @@ func MarshalMarkdownWithTargetFallbackDiagnostics(sourceTemplate, targetTemplate
 			}
 			return targetContexts[i].text, true
 		}
-		for i := 0; i < len(targetContexts); i++ {
+		for i := range targetContexts {
 			if targetPartUsed[targetContexts[i].partIndex] {
 				continue
 			}
@@ -1421,9 +1442,7 @@ func MarshalMarkdownWithTargetFallbackDiagnostics(sourceTemplate, targetTemplate
 // AlignMarkdownTargetToSource maps translated target segments back to source-derived markdown keys.
 // This is useful for status/reporting where source key identity must remain stable across locales.
 func AlignMarkdownTargetToSource(sourceTemplate, targetTemplate []byte, mdx bool) map[string]string {
-	sourceDoc, sourceEntries := parseMarkdownDocument(stripBOM(sourceTemplate), mdx)
-	targetDoc, _ := parseMarkdownDocument(stripBOM(targetTemplate), mdx)
-	return alignMarkdownFallback(sourceDoc, sourceEntries, targetDoc)
+	return ParseMarkdownDocument(sourceTemplate, mdx).AlignTarget(targetTemplate)
 }
 
 func alignMarkdownFallback(sourceDoc markdownDocument, sourceEntries map[string]string, targetDoc markdownDocument) map[string]string {
@@ -1645,9 +1664,6 @@ func takeMarkdownFallbackSpan(targetDoc markdownDocument, targetPartUsed []bool,
 		b.WriteString(renderMarkdownPart(targetDoc.parts[i], targetDoc.parts[i].source))
 	}
 
-	nextCursor := startAt
-	if spanEnd > nextCursor {
-		nextCursor = spanEnd
-	}
+	nextCursor := max(spanEnd, startAt)
 	return b.String(), nextCursor, true
 }

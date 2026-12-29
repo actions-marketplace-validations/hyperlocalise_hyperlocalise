@@ -13,22 +13,19 @@
  * Version 2.0 or later.
  */
 import { motion, useReducedMotion, type Variants } from "motion/react";
-import {
-  ArrowRight01Icon,
-  BrainCircuitIcon,
-  Database01Icon,
-  LanguageCircleIcon,
-  SparklesIcon,
-} from "@hugeicons/core-free-icons";
-import { HugeiconsIcon } from "@hugeicons/react";
+import { BrainIcon, DatabaseIcon, TranslateIcon } from "@phosphor-icons/react";
+import { ForwardIcon } from "@/components/ui/app-icons";
+import { UnicornIcon } from "@/components/unicorn-icon/unicorn-icon";
 import { FormattedMessage } from "react-intl";
 
 import { Button } from "@/components/ui/button";
 import { REQUEST_DEMO_URL } from "@/components/marketing/request-demo";
+import { Box } from "@/components/ui/layout/box";
 
 import { productPageMessages, type ProductMessageKey } from "./product-page-content.messages";
 import { knowledgeMockMessages } from "./knowledge-mock-ui.messages";
 import { KnowledgeWaveGlobe } from "./knowledge-wave-globe";
+import { createElement } from "react";
 
 const EASE = [0.22, 1, 0.36, 1] as const;
 
@@ -82,7 +79,7 @@ function HeroSignal({
   title,
   description,
 }: {
-  icon: typeof BrainCircuitIcon;
+  icon: typeof BrainIcon;
   title: React.ReactNode;
   description: React.ReactNode;
 }) {
@@ -90,15 +87,15 @@ function HeroSignal({
   return (
     <motion.div
       variants={reduced ? staticVariants : itemVariants}
-      className="flex items-center gap-3 rounded-lg border border-primary/30 bg-background/75 px-3 py-2 backdrop-blur-md"
+      className="flex items-center gap-3 rounded-lg border border-primary-border bg-background/75 px-3 py-2 backdrop-blur-md"
     >
-      <span className="flex size-7 shrink-0 items-center justify-center rounded-full border border-primary/20 bg-primary/8 text-primary">
-        <HugeiconsIcon icon={icon} strokeWidth={1.8} className="size-3.5" />
+      <span className="flex size-7 shrink-0 items-center justify-center rounded-full border border-primary-border bg-primary-muted text-primary">
+        {createElement(icon, { className: "size-3.5" })}
       </span>
-      <div className="min-w-0 text-left">
+      <Box minWidth="0" textAlign="start">
         <p className="text-[11px] font-medium text-foreground">{title}</p>
         <p className="text-[10px] text-muted-foreground">{description}</p>
-      </div>
+      </Box>
     </motion.div>
   );
 }
@@ -131,28 +128,27 @@ export function KnowledgeHero({
           <Reveal className="mt-8">
             <Button
               size="lg"
-              nativeButton={false}
               render={<a href={REQUEST_DEMO_URL} target="_blank" rel="noopener noreferrer" />}
             >
               <FormattedMessage {...knowledgeMockMessages.requestDemo} />
-              <HugeiconsIcon icon={ArrowRight01Icon} data-icon="inline-end" className="size-4" />
+              <ForwardIcon data-icon="inline-end" className="size-4" />
             </Button>
           </Reveal>
 
           <Reveal className="mt-14 w-full max-w-3xl">
             <div className="grid gap-2 sm:grid-cols-3">
               <HeroSignal
-                icon={Database01Icon}
+                icon={DatabaseIcon}
                 title={<FormattedMessage {...knowledgeMockMessages.captureTitle} />}
                 description={<FormattedMessage {...knowledgeMockMessages.captureDesc} />}
               />
               <HeroSignal
-                icon={LanguageCircleIcon}
+                icon={TranslateIcon}
                 title={<FormattedMessage {...knowledgeMockMessages.understandTitle} />}
                 description={<FormattedMessage {...knowledgeMockMessages.understandDesc} />}
               />
               <HeroSignal
-                icon={SparklesIcon}
+                icon={UnicornIcon}
                 title={<FormattedMessage {...knowledgeMockMessages.recallTitle} />}
                 description={<FormattedMessage {...knowledgeMockMessages.recallDesc} />}
               />

@@ -28,14 +28,14 @@ export function getLocalisationAuditPageCopy(locale: string) {
 
   return {
     headline: intl.formatMessage({
-      defaultMessage: "See how your brand travels.",
-      id: "+6k/AAnIp9",
+      defaultMessage: "Free website localisation audit.",
+      id: "+f9xakXZu4",
       description: "Primary headline on the public localisation audit landing page",
     }),
     subcopy: intl.formatMessage({
       defaultMessage:
-        "Enter a URL. We'll read a few public pages and tell you how the site feels in other languages.",
-      id: "tIYDgjN4kT",
+        "See how your brand travels. Enter a URL. We'll read a few public pages and tell you how the site feels in other languages.",
+      id: "TQ1LwBljtq",
       description: "Supporting copy under the localisation audit landing headline",
     }),
     urlLabel: intl.formatMessage({
@@ -49,8 +49,8 @@ export function getLocalisationAuditPageCopy(locale: string) {
       description: "Placeholder for the website URL field on the localisation audit form",
     }),
     focusLabel: intl.formatMessage({
-      defaultMessage: "Languages to look at (optional)",
-      id: "3sSVTCWzgg",
+      defaultMessage: "Languages to look at",
+      id: "/kRhOFssOw",
       description: "Label for optional focus languages on the localisation audit form",
     }),
     focusPlaceholder: intl.formatMessage({
@@ -59,19 +59,14 @@ export function getLocalisationAuditPageCopy(locale: string) {
       description: "Placeholder for optional focus languages on the localisation audit form",
     }),
     focusHint: intl.formatMessage({
-      defaultMessage: "We'll look more closely at up to two.",
-      id: "KigHdi8k7w",
+      defaultMessage: "Up to two, separated by commas. We'll look more closely at these.",
+      id: "VN0xcE3Kek",
       description: "Hint under the optional focus languages field on the localisation audit form",
-    }),
-    crawlAccessNoteHeading: intl.formatMessage({
-      defaultMessage: "Site owner note",
-      id: "9/2rO3b/i4",
-      description: "Heading for the crawl access note on the localisation audit form",
     }),
     crawlAccessNoteBody: intl.formatMessage({
       defaultMessage:
-        "If your site uses a firewall, CDN, bot check, or login wall, allow this user agent to access public pages so we can complete the audit.",
-      id: "ndyP1whnV+",
+        "If your site uses a firewall, CDN, bot check, or login wall, allow ordinary browser traffic to public pages so we can complete the audit.",
+      id: "Xd2aSOHzDN",
       description: "Guidance for site owners to allow the localisation audit crawler",
     }),
     crawlAccessNoteUserAgent: intl.formatMessage({
@@ -99,54 +94,67 @@ export function getLocalisationAuditPageCopy(locale: string) {
         values,
       ),
     startError: intl.formatMessage({
-      defaultMessage: "Could not start the audit. Check the URL and try again.",
-      id: "tBmWE9rsb2",
+      defaultMessage: "Couldn't start the audit. Check the URL and try again.",
+      id: "TNHT82Z4fc",
       description: "Error shown when the localisation audit form fails to start an audit",
-    }),
-    methodologyHeading: intl.formatMessage({
-      defaultMessage: "What we notice",
-      id: "fyhM45TkNF",
-      description: "Heading for the methodology section on the localisation audit landing page",
     }),
     notices: [
       {
         title: intl.formatMessage({
-          defaultMessage: "Voice",
-          id: "FVIz6ikiua",
-          description: "Title of the voice methodology card on the localisation audit landing page",
+          defaultMessage: "Technical",
+          id: "26WPvvCIx0",
+          description:
+            "Title of the technical dimension on the localisation audit landing page methodology",
         }),
         body: intl.formatMessage({
-          defaultMessage: "Does the writing still sound like you, once the language changes?",
-          id: "ULcCfIfBDx",
-          description: "Body of the voice methodology card on the localisation audit landing page",
+          defaultMessage:
+            "Can people and search engines find the right version of each page (hreflang, routing, sitemaps)?",
+          id: "tfSl4gW2uH",
+          description:
+            "Body of the technical dimension on the localisation audit landing page methodology",
         }),
       },
       {
         title: intl.formatMessage({
-          defaultMessage: "Presence",
-          id: "TEByVD08L+",
+          defaultMessage: "Linguistic",
+          id: "DoXSBl+jxH",
           description:
-            "Title of the presence methodology card on the localisation audit landing page",
+            "Title of the linguistic dimension on the localisation audit landing page methodology",
         }),
         body: intl.formatMessage({
-          defaultMessage: "Do pages still feel considered — layout, images, and all?",
-          id: "731nFVbbU3",
+          defaultMessage:
+            "Is every page fully translated, and does the writing still sound like you?",
+          id: "3IN5K2pGkM",
           description:
-            "Body of the presence methodology card on the localisation audit landing page",
+            "Body of the linguistic dimension on the localisation audit landing page methodology",
         }),
       },
       {
         title: intl.formatMessage({
-          defaultMessage: "Discovery",
-          id: "mrmSpANeux",
+          defaultMessage: "Contextual",
+          id: "wEfVjS52RW",
           description:
-            "Title of the discovery methodology card on the localisation audit landing page",
+            "Title of the contextual dimension on the localisation audit landing page methodology",
         }),
         body: intl.formatMessage({
-          defaultMessage: "Can visitors find the right version of the site?",
-          id: "ZT4A78YiXg",
+          defaultMessage: "Do prices, dates, buttons, and examples make sense in each market?",
+          id: "vhieXbkbZZ",
           description:
-            "Body of the discovery methodology card on the localisation audit landing page",
+            "Body of the contextual dimension on the localisation audit landing page methodology",
+        }),
+      },
+      {
+        title: intl.formatMessage({
+          defaultMessage: "Visual",
+          id: "fhU1eNTuT6",
+          description:
+            "Title of the visual dimension on the localisation audit landing page methodology",
+        }),
+        body: intl.formatMessage({
+          defaultMessage: "Do layouts, fonts, and images hold up when the text gets longer?",
+          id: "tGpj/Eb7w4",
+          description:
+            "Body of the visual dimension on the localisation audit landing page methodology",
         }),
       },
     ],
@@ -159,11 +167,6 @@ export function getLocalisationAuditPageCopy(locale: string) {
       defaultMessage: "Scores and full reports are public. Optionally email yourself a summary.",
       id: "vLOvG+Aj8h",
       description: "Public-report disclosure on the localisation audit landing page",
-    }),
-    sampleFindingTitle: intl.formatMessage({
-      defaultMessage: "A typical note",
-      id: "MlXu9cA5kU",
-      description: "Eyebrow above the sample finding on the localisation audit landing page",
     }),
     sampleFindingBody: intl.formatMessage({
       defaultMessage:
@@ -205,6 +208,232 @@ export function getLocalisationAuditPageCopy(locale: string) {
         },
         values,
       ),
+    leaderboardShowMore: intl.formatMessage({
+      defaultMessage: "Show more",
+      id: "XglUqbyapo",
+      description: "Button that reveals the next page of localisation audit leaderboard scores",
+    }),
+    heroEyebrow: intl.formatMessage({
+      defaultMessage: "Free localisation audit",
+      id: "q6qq+eJm6l",
+      description: "Eyebrow above the headline on the localisation audit landing page",
+    }),
+    heroFactSpeed: intl.formatMessage({
+      defaultMessage: "Results in 1–3 minutes",
+      id: "MfVWtzqnIQ",
+      description: "Trust fact under the audit form on the localisation audit landing page",
+    }),
+    heroFactScope: intl.formatMessage({
+      defaultMessage: "Public pages only, never logged in",
+      id: "TfI9AnwYOK",
+      description: "Trust fact under the audit form on the localisation audit landing page",
+    }),
+    heroFactChecks: (values: { checks: number }) =>
+      intl.formatMessage(
+        {
+          defaultMessage: "{checks} checks across 4 dimensions",
+          id: "JKGBq8hN2k",
+          description: "Trust fact under the audit form on the localisation audit landing page",
+        },
+        values,
+      ),
+    focusToggle: intl.formatMessage({
+      defaultMessage: "Focus on specific languages",
+      id: "vMsrvarQKp",
+      description:
+        "Button that reveals the optional focus languages field on the localisation audit landing page",
+    }),
+    exampleReportLabel: intl.formatMessage({
+      defaultMessage: "Example report",
+      id: "NPRPX7MaAo",
+      description:
+        "Label on the illustrative sample report card on the localisation audit landing page",
+    }),
+    exampleReportSite: intl.formatMessage({
+      defaultMessage: "Your site",
+      id: "P4BmkDDMFU",
+      description:
+        "Placeholder site name on the illustrative sample report card on the localisation audit landing page",
+    }),
+    scoringHeading: intl.formatMessage({
+      defaultMessage: "How the score works",
+      id: "lFh1uklTox",
+      description: "Heading for the scoring explainer on the localisation audit landing page",
+    }),
+    scoringSubcopy: intl.formatMessage({
+      defaultMessage:
+        "Every site gets the same checks with the same weights, so you can compare scores across sites and over time.",
+      id: "5jmxLZ2HOa",
+      description:
+        "Supporting copy for the scoring explainer on the localisation audit landing page",
+    }),
+    scoringDimensionShare: (values: { percent: number }) =>
+      intl.formatMessage(
+        {
+          defaultMessage: "{percent}% of the score",
+          id: "QOTLUcG5qS",
+          description:
+            "Share of the overall score carried by one audit dimension on the localisation audit landing page",
+        },
+        values,
+      ),
+    scoringDimensionChecks: (values: { checks: number }) =>
+      intl.formatMessage(
+        {
+          defaultMessage: "{checks, plural, one {# check} other {# checks}}",
+          id: "r97emx0LZj",
+          description:
+            "Number of checks in one audit dimension on the localisation audit landing page",
+        },
+        values,
+      ),
+    scoringStepMeasureTitle: intl.formatMessage({
+      defaultMessage: "Measure each check",
+      id: "Xje9ahL4QG",
+      description: "Title of scoring step one on the localisation audit landing page",
+    }),
+    scoringStepMeasureBody: intl.formatMessage({
+      defaultMessage:
+        "Each check scores 0–100 based on what we find on the sampled pages: markup, URLs, copy and rendered layouts.",
+      id: "FpN3rnPsKf",
+      description: "Body of scoring step one on the localisation audit landing page",
+    }),
+    scoringStepWeightTitle: intl.formatMessage({
+      defaultMessage: "Weight what matters",
+      id: "h7YN2sTjNN",
+      description: "Title of scoring step two on the localisation audit landing page",
+    }),
+    scoringStepWeightBody: (values: { max: number }) =>
+      intl.formatMessage(
+        {
+          defaultMessage:
+            "Checks that stop people or search engines from finding the right page count more, up to {max}× a minor check.",
+          id: "9svghWzz9z",
+          description: "Body of scoring step two on the localisation audit landing page",
+        },
+        values,
+      ),
+    scoringStepCoverageTitle: intl.formatMessage({
+      defaultMessage: "Adjust for language coverage",
+      id: "PUFdzvzYEk",
+      description: "Title of scoring step three on the localisation audit landing page",
+    }),
+    scoringStepCoverageBody: intl.formatMessage({
+      defaultMessage:
+        "Sites with fewer languages are scaled down, so a site in one language can't top the leaderboard.",
+      id: "o7+5KQDmgX",
+      description: "Body of scoring step three on the localisation audit landing page",
+    }),
+    scoringCoverageLocales: (values: { count: number }) =>
+      intl.formatMessage(
+        {
+          defaultMessage: "{count, plural, =0 {No languages} one {# language} other {# languages}}",
+          id: "qkSeIqaeSL",
+          description:
+            "Number of languages in the coverage factor table on the localisation audit landing page",
+        },
+        values,
+      ),
+    scoringCoverageLocalesPlus: (values: { count: number }) =>
+      intl.formatMessage(
+        {
+          defaultMessage: "{count} or more languages",
+          id: "V/3PJDmV4F",
+          description:
+            "Top row of the coverage factor table on the localisation audit landing page",
+        },
+        values,
+      ),
+    thresholdsHeading: intl.formatMessage({
+      defaultMessage: "What each check result means",
+      id: "B3O6RmNRrM",
+      description: "Heading for the check result legend on the localisation audit landing page",
+    }),
+    thresholdPassLabel: intl.formatMessage({
+      defaultMessage: "Pass",
+      id: "6eYIcycRJa",
+      description: "Legend label for a passed check on the localisation audit landing page",
+    }),
+    thresholdPassBody: intl.formatMessage({
+      defaultMessage: "Meets the bar. Nothing to do.",
+      id: "f+03CnOQns",
+      description: "Legend explanation for a passed check on the localisation audit landing page",
+    }),
+    thresholdWatchLabel: intl.formatMessage({
+      defaultMessage: "Watch",
+      id: "LTzJmEDEky",
+      description:
+        "Legend label for a check close to passing on the localisation audit landing page",
+    }),
+    thresholdWatchBody: intl.formatMessage({
+      defaultMessage: "Close to passing. Worth a look.",
+      id: "NGePCzoCQg",
+      description:
+        "Legend explanation for a check close to passing on the localisation audit landing page",
+    }),
+    thresholdFixLabel: intl.formatMessage({
+      defaultMessage: "Fix",
+      id: "nAO4tt9UbS",
+      description: "Legend label for a failing check on the localisation audit landing page",
+    }),
+    thresholdFixBody: intl.formatMessage({
+      defaultMessage: "Costs you points. Fix these first.",
+      id: "J7LEq6sUbI",
+      description: "Legend explanation for a failing check on the localisation audit landing page",
+    }),
+    thresholdAiLabel: intl.formatMessage({
+      defaultMessage: "AI-reviewed",
+      id: "Qk1QL2BxcT",
+      description: "Legend label for an AI-assessed check on the localisation audit landing page",
+    }),
+    thresholdAiBody: intl.formatMessage({
+      defaultMessage:
+        "Judged by AI from samples. Flagged for review but never counted in the score.",
+      id: "Rdk2oirDw9",
+      description:
+        "Legend explanation for an AI-assessed check on the localisation audit landing page",
+    }),
+    thresholdBelow: (values: { value: number }) =>
+      intl.formatMessage(
+        {
+          defaultMessage: "Below {value}",
+          id: "NGLZAKg5JL",
+          description:
+            "Score range label for scores under a threshold on the localisation audit landing page",
+        },
+        values,
+      ),
+    thresholdNotScored: intl.formatMessage({
+      defaultMessage: "Not scored",
+      id: "YxHZB+SRUr",
+      description:
+        "Score range label for checks that do not affect the score on the localisation audit landing page",
+    }),
+    faqHeading: intl.formatMessage({
+      defaultMessage: "Questions",
+      id: "GgENm3BRpj",
+      description: "Heading for the FAQ section on the localisation audit landing page",
+    }),
+    faqScopeQuestion: intl.formatMessage({
+      defaultMessage: "What do you look at?",
+      id: "pAtOBvLaY6",
+      description: "FAQ question about audit scope on the localisation audit landing page",
+    }),
+    faqPublicQuestion: intl.formatMessage({
+      defaultMessage: "Is my report public?",
+      id: "x9DcqOH0Xj",
+      description: "FAQ question about report visibility on the localisation audit landing page",
+    }),
+    faqBlockedQuestion: intl.formatMessage({
+      defaultMessage: "What if my site blocks the audit?",
+      id: "cuXvOghZMR",
+      description: "FAQ question about crawler access on the localisation audit landing page",
+    }),
+    faqFindingQuestion: intl.formatMessage({
+      defaultMessage: "What does a finding look like?",
+      id: "aEy8L3zxvF",
+      description: "FAQ question about report findings on the localisation audit landing page",
+    }),
   };
 }
 
@@ -219,8 +448,8 @@ export function getLocalisationAuditResultCopy(locale: string) {
     }),
     runningBody: intl.formatMessage({
       defaultMessage:
-        "Sampling pages and checking technical and linguistic signals. Safe to leave this tab — progress is saved.",
-      id: "Chmxs2/LX8",
+        "Sampling pages and checking technical and linguistic signals. Safe to leave this tab. Progress is saved.",
+      id: "Ukx30AaLUm",
       description: "Body shown while a public localisation audit is in progress",
     }),
     expectedDuration: intl.formatMessage({
@@ -234,9 +463,8 @@ export function getLocalisationAuditResultCopy(locale: string) {
       description: "Heading for the notify-me form on a running localisation audit",
     }),
     emailWhenReadyBody: intl.formatMessage({
-      defaultMessage:
-        "Optional. We will send a summary of the report to your inbox when the audit completes.",
-      id: "m4m7Z9SYlx",
+      defaultMessage: "We can send a summary of the report to your inbox when the audit completes.",
+      id: "0vqkCVCsFn",
       description: "Body for the notify-me form on a running localisation audit",
     }),
     emailWhenReadySubmit: intl.formatMessage({
@@ -325,8 +553,8 @@ export function getLocalisationAuditResultCopy(locale: string) {
     }),
     staleBody: intl.formatMessage({
       defaultMessage:
-        "No progress for a while. You can safely retry — we will reclaim the stalled run and start a fresh attempt.",
-      id: "K3Hic0nQfc",
+        "No progress for a while. You can safely retry. We will reclaim the stalled run and start a fresh attempt.",
+      id: "VCPrQ/ZpTE",
       description: "Body when a public localisation audit appears stalled",
     }),
     failedTitle: intl.formatMessage({
@@ -340,8 +568,8 @@ export function getLocalisationAuditResultCopy(locale: string) {
       description: "Body when a public localisation audit fails",
     }),
     failedFallback: intl.formatMessage({
-      defaultMessage: "The audit could not finish for this domain.",
-      id: "dIHTtzU056",
+      defaultMessage: "Couldn't finish the audit for this domain.",
+      id: "EfRQawN1W5",
       description: "Fallback error when a failed localisation audit has no error message",
     }),
     blockedTitle: intl.formatMessage({
@@ -356,8 +584,8 @@ export function getLocalisationAuditResultCopy(locale: string) {
     }),
     blockedGuidance: intl.formatMessage({
       defaultMessage:
-        "Allow the user agent below through your firewall, CDN, bot protection, or login wall, then start a new audit.",
-      id: "FvGsFbmiod",
+        "Allow ordinary browser traffic through your firewall, CDN, bot protection, or login wall, then start a new audit.",
+      id: "fC01ZiLItd",
       description: "Guidance for a site owner whose domain blocked the localisation audit crawler",
     }),
     blockedUserAgent: intl.formatMessage({
@@ -381,8 +609,8 @@ export function getLocalisationAuditResultCopy(locale: string) {
       description: "Button label while retrying a localisation audit",
     }),
     retryError: intl.formatMessage({
-      defaultMessage: "Could not retry the audit.",
-      id: "ZT0ZLYbp16",
+      defaultMessage: "Couldn't retry the audit.",
+      id: "yqu2glNPzy",
       description: "Error shown when retrying a localisation audit fails",
     }),
     rerun: intl.formatMessage({
@@ -396,8 +624,8 @@ export function getLocalisationAuditResultCopy(locale: string) {
       description: "Button label while re-running a localisation audit",
     }),
     rerunError: intl.formatMessage({
-      defaultMessage: "Could not re-run the audit.",
-      id: "x7lBWitDFc",
+      defaultMessage: "Couldn't re-run the audit.",
+      id: "trouKXHHPj",
       description: "Error shown when re-running a localisation audit fails",
     }),
     rerunCooldown: (values: { when: string }) =>
@@ -464,50 +692,10 @@ export function getLocalisationAuditResultCopy(locale: string) {
       id: "vUbkXURPep",
       description: "Label for the visual dimension on a localisation audit result",
     }),
-    dimensionTechnicalShort: intl.formatMessage({
-      defaultMessage: "technical",
-      id: "9yTBmhhxTz",
-      description: "Short dimension label for a technical localisation audit criterion",
-    }),
-    dimensionLinguisticShort: intl.formatMessage({
-      defaultMessage: "linguistic",
-      id: "uqqnJ1ACdX",
-      description: "Short dimension label for a linguistic localisation audit criterion",
-    }),
-    dimensionContextualShort: intl.formatMessage({
-      defaultMessage: "contextual",
-      id: "k9uqhd9OgG",
-      description: "Short dimension label for a contextual localisation audit criterion",
-    }),
-    dimensionVisualShort: intl.formatMessage({
-      defaultMessage: "visual",
-      id: "FJYljr7sSS",
-      description: "Short dimension label for a visual localisation audit criterion",
-    }),
     freshnessLabel: intl.formatMessage({
       defaultMessage: "Audited",
       id: "ZNAwtFUkzx",
       description: "Label for the completed-at date on a localisation audit result",
-    }),
-    scopeLabel: intl.formatMessage({
-      defaultMessage: "Scope",
-      id: "X9+GfdK3RZ",
-      description: "Label for the scope note on a localisation audit result",
-    }),
-    scopeBody: intl.formatMessage({
-      defaultMessage: "Public smart sample · technical, linguistic, contextual, and visual credits",
-      id: "eKfFOCj/Jd",
-      description: "Scope description on a localisation audit result",
-    }),
-    confidenceLabel: intl.formatMessage({
-      defaultMessage: "Confidence",
-      id: "A7ZIFME2xj",
-      description: "Label for the confidence note on a localisation audit result",
-    }),
-    confidenceBody: intl.formatMessage({
-      defaultMessage: "Indicative health check from sampled pages — not a full site crawl.",
-      id: "e7tTJ8gdLB",
-      description: "Confidence description on a localisation audit result",
     }),
     fixFirstHeading: intl.formatMessage({
       defaultMessage: "Fix first",
@@ -519,69 +707,11 @@ export function getLocalisationAuditResultCopy(locale: string) {
       id: "OJQchlMSC5",
       description: "Heading for detected locales on a localisation audit result",
     }),
-    findingsHeading: intl.formatMessage({
-      defaultMessage: "Headline findings",
-      id: "heyfa1q/+8",
-      description: "Heading for headline findings on a localisation audit result",
-    }),
-    unlockHeading: intl.formatMessage({
-      defaultMessage: "Email me a summary",
-      id: "S+w63pqvse",
-      description: "Heading for the email-summary form on a localisation audit result",
-    }),
     unlockBody: intl.formatMessage({
       defaultMessage:
-        "Optional. Enter your work email and we will send a concise summary of this public report.",
-      id: "re+MJ8bLl3",
+        "We'll email a short summary (score, top fixes, and a link back to this report) so it's easy to forward.",
+      id: "o1fn0NwoPk",
       description: "Body for the email-summary form on a localisation audit result",
-    }),
-    standingHeading: intl.formatMessage({
-      defaultMessage: "How you compare",
-      id: "cQ32lI4seX",
-      description: "Heading for leaderboard standing on a localisation audit result",
-    }),
-    standingRank: (values: { rank: number; total: number }) =>
-      intl.formatMessage(
-        {
-          defaultMessage: "Rank #{rank} of {total} public audits",
-          id: "KjvUYZIXbF",
-          description: "Rank line on a localisation audit result standing section",
-        },
-        values,
-      ),
-    standingPercentile: (values: { percentile: number }) =>
-      intl.formatMessage(
-        {
-          defaultMessage: "Top {percentile}% of audited domains",
-          id: "F0U2CC+DdD",
-          description: "Percentile line on a localisation audit result standing section",
-        },
-        values,
-      ),
-    standingAverage: (values: { average: number }) =>
-      intl.formatMessage(
-        {
-          defaultMessage: "Public average: {average}/100",
-          id: "KQZH+TKXlh",
-          description: "Average-score line on a localisation audit result standing section",
-        },
-        values,
-      ),
-    standingCta: intl.formatMessage({
-      defaultMessage: "See the full leaderboard",
-      id: "TU09/PYmBW",
-      description: "CTA linking from a localisation audit result to the public leaderboard",
-    }),
-    shareHeading: intl.formatMessage({
-      defaultMessage: "Share this report",
-      id: "haSTp/OWTR",
-      description: "Heading for sharing a public localisation audit report",
-    }),
-    shareBody: intl.formatMessage({
-      defaultMessage:
-        "This report is public. Share it with your team or post it to start a comparison.",
-      id: "5JYazrmkXn",
-      description: "Body for sharing a public localisation audit report",
     }),
     shareCopyLink: intl.formatMessage({
       defaultMessage: "Copy report link",
@@ -619,24 +749,14 @@ export function getLocalisationAuditResultCopy(locale: string) {
       description: "Success message after requesting a completed-audit summary email",
     }),
     requestEmailError: intl.formatMessage({
-      defaultMessage: "Could not request the report email.",
-      id: "BBEyVbRR3L",
+      defaultMessage: "Couldn't request the report email.",
+      id: "rA/nqt+YVi",
       description: "Error shown when requesting a localisation audit summary email fails",
-    }),
-    companyIndustryLabel: intl.formatMessage({
-      defaultMessage: "Industry",
-      id: "ktH+IvcapS",
-      description: "Label for the company industry on a localisation audit result",
     }),
     companyProductLabel: intl.formatMessage({
       defaultMessage: "Product",
       id: "2Ma/LzB+bC",
       description: "Label for the company product summary on a localisation audit result",
-    }),
-    companyBrandVoiceLabel: intl.formatMessage({
-      defaultMessage: "Brand voice",
-      id: "p/RwNTcexb",
-      description: "Label for the company brand voice on a localisation audit result",
     }),
     companyReportEyebrow: intl.formatMessage({
       defaultMessage: "Localisation report",
@@ -677,16 +797,48 @@ export function getLocalisationAuditResultCopy(locale: string) {
       id: "6YovIP6EMt",
       description: "Heading for the full findings list on a localisation audit result",
     }),
+    otherFindingsHeading: intl.formatMessage({
+      defaultMessage: "Other findings",
+      id: "TA6Yq+oOXe",
+      description:
+        "Heading for localisation audit findings that are not shown under a failing or watched criterion",
+    }),
+    otherFindingsBody: intl.formatMessage({
+      defaultMessage: "Findings not listed under a criterion above.",
+      id: "EKyvEH55l4",
+      description: "Intro under the other findings heading on a localisation audit result",
+    }),
+    fixFirstSeeDetails: intl.formatMessage({
+      defaultMessage: "See details",
+      id: "7+2d5ot9yA",
+      description: "Link from a fix-first item to its full finding on a localisation audit result",
+    }),
+    evidenceShowMore: intl.formatMessage({
+      defaultMessage: "Show more",
+      id: "L1kbT9LQu4",
+      description: "Expands long evidence on a localisation audit finding",
+    }),
+    evidenceShowLess: intl.formatMessage({
+      defaultMessage: "Show less",
+      id: "p0+iOS1jKZ",
+      description: "Collapses long evidence on a localisation audit finding",
+    }),
+    reportNavLabel: intl.formatMessage({
+      defaultMessage: "Report sections",
+      id: "R4pAZFit9e",
+      description: "Accessible label for the in-page section links on a localisation audit result",
+    }),
     creditsHeading: intl.formatMessage({
       defaultMessage: "Audit criteria",
       id: "XN2gagpvC2",
       description: "Heading for the criteria list on a localisation audit result",
     }),
-    criteriaSummary: (values: { passed: number; failed: number; na: number }) =>
+    criteriaSummary: (values: { passed: number; watch: number; failed: number; na: number }) =>
       intl.formatMessage(
         {
-          defaultMessage: "{passed} passed · {failed} to fix · {na} not applicable",
-          id: "IoY6mjCVOS",
+          defaultMessage:
+            "{passed} passed · {watch} to watch · {failed} to fix · {na} not applicable",
+          id: "674eGK4ons",
           description: "Summary counts above localisation audit criteria groups",
         },
         values,
@@ -697,6 +849,16 @@ export function getLocalisationAuditResultCopy(locale: string) {
           defaultMessage: "Needs attention ({count})",
           id: "AJbIBJ8rQ5",
           description: "Heading for failed localisation audit criteria",
+        },
+        values,
+      ),
+    criteriaWatchHeading: (values: { count: number }) =>
+      intl.formatMessage(
+        {
+          defaultMessage: "Worth a look ({count})",
+          id: "GwtVJbyKbN",
+          description:
+            "Heading for localisation audit criteria that scored just under the pass threshold",
         },
         values,
       ),
@@ -728,6 +890,12 @@ export function getLocalisationAuditResultCopy(locale: string) {
       id: "RseiYzhfDo",
       description: "Status badge for a failed localisation audit criterion",
     }),
+    criteriaWatchLabel: intl.formatMessage({
+      defaultMessage: "Watch",
+      id: "fO4X7c0JA4",
+      description:
+        "Status badge for a localisation audit criterion that scored just under the pass threshold",
+    }),
     criteriaNaLabel: intl.formatMessage({
       defaultMessage: "N/A",
       id: "6d57osIkxk",
@@ -753,6 +921,51 @@ export function getLocalisationAuditResultCopy(locale: string) {
       id: "pw9PHi/ZLr",
       description: "Control to collapse not-applicable localisation audit criteria",
     }),
+    criteriaAiAssessedHeading: (values: { count: number }) =>
+      intl.formatMessage(
+        {
+          defaultMessage: "AI-assessed, not scored ({count})",
+          id: "58rI5iuou2",
+          description:
+            "Heading for localisation audit criteria reviewed by a language model that do not affect the score",
+        },
+        values,
+      ),
+    criteriaAiAssessedBody: intl.formatMessage({
+      defaultMessage:
+        "A language model reviewed these checks. They can point you to issues worth a look, but they do not affect the score because model judgements can vary between runs.",
+      id: "Clx4aOGiiD",
+      description:
+        "Explanation of why AI-assessed localisation audit criteria are excluded from the score",
+    }),
+    criteriaExpandAiAssessed: intl.formatMessage({
+      defaultMessage: "Show AI-assessed checks",
+      id: "/q7tj4NaYr",
+      description: "Control to expand AI-assessed localisation audit criteria",
+    }),
+    criteriaCollapseAiAssessed: intl.formatMessage({
+      defaultMessage: "Hide AI-assessed checks",
+      id: "FKhi2+Kwrj",
+      description: "Control to collapse AI-assessed localisation audit criteria",
+    }),
+    scoreCoverageAdjustment: (values: { percent: number }) =>
+      intl.formatMessage(
+        {
+          defaultMessage:
+            "The overall score is reduced by {percent}% because we found few locales on the site.",
+          id: "CjUoMPR8JB",
+          description:
+            "Note under the localisation audit score explaining the locale coverage adjustment",
+        },
+        values,
+      ),
+    scoreLegacyMethodology: intl.formatMessage({
+      defaultMessage:
+        "This score uses an earlier scoring method. Run the audit again to compare it with current reports.",
+      id: "EaqWpTaaGg",
+      description:
+        "Note on a localisation audit report that was scored before the current methodology",
+    }),
     linguisticHeading: intl.formatMessage({
       defaultMessage: "Linguistic notes",
       id: "tP1cicvIzZ",
@@ -763,13 +976,108 @@ export function getLocalisationAuditResultCopy(locale: string) {
       id: "MasHu7akaE",
       description: "Heading for sampled pages on a localisation audit result",
     }),
+    pagesExpand: (values: { count: number }) =>
+      intl.formatMessage(
+        {
+          defaultMessage: "{count, plural, one {Show # page} other {Show all # pages}}",
+          id: "8SYhKATZ36",
+          description: "Control to expand the sampled pages list on a localisation audit result",
+        },
+        values,
+      ),
+    pagesCollapse: intl.formatMessage({
+      defaultMessage: "Hide pages",
+      id: "ljM3NRfDH1",
+      description: "Control to collapse the sampled pages list on a localisation audit result",
+    }),
+    pagesHttpStatus: (values: { status: number }) =>
+      intl.formatMessage(
+        {
+          defaultMessage: "HTTP {status}",
+          id: "aZJfFdGVsu",
+          description:
+            "Badge for a sampled page that did not load successfully on a localisation audit result",
+        },
+        values,
+      ),
+    localeSourceHreflang: intl.formatMessage({
+      defaultMessage: "hreflang",
+      id: "4OtY5abyua",
+      description: "Detected-locale source: found in hreflang link tags",
+    }),
+    localeSourceHtmlLang: intl.formatMessage({
+      defaultMessage: "page language",
+      id: "xWfYWzBNtl",
+      description: "Detected-locale source: found in the html lang attribute",
+    }),
+    localeSourceUrlPrefix: intl.formatMessage({
+      defaultMessage: "URL path",
+      id: "Zmyn4vetdi",
+      description: "Detected-locale source: found as a URL path prefix such as /fr/",
+    }),
+    localeSourceUrlSubdomain: intl.formatMessage({
+      defaultMessage: "subdomain",
+      id: "lgwEY2kWZQ",
+      description: "Detected-locale source: found as a subdomain such as fr.example.com",
+    }),
+    localeSourceFocus: intl.formatMessage({
+      defaultMessage: "you asked",
+      id: "DDkCNI/bRQ",
+      description: "Detected-locale source: requested by the visitor as a focus language",
+    }),
+    localesEmpty: intl.formatMessage({
+      defaultMessage: "We did not find any language versions on the sampled pages.",
+      id: "S46qITlTKj",
+      description: "Empty state when a localisation audit detected no locales",
+    }),
     sampledPages: (values: { count: number }) =>
       intl.formatMessage(
         {
           defaultMessage:
-            "Sampled {count} pages across technical, linguistic, contextual, and visual localisation credits.",
-          id: "RQHyujQ0I4",
+            "Sampled {count, plural, one {# page} other {# pages}} across technical, linguistic, contextual, and visual localisation credits.",
+          id: "+q6nuK8XRf",
           description: "Summary of how many pages a localisation audit sampled",
+        },
+        values,
+      ),
+    relatedHeading: intl.formatMessage({
+      defaultMessage: "Related scores",
+      id: "kl2EbTmfas",
+      description: "Heading for related localisation audit scores on a result page",
+    }),
+    relatedSubcopy: intl.formatMessage({
+      defaultMessage: "See how similar sites compare.",
+      id: "ChJXFKl9zT",
+      description: "Supporting copy for related localisation audit scores on a result page",
+    }),
+    relatedHubLink: intl.formatMessage({
+      defaultMessage: "See all public scores",
+      id: "YERN0OVymW",
+      description: "Link from a localisation audit result to the public leaderboard",
+    }),
+    relatedScore: (values: { score: number }) =>
+      intl.formatMessage(
+        {
+          defaultMessage: "Score {score} out of 100",
+          id: "mH8Hz41ck6",
+          description:
+            "Read by screen readers in place of the bare number in a related localisation audit link",
+        },
+        values,
+      ),
+    auditYoursHeading: intl.formatMessage({
+      defaultMessage: "Audit your site",
+      id: "WSFk5OnR7q",
+      description: "Heading for the run-your-own-audit form on a localisation audit result",
+    }),
+    auditYoursBody: (values: { domain: string }) =>
+      intl.formatMessage(
+        {
+          defaultMessage:
+            "This report is for {domain}. Enter your URL to get the same localisation score.",
+          id: "ohf+Fpdb2e",
+          description:
+            "Supporting copy for the run-your-own-audit form on a localisation audit result",
         },
         values,
       ),
@@ -780,31 +1088,21 @@ export function getLocalisationAuditResultCopy(locale: string) {
     }),
     reauditBodyLow: intl.formatMessage({
       defaultMessage:
-        "Critical gaps showed up. Create a workspace to run a deeper registered audit, or book a review with our team.",
-      id: "9GZfIBGhFw",
+        "Critical gaps showed up. Claim this domain to track fixes in a workspace, or book a review with our team.",
+      id: "8aChGc1qtS",
       description: "Next-step body for a low localisation audit score",
     }),
     reauditBodyMid: intl.formatMessage({
       defaultMessage:
-        "Solid baseline with room to improve. Create a workspace for continuous locale monitoring, or book an audit review.",
-      id: "mS/hL9d9Ru",
+        "Solid baseline with room to improve. Claim this domain to monitor locales as you ship, or book an audit review.",
+      id: "oFnZSOUSL4",
       description: "Next-step body for a mid localisation audit score",
     }),
     reauditBodyHigh: intl.formatMessage({
       defaultMessage:
-        "Strong localisation signals. Create a workspace to keep locales healthy as you ship, or book a deeper review.",
-      id: "q4MSNg1UjH",
+        "Strong localisation signals. Claim this domain to keep locales healthy as you ship, or book a deeper review.",
+      id: "5ZM/k6uYbC",
       description: "Next-step body for a high localisation audit score",
-    }),
-    createWorkspace: intl.formatMessage({
-      defaultMessage: "Create a workspace",
-      id: "fHty0SN0KU",
-      description: "CTA to create a workspace from a low-scoring localisation audit",
-    }),
-    deeperAudit: intl.formatMessage({
-      defaultMessage: "Run a deeper registered audit",
-      id: "eVmVzJRp/f",
-      description: "CTA to start a deeper registered audit from a localisation audit result",
     }),
     claimDomain: intl.formatMessage({
       defaultMessage: "Claim this domain",
@@ -851,8 +1149,281 @@ export function getLocalisationAuditResultCopy(locale: string) {
       id: "vGQC+xjlop",
       description: "Link to the blog guide explaining localisation audit scoring",
     }),
+    runningHeading: (values: { domain: string }) =>
+      intl.formatMessage(
+        {
+          defaultMessage: "Auditing {domain}",
+          id: "re5SgeGMLQ",
+          description:
+            "Heading while a localisation audit runs on a localisation audit result page",
+        },
+        values,
+      ),
+    liveHeading: intl.formatMessage({
+      defaultMessage: "Found so far",
+      id: "dCrcIcRfS2",
+      description:
+        "Heading for the live crawl summary while an audit runs on a localisation audit result page",
+    }),
+    liveWaiting: intl.formatMessage({
+      defaultMessage: "Waiting for the first pages…",
+      id: "J3KlN+W33c",
+      description:
+        "Live crawl summary before any page is sampled on a localisation audit result page",
+    }),
+    livePages: (values: { count: number }) =>
+      intl.formatMessage(
+        {
+          defaultMessage: "{count, plural, one {# page sampled} other {# pages sampled}}",
+          id: "9gSVnFD8Pb",
+          description:
+            "Live count of sampled pages while an audit runs on a localisation audit result page",
+        },
+        values,
+      ),
+    liveLanguages: (values: { count: number }) =>
+      intl.formatMessage(
+        {
+          defaultMessage:
+            "{count, plural, =0 {No languages found yet} one {# language found} other {# languages found}}",
+          id: "9tchrBuFpi",
+          description:
+            "Live count of detected languages while an audit runs on a localisation audit result page",
+        },
+        values,
+      ),
+    liveAnalyzing: intl.formatMessage({
+      defaultMessage: "Now checking these pages against every audit check.",
+      id: "FCjafnfiZy",
+      description:
+        "Live crawl summary note once crawling finishes on a localisation audit result page",
+    }),
+    overviewChecksPassed: intl.formatMessage({
+      defaultMessage: "Checks passed",
+      id: "spO0rZndA4",
+      description: "Label for the checks passed stat on a localisation audit result page",
+    }),
+    overviewChecksValue: (values: { passed: number; total: number }) =>
+      intl.formatMessage(
+        {
+          defaultMessage: "{passed} of {total}",
+          id: "psXbxeB5Gm",
+          description: "Value for the checks passed stat on a localisation audit result page",
+        },
+        values,
+      ),
+    overviewToFix: intl.formatMessage({
+      defaultMessage: "Checks to fix",
+      id: "WFGGfbNq0L",
+      description: "Label for the failing checks stat on a localisation audit result page",
+    }),
+    overviewLanguages: intl.formatMessage({
+      defaultMessage: "Languages found",
+      id: "hj/m1ef3J6",
+      description: "Label for the detected languages stat on a localisation audit result page",
+    }),
+    overviewPages: intl.formatMessage({
+      defaultMessage: "Pages sampled",
+      id: "a5rqDl0nQy",
+      description: "Label for the sampled pages stat on a localisation audit result page",
+    }),
+    overviewRank: intl.formatMessage({
+      defaultMessage: "Public rank",
+      id: "Kacs8vBvJh",
+      description: "Label for the leaderboard rank stat on a localisation audit result page",
+    }),
+    overviewRankValue: (values: { rank: number; total: number }) =>
+      intl.formatMessage(
+        {
+          defaultMessage: "#{rank} of {total}",
+          id: "w6oCFrAuXh",
+          description: "Value for the leaderboard rank stat on a localisation audit result page",
+        },
+        values,
+      ),
+    dimensionsHeading: intl.formatMessage({
+      defaultMessage: "Score by dimension",
+      id: "QBPMBBZvas",
+      description: "Heading for the dimension score card on a localisation audit result page",
+    }),
+    dimensionShare: (values: { percent: number }) =>
+      intl.formatMessage(
+        {
+          defaultMessage: "{percent}% of score",
+          id: "//QJ3Z/+ZO",
+          description:
+            "Share of the overall score carried by a dimension on a localisation audit result page",
+        },
+        values,
+      ),
+    dimensionToFix: (values: { count: number }) =>
+      intl.formatMessage(
+        {
+          defaultMessage: "{count} to fix",
+          id: "l2/rWXKcSi",
+          description: "Failing check count for a dimension on a localisation audit result page",
+        },
+        values,
+      ),
+    dimensionToWatch: (values: { count: number }) =>
+      intl.formatMessage(
+        {
+          defaultMessage: "{count} to watch",
+          id: "EON1Lu3hAe",
+          description: "Watch check count for a dimension on a localisation audit result page",
+        },
+        values,
+      ),
+    dimensionAllPassed: intl.formatMessage({
+      defaultMessage: "All checks passed",
+      id: "rH6bMXLw4f",
+      description:
+        "Dimension summary when every scored check passed on a localisation audit result page",
+    }),
+    dimensionNotMeasured: intl.formatMessage({
+      defaultMessage: "Not measured on this site",
+      id: "UQfmUbFpLw",
+      description:
+        "Dimension summary when no check could be scored on a localisation audit result page",
+    }),
+    fixFirstSubcopy: intl.formatMessage({
+      defaultMessage: "Ranked by how many points each fix would add to your score.",
+      id: "NUgUDRmaBN",
+      description: "Supporting copy for the fix first section on a localisation audit result page",
+    }),
+    fixFirstGain: (values: { points: string }) =>
+      intl.formatMessage(
+        {
+          defaultMessage: "+{points} pts",
+          id: "MsVi4t8UD6",
+          description:
+            "Points a fix would add to the overall score on a localisation audit result page",
+        },
+        values,
+      ),
+    fixFirstGainLabel: intl.formatMessage({
+      defaultMessage: "potential gain",
+      id: "J6dpkmdNHF",
+      description: "Caption under the points a fix would add on a localisation audit result page",
+    }),
+    fixFirstViewCheck: intl.formatMessage({
+      defaultMessage: "View check",
+      id: "SeXAIH1H+r",
+      description: "Link from a fix first card to its check on a localisation audit result page",
+    }),
+    breakdownHeading: intl.formatMessage({
+      defaultMessage: "How your score is built",
+      id: "64ML6tGnxx",
+      description: "Heading for the score breakdown section on a localisation audit result page",
+    }),
+    breakdownSubcopy: intl.formatMessage({
+      defaultMessage: "Every lost point comes from a specific check. Close the biggest gaps first.",
+      id: "chtmx2IDC3",
+      description:
+        "Supporting copy for the score breakdown section on a localisation audit result page",
+    }),
+    breakdownStart: intl.formatMessage({
+      defaultMessage: "Perfect score",
+      id: "MwSO0+vGDF",
+      description: "First row of the score breakdown on a localisation audit result page",
+    }),
+    breakdownLost: (values: { dimension: string }) =>
+      intl.formatMessage(
+        {
+          defaultMessage: "Lost on {dimension}",
+          id: "UEGzjQDo3v",
+          description:
+            "Score breakdown row for points lost in one dimension on a localisation audit result page",
+        },
+        values,
+      ),
+    breakdownWeighted: (values: { count: number }) =>
+      intl.formatMessage(
+        {
+          defaultMessage:
+            "Weighted average of {count, plural, one {# measured check} other {# measured checks}}",
+          id: "uOsoHzdrB/",
+          description:
+            "Score breakdown row for the weighted average before coverage on a localisation audit result page",
+        },
+        values,
+      ),
+    breakdownCoverage: (values: { factor: string }) =>
+      intl.formatMessage(
+        {
+          defaultMessage: "Language coverage × {factor}",
+          id: "7DthU3HVWr",
+          description:
+            "Score breakdown row for the locale coverage adjustment on a localisation audit result page",
+        },
+        values,
+      ),
+    breakdownFinal: intl.formatMessage({
+      defaultMessage: "Your score",
+      id: "oq5tlWuBk9",
+      description: "Final row of the score breakdown on a localisation audit result page",
+    }),
+    breakdownMismatch: intl.formatMessage({
+      defaultMessage:
+        "This report was scored under earlier rules, so we can't break the score down by check. Re-run the audit to get the full breakdown.",
+      id: "jJeB2ae5xE",
+      description:
+        "Note when the score breakdown cannot reproduce a legacy score on a localisation audit result page",
+    }),
+    checksFilterLabel: intl.formatMessage({
+      defaultMessage: "Filter checks by dimension",
+      id: "01FJo1wB1v",
+      description:
+        "Accessible label for the check dimension filter on a localisation audit result page",
+    }),
+    checksFilterAll: intl.formatMessage({
+      defaultMessage: "All",
+      id: "ltUMSD0wJw",
+      description:
+        "Filter option showing checks from every dimension on a localisation audit result page",
+    }),
+    checkCost: (values: { points: string }) =>
+      intl.formatMessage(
+        {
+          defaultMessage: "−{points} pts",
+          id: "ToCen1+d0x",
+          description: "Points a check costs the overall score on a localisation audit result page",
+        },
+        values,
+      ),
+    checkRubricLabel: intl.formatMessage({
+      defaultMessage: "What we check",
+      id: "EbVzh1bCcZ",
+      description: "Label above a check's rubric on a localisation audit result page",
+    }),
+    checkNoFindings: intl.formatMessage({
+      defaultMessage: "No issues recorded for this check.",
+      id: "La2J6ANaGA",
+      description: "Expanded check with no findings on a localisation audit result page",
+    }),
+    checkAiBadge: intl.formatMessage({
+      defaultMessage: "AI-reviewed",
+      id: "/wq2Fueqfr",
+      description:
+        "Badge for an AI-assessed check that does not affect the score on a localisation audit result page",
+    }),
+    scoreBandsLabel: intl.formatMessage({
+      defaultMessage: "Score bands",
+      id: "WUNo2jL+pM",
+      description: "Accessible label for the score band scale on a localisation audit result page",
+    }),
+    emailSummaryHeading: intl.formatMessage({
+      defaultMessage: "Get a copy by email",
+      id: "b4sdHwdRw/",
+      description:
+        "Heading for the email summary form in the next step section on a localisation audit result page",
+    }),
   };
 }
+
+export type LocalisationAuditResultCopy = ReturnType<typeof getLocalisationAuditResultCopy>;
+
+export type LocalisationAuditPageCopy = ReturnType<typeof getLocalisationAuditPageCopy>;
 
 export type LocalisationAuditRating =
   | "excellent"

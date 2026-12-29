@@ -13,276 +13,437 @@
  * Version 2.0 or later.
  */
 import * as React from "react";
-import { Menu as MenuPrimitive } from "@base-ui/react/menu";
+import * as SDK from "@ui-sdk/react/menu";
 import { FormattedMessage } from "react-intl";
 
+import { NextIcon } from "@/components/ui/app-icons";
+import { withoutLayoutOverrides, type WithoutStyling } from "@/components/ui/layout/tokens";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import { useTopLayerContainer } from "@/components/ui/popout-document";
 import { cn } from "@/lib/primitives/cn";
-import { HugeiconsIcon } from "@hugeicons/react";
-import { ArrowRight01Icon, Tick02Icon } from "@hugeicons/core-free-icons";
+import { CheckIcon } from "@phosphor-icons/react";
 
 import { dropdownMenuMessages } from "./dropdown-menu.messages";
 
-function DropdownMenu({ ...props }: MenuPrimitive.Root.Props) {
-  return <MenuPrimitive.Root data-slot="dropdown-menu" {...props} />;
-}
+type SlotProps<T extends React.ElementType> = WithoutStyling<React.ComponentProps<T>>;
 
-function DropdownMenuPortal({ ...props }: MenuPrimitive.Portal.Props) {
-  return <MenuPrimitive.Portal data-slot="dropdown-menu-portal" {...props} />;
-}
+/** `sm`, `md` and `lg` are the widths of `PopoverContent`. */
+const WIDTH_CLASS_NAMES = {
+  /** As wide as the longest item, between `minWidth` and 20rem. */
+  auto: "",
+  "2xs": "w-48",
+  xs: "w-56",
+  sm: "w-64",
+  md: "w-72",
+  lg: "w-80",
+} as const;
 
-function DropdownMenuTrigger({ ...props }: MenuPrimitive.Trigger.Props) {
-  return <MenuPrimitive.Trigger data-slot="dropdown-menu-trigger" {...props} />;
-}
+const MIN_WIDTH_CLASS_NAMES = {
+  "3xs": "min-w-36",
+  "2xs": "min-w-48",
+  xs: "min-w-56",
+  sm: "min-w-64",
+  md: "min-w-72",
+} as const;
 
-function DropdownMenuContent({
-  align = "start",
-  alignOffset = 0,
-  side = "bottom",
-  sideOffset = 4,
-  className,
-  ...props
-}: MenuPrimitive.Popup.Props &
-  Pick<MenuPrimitive.Positioner.Props, "align" | "alignOffset" | "side" | "sideOffset">) {
-  return (
-    <MenuPrimitive.Portal>
-      <MenuPrimitive.Positioner
-        className="isolate z-50 outline-none"
-        align={align}
-        alignOffset={alignOffset}
-        side={side}
-        sideOffset={sideOffset}
-      >
-        <MenuPrimitive.Popup
-          data-slot="dropdown-menu-content"
-          className={cn(
-            "z-50 max-h-(--available-height) w-(--anchor-width) min-w-48 origin-(--transform-origin) overflow-x-hidden overflow-y-auto rounded-2xl p-1 text-popover-foreground shadow-2xl ring-1 ring-border duration-100 outline-none data-[side=bottom]:slide-in-from-top-2 data-[side=inline-end]:slide-in-from-start-2 data-[side=inline-start]:slide-in-from-end-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 dark:ring-border data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:overflow-hidden data-closed:fade-out-0 data-closed:zoom-out-95 animate-none! relative bg-popover/70 before:pointer-events-none before:absolute before:inset-0 before:-z-1 before:rounded-[inherit] before:backdrop-blur-2xl before:backdrop-saturate-150 **:data-[slot$=-item]:focus:bg-accent **:data-[slot$=-item]:data-highlighted:bg-accent **:data-[slot$=-separator]:bg-muted **:data-[slot$=-trigger]:focus:bg-accent **:data-[slot$=-trigger]:aria-expanded:bg-accent! **:data-[variant=destructive]:focus:bg-accent! **:data-[variant=destructive]:text-accent-foreground! **:data-[variant=destructive]:**:text-accent-foreground!",
-            className,
-          )}
-          {...props}
-        />
-      </MenuPrimitive.Positioner>
-    </MenuPrimitive.Portal>
+/** The heights of `ScrollArea`, or the room on screen where that is less. */
+const MAX_HEIGHT_CLASS_NAMES = {
+  none: "",
+  medium: "max-h-[min(16rem,var(--available-height))]",
+  large: "max-h-[min(24rem,var(--available-height))]",
+} as const;
+
+type MenuSizeProps = {
+  /** Set a width when items hold wrapping text. Other menus fit their longest item. */
+  width?: keyof typeof WIDTH_CLASS_NAMES;
+  /** The least width of a menu that fits its items. */
+  minWidth?: keyof typeof MIN_WIDTH_CLASS_NAMES;
+  /** The items scroll past this height. For long lists. */
+  maxHeight?: keyof typeof MAX_HEIGHT_CLASS_NAMES;
+};
+
+function menuSizeClassName({ width = "auto", minWidth, maxHeight = "none" }: MenuSizeProps) {
+  return cn(
+    "max-w-[min(20rem,var(--available-width))]",
+    minWidth && MIN_WIDTH_CLASS_NAMES[minWidth],
+    WIDTH_CLASS_NAMES[width],
+    MAX_HEIGHT_CLASS_NAMES[maxHeight],
   );
 }
 
-function DropdownMenuGroup({ ...props }: MenuPrimitive.Group.Props) {
-  return <MenuPrimitive.Group data-slot="dropdown-menu-group" {...props} />;
+const SURFACE_CLASS_NAME = cn(
+  "group/dropdown-menu flex max-h-(--available-height) flex-col overflow-hidden rounded-2xl bg-popover/95 text-popover-foreground shadow-floating ring-1 ring-border outline-none backdrop-blur-xl",
+  "transition-opacity duration-100 ease-out-quint data-starting-style:opacity-0 data-ending-style:opacity-0 data-[modality=keyboard]:transition-none",
+  // A sheet on small touch screens, with `presentation="auto"`. ui-sdk slides it, so it doesn't fade.
+  "data-[presentation=sheet]:opacity-100 data-[presentation=sheet]:transition-none",
+  "data-[presentation=sheet]:max-h-[85dvh] data-[presentation=sheet]:w-auto data-[presentation=sheet]:max-w-none data-[presentation=sheet]:rounded-b-none",
+);
+
+const ITEM_CLASS_NAME =
+  "group/dropdown-menu-item relative flex cursor-default gap-2.5 rounded-xl px-3 py-2 text-sm outline-hidden select-none group-data-[presentation=sheet]/dropdown-menu:py-3 data-highlighted:bg-accent data-highlighted:text-accent-foreground data-disabled:pointer-events-none data-disabled:opacity-50 data-pending:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4";
+
+const ITEM_ALIGN_CLASS_NAMES = { center: "items-center", start: "items-start" } as const;
+
+/**
+ * A list of actions, or of a few settings, that opens from a button. To choose a value in a form, use
+ * `Select`. To search a long list, use `Command` in a `Popover`. `presentation="auto"` shows a sheet
+ * on small touch screens.
+ */
+function DropdownMenu(props: SDK.MenuProps) {
+  return <SDK.Menu {...props} />;
 }
 
-function DropdownMenuLabel({
-  className,
-  inset,
+/** Pass the control to `render`, usually a `Button`. */
+function DropdownMenuTrigger(props: SlotProps<typeof SDK.MenuTrigger>) {
+  return <SDK.MenuTrigger {...withoutLayoutOverrides(props)} />;
+}
+
+/**
+ * An area that opens the menu at the pointer on a right-click or long press. An outline marks the
+ * area the open menu acts on. It takes no space, so nothing moves. For a row or a card in a list,
+ * use `RowMenu`.
+ */
+function DropdownMenuContextTrigger({
+  outline = true,
   ...props
-}: MenuPrimitive.GroupLabel.Props & {
-  inset?: boolean;
+}: SlotProps<typeof SDK.MenuContextTrigger> & {
+  /** Off when what it renders marks itself while it has `data-open`. */
+  outline?: boolean;
 }) {
   return (
-    <MenuPrimitive.GroupLabel
-      data-slot="dropdown-menu-label"
-      data-inset={inset}
-      className={cn("px-3 py-2.5 text-xs text-muted-foreground data-inset:ps-9.5", className)}
-      {...props}
+    <SDK.MenuContextTrigger
+      {...withoutLayoutOverrides(props)}
+      className={
+        outline
+          ? "data-open:outline-2 data-open:-outline-offset-2 data-open:outline-primary/50"
+          : undefined
+      }
     />
+  );
+}
+
+/** It still fades out, so the eye can follow it back to where it came from. */
+const NO_FADE_IN_CLASS_NAME =
+  "data-[presentation=popover]:data-open:transition-none data-[presentation=popover]:data-open:data-starting-style:opacity-100";
+
+/** Whether a menu fades in. Its submenus open the same way. */
+const FadeInContext = React.createContext(true);
+
+type DropdownMenuContentProps<Payload = unknown> = WithoutStyling<
+  React.ComponentProps<typeof SDK.MenuContent<Payload>>
+> &
+  MenuSizeProps;
+
+/** The items scroll, not the menu around them, so its edges can blur while there is more. */
+function MenuScroller({ children }: { children?: React.ReactNode }) {
+  return (
+    <ScrollArea overscroll="contain" tabStop={false}>
+      <div className="p-1 group-data-[presentation=sheet]/dropdown-menu:p-3">{children}</div>
+    </ScrollArea>
+  );
+}
+
+type MenuChildren<Payload> = React.ComponentProps<typeof SDK.MenuContent<Payload>>["children"];
+
+/** Puts the items in the scroller. ui-sdk also takes a function that draws them from its state. */
+function scrolling<Payload>(children: MenuChildren<Payload>): MenuChildren<Payload> {
+  if (typeof children !== "function") return <MenuScroller>{children}</MenuScroller>;
+  return (...args) => <MenuScroller>{children(...args)}</MenuScroller>;
+}
+
+function DropdownMenuContent<Payload = unknown>({
+  align = "start",
+  sideOffset = 4,
+  container,
+  width,
+  minWidth = "2xs",
+  maxHeight,
+  fadeIn = true,
+  children,
+  ...props
+}: DropdownMenuContentProps<Payload> & {
+  /** Off for a menu that opens at the pointer, which shows at once as the computer's own menus do. */
+  fadeIn?: boolean;
+}) {
+  const defaultContainer = useTopLayerContainer();
+  return (
+    <FadeInContext value={fadeIn}>
+      <SDK.MenuContent<Payload>
+        {...withoutLayoutOverrides(props)}
+        align={align}
+        sideOffset={sideOffset}
+        container={container ?? defaultContainer}
+        className={cn(
+          SURFACE_CLASS_NAME,
+          !fadeIn && NO_FADE_IN_CLASS_NAME,
+          menuSizeClassName({ width, minWidth, maxHeight }),
+        )}
+      >
+        {scrolling(children)}
+      </SDK.MenuContent>
+    </FadeInContext>
+  );
+}
+
+function DropdownMenuGroup(props: SlotProps<typeof SDK.MenuGroup>) {
+  return <SDK.MenuGroup {...withoutLayoutOverrides(props)} />;
+}
+
+function DropdownMenuLabel(props: SlotProps<typeof SDK.MenuGroupLabel>) {
+  return (
+    <SDK.MenuGroupLabel
+      {...withoutLayoutOverrides(props)}
+      className="px-3 py-2.5 text-xs text-muted-foreground"
+    />
+  );
+}
+
+/** What a field is set to now, at the end of the item that changes it. */
+function MenuItemValue({ children }: { children?: React.ReactNode }) {
+  if (children === undefined) return null;
+  return (
+    <span
+      data-slot="dropdown-menu-value"
+      className="ms-auto flex max-w-44 min-w-0 items-center gap-1.5 ps-4 text-muted-foreground group-data-open/dropdown-menu-item:text-accent-foreground group-data-highlighted/dropdown-menu-item:text-accent-foreground"
+    >
+      {children}
+    </span>
   );
 }
 
 function DropdownMenuItem({
-  className,
-  inset,
+  align = "center",
   variant = "default",
+  disabled,
+  current,
+  onClick,
+  children,
   ...props
-}: MenuPrimitive.Item.Props & {
-  inset?: boolean;
+}: Omit<SlotProps<typeof SDK.MenuItem>, "destructive" | "children"> & {
+  children?: React.ReactNode;
   variant?: "default" | "destructive";
+  /** What the field is set to now, for an item that changes it at once. */
+  current?: React.ReactNode;
+  /** `start` keeps the icon beside the first line when the item has a description. */
+  align?: keyof typeof ITEM_ALIGN_CLASS_NAMES;
 }) {
   return (
-    <MenuPrimitive.Item
-      data-slot="dropdown-menu-item"
-      data-inset={inset}
-      data-variant={variant}
+    <SDK.MenuItem
+      {...withoutLayoutOverrides(props)}
+      destructive={variant === "destructive"}
+      disabled={disabled}
+      // A disabled item keeps focus, so Enter would still reach a plain click handler.
+      onClick={disabled ? undefined : onClick}
       className={cn(
-        "group/dropdown-menu-item relative flex cursor-default items-center gap-2.5 rounded-xl px-3 py-2 text-sm outline-hidden select-none focus:bg-accent focus:text-accent-foreground not-data-[variant=destructive]:focus:**:text-accent-foreground data-inset:ps-9.5 data-[variant=destructive]:text-destructive data-[variant=destructive]:focus:bg-destructive/10 data-[variant=destructive]:focus:text-destructive dark:data-[variant=destructive]:focus:bg-destructive/20 data-disabled:pointer-events-none data-disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4 data-[variant=destructive]:*:[svg]:text-destructive",
-        className,
+        ITEM_CLASS_NAME,
+        ITEM_ALIGN_CLASS_NAMES[align],
+        "data-destructive:text-destructive data-destructive:data-highlighted:bg-destructive-muted data-destructive:data-highlighted:text-destructive",
       )}
-      {...props}
-    />
+    >
+      {children}
+      <MenuItemValue>{current}</MenuItemValue>
+    </SDK.MenuItem>
   );
 }
 
-function DropdownMenuSub({ ...props }: MenuPrimitive.SubmenuRoot.Props) {
-  return <MenuPrimitive.SubmenuRoot data-slot="dropdown-menu-sub" {...props} />;
+function DropdownMenuSub(props: SDK.MenuSubProps) {
+  return <SDK.MenuSub {...props} />;
 }
 
 function DropdownMenuSubTrigger({
-  className,
-  inset,
   children,
+  value,
   ...props
-}: MenuPrimitive.SubmenuTrigger.Props & {
-  inset?: boolean;
+}: Omit<SlotProps<typeof SDK.MenuSubTrigger>, "children"> & {
+  children?: React.ReactNode;
+  /** What the field is set to now, with its icon or picture, for a submenu that changes a field. */
+  value?: React.ReactNode;
 }) {
   return (
-    <MenuPrimitive.SubmenuTrigger
-      data-slot="dropdown-menu-sub-trigger"
-      data-inset={inset}
+    <SDK.MenuSubTrigger
+      {...withoutLayoutOverrides(props)}
       className={cn(
-        "flex cursor-default items-center gap-2 rounded-xl px-3 py-2 text-sm outline-hidden select-none focus:bg-accent focus:text-accent-foreground not-data-[variant=destructive]:focus:**:text-accent-foreground data-inset:ps-9.5 data-popup-open:bg-accent data-popup-open:text-accent-foreground data-open:bg-accent data-open:text-accent-foreground [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
-        className,
+        ITEM_CLASS_NAME,
+        "items-center data-open:bg-accent data-open:text-accent-foreground",
       )}
-      {...props}
     >
       {children}
-      <HugeiconsIcon icon={ArrowRight01Icon} strokeWidth={2} className="rtl:rotate-180 ms-auto" />
-    </MenuPrimitive.SubmenuTrigger>
+      <MenuItemValue>{value}</MenuItemValue>
+      <SDK.MenuItemIcon mirror className={value === undefined ? "ms-auto" : undefined}>
+        <NextIcon />
+      </SDK.MenuItemIcon>
+    </SDK.MenuSubTrigger>
   );
 }
 
 function DropdownMenuSubContent({
   align = "start",
-  alignOffset = -3,
-  side = "inline-end",
-  sideOffset = 0,
-  className,
+  alignOffset = -4,
+  width,
+  minWidth = "3xs",
+  maxHeight,
+  children,
   ...props
-}: React.ComponentProps<typeof DropdownMenuContent>) {
+}: DropdownMenuContentProps) {
+  const fadeIn = React.useContext(FadeInContext);
   return (
-    <DropdownMenuContent
-      data-slot="dropdown-menu-sub-content"
-      className={cn(
-        "w-auto min-w-36 rounded-2xl p-1 text-popover-foreground shadow-2xl ring-1 ring-border duration-100 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95 animate-none! relative bg-popover/70 before:pointer-events-none before:absolute before:inset-0 before:-z-1 before:rounded-[inherit] before:backdrop-blur-2xl before:backdrop-saturate-150 **:data-[slot$=-item]:focus:bg-accent **:data-[slot$=-item]:data-highlighted:bg-accent **:data-[slot$=-separator]:bg-muted **:data-[slot$=-trigger]:focus:bg-accent **:data-[slot$=-trigger]:aria-expanded:bg-accent! **:data-[variant=destructive]:focus:bg-accent! **:data-[variant=destructive]:text-accent-foreground! **:data-[variant=destructive]:**:text-accent-foreground!",
-        className,
-      )}
+    <SDK.MenuSubContent
+      {...withoutLayoutOverrides(props)}
       align={align}
       alignOffset={alignOffset}
-      side={side}
-      sideOffset={sideOffset}
-      {...props}
-    />
+      className={cn(
+        SURFACE_CLASS_NAME,
+        !fadeIn && NO_FADE_IN_CLASS_NAME,
+        menuSizeClassName({ width, minWidth, maxHeight }),
+      )}
+    >
+      {scrolling(children)}
+    </SDK.MenuSubContent>
+  );
+}
+
+type ChoiceItemProps = {
+  children?: React.ReactNode;
+  /** Where the check goes. */
+  indicator?: "start" | "end";
+};
+
+const CHOICE_CLASS_NAMES = {
+  start: cn(ITEM_CLASS_NAME, "items-center"),
+  end: cn(ITEM_CLASS_NAME, "items-center pe-9"),
+};
+
+function ChoiceIndicator({ position }: { position: "start" | "end" }) {
+  return (
+    <SDK.MenuItemIndicator
+      keepMounted
+      className={cn(
+        "flex items-center justify-center data-unchecked:invisible",
+        position === "end" && "absolute inset-e-3",
+      )}
+    >
+      <CheckIcon aria-hidden />
+    </SDK.MenuItemIndicator>
   );
 }
 
 function DropdownMenuCheckboxItem({
-  className,
   children,
-  checked,
-  inset,
+  indicator = "end",
+  value,
   ...props
-}: MenuPrimitive.CheckboxItem.Props & {
-  inset?: boolean;
-}) {
+}: Omit<SlotProps<typeof SDK.MenuCheckboxItem>, "children" | "value"> &
+  ChoiceItemProps & { value?: string }) {
+  const id = React.useId();
   return (
-    <MenuPrimitive.CheckboxItem
-      data-slot="dropdown-menu-checkbox-item"
-      data-inset={inset}
-      className={cn(
-        "relative flex cursor-default items-center gap-2.5 rounded-xl py-2 pe-8 ps-3 text-sm outline-hidden select-none focus:bg-accent focus:text-accent-foreground focus:**:text-accent-foreground data-inset:ps-9.5 data-disabled:pointer-events-none data-disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
-        className,
-      )}
-      checked={checked}
-      {...props}
+    <SDK.MenuCheckboxItem
+      {...withoutLayoutOverrides(props)}
+      value={value ?? id}
+      className={CHOICE_CLASS_NAMES[indicator]}
     >
-      <span
-        className="pointer-events-none absolute inset-e-2 flex items-center justify-center"
-        data-slot="dropdown-menu-checkbox-item-indicator"
-      >
-        <MenuPrimitive.CheckboxItemIndicator>
-          <HugeiconsIcon icon={Tick02Icon} strokeWidth={2} />
-        </MenuPrimitive.CheckboxItemIndicator>
-      </span>
+      <ChoiceIndicator position={indicator} />
       {children}
-    </MenuPrimitive.CheckboxItem>
+    </SDK.MenuCheckboxItem>
   );
 }
 
-function DropdownMenuRadioGroup({ ...props }: MenuPrimitive.RadioGroup.Props) {
-  return <MenuPrimitive.RadioGroup data-slot="dropdown-menu-radio-group" {...props} />;
+type RadioLayout = "list" | "segmented";
+
+const RadioLayoutContext = React.createContext<RadioLayout>("list");
+
+function DropdownMenuRadioGroup<T extends string = string>({
+  layout = "list",
+  ...props
+}: WithoutStyling<React.ComponentProps<typeof SDK.MenuRadioGroup<T>>> & {
+  /** `segmented` puts a few short choices, such as icons, side by side in one row. */
+  layout?: RadioLayout;
+}) {
+  return (
+    <RadioLayoutContext value={layout}>
+      <SDK.MenuRadioGroup<T>
+        {...withoutLayoutOverrides(props)}
+        className={
+          layout === "segmented"
+            ? "m-1 grid auto-cols-fr grid-flow-col gap-1 rounded-xl bg-muted p-1"
+            : undefined
+        }
+      />
+    </RadioLayoutContext>
+  );
 }
+
+/** In a segmented group the raised background shows the choice, so there is no check. */
+const SEGMENT_CLASS_NAME = cn(
+  ITEM_CLASS_NAME,
+  "h-8 items-center justify-center rounded-lg p-0 text-muted-foreground data-checked:bg-background data-checked:text-foreground data-checked:shadow-resting data-highlighted:bg-transparent data-highlighted:text-foreground data-highlighted:ring-2 data-highlighted:ring-ring/40 data-highlighted:data-checked:bg-background data-checked:dark:bg-accent",
+);
 
 function DropdownMenuRadioItem({
-  className,
   children,
-  inset,
+  indicator = "end",
   ...props
-}: MenuPrimitive.RadioItem.Props & {
-  inset?: boolean;
-}) {
+}: Omit<SlotProps<typeof SDK.MenuRadioItem>, "children"> & ChoiceItemProps) {
+  const segmented = React.useContext(RadioLayoutContext) === "segmented";
   return (
-    <MenuPrimitive.RadioItem
-      data-slot="dropdown-menu-radio-item"
-      data-inset={inset}
-      className={cn(
-        "relative flex cursor-default items-center gap-2.5 rounded-xl py-2 pe-8 ps-3 text-sm outline-hidden select-none focus:bg-accent focus:text-accent-foreground focus:**:text-accent-foreground data-inset:ps-9.5 data-disabled:pointer-events-none data-disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
-        className,
-      )}
-      {...props}
+    <SDK.MenuRadioItem
+      {...withoutLayoutOverrides(props)}
+      className={segmented ? SEGMENT_CLASS_NAME : CHOICE_CLASS_NAMES[indicator]}
     >
-      <span
-        className="pointer-events-none absolute inset-e-2 flex items-center justify-center"
-        data-slot="dropdown-menu-radio-item-indicator"
-      >
-        <MenuPrimitive.RadioItemIndicator>
-          <HugeiconsIcon icon={Tick02Icon} strokeWidth={2} />
-        </MenuPrimitive.RadioItemIndicator>
-      </span>
+      {segmented ? null : <ChoiceIndicator position={indicator} />}
       {children}
-    </MenuPrimitive.RadioItem>
+    </SDK.MenuRadioItem>
   );
 }
 
-function DropdownMenuSeparator({ className, ...props }: MenuPrimitive.Separator.Props) {
+function DropdownMenuSeparator(props: SlotProps<typeof SDK.MenuSeparator>) {
   return (
-    <MenuPrimitive.Separator
-      data-slot="dropdown-menu-separator"
-      className={cn("-mx-1 my-1 h-px bg-border/50", className)}
-      {...props}
+    <SDK.MenuSeparator
+      {...withoutLayoutOverrides(props)}
+      className="-mx-1 my-1 h-px bg-border-faint"
     />
   );
 }
 
-function ComingSoonBadge({ className }: { className?: string }) {
+function ComingSoonBadge() {
   return (
-    <span
-      className={cn(
-        "ms-auto inline-flex shrink-0 items-center rounded-full border border-border bg-muted px-1.5 py-0.5 text-[0.625rem] leading-none font-medium text-muted-foreground",
-        className,
-      )}
-    >
+    <span className="ms-auto inline-flex shrink-0 items-center rounded-full border border-border bg-muted px-1.5 py-0.5 text-2xs leading-none font-medium text-muted-foreground">
       <FormattedMessage {...dropdownMenuMessages.comingSoon} />
     </span>
   );
 }
 
-function DropdownMenuShortcut({ className, ...props }: React.ComponentProps<"span">) {
+function DropdownMenuShortcut(props: WithoutStyling<React.ComponentProps<"span">>) {
   return (
     <span
       data-slot="dropdown-menu-shortcut"
-      className={cn(
-        "ms-auto text-xs tracking-widest text-muted-foreground group-focus/dropdown-menu-item:text-accent-foreground",
-        className,
-      )}
-      {...props}
+      // Key order doesn't follow the reading direction: ⌘S would show as S⌘.
+      dir="ltr"
+      {...withoutLayoutOverrides(props)}
+      className="ms-auto text-xs tracking-widest text-muted-foreground group-data-highlighted/dropdown-menu-item:text-accent-foreground"
     />
   );
 }
 
-function DropdownMenuHint({ className, ...props }: React.ComponentProps<"span">) {
+function DropdownMenuHint(props: WithoutStyling<React.ComponentProps<"span">>) {
   return (
     <span
       data-slot="dropdown-menu-hint"
-      className={cn(
-        "ms-auto text-xs text-muted-foreground group-focus/dropdown-menu-item:text-accent-foreground",
-        className,
-      )}
-      {...props}
+      {...withoutLayoutOverrides(props)}
+      className="ms-auto text-xs text-muted-foreground group-data-highlighted/dropdown-menu-item:text-accent-foreground"
     />
   );
 }
 
+/** Opens one menu from many triggers, such as the rows of a list. */
+const createDropdownMenuController = SDK.createMenuController;
+type DropdownMenuController<Payload = unknown> = SDK.MenuController<Payload>;
+
 export {
   ComingSoonBadge,
+  createDropdownMenuController,
   DropdownMenu,
-  DropdownMenuPortal,
   DropdownMenuTrigger,
+  DropdownMenuContextTrigger,
   DropdownMenuContent,
   DropdownMenuGroup,
   DropdownMenuLabel,
@@ -297,3 +458,4 @@ export {
   DropdownMenuSubTrigger,
   DropdownMenuSubContent,
 };
+export type { DropdownMenuController };

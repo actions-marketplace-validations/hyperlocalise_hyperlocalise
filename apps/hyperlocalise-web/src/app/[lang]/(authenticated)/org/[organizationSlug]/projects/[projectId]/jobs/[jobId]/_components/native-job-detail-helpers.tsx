@@ -20,7 +20,7 @@ import type { ProjectFileRecord } from "@/api/routes/project/project.schema";
 import { jobDetailTaskLayoutFromRecord } from "./job-detail-layout-helpers";
 import { nativeJobDetailHelpersMessages as messages } from "./native-job-detail-helpers.messages";
 import { isProviderBackedJob, type JobDetailRecord } from "./job-detail-types";
-import { JobSourceFilesPanel } from "./tms/job-source-files-panel";
+import { WorkspaceJobSourceFiles } from "./tms/workspace-job-source-files";
 import { nativeJobToProjectFileRecord } from "./tms/job-source-file-mappers";
 import { resolveDefaultJobContentEditorQueueFilter } from "@/lib/projects/job-content-editor-routing";
 
@@ -84,10 +84,13 @@ export function NativeJobSourceFilesSection({
   organizationSlug,
   projectId,
   job,
+  canOpenEditor = true,
 }: {
   organizationSlug: string;
   projectId: string;
   job: JobDetailRecord;
+  /** False when the editor would refuse the person, so the file is listed without a way in. */
+  canOpenEditor?: boolean;
 }) {
   const intl = useIntl();
   const file = useMemo(() => buildNativeJobFileRecord(job), [job]);
@@ -100,10 +103,10 @@ export function NativeJobSourceFilesSection({
   }
 
   return (
-    <JobSourceFilesPanel
+    <WorkspaceJobSourceFiles
       organizationSlug={organizationSlug}
       projectId={projectId}
-      encodedJobId={job.id}
+      encodedJobId={canOpenEditor ? job.id : null}
       files={[file]}
       highlightLocale={highlightLocale}
       queueFilter={queueFilter}

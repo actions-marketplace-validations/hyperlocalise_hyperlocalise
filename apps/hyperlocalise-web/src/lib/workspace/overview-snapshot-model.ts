@@ -1,0 +1,225 @@
+/*
+ * Copyright (c) 2026 Hyperlocalise Pty Ltd
+ *
+ * Use of this software is governed by the Business Source License 1.1
+ * included in this application's LICENSE file.
+ *
+ * Change Date: Four years after publication of the applicable version.
+ *
+ * On the Change Date, in accordance with the Business Source License, use
+ * of this software will be governed by the GNU General Public License
+ * Version 2.0 or later.
+ */
+import { nativeJobSourceFileDisplayLabel } from "@/lib/projects/jobs/native-job-source-file-display";
+import { parseProjectIcon } from "@/packages/projects/choosing-project-icons/project-icon";
+import {
+  dailySeriesDays,
+  isOverviewJobKind,
+  OVERVIEW_LOOKBACK_DAYS,
+  utcDayKey,
+  type OverviewActivityItem,
+  type OverviewJobKind,
+  type OverviewProjectItem,
+  type OverviewResolvedTitle,
+} from "@/packages/workspace/viewing-overview/overview";
+
+export const OVERVIEW_ACTIVITY_LIMIT = 4;
+export const OVERVIEW_PROJECT_LIMIT = 3;
+export const OVERVIEW_BOARD_LIMIT = 3;
+export const OVERVIEW_AUTOMATION_LIMIT = 3;
+
+export type OverviewJobTitleInput = {
+  id: string;
+  kind: string;
+  inputPayload: unknown;
+  externalTitle?: string | null;
+  reviewCriteria?: string | null;
+  syncConnectorKind?: string | null;
+  syncDirection?: string | null;
+  sourceFilename?: string | null;
+  sourcePath?: string | null;
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+export function fillDailySeries(
+  rows: readonly { day: string; count: number }[],
+  now = new Date(),
+  days = OVERVIEW_LOOKBACK_DAYS,
+): number[] {
+  const counts = new Map(rows.map((row) => [row.day, row.count]));
+  return dailySeriesDays(now, days).map((day) => counts.get(utcDayKey(day)) ?? 0);
+}
+
+export function resolveOverviewJobTitle(job: OverviewJobTitleInput): OverviewResolvedTitle {
+  if (job.externalTitle?.trim()) {
+    return { kind: "text", text: job.externalTitle.trim() };
+  }
+
+  const payload = isRecord(job.inputPayload) ? job.inputPayload : {};
+  const metadata = isRecord(payload.metadata) ? payload.metadata : {};
+  if (typeof metadata.title === "string" && metadata.title.trim()) {
+    return { kind: "text", text: metadata.title.trim() };
+  }
+
+  if (job.kind === "review" && job.reviewCriteria?.trim()) {
+    return { kind: "review", criteria: job.reviewCriteria.trim() };
+  }
+
+  if (job.kind === "sync" && job.syncConnectorKind) {
+    return {
+      kind: "sync",
+      direction: job.syncDirection ?? null,
+      connectorKind: job.syncConnectorKind,
+    };
+  }
+
+  if (typeof payload.sourceText === "string" && payload.sourceText.trim()) {
+    return { kind: "text", text: payload.sourceText.trim().slice(0, 80) };
+  }
+
+  const sourceFileLabel = nativeJobSourceFileDisplayLabel({
+    inputPayload: job.inputPayload,
+    sourceFilename: job.sourceFilename,
+    sourcePath: job.sourcePath,
+  });
+  if (sourceFileLabel) {
+    return { kind: "text", text: sourceFileLabel };
+  }
+
+  return { kind: "id", id: job.id };
+}
+
+export function overviewJobKindValue(job: { kind: string; type?: string | null }): {
+  jobKind: OverviewJobKind | null;
+  jobType: string | null;
+} {
+  const jobKind = isOverviewJobKind(job.kind) ? job.kind : null;
+  if (jobKind === "translation" && job.type) {
+    return { jobKind, jobType: job.type };
+  }
+
+  return { jobKind, jobType: null };
+}
+
+export function rankOverviewActivity(
+  items: readonly OverviewActivityItem[],
+): OverviewActivityItem[] {
+  return [...items]
+    .toSorted((left, right) => {
+      const leftFailed = left.status === "failed" ? 0 : 1;
+      const rightFailed = right.status === "failed" ? 0 : 1;
+      if (leftFailed !== rightFailed) {
+        return leftFailed - rightFailed;
+      }
+
+      return new Date(right.updatedAt).getTime() - new Date(left.updatedAt).getTime();
+    })
+    .slice(0, OVERVIEW_ACTIVITY_LIMIT);
+}
+
+export function shouldIncludeOverviewAutomations(input: {
+  isWorkspaceOperator: boolean;
+  automationsEnabled: boolean;
+}): boolean {
+  return input.isWorkspaceOperator && input.automationsEnabled;
+}
+
+export function countOverviewAutomationStatuses(
+  rows: readonly { status: string; count: number }[],
+): { total: number; paused: number } {
+  let total = 0;
+  let paused = 0;
+
+  for (const row of rows) {
+    if (row.status !== "active" && row.status !== "paused") {
+      continue;
+    }
+
+    total += row.count;
+    if (row.status === "paused") {
+      paused += row.count;
+    }
+  }
+
+  return { total, paused };
+}
+
+export function mergeOverviewProjectSources<T extends { id: string }>(input: {
+  live: readonly T[];
+  materialized: readonly T[];
+  native: readonly T[];
+}): T[] {
+  const seen = new Set<string>();
+  const merged: T[] = [];
+
+  for (const project of [...input.live, ...input.materialized, ...input.native]) {
+    if (seen.has(project.id)) {
+      continue;
+    }
+
+    seen.add(project.id);
+    merged.push(project);
+  }
+
+  return merged;
+}
+
+export type OverviewLiveProjectSource = {
+  id: string;
+  name: string;
+  description?: string | null;
+  icon?: unknown;
+  logoUrl?: string | null;
+  source?: "native" | "external_tms";
+  externalProviderKind?: string | null;
+  sourceLocale?: string | null;
+  targetLocales?: readonly string[] | null;
+  openJobCount?: number;
+};
+
+export function overviewProjectFromLiveSource(
+  organizationSlug: string,
+  project: OverviewLiveProjectSource,
+  extras?: OverviewProjectItem,
+): OverviewProjectItem {
+  return {
+    id: project.id,
+    name: project.name,
+    description: project.description ?? extras?.description ?? null,
+    icon: extras?.icon ?? parseProjectIcon(project.icon),
+    logoUrl: project.logoUrl ?? extras?.logoUrl ?? null,
+    source: "external_tms",
+    providerKind: project.externalProviderKind ?? extras?.providerKind ?? null,
+    domain: extras?.domain ?? null,
+    sourceLocale: project.sourceLocale?.trim() || null,
+    targetLocales: project.targetLocales?.filter((locale) => locale.trim()) ?? [],
+    latestJobTitle: extras?.latestJobTitle ?? null,
+    latestJobAt: extras?.latestJobAt ?? null,
+    openCount: extras?.openCount ?? project.openJobCount ?? 0,
+    failedCount: extras?.failedCount ?? 0,
+    nextDueAt: extras?.nextDueAt ?? null,
+    dueAt: extras?.dueAt ?? null,
+    deliveryFailed: extras?.deliveryFailed ?? false,
+    href: extras?.href ?? `/org/${organizationSlug}/projects/${encodeURIComponent(project.id)}`,
+  };
+}
+
+export function mergeOverviewProjectsWithLive(input: {
+  organizationSlug: string;
+  stored: readonly OverviewProjectItem[];
+  live: readonly OverviewLiveProjectSource[];
+}): OverviewProjectItem[] {
+  const storedById = new Map(input.stored.map((project) => [project.id, project]));
+  const live = input.live.map((project) =>
+    overviewProjectFromLiveSource(input.organizationSlug, project, storedById.get(project.id)),
+  );
+
+  return mergeOverviewProjectSources({
+    live,
+    materialized: input.stored.filter((project) => project.source === "external_tms"),
+    native: input.stored.filter((project) => project.source === "native"),
+  }).slice(0, OVERVIEW_PROJECT_LIMIT);
+}

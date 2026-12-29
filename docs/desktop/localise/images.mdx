@@ -1,0 +1,187 @@
+---
+title: "Localise an image"
+description: "Turn one ad, banner, or social image into a version for every market: translate, transcreate, or adapt the picture, then fix and check each market's copy."
+---
+
+Hyperlocalise reads the copy baked into a picture and draws a new version for each market, with the copy in that market's language. You choose how far each version goes: a straight translation, copy rewritten for the market, or a picture adapted to the market too. Your workspace's glossaries, translation memory, and guidelines apply to every version.
+
+## Before you start
+
+- **Sign in.** Localising uses your workspace's AI credit. The add-market picker shows what it will cost before you start.
+- **Set up your terms.** Add brand and product names to a [glossary](/desktop/workspace/knowledge#glossaries), and upload your [guideline](/desktop/workspace/knowledge#guidelines). Hyperlocalise uses them for every market.
+- **Use the final design.** If you change the original later, each market is marked **Outdated** and you'll need to update it.
+
+## 1. Start an image creative
+
+1. On Home, select **Or start blank: Image**, or press <kbd>⌘</kbd> <kbd>N</kbd> and choose **Image**.
+2. On the empty canvas, under **Start from an image**, drop your picture, paste it, or click to browse. The design takes the picture's size.
+
+   No picture yet? Under **Or describe one to generate**, describe it and select **Generate**.
+
+The original appears on the canvas. To the right is a dashed **Add language** page.
+
+<Tip>
+  You can also drop a picture on Home with a prompt like "Localise this for France and Japan". The agent creates the creative and adds the markets for you.
+</Tip>
+
+## 2. Add markets
+
+1. Select the **Add language** page.
+2. Search for markets, or type a locale such as `pt-BR` and choose **Add _locale_**. You can tick several markets.
+3. Choose how to continue:
+   - **Translate now** localises every ticked market straight away as a plain translation.
+   - **Continue** (or **Brief _N_ markets**) lets you choose how local the versions should feel first.
+
+Market matters as much as language. `es-ES` and `es-MX` differ in vocabulary, tone, and formatting, so add the exact markets you ship to.
+
+## 3. Choose how local it should feel
+
+**Continue** opens **Localise for _markets_**. Nothing is generated until you start.
+
+| Option | What changes |
+| --- | --- |
+| **Translate** | Same image, copy in the market's language. |
+| **Make the copy local** (Transcreation) | Rewrites the copy so it sounds written for the market. The picture stays. |
+| **Make it all local** (Hyperlocalisation) | Adapts the copy and the picture: season, setting, props. Logo and layout stay. |
+
+For Hyperlocalisation, choose **What the picture may change**:
+
+- **Season and setting**
+- **Props and food**
+- **Colour palette**
+- **People and talent**
+
+The logo, product, layout, and crop are always kept.
+
+For Transcreation and Hyperlocalisation, choose **How far to go**:
+
+- **Stay close** keeps the original wording where it works and changes only what doesn't.
+- **Balanced** keeps the idea and the offer, and rewrites freely so it reads as local.
+- **Be creative** finds the market's own way to say it, even if the words change completely.
+
+Add an optional **Prompt** with tone, terms to keep, or what the market should feel. Then select **Localise** (or **Localise _N_ markets**).
+
+Each market gets its own version, with its flag, name, and locale code. A progress card shows while it's localising, and a **_market_ is ready** message appears when it's done. You can undo a new version from that message.
+
+## 4. Review and fix each market
+
+Once an image has a market, it opens in the **Language** view. Switch between the two views in the editor header:
+
+- **Language** shows one market at a time, with its picture and its words side by side.
+- **Edit** shows the original on the canvas, with a page beside it for each market.
+
+The Language view has three parts:
+
+| Where | What it shows |
+| --- | --- |
+| **Languages**, on the left | The original and every market, each with a small picture and its status, such as **Localised**, **Not localised**, or **2 changes to apply**. **Add language** is at the end. |
+| The picture, in the middle | The market you picked, with a numbered frame on each piece of text. |
+| **Words**, on the right | Every text in the image, with the same numbers as on the picture. |
+
+Click a text in either place to pick it in both.
+
+### Fix text on the image
+
+Use this when a market's version is nearly right but a line needs changing.
+
+1. Pick the market on the left.
+2. If the words aren't listed yet, select **Extract text**. Hyperlocalise reads the picture and lists every text on it.
+3. Change the translation under the original. If the original was misread, select the pencil beside it (**Fix detected text**).
+4. Look for the amber signs. **May not fit** means the words need more room than the picture has, and **Cut off** means the picture already shows them cut off.
+5. Select **Apply _N_ changes** to redraw the text.
+
+For the text you picked, the area below the list has:
+
+- **AI suggestion**: select **Suggest** for another wording, then **Use** to take it.
+- **Checks**: problems such as an unused glossary term, a forbidden term, or **Needs about _N_% of the space. It may not fit.**
+- **Translation memory**: select **Use** to take a match.
+- **Glossary**: the terms in this text.
+- **Guidelines**: select **Check guidelines** to test the wording against them.
+- **Note for this box**: anything the model should know about this text.
+
+Select **Extract again** to read the version again. If Hyperlocalise missed a text, switch to **Edit**, select the market's page, and drag a box around the text.
+
+### Set the wording before you draw the picture
+
+You can review every line first, so the picture is drawn with your wording.
+
+1. Pick the market, then select **Extract text**.
+2. Select **Translate _N_ texts** to fill in the empty ones. Lines you've already translated are kept.
+3. Check each line. An icon shows who wrote it, and **TM · approved** or **TM match** shows that it's in translation memory. Select **Reset to AI** to undo your edit.
+4. Use the buttons at the top of the words:
+   - **Glossary** lists the terms in this image, including the ones marked **Forbidden** or **Keep**.
+   - **Guidelines** shows the guidelines that apply.
+   - **Notes** holds instructions for the whole market, such as tone or what must stay in the picture.
+5. Select **Save & localise**. The button says **Save & regenerate** when the market already has a picture.
+6. Select **Save to TM** to reuse the approved copy next time.
+
+To keep your edits without drawing the picture yet, select **Save**.
+
+### Compare with the original
+
+Above the picture, select **Compare** to see the original beside the market's version, or **Single** to see one picture. In the single view, hold <kbd>S</kbd> to see the original for a moment. The eye button hides the frames.
+
+### Give the picture more room
+
+- **Wide view** (<kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>&#92;</kbd>) fills the window with the picture. The panels float over it, and the words show one text at a time.
+- **Show/Hide UI** (<kbd>⌘</kbd> <kbd>&#92;</kbd>) hides everything but the picture.
+
+Press the same keys to go back.
+
+### Ask Iris for a change
+
+The **Ask Iris** line under the words asks the agent about the text you picked. Type a request, or choose a suggestion such as **Three shorter versions** or **Make every text fit**.
+
+When Iris changes a text, you see the old and new wording. Select **Keep** or **Undo** for each one, or **Keep all** or **Undo all**. The picture stays the same until you select **Apply _N_ changes**.
+
+### Edit the picture
+
+Select the original in **Edit**, or a market's version in either view, to open the edit bar. **Edit image** has:
+
+- **Markup**: draw where to change, then describe the change.
+- **Pin instructions**: pin notes on the image, then apply them.
+- **Erase** and **Remove background**.
+
+The original also has **Resize**: Square, Portrait 4:5, Tall 2:3, Story 9:16, Landscape 3:2, or Wide 16:9.
+
+## 5. Keep markets up to date
+
+Select **Edit** in the header to see every market's page side by side.
+
+- **The original changed.** Each market shows **Outdated**. Select **Update** on one page, or **Update _N_ outdated** to update them all.
+- **Markets that haven't been localised yet.** Select **Localise** on the page, or **Localise _N_ markets** for all of them.
+- **A market you edited by hand.** Batch actions skip it, so your edits aren't lost. To replace your edits, select **Regenerate** on its page and confirm.
+- **Remove a market.** Open the **⋯** menu beside the market's name and select **Delete language**. The version, its edits, and its notes are removed. The copy reviewed for that market is kept in case you add it back.
+
+To change the size of every version, resize the original. Markets keep the original's shape.
+
+## 6. Export every market
+
+- **All markets at once.** Open **Export** in the editor header and select **All _N_ versions**. Hyperlocalise writes one PNG per market into the creative's `exports/` folder.
+- **One market.** Open the **⋯** menu beside the market's name and select **Export**.
+- **The original.** Open **Export** in the header and select **This image…**, or press <kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>E</kbd>. Then choose **Full HD**, **2k Quad HD**, or **4K Ultra HD**.
+
+See [Export](/desktop/creatives/export) for more.
+
+## A picture inside a video
+
+To localise a picture that appears in a video creative, select it and run **Localise image** from the command palette (<kbd>⌘</kbd> <kbd>K</kbd>).
+
+1. Choose the **Target language**, or type a locale such as `sv-SE`.
+2. Add **Notes for this language** if needed.
+3. Select **Localise image**.
+4. Select **Compare** to see the original and the new version side by side, or with a slider.
+
+If the video doesn't have that market yet, Hyperlocalise adds it and switches the canvas to it. This dialog translates the copy; it doesn't offer Transcreation or Hyperlocalisation.
+
+## Ask the agent instead
+
+The agent can do every step above. Open the agent panel (<kbd>⌘</kbd> <kbd>L</kbd>) and ask, for example:
+
+- "Localise this ad for France, Germany, and Japan. Keep the product name in English."
+- "Make it all local for Brazil: summer setting, local food."
+- "Check every market for copy that doesn't fit and fix it."
+
+## Many pictures at once
+
+To localise a folder of pictures without opening the editor, use [Localise pictures from the menu bar](/desktop/localise/menu-bar).

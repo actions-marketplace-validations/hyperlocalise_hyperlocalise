@@ -12,41 +12,37 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowDown01Icon } from "@hugeicons/core-free-icons";
-import { HugeiconsIcon } from "@hugeicons/react";
-import { FormattedMessage, useIntl } from "react-intl";
-import { toast } from "sonner";
+import { useIntl } from "react-intl";
 
-import { IssueAssigneePicker } from "@/app/[lang]/(authenticated)/org/[organizationSlug]/_components/issue-detail/issue-assignee-picker";
-import { useAssignableIssueMembersQuery } from "@/app/[lang]/(authenticated)/org/[organizationSlug]/_components/issue-detail/use-assignable-issue-members";
-import { Button } from "@/components/ui/button";
-import {
-  Command,
-  CommandEmpty,
-  CommandGroup,
-  CommandInput,
-  CommandItem,
-  CommandList,
-  CommandSeparator,
-} from "@/components/ui/command";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { useDoneMark } from "@/components/ui/done-mark";
+import { doneMarkMessages } from "@/components/ui/done-mark.messages";
+import { useFailureNotice, WithFailureNotice } from "@/components/ui/failure-notice";
+import { IssueAssigneeMenu } from "@/packages/queries/tracking-queries/issue-assignee-menu";
+import type { AssignableIssueMember } from "@/packages/queries/tracking-queries/issue-assignee-options";
+import type { TeamChoice } from "@/packages/workspace/choosing-people/person-choice";
+import { UnicornIcon } from "@/components/unicorn-icon/unicorn-icon";
 import { apiClient } from "@/lib/api-client-instance";
 import { readApiError } from "@/lib/api-error";
-import { cn } from "@/lib/primitives/cn";
+import { goSvcErrorMessage } from "@/lib/go-svc/go-svc-error";
+import { useGoSvcClient } from "@/lib/go-svc/use-go-svc-client";
 
+import { jobAssigneesFieldMessages as assigneesMessages } from "@/packages/jobs/editing-jobs/job-assignees-field.messages";
+import { jobActivityViewMessages } from "@/packages/jobs/following-jobs/job-activity-view.messages";
 import { jobDetailAssigneeFieldMessages as messages } from "./job-detail-assignee-field.messages";
 
-function toggleValue(values: string[], value: string) {
-  return values.includes(value) ? values.filter((item) => item !== value) : [...values, value];
-}
+type AssignableOwners = {
+  members: AssignableIssueMember[];
+  /** Vendor teams an open or waiting task on a file can be given to. */
+  teams?: TeamChoice[];
+};
 
 export function NativeJobOwnerField({
   organizationSlug,
-  projectId,
   jobId,
+  locales,
   ownerUserId,
+  ownerTeamId = null,
   assigneeType,
   queryKey,
   disabled = false,
@@ -54,29 +50,64 @@ export function NativeJobOwnerField({
   organizationSlug: string;
   projectId: string;
   jobId: string;
+  /** The languages of the job. */
+  locales?: readonly string[];
   ownerUserId: string | null;
+  /** The vendor team the task was given to, if any. */
+  ownerTeamId?: string | null;
   assigneeType?: "user" | "agent" | null;
   queryKey: readonly unknown[];
   disabled?: boolean;
 }) {
   const intl = useIntl();
+  const failure = useFailureNotice();
+  const done = useDoneMark();
   const queryClient = useQueryClient();
 
-  const membersQuery = useAssignableIssueMembersQuery({
-    organizationSlug,
-    projectId,
+  // Who this job can be given to: any active member for a task on a file, a vendor included;
+  // for any other job, the people who can open its project.
+  const { client: goSvcClient } = useGoSvcClient();
+  const membersQuery = useQuery({
+    queryKey: ["job-assignable-owners", organizationSlug, jobId] as const,
+    queryFn: async () => {
+      try {
+        return (await goSvcClient.job.assignableOwners<AssignableIssueMember>(
+          organizationSlug,
+          jobId,
+        )) as AssignableOwners;
+      } catch (error) {
+        throw new Error(goSvcErrorMessage(error, intl.formatMessage(messages.loadFailed)), {
+          cause: error,
+        });
+      }
+    },
   });
   const members = membersQuery.data?.members ?? [];
+  const teams = membersQuery.data?.teams ?? [];
 
   const saveOwner = useMutation({
-    mutationFn: async (nextOwnerUserId: string | null) => {
+    onMutate: failure.clear,
+    mutationFn: async (next: { ownerUserId: string | null } | { ownerTeamId: string }) => {
+      if ("ownerTeamId" in next) {
+        const response = await apiClient.api.orgs[":organizationSlug"].jobs[":jobId"].$patch({
+          param: { organizationSlug, jobId },
+          json: { ownerTeamId: next.ownerTeamId },
+        });
+        if (response.status !== 200) {
+          throw new Error(
+            await readApiError(response, intl.formatMessage(assigneesMessages.saveFailed)),
+          );
+        }
+        return (await response.json()).job;
+      }
+      const nextOwnerUserId = next.ownerUserId;
       const member =
         nextOwnerUserId == null
           ? null
           : (members.find((item) => item.userId === nextOwnerUserId) ?? null);
       const ownerWorkosUserId = member?.workosUserId ?? null;
       if (nextOwnerUserId && !ownerWorkosUserId) {
-        throw new Error(intl.formatMessage(messages.saveFailed));
+        throw new Error(intl.formatMessage(assigneesMessages.saveFailed));
       }
 
       const response = await apiClient.api.orgs[":organizationSlug"].jobs[":jobId"].$patch({
@@ -84,7 +115,9 @@ export function NativeJobOwnerField({
         json: { ownerWorkosUserId },
       });
       if (response.status !== 200) {
-        throw new Error(await readApiError(response, intl.formatMessage(messages.saveFailed)));
+        throw new Error(
+          await readApiError(response, intl.formatMessage(assigneesMessages.saveFailed)),
+        );
       }
       const body = await response.json();
       return body.job;
@@ -97,250 +130,130 @@ export function NativeJobOwnerField({
         return {
           ...current,
           ownerUserId: job.ownerUserId,
+          ownerTeamId: job.ownerTeamId,
           assigneeType: job.assigneeType,
         };
       });
       await queryClient.invalidateQueries({ queryKey: ["jobs", organizationSlug] });
-      toast.success(intl.formatMessage(messages.saveSuccess));
+      done.show(intl.formatMessage(doneMarkMessages.saved));
     },
-    onError: (error) => {
-      toast.error(error instanceof Error ? error.message : intl.formatMessage(messages.saveFailed));
-    },
+    onError: (error) => failure.show(intl.formatMessage(assigneesMessages.saveFailed), error),
   });
 
   return (
-    <IssueAssigneePicker
-      value={assigneeType === "agent" ? "agent" : ownerUserId}
-      members={members}
-      onChange={(next) => saveOwner.mutate(next)}
-      disabled={disabled || saveOwner.isPending}
-      isLoading={membersQuery.isLoading}
-      size="ghost"
-      currentLabel={
-        assigneeType === "agent"
-          ? intl.formatMessage(messages.agent)
-          : intl.formatMessage(messages.unassigned)
-      }
-    />
+    <WithFailureNotice notice={failure.notice} done={done.markAt()}>
+      <IssueAssigneeMenu
+        value={assigneeType === "agent" ? "agent" : ownerUserId}
+        members={members}
+        locales={locales}
+        onChange={(next) => saveOwner.mutate({ ownerUserId: next })}
+        teams={teams}
+        selectedTeamId={ownerTeamId}
+        // The team's name comes with the list; until then a task the team holds is not unassigned.
+        unassignedLabel={
+          ownerTeamId && membersQuery.isLoading
+            ? intl.formatMessage(assigneesMessages.loading)
+            : undefined
+        }
+        onSelectTeam={(teamId) => saveOwner.mutate({ ownerTeamId: teamId })}
+        disabled={disabled || saveOwner.isPending}
+        isLoading={membersQuery.isLoading}
+        currentIcon={assigneeType === "agent" ? <UnicornIcon className="size-4" /> : undefined}
+        currentLabel={
+          assigneeType === "agent"
+            ? intl.formatMessage(jobActivityViewMessages.agentName)
+            : intl.formatMessage(messages.unassigned)
+        }
+      />
+    </WithFailureNotice>
   );
 }
 
-export function CrowdinJobAssigneesField({
+/**
+ * A vendor team manager's owner field on a task given to their team: they hand it to a person in
+ * the team or back to the team (`team-task.ts`). The people listed are the team's.
+ */
+export function TeamTaskHandOutField({
   organizationSlug,
-  encodedJobId,
-  externalProjectId,
-  selectedExternalUserIds,
-  fallbackLabels,
+  jobId,
+  locales,
+  ownerUserId,
   queryKey,
   disabled = false,
 }: {
   organizationSlug: string;
-  encodedJobId: string;
-  externalProjectId: string;
-  selectedExternalUserIds: string[];
-  fallbackLabels: string[];
+  jobId: string;
+  /** The languages of the job. */
+  locales?: readonly string[];
+  ownerUserId: string | null;
   queryKey: readonly unknown[];
   disabled?: boolean;
 }) {
   const intl = useIntl();
+  const failure = useFailureNotice();
+  const done = useDoneMark();
   const queryClient = useQueryClient();
-  const [open, setOpen] = useState(false);
-  const [draftSelectedIds, setDraftSelectedIds] = useState(selectedExternalUserIds);
-  const draftSelectedIdsRef = useRef(selectedExternalUserIds);
-  const selectedExternalUserIdsRef = useRef(selectedExternalUserIds);
-  const saveInFlightRef = useRef(false);
-  const queuedSelectedIdsRef = useRef<string[] | null>(null);
-  selectedExternalUserIdsRef.current = selectedExternalUserIds;
-
+  const { client: goSvcClient } = useGoSvcClient();
   const membersQuery = useQuery({
-    queryKey: ["tms-project-members", organizationSlug, externalProjectId, "job-detail"],
+    queryKey: ["job-assignable-owners", organizationSlug, jobId] as const,
     queryFn: async () => {
-      const response = await apiClient.api.orgs[":organizationSlug"]["tms-provider"].projects[
-        ":externalProjectId"
-      ].members.$get({
-        param: { organizationSlug, externalProjectId },
-      });
-      if (response.status !== 200) {
-        throw new Error(intl.formatMessage(messages.loadMembersFailed));
+      try {
+        return await goSvcClient.job.assignableOwners<AssignableIssueMember>(
+          organizationSlug,
+          jobId,
+        );
+      } catch (error) {
+        throw new Error(goSvcErrorMessage(error, intl.formatMessage(messages.loadFailed)), {
+          cause: error,
+        });
       }
-      const body = await response.json();
-      return body.members;
     },
   });
 
-  const saveAssignees = useMutation({
-    mutationFn: async (assigneeExternalUserIds: string[]) => {
-      const response = await apiClient.api.orgs[":organizationSlug"]["tms-provider"].jobs[
-        ":encodedJobId"
-      ].$patch({
-        param: { organizationSlug, encodedJobId },
-        json: { assigneeExternalUserIds },
-      });
-      if (response.status !== 200) {
-        throw new Error(await readApiError(response, intl.formatMessage(messages.saveFailed)));
-      }
-      const body = await response.json();
-      return body.job;
-    },
-    onSuccess: async (job) => {
-      queryClient.setQueryData(queryKey, (current: unknown) => {
-        if (!current || typeof current !== "object" || Array.isArray(current)) {
-          return job;
-        }
-        const currentJob = current as {
-          externalAssignedUsers?: string[] | null;
-          externalProviderPayload?: Record<string, unknown>;
-        };
-        return {
-          ...currentJob,
-          externalAssignedUsers: job.externalAssignedUsers ?? currentJob.externalAssignedUsers,
-          externalProviderPayload: {
-            ...currentJob.externalProviderPayload,
-            ...job.externalProviderPayload,
+  const handOut = useMutation({
+    onMutate: failure.clear,
+    mutationFn: async (nextOwnerUserId: string | null) => {
+      try {
+        await goSvcClient.job.handOut(organizationSlug, jobId, { ownerUserId: nextOwnerUserId });
+      } catch (error) {
+        throw new Error(
+          goSvcErrorMessage(error, intl.formatMessage(assigneesMessages.saveFailed)),
+          {
+            cause: error,
           },
-        };
-      });
-      await queryClient.invalidateQueries({ queryKey: ["jobs", organizationSlug] });
-      toast.success(intl.formatMessage(messages.saveSuccess));
+        );
+      }
     },
-    onError: (error) => {
-      toast.error(error instanceof Error ? error.message : intl.formatMessage(messages.saveFailed));
+    onSuccess: async () => {
+      // Owning the task, or no longer owning it, changes what the page offers.
+      await queryClient.invalidateQueries({ queryKey });
+      await queryClient.invalidateQueries({ queryKey: ["jobs", organizationSlug] });
+      done.show(intl.formatMessage(doneMarkMessages.saved));
+    },
+    onError: async (error) => {
+      failure.show(intl.formatMessage(assigneesMessages.saveFailed), error);
+      // The task may have been finished or taken from the team, or the person may have left it.
+      await queryClient.invalidateQueries({ queryKey });
+      await queryClient.invalidateQueries({
+        queryKey: ["job-assignable-owners", organizationSlug, jobId],
+      });
     },
   });
-
-  useEffect(() => {
-    if (!saveInFlightRef.current && queuedSelectedIdsRef.current == null) {
-      draftSelectedIdsRef.current = selectedExternalUserIds;
-      setDraftSelectedIds(selectedExternalUserIds);
-    }
-  }, [selectedExternalUserIds]);
-
-  const persistAssignees = (next: string[]) => {
-    draftSelectedIdsRef.current = next;
-    setDraftSelectedIds(next);
-    if (saveInFlightRef.current) {
-      queuedSelectedIdsRef.current = next;
-      return;
-    }
-    saveInFlightRef.current = true;
-    saveAssignees.mutate(next, {
-      onSettled: (_data, error) => {
-        saveInFlightRef.current = false;
-        const queued = queuedSelectedIdsRef.current;
-        queuedSelectedIdsRef.current = null;
-        if (queued) {
-          persistAssignees(queued);
-          return;
-        }
-        if (error) {
-          draftSelectedIdsRef.current = selectedExternalUserIdsRef.current;
-          setDraftSelectedIds(selectedExternalUserIdsRef.current);
-        }
-      },
-    });
-  };
-
-  const members = membersQuery.data ?? [];
-  const selectedSet = useMemo(() => new Set(draftSelectedIds), [draftSelectedIds]);
-  const selectedLabels = useMemo(() => {
-    const fromMembers = members
-      .filter((member) => selectedSet.has(member.externalUserId))
-      .map((member) => member.displayName || member.username);
-    if (fromMembers.length > 0) {
-      return fromMembers;
-    }
-    return fallbackLabels;
-  }, [fallbackLabels, members, selectedSet]);
-
-  const triggerLabel =
-    selectedLabels.length > 0
-      ? selectedLabels.join(", ")
-      : intl.formatMessage(messages.selectedCount, { count: 0 });
 
   return (
-    <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger
-        render={
-          <Button
-            type="button"
-            variant="ghost"
-            size="default"
-            disabled={disabled || saveAssignees.isPending || membersQuery.isLoading}
-            aria-label={intl.formatMessage(messages.triggerAria)}
-            className="h-auto justify-between gap-2 px-2 py-1.5 font-normal hover:bg-muted/60"
-          />
-        }
-      >
-        <span className="min-w-0 flex-1 truncate text-left text-sm">{triggerLabel}</span>
-        <HugeiconsIcon
-          icon={ArrowDown01Icon}
-          strokeWidth={2}
-          className="size-4 shrink-0 text-muted-foreground"
-        />
-      </PopoverTrigger>
-      <PopoverContent align="start" className="w-80 p-0" sideOffset={4}>
-        <Command>
-          <CommandInput placeholder={intl.formatMessage(messages.searchPlaceholder)} />
-          <CommandList>
-            <CommandEmpty>
-              {membersQuery.isLoading ? (
-                <FormattedMessage {...messages.loading} />
-              ) : (
-                <FormattedMessage {...messages.empty} />
-              )}
-            </CommandEmpty>
-            <CommandGroup>
-              <CommandItem
-                value="clear-all"
-                onSelect={() => {
-                  persistAssignees([]);
-                  setOpen(false);
-                }}
-              >
-                <FormattedMessage {...messages.clearAll} />
-              </CommandItem>
-            </CommandGroup>
-            <CommandSeparator />
-            <CommandGroup>
-              {members.map((member) => {
-                const label = member.displayName || member.username;
-                const checked = selectedSet.has(member.externalUserId);
-                return (
-                  <CommandItem
-                    key={member.externalUserId}
-                    value={`${member.externalUserId} ${label} ${member.username}`}
-                    data-checked={checked || undefined}
-                    onSelect={() => {
-                      const next = toggleValue(draftSelectedIdsRef.current, member.externalUserId);
-                      persistAssignees(next);
-                    }}
-                  >
-                    <span
-                      className={cn(
-                        "size-3.5 shrink-0 rounded-sm border border-border",
-                        checked && "bg-primary border-primary",
-                      )}
-                      aria-hidden
-                    />
-                    <span className="min-w-0 flex-1 truncate">
-                      <span className="block truncate">{label}</span>
-                      {member.role ? (
-                        <span className="block truncate text-xs text-muted-foreground">
-                          {member.username} · {member.role}
-                        </span>
-                      ) : (
-                        <span className="block truncate text-xs text-muted-foreground">
-                          {member.username}
-                        </span>
-                      )}
-                    </span>
-                  </CommandItem>
-                );
-              })}
-            </CommandGroup>
-          </CommandList>
-        </Command>
-      </PopoverContent>
-    </Popover>
+    <WithFailureNotice notice={failure.notice} done={done.markAt()}>
+      <IssueAssigneeMenu
+        value={ownerUserId}
+        members={membersQuery.data?.members ?? []}
+        locales={locales}
+        onChange={(next) => handOut.mutate(next)}
+        disabled={disabled || handOut.isPending}
+        isLoading={membersQuery.isLoading}
+        unassignedLabel={intl.formatMessage(messages.notHandedOut)}
+        currentLabel={intl.formatMessage(
+          membersQuery.isLoading ? assigneesMessages.loading : messages.outsideTeam,
+        )}
+      />
+    </WithFailureNotice>
   );
 }

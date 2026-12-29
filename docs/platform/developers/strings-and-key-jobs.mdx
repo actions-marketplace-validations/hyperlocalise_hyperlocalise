@@ -1,0 +1,385 @@
+---
+title: "Strings, screenshots, and key jobs API"
+sidebarTitle: "Strings and key jobs"
+description: "Tag strings, upload screenshots, run batch review, and manage key jobs on native projects with a personal access token."
+---
+
+Use this API on **native projects** to read and update strings, set tags and design links, attach Figma links, upload screenshots and mark keys on them, approve or unverify translations in bulk, and manage [key jobs](/platform/translation/jobs). Everything on this page, including creating, completing and cancelling jobs, uses the public API host.
+
+## Base URL and authentication
+
+```
+https://public-api.hyperlocalise.com/v1
+```
+
+Send the same [personal access token](/platform/settings#api-keys) as Projects and Queries:
+
+```
+x-api-key: <secret>
+```
+
+External TMS projects return `409` with `project_not_native` for string and translation writes.
+
+When the key's owner is a translator, saving or deleting a string's translation needs [an open job assigned to them](/platform/workspace/roles#choose-roles-for-a-translation-team) that covers the string in that language. Other strings return `403` with `outside_assigned_task`.
+
+## Permissions
+
+| Task | Effective permission |
+| --- | --- |
+| List or read strings, translations, and screenshots | `strings:read` (included with `files:read`) |
+| Create or edit strings, upload screenshots, mark keys | `strings:write` (included with `files:write` for roles other than member) |
+| Add or remove tags and design links | `strings:write`, and the token owner must be an admin, localization manager, or developer |
+| Approve translations in bulk, send approved translations back to review, or change an approved translation | `translations:approve` (included with `files:write` for admins, localization managers, and reviewers) |
+| Manage key job strings and locales, read job lists, update jobs one at a time or in bulk, complete or cancel jobs | `jobs:read` / `jobs:write` |
+
+A token never grants more than its owner's role allows. See [Roles and permissions](/platform/workspace/roles).
+
+The [Public API reference](/api) lists every field and error code.
+
+## Pick strings in bulk
+
+Bulk routes take **one** selector:
+
+| Field | Meaning |
+| --- | --- |
+| `stringIds` | Up to 1,000 string UUIDs |
+| `keys` | Up to 1,000 key names (any file) |
+| `tags` | Up to 10 tags; a string must carry **every** tag listed |
+
+Tag and design-link updates and batch review refuse selections larger than 1,000 strings (`too_many_strings`). Adding strings to a key job allows up to 5,000.
+
+Tags match the Content Editor: 1–64 characters, letters, digits, `_`, or `-`.
+
+## Tags and design links
+
+Strings include `tags` and `designUrl` (a link such as a Figma frame). List strings with a repeatable `tag` query parameter; each value narrows the list (AND).
+
+Tag many strings and set a design link in one call:
+
+```bash
+curl --fail-with-body \
+  -X POST "https://public-api.hyperlocalise.com/v1/projects/$PROJECT_ID/strings/bulk-update" \
+  -H "x-api-key: $HYPERLOCALISE_API_KEY" \
+  -H "content-type: application/json" \
+  -d '{
+    "keys": ["checkout.title", "checkout.pay"],
+    "addTags": ["release-7"],
+    "designUrl": "https://www.figma.com/file/example/frame"
+  }'
+```
+
+The response is `{ "updated": <count> }`. Send `"designUrl": null` to clear the link. Use `removeTags` to drop tags without adding others.
+
+Only the bulk-update route writes tags and links; single-string `PATCH`, create, and batch upsert do not.
+
+## Custom metadata
+
+Keep your own text on a string, such as a ticket or a source system's ID, in `customMetadata`. Send it as an object of string values when you create a string. On `PATCH /v1/projects/{projectId}/strings/{stringId}`, `customMetadata` is merged: a string sets a key, `null` removes it, and keys you leave out stay.
+
+```bash
+curl --fail-with-body -X PATCH "https://public-api.hyperlocalise.com/v1/projects/$PROJECT_ID/strings/$STRING_ID" \
+  -H "x-api-key: $HYPERLOCALISE_API_KEY" \
+  -H "content-type: application/json" \
+  -d '{"customMetadata": {"ticket": "WX-1042", "legacyId": null}}'
+```
+
+Keys are 1–64 letters, digits, `_`, `.`, or `-`, starting with a letter or digit. Values are up to 2,000 characters, and a string holds at most 50 keys. `GET /v1/string-metadata-keys` lists the keys in use across the projects you can access (add `projectId` for one project), with how many strings carry each key.
+
+Custom metadata is only for API integrations. Linguists and machine translation don't see it, so put guidance for translators in `context`.
+
+## Search strings
+
+`POST /v1/projects/{projectId}/strings/search` takes the list filters in a JSON body, so one call can check up to 1,000 key names and return up to 1,000 strings. Filters combine with AND:
+
+| Field | Meaning |
+| --- | --- |
+| `keys` | Up to 1,000 exact key names |
+| `keyPrefix` | Keys that start with this text, matched literally and case-sensitively |
+| `search` | Case-insensitive match on key or source text |
+| `filePath` | Strings from one source file |
+| `tags` | Up to 10 tags; a string must carry every tag |
+| `includeHidden` | Include hidden strings (default `false`) |
+| `limit`, `offset` | Page size 1–1,000 (default 100) and start |
+| `cursor` | The `nextCursor` of the page before, instead of `offset` |
+
+```bash
+curl --fail-with-body \
+  -X POST "https://public-api.hyperlocalise.com/v1/projects/$PROJECT_ID/strings/search" \
+  -H "x-api-key: $HYPERLOCALISE_API_KEY" \
+  -H "content-type: application/json" \
+  -d '{ "keys": ["checkout.title", "checkout.pay", "checkout.old"], "limit": 1000 }'
+```
+
+The response has `strings`, `pagination`, and `missingKeys`: the requested keys, in request order, that name no string in the project (in any file, hidden or not). Use it to find which keys to create before you add strings to a key job.
+
+## Read a long list to the end
+
+The lists of strings, translations and translation memory entries return `pagination.nextCursor` while more rows follow. Send it as `cursor`, with the same filters and no `offset`, until a page has none:
+
+```bash
+curl --fail-with-body --get "https://public-api.hyperlocalise.com/v1/projects/$PROJECT_ID/translations" \
+  -H "x-api-key: $HYPERLOCALISE_API_KEY" \
+  -d "locale=fr" -d "limit=100" \
+  --data-urlencode "cursor=$NEXT_CURSOR"
+```
+
+Every page takes about the same time, however long the list is, and rows that are added or deleted meanwhile do not move the others to another page. `offset` still works for shorter lists, up to 1,000,000. `total` is the size of the list when you read the first page.
+
+Translation memory entries are listed from the last changed. One that changes while you read moves to the start, so read the first pages again to get it.
+
+## Screenshots
+
+Upload a PNG, JPEG, or WebP (1 byte to 10 MB) in three steps. The image is the same visual context the Content Editor shows; markers are percent boxes on that image.
+
+1. Create a pending screenshot. The response includes a time-limited PUT URL and the headers to send with it.
+2. PUT the image bytes to that URL.
+3. Finalize. The screenshot becomes `ready` and `imageUrl` is a time-limited download.
+
+```bash
+curl --fail-with-body \
+  -X POST "https://public-api.hyperlocalise.com/v1/projects/$PROJECT_ID/screenshots" \
+  -H "x-api-key: $HYPERLOCALISE_API_KEY" \
+  -H "content-type: application/json" \
+  -d '{
+    "filename": "checkout.png",
+    "contentType": "image/png",
+    "byteSize": 128,
+    "name": "Checkout",
+    "markers": [
+      {
+        "key": "checkout.pay",
+        "marker": { "left": 10, "top": 20, "width": 30, "height": 15 }
+      }
+    ]
+  }'
+```
+
+PUT the file to `upload.url` with `upload.headers`, then:
+
+```bash
+curl --fail-with-body \
+  -X POST "https://public-api.hyperlocalise.com/v1/projects/$PROJECT_ID/screenshots/$SCREENSHOT_ID/finalize" \
+  -H "x-api-key: $HYPERLOCALISE_API_KEY" \
+  -H "content-type: application/json" \
+  -d '{}'
+```
+
+Finalizing a screenshot that is already finalized returns `409 screenshot_not_pending`. A screenshot's `sha256` is the checksum of its image, so you can skip an image that did not change. When the owning team may edit only some of the project's languages, its people's keys can't change screenshots: `403 locale_forbidden`.
+
+Each marker picks a string with `stringId`, or `key` (and `filePath` when the key exists in more than one file). A missing `filePath` on an ambiguous key returns `400 ambiguous_key`. List a screenshot's markers with `GET .../screenshots/{screenshotId}/markers`, and add or replace them later with `POST` on the same path. Delete one marker or the whole screenshot with `DELETE`.
+
+To replace a screenshot's image and keep its markers, `POST .../screenshots/{screenshotId}/replacement` with `filename`, `contentType`, and `byteSize`. PUT the image to `upload.url`, then `POST .../replacement/{replacementId}/finalize` with the `filename` the response returned. Boxes stay where they were; post new markers to move them. The CLI's [`screenshots upload`](/cli/commands/screenshots) does this for you when a screenshot with the same name exists.
+
+List screenshots with `GET .../screenshots`. Filter with `stringId` or `key`, or with `name` for an exact screenshot name. Rename one with `PATCH .../screenshots/{screenshotId}` and `{ "name": "..." }`.
+
+### Automatic matching
+
+Automatic matching reads the image and binds each string whose text it finds, so you do not have to place every marker yourself. It runs in the background.
+
+```bash
+curl --fail-with-body \
+  -X POST "https://public-api.hyperlocalise.com/v1/projects/$PROJECT_ID/screenshots/$SCREENSHOT_ID/matches" \
+  -H "x-api-key: $HYPERLOCALISE_API_KEY" \
+  -H "content-type: application/json" \
+  -d '{ "filePath": "locales/en.json" }'
+```
+
+- Scope the candidates with `filePath`, or with up to 500 `stringIds` and `keys`, not both. Send `{}` to consider every visible string.
+- Strings that already have context are skipped. Pass `overrideContextOlderThanDays` to rematch context older than that.
+- The response is `202` with a `match` in `queued` status. Poll `GET .../screenshots/{screenshotId}/matches/{matchId}` until it is `completed` or `failed`. A completed run lists the markers it placed.
+- One run at a time per screenshot. Another request returns `409 screenshot_match_in_progress`.
+
+Markers the run places have `source: "auto"`. Accept one with `POST .../markers/{markerId}/accept`, which makes it `manual`. Posting a box for the string also makes it manual. Find screenshots that still need review with `GET .../screenshots?needsReview=true`.
+
+When you replace an image, a relocation run moves the kept markers to where their text now sits. A marker whose text is gone gets `missingFromImage: true`. Send `"relocate": false` to the replacement finalize when you post exact markers next, so the run does not move them. When another run is already in progress, the image is still replaced but no relocation run is queued, and `match` is `null`.
+
+### Coverage
+
+`GET .../screenshots/coverage?branch=main` counts the branch's visible strings: `coveredStrings` have a manual marker, `pendingStrings` have only automatic markers, and `uncoveredStrings` have none. Files come least covered first. Figma-synced frames appear here with `figmaUrl`; this API does not write Figma fields. The [Figma plugin](/platform/connections/figma) still syncs frames on its own.
+
+Without object storage the write routes return `503 screenshot_storage_unavailable`. Without automatic matching configured, the match route returns `503 screenshot_matching_unavailable`.
+
+### Screenshots on a version branch
+
+Send `branch` in the create body to put a screenshot on a [version branch](/platform/projects/branches#screenshots-on-a-branch). Its markers can only pick that branch's strings, so a `key` alone resolves on the branch; a string from another branch returns `400 branch_mismatch`. Add `?branch=` to `GET .../screenshots` to list the branch's screenshots first, then `main`'s. Without `branch`, both routes work on `main`. Each screenshot has a `branch` field, null on `main`. An unknown branch returns `404 branch_not_found`.
+
+## Figma attachments
+
+A Figma attachment is the Figma file or frame that strings' design links point at. It reads and writes the same `designUrl` that the Content Editor shows in key details, so linguists see the link with no other step. Links to the same file and `node-id` group together, however they are spelled. Each string has one design link.
+
+1. Get the attachment for a link. The response has its `id`, such as `AbC123.12-345` (the file key, plus the node when the link names one), and `stringCount`. Nothing is stored; the id is derived from the link.
+2. Link the request's strings. Pick them with one of `stringIds`, `keys`, or `tags` (at most 1,000). Linking sets each string's `designUrl` to the attachment's `url` and replaces any other link the string had.
+
+```bash
+curl --fail-with-body \
+  -X POST "https://public-api.hyperlocalise.com/v1/projects/$PROJECT_ID/figma-attachments" \
+  -H "x-api-key: $HYPERLOCALISE_API_KEY" \
+  -H "content-type: application/json" \
+  -d '{ "url": "https://www.figma.com/design/AbC123/Futures?node-id=12-345" }'
+
+curl --fail-with-body \
+  -X POST "https://public-api.hyperlocalise.com/v1/projects/$PROJECT_ID/figma-attachments/AbC123.12-345/strings" \
+  -H "x-api-key: $HYPERLOCALISE_API_KEY" \
+  -H "content-type: application/json" \
+  -d '{ "keys": ["futures.title", "futures.cta"] }'
+```
+
+`linked` counts the strings whose link changed. List the project's attachments with `GET .../figma-attachments` (add `stringId` to get the one a string links to), and an attachment's strings with `GET .../figma-attachments/{attachmentId}/strings`. `DELETE .../strings` with the same selection clears the link from those strings. `DELETE .../figma-attachments/{attachmentId}` clears it from every string. Because the id comes from the link, any well-formed id resolves: an attachment no string links to yet has `stringCount` 0 and no strings. The list shows only attachments that strings link to.
+
+Creating, linking, and deleting take `strings:write` and the admin, localization manager, or developer role, the same as setting `designUrl` with a bulk update. A Figma attachment has no image. To show the frame itself, upload a screenshot or sync it with the [Figma plugin](/platform/connections/figma).
+
+## Batch review
+
+**Approve** waiting translations and drafts that have text:
+
+```bash
+curl --fail-with-body \
+  -X POST "https://public-api.hyperlocalise.com/v1/projects/$PROJECT_ID/translations/approve" \
+  -H "x-api-key: $HYPERLOCALISE_API_KEY" \
+  -H "content-type: application/json" \
+  -d '{
+    "tags": ["release-7"],
+    "locales": ["fr-FR", "de-DE"]
+  }'
+```
+
+Requires `translations:approve`. Blank translations, rejected translations, text over the string's maximum length, and segments locked in the Content Editor are skipped.
+
+**Send back to review** keeps the current translation text but sets status to needs review:
+
+```bash
+curl --fail-with-body \
+  -X POST "https://public-api.hyperlocalise.com/v1/projects/$PROJECT_ID/translations/send-to-review" \
+  -H "x-api-key: $HYPERLOCALISE_API_KEY" \
+  -H "content-type: application/json" \
+  -d '{ "keys": ["checkout.title"] }'
+```
+
+Requires `translations:approve`. Locked segments are skipped.
+
+Both routes return `{ "updated": <count> }`. Omit `locales` to affect every project target language.
+
+## Create a key job
+
+`POST /v1/jobs` with `type: "keys"` creates a job for people on the strings you pick, with exactly one of `stringIds`, `keys`, or `tags`. Only visible strings in the project's files are included, at most 5,000. The job starts as `waiting_for_review`, ready to work in the editor.
+
+A key job holds strings from one branch. `keys` and `tags` match strings on `keysInput.branch`, or on `main` when you leave it out. `stringIds` already belong to a branch, so they must all be on the same one; otherwise the request fails with `mixed_branches`.
+
+Every key in `keys` must be a visible string in the project's files on that branch. If any is not, the request fails with `400 unknown_keys` and creates nothing; `details.keys` lists the missing ones, at most 50. A selection by `tags` or `stringIds` that matches nothing fails with `no_strings_matched`.
+
+```bash
+curl --fail-with-body -X POST "https://public-api.hyperlocalise.com/v1/jobs" \
+  -H "x-api-key: $HYPERLOCALISE_API_KEY" \
+  -H "content-type: application/json" \
+  -H "idempotency-key: request-1042-fr" \
+  -d '{
+    "type": "keys",
+    "projectId": "'$PROJECT_ID'",
+    "title": "REQ-1042 Futures page",
+    "dueAt": "2026-12-01T09:00:00Z",
+    "keysInput": { "sourceLocale": "en", "targetLocales": ["fr"], "tags": ["req-1042"] }
+  }'
+```
+
+The body and errors match `POST /api/v1/jobs` on the [Files and jobs API](/platform/api#create-a-job), and Idempotency-Key values are shared between the two. A `string` job, or a `file` job without a `step`, is AI translation: it starts as `queued` and runs, as it does on the Files and jobs API. Follow it with `GET /v1/jobs/{jobId}` until its status is `succeeded` or `failed`.
+
+## Key jobs after creation
+
+Create a key job with `POST https://hyperlocalise.com/api/v1/jobs` and `type: "keys"`, then use the public API to inspect and adjust it while the job is open.
+
+### List and change membership
+
+```bash
+# Strings in the job (hidden strings included)
+curl --fail-with-body \
+  "https://public-api.hyperlocalise.com/v1/jobs/$JOB_ID/strings?limit=50" \
+  -H "x-api-key: $HYPERLOCALISE_API_KEY"
+```
+
+Add visible strings (hidden strings, strings in no file and strings on another branch are skipped):
+
+```bash
+curl --fail-with-body \
+  -X POST "https://public-api.hyperlocalise.com/v1/jobs/$JOB_ID/strings" \
+  -H "x-api-key: $HYPERLOCALISE_API_KEY" \
+  -H "content-type: application/json" \
+  -d '{ "tags": ["release-7"] }'
+```
+
+In a job for people, a string that another unfinished job of the same step and language already holds is refused with `409 strings_in_active_task`, and so is a language added to the job. `details.jobIds` names the jobs in the way.
+
+Remove strings with `DELETE` on the same path and a selection body. A job must keep at least one string.
+
+### Locales and progress
+
+```bash
+curl --fail-with-body \
+  "https://public-api.hyperlocalise.com/v1/jobs/$JOB_ID/locales" \
+  -H "x-api-key: $HYPERLOCALISE_API_KEY"
+```
+
+Each locale row includes total, translated, approved, and needs-review counts over the job's visible strings. Progress is computed when you ask; sending a translation back to review lowers counts immediately.
+
+Add or remove target languages with `POST /v1/jobs/{jobId}/locales` and `DELETE /v1/jobs/{jobId}/locales/{locale}` while the job is open. Patch title, description, due date, or owner with `PATCH /v1/jobs/{jobId}`.
+
+### Update many jobs at once
+
+`POST /v1/jobs/bulk-update` applies one change to up to 100 jobs, such as moving every job of a request to a new due date:
+
+```bash
+curl --fail-with-body \
+  -X POST "https://public-api.hyperlocalise.com/v1/jobs/bulk-update" \
+  -H "x-api-key: $HYPERLOCALISE_API_KEY" \
+  -H "content-type: application/json" \
+  -d '{
+    "jobIds": ["'$JOB_ID_1'", "'$JOB_ID_2'"],
+    "dueAt": "2026-12-01T09:00:00Z"
+  }'
+```
+
+It takes the same fields as `PATCH /v1/jobs/{jobId}` (`title`, `description`, `dueAt`, `ownerEmail`; `null` clears all but `title`) and returns `{ "jobs": [...] }` in request order. The update is all or nothing: if one job is missing, provider-backed, or cannot take the owner, no job changes and the error's `details.jobId` names that job. Each job still sends its own job-changed webhook.
+
+### Complete or cancel a job
+
+These work like **Mark done** and **Cancel** in the app. Both return `{ "job": ... }` with the new status, and each sends a job-changed webhook.
+
+```bash
+curl --fail-with-body -X POST "https://public-api.hyperlocalise.com/v1/jobs/$JOB_ID/complete" \
+  -H "x-api-key: $HYPERLOCALISE_API_KEY"
+```
+
+- `POST /v1/jobs/{jobId}/complete` moves an open proofread or post-edit job for people (`waiting_for_review`) to `succeeded`. Unfinished strings stay as they are. Reviewers, localization managers, and admins can complete any job. Anyone else can complete only jobs they own, and gets `403 not_task_assignee` for the rest. Jobs for an agent finish on their own.
+- `POST /v1/jobs/{jobId}/cancel` moves a `queued`, `running`, or `waiting_for_review` job to `cancelled` and stops it. A cancelled job can't be reopened. A job that comes after it keeps waiting: only a job marked done opens the next. Add `?cascade=true` to also cancel every unfinished job that comes after it, directly or through other jobs.
+
+A job that can't take the action, including a provider-backed job, returns `409 job_action_unavailable`.
+
+## Download source and translated files
+
+A job's `sourceFile.fileId` is its original upload, and a finished file job lists each translated file under `outputFiles` with its `fileId` and `locale`. Download any of them with `GET /v1/files/{fileId}/download` (needs `files:read`):
+
+```bash
+curl --fail-with-body -OJ "https://public-api.hyperlocalise.com/v1/files/$FILE_ID/download" \
+  -H "x-api-key: $HYPERLOCALISE_API_KEY"
+```
+
+The file comes back as an attachment with its stored name. To wait for a file job, poll `GET /v1/jobs/{jobId}` until `status` is `succeeded`, then download its `outputFiles`. Check `failedLocales` too: a job can succeed with some languages missing, and lists them there. If `followUpJobId` is set, that job is trying those languages again; poll it the same way.
+
+To get a source file in one language with its current translations, whether or not a job ran, use `GET /v1/projects/{projectId}/translations/download?sourcePath=...&locale=...` (needs `files:read`). The file keeps its own format, nesting and key order. Strings without a translation keep their source text. A file that cannot be written in its own format, for example because its source file was never uploaded, returns `422 translation_file_unavailable`:
+
+```bash
+curl --fail-with-body -OJ -G "https://public-api.hyperlocalise.com/v1/projects/$PROJECT_ID/translations/download" \
+  --data-urlencode "sourcePath=locales/en.json" --data-urlencode "locale=fr" \
+  -H "x-api-key: $HYPERLOCALISE_API_KEY"
+```
+
+Add `branch`, `approvedOnly=true`, `skipUntranslatedStrings=true` (JSON, JSONC and YAML) or `skipUntranslatedFiles=true` to change what is exported. To export many files and languages as one zip, start a build with `POST /v1/projects/{projectId}/translations/builds`. To load translations you already have, upload them with `POST /v1/projects/{projectId}/translations/imports`. See [Files and jobs](/platform/api#build-a-zip-of-many-files-and-languages).
+
+## Related editor behavior
+
+Tags, design links, screenshots, and key jobs mirror the [Content Editor](/platform/cat) and [Jobs](/platform/translation/jobs) UI. For source-text edits through the API, see [Update source content safely](/platform/guides/update-source-content).
+
+## Next
+
+- [Choose an API](/platform/developers/api-overview)
+- [Files and jobs](/platform/api)
+- [Projects and Queries](/platform/developers/projects-and-queries)

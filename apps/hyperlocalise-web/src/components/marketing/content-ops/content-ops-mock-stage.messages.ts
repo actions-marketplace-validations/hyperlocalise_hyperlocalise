@@ -26,6 +26,21 @@ export const contentOpsMockStageMessages = defineMessages({
     description: "Accessible label for resuming content ops tab autoplay",
   },
 
+  mockFooterGlossary: {
+    defaultMessage: "Glossary guidance",
+    id: "w7J+PHlma7",
+    description: "Label for the glossary guidance button in the app shell footer",
+  },
+  mockFooterQueries: {
+    defaultMessage: "Queries",
+    id: "Y1cFr7sG1J",
+    description: "Label for the Queries button in the app shell footer",
+  },
+  mockFooterSupport: {
+    defaultMessage: "Support",
+    id: "VvLbwcYPHK",
+    description: "Label for the support email button in the app shell footer",
+  },
   mockWorkspaceName: {
     defaultMessage: "Acme Corp",
     id: "ZpIy+48cVo",
@@ -37,8 +52,8 @@ export const contentOpsMockStageMessages = defineMessages({
     description: "Sidebar nav label in marketing app shell mock",
   },
   mockNavIssues: {
-    defaultMessage: "Issues",
-    id: "dyxy90ZIN1",
+    defaultMessage: "Queries",
+    id: "UznHMJ+o+o",
     description: "Sidebar nav label in marketing app shell mock",
   },
   mockNavDashboard: {
@@ -67,8 +82,8 @@ export const contentOpsMockStageMessages = defineMessages({
     description: "Header breadcrumb in marketing app shell mock for inbox triage",
   },
   mockBreadcrumbIssues: {
-    defaultMessage: "Acme · Issues",
-    id: "yqDgUgDi10",
+    defaultMessage: "Acme · Queries",
+    id: "pmPB2F7F47",
     description: "Header breadcrumb in marketing app shell mock",
   },
   mockBreadcrumbCampaign: {
@@ -77,18 +92,13 @@ export const contentOpsMockStageMessages = defineMessages({
     description: "Header breadcrumb in marketing app shell mock",
   },
   mockBreadcrumbSeo: {
-    defaultMessage: "Acme · SEO blog run",
-    id: "Iu1s0Q/uDs",
+    defaultMessage: "Acme · Multilingual blog workflow",
+    id: "k5tXS6aCpT",
     description: "Header breadcrumb in marketing app shell mock",
   },
   mockBreadcrumbBrand: {
     defaultMessage: "Acme · Brand review",
     id: "nn0iMJAwx4",
-    description: "Header breadcrumb in marketing app shell mock",
-  },
-  mockBreadcrumbWorkflow: {
-    defaultMessage: "Acme · Workflows",
-    id: "O8WdOBz8MN",
     description: "Header breadcrumb in marketing app shell mock",
   },
   mockBreadcrumbEditor: {
@@ -132,14 +142,9 @@ export const contentOpsMockStageMessages = defineMessages({
     id: "Cef/Y5xN6Q",
     description: "Content ops mock tab label for brand governance",
   },
-  tabBriefToPublish: {
-    defaultMessage: "Automate brief to publish",
-    id: "h/nQhr+VQ1",
-    description: "Content ops mock tab label for brief-to-publish workflow",
-  },
   tabEditor: {
-    defaultMessage: "Editor",
-    id: "rQDAKZnTf9",
+    defaultMessage: "Content Studio",
+    id: "B5P0vwqbH1",
     description: "Content ops mock tab label for the CAT file content editor",
   },
 
@@ -164,9 +169,50 @@ export const contentOpsMockStageMessages = defineMessages({
     description: "Editor mock use case pill for TM, context, and AI suggestions",
   },
   editorIssuesPanelTitle: {
-    defaultMessage: "Issues · this string",
-    id: "ncf9XHFPKV",
-    description: "Title on the editor mock issues overlay",
+    defaultMessage: "Queries · this string",
+    id: "g1U3NC/CnC",
+    description: "Title on the editor mock Queries overlay",
+  },
+  editorGlossaryPanelTitle: {
+    defaultMessage: "Glossary guidance",
+    id: "WtFmZHHKpF",
+    description: "Title on the editor mock glossary footer panel",
+  },
+  editorGlossaryPreferredTerm: {
+    defaultMessage: "Daylight",
+    id: "Yo96f8fXbJ",
+    description: "Preferred glossary term in editor mock footer panel",
+  },
+  editorGlossaryPreferredNote: {
+    defaultMessage: "Preferred · keep in every language",
+    id: "KHhslFYk0s",
+    description: "Note for preferred glossary term in editor mock footer panel",
+  },
+  editorGlossaryNotRecommendedTerm: {
+    defaultMessage: "Launch globally",
+    id: "N/7JtE/mmo",
+    description: "Not recommended glossary term in editor mock footer panel",
+  },
+  editorGlossaryNotRecommendedNote: {
+    defaultMessage: "Not recommended · use approved market phrase",
+    id: "vsGtnGOHlx",
+    description: "Note for not recommended glossary term in editor mock footer panel",
+  },
+  editorChatSuggestion: {
+    defaultMessage: "Does this French headline match our voice?",
+    id: "lJreXyrXC1",
+    description: "Suggested prompt in editor mock chat footer panel",
+  },
+  editorChatAnswer: {
+    defaultMessage:
+      "Yes. Keep it direct and confident. The approved FR launch copy uses active verbs and avoids literal calques from English.",
+    id: "Ah0+WgnY38",
+    description: "Assistant reply in editor mock chat footer panel",
+  },
+  editorFooterPanelClose: {
+    defaultMessage: "Close panel",
+    id: "VgCemC5cLg",
+    description: "Accessible label for closing an editor mock footer panel",
   },
   editorHighlightEditor: {
     defaultMessage: "File editor",
@@ -334,9 +380,9 @@ export const contentOpsMockStageMessages = defineMessages({
   },
 
   issuesTitle: {
-    defaultMessage: "Issues · acme workspace",
-    id: "rugkgwDED8",
-    description: "Issues panel title in content ops mock",
+    defaultMessage: "Queries · acme workspace",
+    id: "svxgBhLpnH",
+    description: "Queries panel title in content ops mock",
   },
   inboxTitle: {
     defaultMessage: "Inbox",
@@ -404,6 +450,16 @@ export const contentOpsMockStageMessages = defineMessages({
     id: "wHFmp4/+wj",
     description: "Inbox issue detail source label in content ops mock",
   },
+  inboxIssueCommentAuthor: {
+    defaultMessage: "Mina Chen",
+    id: "urSbyPXHeu",
+    description: "Inbox issue comment author in content ops mock",
+  },
+  inboxIssueComment: {
+    defaultMessage: "The FR payment button still overflows the 32-character limit on mobile.",
+    id: "5hFx7hW2gZ",
+    description: "Inbox issue comment body in content ops mock",
+  },
   inboxAssistantTitle: {
     defaultMessage: "Hyperlocalise Agent",
     id: "EeV19O9AuX",
@@ -416,8 +472,8 @@ export const contentOpsMockStageMessages = defineMessages({
   },
   inboxAssistantDeCtaAnswer: {
     defaultMessage:
-      'Off-brand for checkout — too formal. Use a short verb CTA like "Jetzt starten" (max 24 characters).',
-    id: "fOCWpBnaX6",
+      'Off-brand for checkout: too formal. Use a short verb CTA like "Jetzt starten" (max 24 characters).',
+    id: "6ze/fQtzix",
     description: "Inbox assistant answer in content ops mock",
   },
   inboxAssistantWeb2Question: {
@@ -438,8 +494,8 @@ export const contentOpsMockStageMessages = defineMessages({
   },
   inboxAssistantGlossaryAnswer: {
     defaultMessage:
-      'Yes — glossary rule "Product names: never translate" applies. Flag MOB-1 and link the onboarding strings.',
-    id: "SS1sIH3qu1",
+      'Yes. Glossary rule "Product names: never translate" applies. Flag MOB-1 and link the onboarding strings.',
+    id: "Yv+8bUdEJ6",
     description: "Inbox assistant glossary answer in content ops mock",
   },
   issuesSummary: {
@@ -611,6 +667,11 @@ export const contentOpsMockStageMessages = defineMessages({
     id: "O/4w7DJ8Jn",
     description: "Empty state subtitle in brand chat mock",
   },
+  brandSuggestionCta: {
+    defaultMessage: "Review this German CTA",
+    id: "6fJrfRBNdK",
+    description: "Suggestion chip that starts the brand chat mock",
+  },
   brandContextPill: {
     defaultMessage: "Brand voice guide",
     id: "ngwhjoKY67",
@@ -653,8 +714,8 @@ export const contentOpsMockStageMessages = defineMessages({
     description: "Verdict section in brand chat answer",
   },
   brandVerdictBody: {
-    defaultMessage: "Off-brand — too formal and jargon-heavy for DE checkout.",
-    id: "I/IBBrTtGZ",
+    defaultMessage: "Off-brand: too formal and jargon-heavy for DE checkout.",
+    id: "whWme5J+LJ",
     description: "Verdict body in brand chat answer",
   },
   brandGuidelineLabel: {
@@ -689,8 +750,8 @@ export const contentOpsMockStageMessages = defineMessages({
   },
 
   flowTitle: {
-    defaultMessage: "Brief to publish · workflow",
-    id: "+TDSJ1bdrZ",
+    defaultMessage: "Multilingual blog · workflow",
+    id: "7DodroC7Kp",
     description: "Flow panel title",
   },
   flowNodeKindTrigger: {
@@ -704,9 +765,10 @@ export const contentOpsMockStageMessages = defineMessages({
     description: "Workflow node type label for actions in content ops flow mock",
   },
   flowBriefDescription: {
-    defaultMessage: "From approved brief to CMS publish across every market.",
-    id: "M4wiL9knTM",
-    description: "Workflow description for brief-to-publish template in content ops mock",
+    defaultMessage:
+      "On schedule, research keywords, draft content, localise, review, then notify Slack and publish to CMS.",
+    id: "zVfLTcACWy",
+    description: "Workflow description for multilingual blog template in content ops mock",
   },
   flowCampaignDescription: {
     defaultMessage: "Launch copy to staging and notify the team when review clears.",
@@ -734,9 +796,9 @@ export const contentOpsMockStageMessages = defineMessages({
     description: "Flow template pill for SEO blog",
   },
   flowTemplateBrief: {
-    defaultMessage: "Brief to publish",
-    id: "Unt4qWzIK1",
-    description: "Flow template pill for brief to publish",
+    defaultMessage: "Multilingual blog",
+    id: "1rvztL9O9G",
+    description: "Flow template pill for multilingual blog publishing",
   },
   flowNodeBrief: {
     defaultMessage: "GTM brief",
@@ -773,6 +835,11 @@ export const contentOpsMockStageMessages = defineMessages({
     id: "3wOLsPOjf5",
     description: "Flow node label",
   },
+  flowNodeCreateContent: {
+    defaultMessage: "Create content draft",
+    id: "B5M7/Y7enl",
+    description: "Flow node label for content creation in brief-to-publish workflow",
+  },
   flowNodeDraft: {
     defaultMessage: "CMS draft",
     id: "DN35BCM/UE",
@@ -790,10 +857,4 @@ export const contentOpsMockStageMessages = defineMessages({
   },
 });
 
-export type ContentOpsMockTabId =
-  | "triage"
-  | "campaign"
-  | "seo-blog"
-  | "brand"
-  | "brief-to-publish"
-  | "editor";
+export type ContentOpsMockTabId = "triage" | "campaign" | "seo-blog" | "brand" | "editor";

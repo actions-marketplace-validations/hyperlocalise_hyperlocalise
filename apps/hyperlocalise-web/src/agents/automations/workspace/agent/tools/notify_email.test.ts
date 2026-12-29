@@ -12,7 +12,7 @@
  */
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-import { err, ok } from "@/lib/primitives/result/results";
+import { ok } from "@/lib/primitives/result/results";
 import type {
   WorkspaceAutomationRecord,
   WorkspaceAutomationRunRecord,
@@ -23,7 +23,6 @@ import { createNotifyEmailTool } from "./notify_email";
 
 const mocks = vi.hoisted(() => ({
   runWorkspaceAutomationEmailNotificationTool: vi.fn(),
-  buildOrchestratorRunSummaryMessage: vi.fn(),
 }));
 
 vi.mock("@/lib/agents/workspace-automation/notification-tools", () => ({
@@ -31,9 +30,14 @@ vi.mock("@/lib/agents/workspace-automation/notification-tools", () => ({
     mocks.runWorkspaceAutomationEmailNotificationTool(...args),
 }));
 
-vi.mock("../summary-message", () => ({
-  buildOrchestratorRunSummaryMessage: (...args: unknown[]) =>
-    mocks.buildOrchestratorRunSummaryMessage(...args),
+vi.mock("../run-message-context", () => ({
+  loadRunMessageContext: async () => ({
+    workspaceName: "Acme",
+    automationUrl: "https://app.example.com/org/acme/automations/automation-1",
+    projectName: null,
+    sourceFilename: null,
+  }),
+  publicAppOrigin: () => "https://app.example.com",
 }));
 
 function session(
@@ -57,9 +61,15 @@ function session(
     },
     repositoryTarget: { kind: "none" },
     toolConfig: overrides.toolConfig ?? {
-      email: { enabled: true, recipients: ["ops@example.com", "l10n@example.com"] },
+      email: {
+        enabled: true,
+        provider: "resend",
+        workosUserId: "user_workos_1",
+        from: "notifications@example.com",
+        recipients: ["ops@example.com", "l10n@example.com"],
+      },
     },
-    model: "openai/gpt-5.6-luna",
+    model: "openai/gpt-6-luna",
     configVersion: 1,
     nextRunAt: null,
     createdAt: new Date().toISOString(),
@@ -101,7 +111,6 @@ const toolOptions = { toolCallId: "call-1", messages: [], context: {} };
 describe("createNotifyEmailTool", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mocks.buildOrchestratorRunSummaryMessage.mockReturnValue("**Localisation digest** SUCCEEDED");
     mocks.runWorkspaceAutomationEmailNotificationTool.mockResolvedValue(ok(undefined));
   });
 
@@ -113,7 +122,15 @@ describe("createNotifyEmailTool", () => {
     await expect(
       createNotifyEmailTool(
         session({
-          toolConfig: { email: { enabled: false, recipients: ["ops@example.com"] } },
+          toolConfig: {
+            email: {
+              enabled: false,
+              provider: "resend",
+              workosUserId: "user_workos_1",
+              from: "notifications@example.com",
+              recipients: ["ops@example.com"],
+            },
+          },
         }),
       ).execute!({}, toolOptions),
     ).rejects.toThrow("email_not_configured");
@@ -121,7 +138,15 @@ describe("createNotifyEmailTool", () => {
     await expect(
       createNotifyEmailTool(
         session({
-          toolConfig: { email: { enabled: true, recipients: [] } },
+          toolConfig: {
+            email: {
+              enabled: true,
+              provider: "resend",
+              workosUserId: "user_workos_1",
+              from: "notifications@example.com",
+              recipients: [],
+            },
+          },
         }),
       ).execute!({}, toolOptions),
     ).rejects.toThrow("email_not_configured");
@@ -136,11 +161,16 @@ describe("createNotifyEmailTool", () => {
       toolOptions,
     );
 
-    expect(mocks.buildOrchestratorRunSummaryMessage).not.toHaveBeenCalled();
     expect(mocks.runWorkspaceAutomationEmailNotificationTool).toHaveBeenCalledWith({
+      organizationId: "org-1",
+      provider: "resend",
+      workosUserId: "user_workos_1",
+      from: "notifications@example.com",
       recipients: ["ops@example.com", "l10n@example.com"],
       subject: "Custom subject",
-      message: "Digest ready",
+      message:
+        "Digest ready\n\nOpen the automation: https://app.example.com/org/acme/automations/automation-1",
+      html: expect.stringContaining("Digest ready"),
     });
     expect(payload).toEqual({ sent: true, recipientCount: 2 });
     expect(current.stepResults.notify_email).toEqual(payload);
@@ -150,48 +180,16 @@ describe("createNotifyEmailTool", () => {
     const current = session({ terminalStatus: "succeeded", runStatus: "succeeded" });
     await createNotifyEmailTool(current).execute!({}, toolOptions);
 
-    expect(mocks.buildOrchestratorRunSummaryMessage).toHaveBeenCalledTimes(1);
     expect(mocks.runWorkspaceAutomationEmailNotificationTool).toHaveBeenCalledWith({
+      organizationId: "org-1",
+      provider: "resend",
+      workosUserId: "user_workos_1",
+      from: "notifications@example.com",
       recipients: ["ops@example.com", "l10n@example.com"],
-      subject: "Automation run succeeded: Localisation digest",
-      message: "**Localisation digest** SUCCEEDED",
+      subject: "Automation done: Localisation digest",
+      message:
+        "🟢 **Automation done:** Localisation digest\n\nOpen the automation: https://app.example.com/org/acme/automations/automation-1",
+      html: expect.stringContaining("Automation done"),
     });
-  });
-
-  it("uses the run status in the default subject when terminalStatus is unset", async () => {
-    await createNotifyEmailTool(session({ runStatus: "failed" })).execute!(
-      { message: "Run failed" },
-      toolOptions,
-    );
-
-    expect(mocks.runWorkspaceAutomationEmailNotificationTool).toHaveBeenCalledWith(
-      expect.objectContaining({
-        subject: "Automation run failed: Localisation digest",
-        message: "Run failed",
-      }),
-    );
-  });
-
-  it("maps email send failures into a non-throwing step result", async () => {
-    mocks.runWorkspaceAutomationEmailNotificationTool.mockResolvedValue(
-      err({
-        code: "email_send_failed",
-        message: "Resend unavailable",
-      }),
-    );
-
-    const current = session();
-    const payload = await createNotifyEmailTool(current).execute!(
-      { message: "Fail soft" },
-      toolOptions,
-    );
-
-    expect(payload).toEqual({
-      sent: false,
-      recipientCount: 2,
-      code: "email_send_failed",
-      message: "Resend unavailable",
-    });
-    expect(current.stepResults.notify_email).toEqual(payload);
   });
 });

@@ -1,0 +1,120 @@
+---
+title: "Improve translation quality"
+description: "Diagnose terminology, style, placeholder, and translation-memory problems."
+---
+
+Fix the affected translation, then improve the resource or instruction that caused the problem. A successful generation job does not establish that the wording is ready for publication.
+
+| Symptom | What to inspect |
+| --- | --- |
+| Wrong product term | Glossary term, locale, project link, and forbidden alternatives. |
+| Wrong tone or regional wording | Guideline audience, market, examples, and contradictory instructions. |
+| Repeated outdated phrase | Translation-memory source/target pair and its suitability for the current context. |
+| Broken variables or plurals | Exact placeholder names, ICU syntax, and unused plural cases. |
+| Broken inline tags | Export the filtered queue, repair tags in the bilingual file, then re-import it on a native project. |
+| Text is too long | Length checks and the actual destination layout. |
+| Old approved wording survives generation | Source meaning changes and the existing approval. |
+
+## Correct and verify
+
+1. Open the affected segment in the [Content Editor](/platform/cat).
+2. Compare the source, target, glossary hits, and memory suggestions.
+3. Correct the target and resolve visible checks.
+4. Approve with an authorized reviewer.
+5. Search for other affected occurrences, or [merge identical strings](/platform/translation/merge-strings) when the same source should share the corrected wording.
+
+A glossary is for terms; a guideline is for instructions; a translation memory is for reusable sentence pairs. Use the appropriate [language resource](/platform/knowledge) rather than placing every rule in one document.
+
+## Project QA
+
+For every check and its default severity, see the [QA checks reference](/platform/translation/qa-checks).
+
+On a native project, open **QA**, then **Check settings**. Turn on **Guidelines**, set **Warning** or **Error**, and **Save check settings**. Run a scan manually or turn on the daily scan.
+
+With **Guidelines** on, each scan checks stored translations against your [guideline documents](/platform/knowledge/guidelines) and saves each issue as a finding. Empty or whitespace-only targets are skipped. Warnings do not block saving in the editor. An error blocks saving only after the editor has already reported it.
+
+Each classified segment counts toward your plan's weekly guideline check allowance. A cache hit is not billed. Scans save a short warning for each flagged segment. Choose **Explain** on a row to load the cited passage, reason, and optional replacement; explaining spends AI credit. If the allowance runs out, a translation is too long to check, or a batch cannot be reached, the scan still finishes its other checks, keeps guideline findings it already saved, and leaves older guideline findings in place. The run notes that guideline checks were incomplete, so a clean guideline count is not a full recheck.
+
+### Quality score
+
+A quality score turns a scan's findings into one number per language, so you can set a pass mark instead of reading every finding. The score follows [MQM](https://themqm.org) (Multidimensional Quality Metrics) 2.0, the industry standard for translation quality: every finding is an error with a type and a severity, and each error costs points per source word.
+
+In **Check settings**, open the **Quality score** tab, turn on **Score scans**, and set the **Pass threshold** (95 by default).
+
+#### Severities
+
+| Severity | Meaning | Default points |
+| --- | --- | --- |
+| **Neutral** | Worth noting, such as a preference. | 0 |
+| **Minor** | The meaning is intact; a reader would barely notice. | 1 |
+| **Major** | A reader would notice, stumble or misunderstand. | 5 |
+| **Critical** | Could cause harm or legal exposure, or makes the text unusable. Fails the language. | 25 |
+
+Under **Points per issue**, change the points to match a scorecard you already use.
+
+#### Error types
+
+| Error type | What it covers |
+| --- | --- |
+| **Accuracy** | The meaning differs from the source: mistranslated, added, omitted or left untranslated. |
+| **Terminology** | A term is wrong, or differs from the glossary or the rest of the text. |
+| **Language** | Grammar, spelling, punctuation or other rules of the target language. |
+| **Style** | Correct but awkward, unidiomatic, off-brand or in the wrong register. |
+| **Locale format** | Dates, numbers, currency, units, addresses or phone numbers in the wrong format. |
+| **Audience fit** | Offensive, culturally inappropriate or unsuitable for the intended readers. |
+| **Design and markup** | Broken tags or placeholders, truncated or overflowing text, broken links. |
+
+Each type has MQM's subcategories, such as **Omission** under Accuracy or **Register or tone** under Style. Under **Weight by error type**, an error's points are multiplied by its type's weight: set 2 to count accuracy double, or 0 to ignore a type.
+
+#### How findings are classified
+
+- Each automatic check reports in a fixed error type, for example glossary checks in Terminology and placeholder checks in Design and markup.
+- A warning counts as minor and an error as major, except overlong strings, which count as minor. To change this, choose a check's severity on the **Checks** tab.
+- The **Estimated quality** check reviews each segment the way an MQM reviewer would, and marks each error's words with a type and severity. See [Quality estimate](#quality-estimate).
+- The same error repeated across strings is charged once. Missing translations cost no points: they show how complete a language is, not how good it is.
+
+#### The score
+
+A language scores `100 × (1 − weighted points ÷ source words)`, floored at 0. It passes when it reaches the threshold and has no critical error. For example, 1,000 source words with 2 major and 4 minor errors score 98.6, which passes at 95. [Run QA](/platform/visual-workflows#check-translations-with-qa) workflow steps pass or fail on this score.
+
+Source words are counted with the project's source language. Chinese, Japanese, Thai, Lao, Khmer and Burmese, written without spaces, are counted by word, not by sentence.
+
+#### Review the score
+
+- **Mark an error the checks missed.** In the editor's **Quality review** section, choose **Mark an error**, select the words in the translation (or leave it as the whole segment), and pick the error type, severity, optional detail and comment. The error counts in the latest scan's score.
+- **Reclassify a finding.** Choose **Change type or severity** on a finding. **Back to check default** undoes it.
+- **Read the results.** The project **QA** overview shows the score per language, **Errors by severity**, and **Penalty points by error type**. **Export scorecard** downloads the scan's scorecard as a CSV file, with penalty points and findings per 1,000 words for each language so scans of different sizes compare.
+
+Marking, reclassifying, ignoring or reopening a finding updates the latest scan's score at once. Changing points, weights or the threshold applies from the next scan.
+
+### Quality estimate
+
+The **Estimated quality** check has AI score every translated segment from 0 to 100 for how ready it is to publish without edits, with a one-line reason. Turn it on in **Check settings** and set its severity. Segments scored below the **Estimate threshold** (70 by default) become findings, so they count toward the quality score and can send work to review.
+
+A scan only re-scores a segment when its source text, translation or content domain changed; unchanged segments keep their earlier score. Empty translations and very long segments are not scored. Estimates use AI credit. A scan checks that you have some left before it scores new or changed segments; without it, the scan keeps earlier estimates and asks AI nothing. If your workspace uses its own model key for **Proofreading**, that model still scores them. If the estimator stops part-way, the scan keeps the estimates it made, leaves older estimate findings open, and notes that estimates were incomplete. The QA overview shows the average estimate and how many segments fell below the threshold.
+
+### Content domain
+
+Set **Content domain** to **Medical**, **Legal** or **Financial** for regulated content. The domain:
+
+- Tells the estimator which changes matter most, such as a dosage, a defined term or an amount, and to score them as severe.
+- Raises the lowest estimate threshold: 85 for medical and legal, 80 for financial.
+- Makes every [Run QA](/platform/visual-workflows#check-translations-with-qa) workflow step report that the work needs human review, whatever the score.
+
+### Review findings
+
+On the project **QA** page or workspace **QA** overview, open the findings table to work through results from the latest scans.
+
+1. Use filters for check type, severity, locale, and status.
+2. Select **Open editor** on a row to fix the string in context.
+3. For an open **Guidelines** finding, choose **Explain** when you need the full reasoning before you change the translation.
+4. Select one or more rows, then **Ignore selected** and enter a reason when the finding is a false positive or accepted deviation. **Undo** on an ignored row reopens it.
+5. Select rows and **Create issues** to open Board items linked to the findings, or **Send to Linear** to file up to 25 findings at once [in a Linear team](/platform/connections/linear#file-qa-findings-in-linear), or **Send to Jira** to file them [in a Jira project](/platform/connections/jira#file-qa-findings-in-jira).
+
+Reviewers, localization managers, and admins can ignore findings and create issues. Translators can read findings and use **Explain** where it is shown. Filing Linear or Jira issues requires the same approve permission as ignoring findings.
+
+## Test the improvement
+
+Run a small representative translation request with the updated resources and review its output. Updating resources does not retroactively rewrite existing translations. Include ambiguous wording, plural messages, and short labels in the sample when those caused the original issue.
+
+For concrete placeholder examples, see [ICU troubleshooting](/cli/troubleshooting/icu-placeholders). For Unreal Engine tags in gettext `.po` files, see [Unreal Engine rich text in gettext PO](/cli/reference/formats/gettext#unreal-engine-rich-text). To repair tags in an exported bilingual file and bring the targets back, see [Review translations](/platform/cat#import-a-bilingual-file). For a review process across many files, see [Prepare a review handoff](/platform/guides/review-handoff).

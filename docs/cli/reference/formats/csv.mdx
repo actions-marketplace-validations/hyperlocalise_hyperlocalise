@@ -1,0 +1,106 @@
+---
+title: "Translate CSV localization files with Hyperlocalise"
+sidebarTitle: "CSV"
+description: "Translate CSV localization files with Hyperlocalise CLI, either as key-value pairs or as tables with one column per locale."
+---
+
+CSV catalogs exchange messages in rows and columns. Column structure determines which content Hyperlocalise treats as keys and translation values; use the source layout below before translating an existing spreadsheet export.
+
+Supported extensions: `.csv`.
+
+## Source file
+
+Save this example as `locales/en-US/messages.csv`.
+
+```csv
+key,value
+home.title,Welcome
+home.greeting,"Hello, {name}!"
+```
+
+## Configure your files
+
+Use this `i18n.yml` for the example, or add its file mapping to your existing bucket.
+See [path templates](/cli/configuration/path-templates) for other layouts.
+
+```yaml
+locales:
+    source: en-US
+    targets:
+        - es-ES
+
+buckets:
+    messages:
+        files:
+            - from: locales/en-US/messages.csv
+              to: locales/{{target}}/messages.csv
+
+llm:
+    profiles:
+        default:
+            provider: openai
+            model: gpt-5.2
+```
+
+## Translate
+
+[Install the CLI](/cli/getting-started/install) and set `OPENAI_API_KEY` in your
+project's `.env.local` or shell. You can also configure another
+[AI provider](/cli/providers/overview).
+
+```bash
+hyperlocalise run --dry-run
+hyperlocalise run
+```
+
+The dry run previews the work. The second command writes translations to the
+configured target path and updates the lockfile.
+
+## Behavior and limitations
+
+- The example uses a header row with `key` and `value`. CSV quoting handles commas and multiline values.
+
+- Locale-column layouts are also supported. Source and target locales select the corresponding columns.
+
+- Tables exported from Unity's Localization package work as they are. See [Unity string tables](#unity-string-tables).
+
+- Existing rows retain their order; newly appended keys are sorted. CSV quoting and line endings may be normalized.
+
+- This page covers translation files. For `status --output csv`, see [Command output](/cli/reference/output-formats).
+
+## Unity string tables
+
+Unity's Localization package exports a String Table Collection as one CSV with a
+column for each language:
+
+```csv
+Key,Id,Shared Comments,English(en),French(fr)
+shop.items,1001,Shown in the shop,"{0:plural:{} item|{} items}",
+```
+
+- The language comes from the code in the column's name. `en-US` reads
+  `English(en)` when the table has no column for `en-US`.
+- `Shared Comments` and the language's own `Comments` column are the string's
+  context. `Id` is kept and never translated.
+- Translations go into the target language's column. If the table has none, a
+  column such as `fr(fr)` is added. Unity reads only the columns it knows, so add
+  the language in Unity before you export.
+- A table without a column for the source language is refused.
+
+Text in Unity's Smart String syntax is checked as well. A translation must keep
+arguments such as `{0}`, and choices such as `{g:choose(male|female):He|She}`. It
+needs as many plural forms as Unity asks for in its language, such as two in
+French, three in Polish and one in Japanese. With fewer, the text fails in the
+game.
+
+## Next steps
+
+- [Check translations](/cli/commands/check) before committing generated files.
+- [Local translation workflow](/cli/workflows/local-generation) explains repeat runs.
+- [Browse all file formats](/cli/reference/formats/overview).
+
+## Related formats
+
+- [TSV localization](/cli/reference/formats/tsv)
+- [JSON localization](/cli/reference/formats/json)
+- [gettext PO](/cli/reference/formats/gettext)

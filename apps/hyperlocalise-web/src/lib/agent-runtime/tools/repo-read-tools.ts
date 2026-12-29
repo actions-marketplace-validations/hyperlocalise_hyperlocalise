@@ -19,7 +19,7 @@ import { normalizeJsonc } from "@/lib/i18n/parse-jsonc-config";
 import { err, isErr, ok, type Result } from "@/lib/primitives/result/results";
 
 import { DEFAULT_MAX_OUTPUT_BYTES, redact, truncate } from "./workspace/redact";
-import type { RepoToolContext } from "./workspace/types";
+import { REPO_BASH_TIMEOUT_EXIT_CODE, type RepoToolContext } from "./workspace/types";
 import {
   bindGitClone,
   resolveGitCloneRoot,
@@ -252,7 +252,7 @@ type GitHistoryInput = {
 export function createGitHistoryTool(ctx: RepoToolContext) {
   return tool({
     description:
-      "Inspect read-only git history for repository localization source content. Runs git from the clone root (auto-detects a nested clone directory) and strips a repo-name path prefix such as `repo/src/locales/en.json`. Use changedFiles for time-window discovery of changed source files, fileDiff for bounded patches of those files, entryLog for commits touching a key/source string, and blame only for current-line provenance. git diff exit 1 is success and returns the patch. When paths are omitted, discover source files from every tracked i18n.yml/i18n.jsonc/crowdin/phrase config in the repository (not only the repo root). If discovery is empty, find likely source locale files and call again with explicit paths — do not stop at empty discovery.",
+      "Inspect read-only git history for repository localization source content. Runs git from the clone root (auto-detects a nested clone directory) and strips a repo-name path prefix such as `repo/src/locales/en.json`. Use changedFiles for time-window discovery of changed source files, fileDiff for bounded patches of those files, entryLog for commits touching a key/source string, and blame only for current-line provenance. git diff exit 1 is success and returns the patch. When paths are omitted, discover source files from every tracked i18n.yml/i18n.jsonc/crowdin/phrase config in the repository (not only the repo root). If discovery is empty, find likely source locale files and call again with explicit paths. Do not stop at empty discovery.",
     inputSchema: z.object({
       mode: z.enum(GIT_HISTORY_MODES).describe("Git history lookup mode."),
       paths: z
@@ -1142,6 +1142,14 @@ export function createRunHyperlocaliseCliTool(ctx: RepoToolContext) {
       const commandArgs = commandArgsResult.value;
       const result = await ctx.bash.exec("hl", { args: commandArgs });
 
+      if (result.exitCode === REPO_BASH_TIMEOUT_EXIT_CODE) {
+        return {
+          success: false,
+          timedOut: true,
+          error: `hl ${subcommand} timed out and was stopped. Do not retry the same command; narrow it with --file, --locale, --group or --bucket, or report that the check could not complete.`,
+        };
+      }
+
       const redactedStdout = redact(result.stdout);
       const redactedStderr = redact(result.stderr);
 
@@ -1230,7 +1238,11 @@ export function buildHlArgs(input: {
     if (isErr(valueResult)) {
       return err(valueResult.error);
     }
-    args.push(a);
+    const confined = confinePossibleWorkspacePath(a, "arg");
+    if (isErr(confined)) {
+      return err(confined.error);
+    }
+    args.push(confined.value);
   }
 
   for (const f of input.boolFlags ?? []) {
@@ -1252,18 +1264,50 @@ export function buildHlArgs(input: {
     if (isErr(valueResult)) {
       return err(valueResult.error);
     }
-    let flagValue = v;
-    if (isConfigFlagName(k)) {
-      const normalizedConfig = normalizeWorkspacePath(v);
-      if (!normalizedConfig) {
-        return err({ code: "flag_value_escapes_workspace", name: k });
-      }
-      flagValue = normalizedConfig;
+    // --config always; other flags when the value looks like a filesystem path
+    // (--ignore=../x, --ignore=/tmp/x). Non-path values like format=json stay as-is.
+    const confined = isConfigFlagName(k)
+      ? confineWorkspacePathValue(v, k)
+      : confinePossibleWorkspacePath(v, k);
+    if (isErr(confined)) {
+      return err(confined.error);
     }
-    args.push("--" + k + "=" + flagValue);
+    args.push("--" + k + "=" + confined.value);
   }
 
   return ok(args);
+}
+
+/** Require a workspace-relative path (used for --config and path-shaped values). */
+function confineWorkspacePathValue(
+  value: string,
+  name: string,
+): Result<string, HyperlocaliseCliArgsError> {
+  const normalized = normalizeWorkspacePath(value);
+  if (!normalized) {
+    return err({ code: "flag_value_escapes_workspace", name });
+  }
+  return ok(normalized);
+}
+
+/**
+ * Confine values that look like filesystem paths. Leaves opaque tokens
+ * (format names, enums) unchanged so check/status flags keep working.
+ */
+function confinePossibleWorkspacePath(
+  value: string,
+  name: string,
+): Result<string, HyperlocaliseCliArgsError> {
+  const normalizedSlashes = value.replace(/\\/g, "/");
+  const isPathShaped =
+    normalizedSlashes.startsWith("/") ||
+    normalizedSlashes.includes("/") ||
+    normalizedSlashes === ".." ||
+    normalizedSlashes.startsWith("./");
+  if (!isPathShaped) {
+    return ok(value);
+  }
+  return confineWorkspacePathValue(value, name);
 }
 
 function validateFlag(name: string): Result<void, HyperlocaliseCliArgsError> {

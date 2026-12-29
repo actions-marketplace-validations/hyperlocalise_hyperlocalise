@@ -16,11 +16,13 @@ import {
   getVisibleTeamIds,
   hasOrganizationWideProjectAccess,
   ownedProjectWhere as teamOwnedProjectWhere,
+  resolveCallerProjectAccessLevel,
+  type ProjectAccessOptions,
 } from "@/api/auth/team-access";
+import { isWriteBackApproveAllowed } from "@/api/auth/capability-guards";
 import { and, eq } from "drizzle-orm";
 import { validationErrorResponse } from "@/api/errors";
 import {
-  badRequestResponse,
   forbiddenResponse as sharedForbiddenResponse,
   notFoundResponse,
   type JsonContext,
@@ -29,6 +31,7 @@ import type { ApiAuthContext } from "@/api/auth/workos";
 import { db, schema } from "@/lib/database/client";
 import { createLogger, serializeErrorForLog } from "@/lib/log";
 import { getTmsProviderConnection } from "@/lib/providers/jobs/tms-provider-live";
+import { grantScopeAllowsLocale } from "@/lib/projects/access/project-grant-policy";
 import { tmsProviderLiveErrorResponse } from "@/lib/providers/jobs/tms-provider-live-error-response";
 import {
   parseProviderProjectId,
@@ -65,14 +68,17 @@ export function projectNotFoundResponse(c: { json: JsonContext["json"] }) {
   return notFoundResponse(c, "project_not_found", "Project not found");
 }
 
-export function unsupportedProjectFileResponse(c: { json: JsonContext["json"] }, filename: string) {
-  return badRequestResponse(c, "unsupported_translation_source_file", "Unsupported source file", {
-    filename,
-  });
-}
-
 export function projectForbiddenResponse(c: { json: JsonContext["json"] }) {
   return sharedForbiddenResponse(c, "forbidden", "Insufficient permissions");
+}
+
+/** Confirming or locking exact memory matches skips review, so a job asks for it only from managers. */
+export function pretranslationApprovalForbiddenResponse(c: { json: JsonContext["json"] }) {
+  return sharedForbiddenResponse(
+    c,
+    "pretranslation_approval_forbidden",
+    "Only admins and localization managers can approve or lock exact TM matches",
+  );
 }
 
 export type ProjectResourceTarget =
@@ -239,12 +245,47 @@ export async function ownedProjectWhere(auth: ApiAuthContext, projectId: string)
   return teamOwnedProjectWhere(auth, projectId);
 }
 
-export async function getOwnedProject(auth: ApiAuthContext, projectId: string) {
-  return canAccessProject(auth, projectId);
+export async function getOwnedProject(
+  auth: ApiAuthContext,
+  projectId: string,
+  options?: ProjectAccessOptions,
+) {
+  return canAccessProject(auth, projectId, options);
 }
 
-export async function getOwnedProjectRecord(auth: ApiAuthContext, projectId: string) {
-  const accessibleProject = await canAccessProject(auth, projectId);
+/**
+ * Whether the caller may change translations in this language, in a project they already have
+ * access to. Someone there through a share, or in an owning team limited to some languages, may
+ * change those languages only. go-svc answers the same with `CanEditLocale`.
+ */
+export async function canEditProjectLocale(
+  auth: ApiAuthContext,
+  projectId: string,
+  targetLocale: string,
+) {
+  const level = await resolveCallerProjectAccessLevel(auth, projectId);
+  return level.kind === "full" || grantScopeAllowsLocale(level.scope, "edit", targetLocale);
+}
+
+/** Whether the caller may approve translations in this language. go-svc: `CanApproveLocale`. */
+export async function canApproveProjectLocale(
+  auth: ApiAuthContext,
+  projectId: string,
+  targetLocale: string,
+) {
+  if (!isWriteBackApproveAllowed(auth.membership.role)) {
+    return false;
+  }
+  const level = await resolveCallerProjectAccessLevel(auth, projectId);
+  return level.kind === "full" || grantScopeAllowsLocale(level.scope, "approve", targetLocale);
+}
+
+export async function getOwnedProjectRecord(
+  auth: ApiAuthContext,
+  projectId: string,
+  options?: ProjectAccessOptions,
+) {
+  const accessibleProject = await canAccessProject(auth, projectId, options);
   if (!accessibleProject) {
     return null;
   }

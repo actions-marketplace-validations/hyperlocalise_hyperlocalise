@@ -10,43 +10,58 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { Suspense } from "react";
-
-import { hasCapability } from "@/api/auth/policy";
-import { FeatureTeaserPage } from "@/components/feature-teaser/feature-teaser-page";
+import { canUseWorkspaceAutomationAssistant } from "@/lib/agents/workspace-automation-assistant-access";
+import { PlanFeaturePage } from "@/components/plan-feature-page/plan-feature-page";
+import { autumnFeatureIds } from "@/lib/billing/autumn-ids";
 import {
   evaluateWorkspaceFeatureFlags,
-  getWorkspaceFeatureFlagEnabled,
-  workspaceAutomationsFlag,
+  getAutumnWorkspaceBooleanFeatureEnabled,
 } from "@/lib/flags/workspace-flags";
 import { requireAppAuthContext } from "@/lib/workos/app-auth";
+import { generateAuthenticatedPageMetadata } from "@/lib/seo/authenticated-page-metadata";
 
 import { AutomationDetailPageContent } from "../../../../automations/_components/automation-detail-page-content";
 
-export default async function ProjectAutomationDetailPage({
+export async function generateMetadata({ params }: { params: Promise<{ lang: string }> }) {
+  return generateAuthenticatedPageMetadata(params, "projectAutomationDetail");
+}
+
+export default function ProjectAutomationDetailPage({
+  params,
+}: {
+  params: Promise<{ organizationSlug: string; projectId: string; automationId: string }>;
+}) {
+  return <ProjectAutomationDetailPageLoader params={params} />;
+}
+
+async function ProjectAutomationDetailPageLoader({
   params,
 }: {
   params: Promise<{ organizationSlug: string; projectId: string; automationId: string }>;
 }) {
   const { organizationSlug, projectId, automationId } = await params;
   const auth = await requireAppAuthContext({ organizationSlug });
-  const automationsEnabled = await getWorkspaceFeatureFlagEnabled(workspaceAutomationsFlag, auth);
+  const automationsEnabled = await getAutumnWorkspaceBooleanFeatureEnabled(
+    autumnFeatureIds.automations,
+    auth,
+  );
 
   if (!automationsEnabled) {
-    return <FeatureTeaserPage feature="automations" scope="project" />;
+    return <PlanFeaturePage feature="automations" organizationSlug={organizationSlug} />;
   }
 
-  const flags = await evaluateWorkspaceFeatureFlags(auth);
+  const [flags, assistantEnabled] = await Promise.all([
+    evaluateWorkspaceFeatureFlags(auth),
+    canUseWorkspaceAutomationAssistant(auth),
+  ]);
 
   return (
-    <Suspense fallback={null}>
-      <AutomationDetailPageContent
-        organizationSlug={organizationSlug}
-        projectId={projectId}
-        automationId={automationId}
-        knowledgeAvailable={flags.knowledge}
-        canUpdateKnowledgeMemory={hasCapability(auth.membership.role, "workspace:update")}
-      />
-    </Suspense>
+    <AutomationDetailPageContent
+      organizationSlug={organizationSlug}
+      projectId={projectId}
+      automationId={automationId}
+      knowledgeAvailable={flags.knowledge}
+      assistantEnabled={assistantEnabled}
+    />
   );
 }

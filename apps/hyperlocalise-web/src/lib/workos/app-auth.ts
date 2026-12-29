@@ -15,6 +15,11 @@ import { withAuth } from "@/lib/workos/server-auth";
 
 import type { OrganizationCapability } from "@/api/auth/policy";
 import { hasCapability } from "@/api/auth/policy";
+import {
+  VendorAccessDeniedError,
+  vendorHomePath,
+  workspaceHomePath,
+} from "@/api/auth/vendor-access";
 import type { ApiAuthContext } from "@/api/auth/workos";
 import {
   OrganizationSlugUnresolvableError,
@@ -35,9 +40,70 @@ type RequireAppAuthContextOptions = {
   organizationSlug?: string;
   ignoreStoredActiveOrganization?: boolean;
   staleOrganizationRedirectSearch?: string;
+  /**
+   * Only the pages opened to vendors pass true (`vendor-access.ts`). From any other page a
+   * vendor is sent to My jobs.
+   */
+  allowVendor?: boolean;
 };
 
-export async function requireAppAuthContext(options: RequireAppAuthContextOptions = {}) {
+export async function requireAppAuthContext(
+  options: RequireAppAuthContextOptions = {},
+): Promise<AppAuthContext> {
+  const result = await resolveAppAuthContext(options, false);
+  if (!result.auth) {
+    return redirectForMissingOrganizationAccess({
+      email: result.sessionUser.email,
+      workosUserId: result.sessionUser.id,
+      emailVerified: result.sessionUser.emailVerified,
+    });
+  }
+  return result.auth;
+}
+
+/**
+ * For the pages that let someone with no workspace in, the picker (to accept an
+ * invitation) and Create workspace: `auth` is null instead of a redirect, which would send
+ * them straight back to these pages.
+ */
+export async function getAppAuthContextAllowingNoWorkspace(
+  options: Omit<RequireAppAuthContextOptions, "organizationSlug"> = {},
+) {
+  // These pages are about the person, not a workspace, so a vendor may use them.
+  return resolveAppAuthContext({ ...options, allowVendor: true }, true);
+}
+
+/**
+ * Opens the workspace remembered in the cookie. Its slug may have changed since, which the
+ * person did not ask for by link, so the session's workspace, or their only one, opens instead.
+ */
+async function resolveStoredOrganization(
+  session: Awaited<ReturnType<typeof withAuth>>,
+  allowVendor?: boolean,
+) {
+  const organizationSlug = (await getStoredActiveOrganizationSlug()) ?? undefined;
+  try {
+    return await resolveApiAuthContextFromSession({ organizationSlug, session, allowVendor });
+  } catch (error) {
+    if (!(error instanceof OrganizationSlugUnresolvableError)) {
+      throw error;
+    }
+
+    const auth = await resolveApiAuthContextFromSession({ session, allowVendor });
+    const isCertain =
+      auth?.organizations.length === 1 ||
+      auth?.activeOrganization.workosOrganizationId === session.organizationId;
+    if (!isCertain) {
+      throw error;
+    }
+    return auth;
+  }
+}
+
+async function resolveAppAuthContext(
+  options: RequireAppAuthContextOptions,
+  allowNoWorkspace: boolean,
+): Promise<{ sessionUser: AppAuthContext["sessionUser"]; auth: AppAuthContext | null }> {
   const session = await withAuth({ ensureSignedIn: true });
 
   if (!session.user) {
@@ -48,26 +114,37 @@ export async function requireAppAuthContext(options: RequireAppAuthContextOption
 
   let auth: ApiAuthContext | null;
   try {
-    const shouldReadStoredOrganizationSlug =
-      !options.organizationSlug && !options.ignoreStoredActiveOrganization;
-    const storedOrganizationSlug = shouldReadStoredOrganizationSlug
-      ? ((await getStoredActiveOrganizationSlug()) ?? undefined)
-      : undefined;
-
-    auth = await resolveApiAuthContextFromSession({
-      organizationSlug: options.organizationSlug ?? storedOrganizationSlug,
-      session,
-    });
+    auth =
+      options.organizationSlug || options.ignoreStoredActiveOrganization
+        ? await resolveApiAuthContextFromSession({
+            organizationSlug: options.organizationSlug,
+            session,
+            allowVendor: options.allowVendor,
+          })
+        : await resolveStoredOrganization(session, options.allowVendor);
   } catch (error) {
     if (error instanceof StaleOrganizationSlugError) {
-      await setStoredActiveOrganizationSlug(error.currentSlug);
+      try {
+        await setStoredActiveOrganizationSlug(error.currentSlug);
+      } catch {
+        // Next.js throws when a cookie is set while a page renders. The redirect names the
+        // workspace, so it works without the cookie.
+      }
       redirect(
-        `/org/${error.currentSlug}/dashboard${options.staleOrganizationRedirectSearch ?? ""}`,
+        `${workspaceHomePath(error.currentSlug, error.inVendorTeam)}${options.staleOrganizationRedirectSearch ?? ""}`,
       );
     }
 
+    // An old slug, or a workspace the person is not in. The picker also lists their invitations.
     if (error instanceof OrganizationSlugUnresolvableError) {
       redirect("/auth/select-organization");
+    }
+
+    if (error instanceof VendorAccessDeniedError) {
+      if (!error.organizationSlug) {
+        redirect("/auth/access-denied?reason=missing-org-slug");
+      }
+      redirect(vendorHomePath(error.organizationSlug));
     }
 
     if (error instanceof Error && error.message === "archived_organization_access") {
@@ -75,9 +152,13 @@ export async function requireAppAuthContext(options: RequireAppAuthContextOption
     }
 
     if (error instanceof Error && error.message === "organization_access_denied") {
+      if (allowNoWorkspace) {
+        return { sessionUser, auth: null };
+      }
       return redirectForMissingOrganizationAccess({
         email: sessionUser.email,
         workosUserId: sessionUser.id,
+        emailVerified: sessionUser.emailVerified,
       });
     }
 
@@ -89,16 +170,16 @@ export async function requireAppAuthContext(options: RequireAppAuthContextOption
   }
 
   if (!auth) {
-    return redirectForMissingOrganizationAccess({
-      email: sessionUser.email,
-      workosUserId: sessionUser.id,
-    });
+    return { sessionUser, auth: null };
   }
 
   return {
-    ...auth,
     sessionUser,
-  } satisfies AppAuthContext;
+    auth: {
+      ...auth,
+      sessionUser,
+    } satisfies AppAuthContext,
+  };
 }
 
 export async function requireAppCapability(

@@ -4,16 +4,14 @@ import (
 	"cmp"
 	"context"
 	"encoding/csv"
-	"encoding/json"
 	"fmt"
 	"io"
-	"net/http"
-	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/hyperlocalise/hyperlocalise/internal/csvsafe"
+	"github.com/hyperlocalise/hyperlocalise/internal/tmsapi"
 )
 
 const (
@@ -72,25 +70,9 @@ type glossaryTermTranslation struct {
 }
 
 type projectLanguage struct {
-	LanguageID  int64  `json:"lang_id"`
-	LanguageISO string `json:"lang_iso"`
-}
-
-type glossaryTermsResponse struct {
-	Items           []glossaryTerm `json:"items"`
-	Data            []glossaryTerm `json:"data"`
-	NextCursor      string         `json:"nextCursor"`
-	NextCursorSnake string         `json:"next_cursor"`
-	Meta            struct {
-		NextCursor      string `json:"nextCursor"`
-		NextCursorSnake string `json:"next_cursor"`
-	} `json:"meta"`
-}
-
-type projectLanguagesResponse struct {
-	Languages []projectLanguage `json:"languages"`
-	Items     []projectLanguage `json:"items"`
-	Data      []projectLanguage `json:"data"`
+	LanguageID   int64  `json:"lang_id"`
+	LanguageISO  string `json:"lang_iso"`
+	LanguageName string `json:"lang_name"`
 }
 
 // WriteGlossaryCSV is the storage-level flow used by the CLI:
@@ -142,51 +124,9 @@ func (c *HTTPClient) WriteGlossaryCSV(ctx context.Context, in GlossaryDownloadIn
 }
 
 func (c *HTTPClient) listGlossaryTerms(ctx context.Context, projectID string) ([]glossaryTerm, error) {
-	// Lokalise glossaries are project-scoped. The API returns terms page by page,
-	// so this loop follows the cursor until Lokalise stops returning one.
-	terms := make([]glossaryTerm, 0)
-	cursor := ""
-	seenCursors := map[string]struct{}{}
-	for pageNum := 0; ; pageNum++ {
-		if pageNum >= lokaliseMaxGlossaryPages {
-			return nil, fmt.Errorf("lokalise glossary terms pagination exceeded %d pages", lokaliseMaxGlossaryPages)
-		}
-		endpoint, err := url.Parse(c.baseURL + "/projects/" + url.PathEscape(projectID) + "/glossary-terms")
-		if err != nil {
-			return nil, fmt.Errorf("build glossary terms URL: %w", err)
-		}
-		q := endpoint.Query()
-		q.Set("limit", fmt.Sprintf("%d", glossaryCSVPageLimit))
-		if cursor != "" {
-			q.Set("cursor", cursor)
-		}
-		endpoint.RawQuery = q.Encode()
-
-		var page glossaryTermsResponse
-		nextCursor, err := c.doLokaliseJSON(ctx, http.MethodGet, endpoint.String(), &page)
-		if err != nil {
-			return nil, fmt.Errorf("list lokalise glossary terms: %w", err)
-		}
-		pageItems := page.Items
-		if len(pageItems) == 0 && len(page.Data) > 0 {
-			pageItems = page.Data
-		}
-		if len(pageItems) == 0 {
-			break
-		}
-		terms = append(terms, pageItems...)
-
-		if nextCursor == "" {
-			nextCursor = firstNonEmpty(page.NextCursor, page.NextCursorSnake, page.Meta.NextCursor, page.Meta.NextCursorSnake)
-		}
-		if nextCursor == "" {
-			break
-		}
-		if _, ok := seenCursors[nextCursor]; ok {
-			return nil, fmt.Errorf("lokalise glossary terms pagination repeated cursor %q", nextCursor)
-		}
-		seenCursors[nextCursor] = struct{}{}
-		cursor = nextCursor
+	terms, err := tmsapi.LokaliseGlossaryTerms[glossaryTerm](ctx, c.tms, projectID, tmsapi.List{Limit: glossaryCSVPageLimit, MaxPages: lokaliseMaxGlossaryPages})
+	if err != nil {
+		return nil, fmt.Errorf("list lokalise glossary terms: %w", err)
 	}
 	return terms, nil
 }
@@ -194,70 +134,17 @@ func (c *HTTPClient) listGlossaryTerms(ctx context.Context, projectID string) ([
 func (c *HTTPClient) listProjectLanguageISOs(ctx context.Context, projectID string) (map[int64]string, error) {
 	// Some glossary translation payloads only contain lang_id. This lookup turns
 	// those IDs into stable locale strings for Lokalise's language columns.
+	languages, err := c.ListProjectLanguages(ctx, LocaleListInput{ProjectID: projectID})
+	if err != nil {
+		return nil, err
+	}
 	out := map[int64]string{}
-	page := 1
-	for {
-		if page > lokaliseMaxLanguagePages {
-			return nil, fmt.Errorf("lokalise project languages pagination exceeded %d pages", lokaliseMaxLanguagePages)
+	for _, lang := range languages {
+		if lang.LanguageID > 0 && strings.TrimSpace(lang.LanguageISO) != "" {
+			out[lang.LanguageID] = strings.TrimSpace(lang.LanguageISO)
 		}
-		endpoint, err := url.Parse(c.baseURL + "/projects/" + url.PathEscape(projectID) + "/languages")
-		if err != nil {
-			return nil, fmt.Errorf("build project languages URL: %w", err)
-		}
-		q := endpoint.Query()
-		q.Set("limit", fmt.Sprintf("%d", glossaryLanguagePageLimit))
-		q.Set("page", fmt.Sprintf("%d", page))
-		endpoint.RawQuery = q.Encode()
-
-		var resp projectLanguagesResponse
-		if _, err := c.doLokaliseJSON(ctx, http.MethodGet, endpoint.String(), &resp); err != nil {
-			return nil, fmt.Errorf("list lokalise project languages: %w", err)
-		}
-		languages := resp.Languages
-		if len(languages) == 0 && len(resp.Items) > 0 {
-			languages = resp.Items
-		}
-		if len(languages) == 0 && len(resp.Data) > 0 {
-			languages = resp.Data
-		}
-		for _, lang := range languages {
-			if lang.LanguageID > 0 && strings.TrimSpace(lang.LanguageISO) != "" {
-				out[lang.LanguageID] = strings.TrimSpace(lang.LanguageISO)
-			}
-		}
-		if len(languages) == 0 || len(languages) < glossaryLanguagePageLimit {
-			break
-		}
-		page++
 	}
 	return out, nil
-}
-
-func (c *HTTPClient) doLokaliseJSON(ctx context.Context, method, endpoint string, out any) (string, error) {
-	// The official SDK is still used for existing key sync flows. Glossary export
-	// uses raw HTTP here because this endpoint is not covered by the SDK shape used in this repo.
-	req, err := http.NewRequestWithContext(ctx, method, endpoint, nil)
-	if err != nil {
-		return "", fmt.Errorf("create request: %w", err)
-	}
-	req.Header.Set("X-Api-Token", c.apiToken)
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("send request: %w", err)
-	}
-	defer func() {
-		_ = resp.Body.Close()
-	}()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return "", fmt.Errorf("status=%d body=%s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, lokaliseMaxJSONBodyBytes)).Decode(out); err != nil {
-		return "", fmt.Errorf("decode response: %w", err)
-	}
-	return strings.TrimSpace(resp.Header.Get("X-Pagination-Next-Cursor")), nil
 }
 
 func glossaryTermsHaveTranslations(terms []glossaryTerm) bool {
@@ -303,7 +190,7 @@ func glossaryCSVLocales(terms []glossaryTerm, languageByID map[int64]string, req
 func splitGlossaryLocales(values []string) []string {
 	locales := make([]string, 0, len(values))
 	for _, value := range values {
-		for _, part := range strings.Split(value, ",") {
+		for part := range strings.SplitSeq(value, ",") {
 			if locale := strings.TrimSpace(part); locale != "" {
 				locales = append(locales, locale)
 			}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -37,11 +38,11 @@ func (p XCStringsParser) ParseWithContext(content []byte) (map[string]string, ma
 
 // ParseIngestEntries parses Apple .xcstrings catalogs and extracts optional max-length metadata.
 func (p XCStringsParser) ParseIngestEntries(content []byte, locale string) (map[string]IngestEntry, error) {
-	values, _, maxLengthByKey, err := parseXCStringsCatalog(content, strings.TrimSpace(locale))
+	values, contextByKey, maxLengthByKey, err := parseXCStringsCatalog(content, strings.TrimSpace(locale))
 	if err != nil {
 		return nil, err
 	}
-	return applyMaxLengthByKey(IngestEntriesFromStringMap(values), maxLengthByKey), nil
+	return applyContextByKey(applyMaxLengthByKey(IngestEntriesFromStringMap(values), maxLengthByKey), contextByKey), nil
 }
 
 // ParseXCStringsLocale parses values for one localization inside a string catalog.
@@ -52,17 +53,6 @@ func ParseXCStringsLocale(content []byte, locale string) (map[string]string, err
 }
 
 func parseXCStringsCatalog(content []byte, locale string) (map[string]string, map[string]string, map[string]int, error) {
-	root, err := decodeXCStringsObject(content)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	stringsNode, err := xcstringsObjectField(root, "strings")
-	if err != nil {
-		return nil, nil, nil, err
-	}
-
-	sourceLanguage, _ := root["sourceLanguage"].(string)
-	sourceLanguage = strings.TrimSpace(sourceLanguage)
 	sourceMode := strings.TrimSpace(locale) == ""
 	targetLocale := strings.TrimSpace(locale)
 
@@ -70,13 +60,15 @@ func parseXCStringsCatalog(content []byte, locale string) (map[string]string, ma
 	contextByKey := map[string]string{}
 	maxLengthByKey := map[string]int{}
 
-	// BOLT OPTIMIZATION: Avoid redundant O(N log N) sorting of all keys as map[string]string
-	// is unordered and sorting adds unnecessary allocations and CPU overhead.
-	for key, value := range stringsNode {
+	err := eachXCStringsEntry(content, func(sourceLanguage, key string, value any) error {
 		// BOLT OPTIMIZATION: Use string concatenation instead of fmt.Sprintf
 		entry, err := xcstringsObjectValue(value, "strings."+key)
 		if err != nil {
-			return nil, nil, nil, err
+			return err
+		}
+		if !xcstringsEntryShouldTranslate(entry) {
+			// Xcode marks strings such as brand names "Don't Translate"; they keep the source.
+			return nil
 		}
 
 		entryMaxLength := xcstringsEntryMaxLength(entry)
@@ -84,12 +76,12 @@ func parseXCStringsCatalog(content []byte, locale string) (map[string]string, ma
 		if sourceMode {
 			refs, err := xcstringsSourceLeafRefs(key, entry, sourceLanguage)
 			if err != nil {
-				return nil, nil, nil, err
+				return err
 			}
 			for _, ref := range refs {
 				translatedValue, ok, err := xcstringsValueForRef(entry, sourceLanguage, ref)
 				if err != nil {
-					return nil, nil, nil, err
+					return err
 				}
 				if !ok {
 					translatedValue = key
@@ -102,40 +94,40 @@ func parseXCStringsCatalog(content []byte, locale string) (map[string]string, ma
 					contextByKey[ref.key] = ctx
 				}
 			}
-			continue
+			return nil
 		}
 
 		locs, ok, err := xcstringsOptionalObjectField(entry, "localizations")
 		if err != nil {
-			return nil, nil, nil, err
+			return err
 		}
 		if !ok {
-			continue
+			return nil
 		}
 		entryTargetLocale, ok := resolveXCStringsLocalizationKey(targetLocale, xcstringsLocalizationKeys(locs))
 		if !ok {
-			continue
+			return nil
 		}
 		locRaw := locs[entryTargetLocale]
 		// BOLT OPTIMIZATION: Use string concatenation instead of fmt.Sprintf
 		loc, err := xcstringsObjectValue(locRaw, "strings."+key+".localizations."+entryTargetLocale)
 		if err != nil {
-			return nil, nil, nil, err
+			return err
 		}
-		keysBefore := make(map[string]struct{}, len(out))
-		for leafKey := range out {
-			keysBefore[leafKey] = struct{}{}
+		leaves := map[string]string{}
+		if _, err := collectXCStringsLeaves(key, loc, leaves, contextByKey, baseContext, nil); err != nil {
+			return err
 		}
-		if _, err := collectXCStringsLeaves(key, loc, out, contextByKey, baseContext, nil); err != nil {
-			return nil, nil, nil, err
-		}
-		if entryMaxLength > 0 {
-			for leafKey := range out {
-				if _, existed := keysBefore[leafKey]; !existed {
-					maxLengthByKey[leafKey] = entryMaxLength
-				}
+		for leafKey, leafValue := range leaves {
+			if _, exists := out[leafKey]; !exists && entryMaxLength > 0 {
+				maxLengthByKey[leafKey] = entryMaxLength
 			}
+			out[leafKey] = leafValue
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, nil, err
 	}
 
 	if len(maxLengthByKey) == 0 {
@@ -146,7 +138,7 @@ func parseXCStringsCatalog(content []byte, locale string) (map[string]string, ma
 }
 
 func decodeXCStringsObject(content []byte) (map[string]any, error) {
-	decoder := json.NewDecoder(bytes.NewReader(content))
+	decoder := json.NewDecoder(bytes.NewReader(trimUTF8BOM(content)))
 	decoder.UseNumber()
 	var root map[string]any
 	if err := decoder.Decode(&root); err != nil {
@@ -591,6 +583,13 @@ func escapeXCStringsBaseKey(key string) string {
 	return xcstringsEscapedBaseKeyPrefix + base64.RawURLEncoding.EncodeToString([]byte(key))
 }
 
+// xcstringsEntryShouldTranslate is false for an entry Xcode marks "Don't Translate"
+// (`"shouldTranslate": false`).
+func xcstringsEntryShouldTranslate(entry map[string]any) bool {
+	shouldTranslate, ok := entry["shouldTranslate"].(bool)
+	return !ok || shouldTranslate
+}
+
 func xcstringsEntryMaxLength(entry map[string]any) int {
 	if maxLength, ok := maxLengthFromObjectFields(entry); ok {
 		return maxLength
@@ -657,6 +656,20 @@ func xcstringsLeafContext(base string, steps []xcstringsPathStep) string {
 
 // MarshalXCStrings rewrites target-locale stringUnit values while preserving catalog metadata.
 func MarshalXCStrings(template, sourceTemplate []byte, values map[string]string, sourceLocale, targetLocale string) ([]byte, error) {
+	return keepTextLayout(template, func(plain []byte) ([]byte, error) {
+		if strings.TrimSpace(targetLocale) != "" && bytes.Equal(template, sourceTemplate) {
+			content, err := marshalXCStringsStream(plain, values, sourceLocale, strings.TrimSpace(targetLocale))
+			if !errors.Is(err, errXCStringsNotStreamable) {
+				return content, err
+			}
+		}
+		return marshalXCStrings(plain, sourceTemplate, values, sourceLocale, targetLocale)
+	})
+}
+
+// marshalXCStrings decodes both catalogs whole. marshalXCStringsStream writes the common case, a
+// catalog that is its own source, with far less memory.
+func marshalXCStrings(template, sourceTemplate []byte, values map[string]string, sourceLocale, targetLocale string) ([]byte, error) {
 	targetLocale = strings.TrimSpace(targetLocale)
 	if targetLocale == "" {
 		return nil, fmt.Errorf("xcstrings marshal: target locale is required")
@@ -699,36 +712,54 @@ func MarshalXCStrings(template, sourceTemplate []byte, values map[string]string,
 			return nil, err
 		}
 
-		refs, err := xcstringsSourceLeafRefs(key, sourceEntry, sourceLocale)
-		if err != nil {
+		if err := translateXCStringsEntry(key, sourceEntry, targetEntry, values, sourceLocale, targetLocale); err != nil {
 			return nil, err
-		}
-		sourceLoc := xcstringsLocalizationObject(sourceEntry, sourceLocale)
-		for _, ref := range refs {
-			value, ok := values[ref.key]
-			if !ok {
-				continue
-			}
-			localizations, err := ensureXCStringsObjectField(targetEntry, "localizations")
-			if err != nil {
-				return nil, err
-			}
-			targetLoc, err := ensureXCStringsObjectChild(localizations, targetLocale, sourceLoc)
-			if err != nil {
-				return nil, err
-			}
-			if err := setXCStringsValue(targetLoc, sourceLoc, ref.steps, value); err != nil {
-				return nil, fmt.Errorf("xcstrings key %q: %w", ref.key, err)
-			}
 		}
 	}
 
-	content, err := json.MarshalIndent(root, "", "  ")
+	// Keep the catalog's own key order and Xcode's "key" : value spelling, so a
+	// write changes only the lines it translates and Xcode does not reformat it.
+	content, err := marshalJSONInTemplateOrder(root, template, xcstringsSeparator(template))
 	if err != nil {
 		return nil, fmt.Errorf("xcstrings encode: %w", err)
 	}
-	content = append(content, '\n')
 	return content, nil
+}
+
+// xcstringsSeparator returns what the catalog has between a key and its value.
+func xcstringsSeparator(template []byte) string {
+	if bytes.Contains(template, []byte(`" : `)) {
+		return " : "
+	}
+	return ": "
+}
+
+// translateXCStringsEntry writes the translations of one string into targetEntry. The two entries
+// may be the same object.
+func translateXCStringsEntry(key string, sourceEntry, targetEntry map[string]any, values map[string]string, sourceLocale, targetLocale string) error {
+	refs, err := xcstringsSourceLeafRefs(key, sourceEntry, sourceLocale)
+	if err != nil {
+		return err
+	}
+	sourceLoc := xcstringsLocalizationObject(sourceEntry, sourceLocale)
+	for _, ref := range refs {
+		value, ok := values[ref.key]
+		if !ok {
+			continue
+		}
+		localizations, err := ensureXCStringsObjectField(targetEntry, "localizations")
+		if err != nil {
+			return err
+		}
+		targetLoc, err := ensureXCStringsObjectChild(localizations, targetLocale, sourceLoc)
+		if err != nil {
+			return err
+		}
+		if err := setXCStringsValue(targetLoc, sourceLoc, ref.steps, value); err != nil {
+			return fmt.Errorf("xcstrings key %q: %w", ref.key, err)
+		}
+	}
+	return nil
 }
 
 func xcstringsLocalizationObject(entry map[string]any, locale string) map[string]any {

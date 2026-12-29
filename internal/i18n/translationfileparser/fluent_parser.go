@@ -72,7 +72,11 @@ func MarshalFluent(template []byte, values map[string]string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return doc.render(values)
+	out, err := doc.render(values)
+	if err != nil {
+		return nil, err
+	}
+	return keepUTF8BOM(template, out), nil
 }
 
 func (d fluentDocument) render(values map[string]string) ([]byte, error) {
@@ -129,6 +133,7 @@ func (d fluentDocument) render(values map[string]string) ([]byte, error) {
 }
 
 func parseFluentDocument(content []byte) (fluentDocument, error) {
+	content = trimUTF8BOM(content)
 	if !utf8.Valid(content) {
 		return fluentDocument{}, fmt.Errorf("fluent: content must be valid UTF-8")
 	}
@@ -263,12 +268,14 @@ func fluentValueSpan(lines []fluentLine, index, valueStart int) (int, int) {
 	}
 	valueEnd := lines[index].end
 
-	next := index + 1
-	for next < len(lines) {
+	end := index + 1
+	for next := end; next < len(lines); {
 		line := lines[next]
 		trimmed := strings.TrimSpace(line.text)
 		if trimmed == "" {
-			break
+			// A blank line belongs to the value only when more of the value follows it.
+			next++
+			continue
 		}
 		if !fluentLineIndented(line.text) {
 			break
@@ -278,9 +285,10 @@ func fluentValueSpan(lines []fluentLine, index, valueStart int) (int, int) {
 		}
 		valueEnd = line.end
 		next++
+		end = next
 	}
 
-	return valueEnd, next
+	return valueEnd, end
 }
 
 func scanFluentLines(text string) []fluentLine {
@@ -642,7 +650,9 @@ func encodeFluentValue(value, continuationIndent string, blockValue bool) string
 
 		if !first {
 			b.WriteByte('\n')
-			b.WriteString(continuationIndent)
+			if line != "" {
+				b.WriteString(continuationIndent)
+			}
 		}
 		b.WriteString(line)
 		first = false

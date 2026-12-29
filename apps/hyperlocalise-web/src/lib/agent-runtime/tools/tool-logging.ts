@@ -54,7 +54,6 @@ function pathExtension(value: string): string | null {
 
 function summarizePath(value: string): SafeRecord {
   return {
-    basename: pathBasename(value),
     depth: pathDepth(value),
     extension: pathExtension(value),
   };
@@ -66,7 +65,7 @@ function summarizeCommand(value: string): SafeRecord {
   const [bin, firstArg] = tokens.map(unquote);
 
   return {
-    command: value,
+    length: value.length,
     bin: bin ?? null,
     action: bin === "git" || bin === "hl" ? (firstArg ?? null) : null,
     argCount: Math.max(tokens.length - 1, 0),
@@ -187,6 +186,8 @@ function summarizeValue(value: unknown, key?: string, depth = 0): unknown {
 
 function summarizeToolContext(ctx: ToolContext): SafeRecord {
   const githubContext = ctx.githubContext;
+  const gitlabContext = ctx.gitlabContext;
+  const bitbucketContext = ctx.bitbucketContext;
   return {
     conversationId: ctx.conversationId,
     workflowRunId: ctx.workflowRunId ?? null,
@@ -197,6 +198,8 @@ function summarizeToolContext(ctx: ToolContext): SafeRecord {
     repositorySource: ctx.repositorySource ?? null,
     sandboxId: ctx.sandboxId ?? null,
     hasGithubContext: Boolean(githubContext),
+    hasGitlabContext: Boolean(gitlabContext),
+    hasBitbucketContext: Boolean(bitbucketContext),
     githubContext: githubContext
       ? {
           installationId: githubContext.installationId,
@@ -207,6 +210,27 @@ function summarizeToolContext(ctx: ToolContext): SafeRecord {
               : null,
           commitSha: githubContext.commitSha ? githubContext.commitSha.slice(0, 12) : null,
           commentId: githubContext.commentId ?? null,
+        }
+      : null,
+    gitlabContext: gitlabContext
+      ? {
+          projectId: gitlabContext.projectId,
+          mergeRequestIid: gitlabContext.mergeRequestIid ?? null,
+          branch:
+            typeof gitlabContext.branch === "string"
+              ? summarizeString(gitlabContext.branch, "branch")
+              : null,
+          commitSha: gitlabContext.commitSha ? gitlabContext.commitSha.slice(0, 12) : null,
+        }
+      : null,
+    bitbucketContext: bitbucketContext
+      ? {
+          repositoryUuid: bitbucketContext.repositoryUuid,
+          pullRequestId: bitbucketContext.pullRequestId ?? null,
+          branch:
+            typeof bitbucketContext.branch === "string"
+              ? summarizeString(bitbucketContext.branch, "branch")
+              : null,
         }
       : null,
   };

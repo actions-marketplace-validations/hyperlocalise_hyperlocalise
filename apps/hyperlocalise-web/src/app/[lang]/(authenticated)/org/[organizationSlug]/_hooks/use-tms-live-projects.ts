@@ -14,35 +14,27 @@
  */
 import { useQuery } from "@tanstack/react-query";
 
-import { apiClient } from "@/lib/api-client-instance";
-import { readTmsProviderListResponse } from "@/lib/providers/jobs/tms-provider-list-fetch";
+import type { GoSvcTmsApi } from "@/lib/go-svc/go-svc-tms-api";
+import { useGoSvcClient } from "@/lib/go-svc/use-go-svc-client";
+import { loadTmsLiveList } from "@/lib/providers/jobs/tms-provider-list-fetch";
 
 import type { ApiProject } from "../projects/_components/project-list";
-import { useActiveTmsProvider } from "./use-active-tms-provider";
 
 export const tmsLiveProjectsQueryKey = (organizationSlug: string) =>
   ["translation-projects", organizationSlug, "tms-live"] as const;
 
-export async function fetchTmsLiveProjects(organizationSlug: string) {
-  const response = await apiClient.api.orgs[":organizationSlug"]["tms-provider"].projects.$get({
-    param: { organizationSlug },
-  });
-
-  return readTmsProviderListResponse<ApiProject>(
-    response,
-    "projects",
-    "Failed to load TMS projects",
+export async function fetchTmsLiveProjects(tmsApi: GoSvcTmsApi, organizationSlug: string) {
+  return loadTmsLiveList(
+    async () => (await tmsApi.listProjects<ApiProject>(organizationSlug)).projects,
+    "Couldn't load TMS projects",
   );
 }
 
 export function useTmsLiveProjects(organizationSlug: string, options?: { enabled?: boolean }) {
-  const activeTmsProviderQuery = useActiveTmsProvider(organizationSlug);
-  const hasConnection = Boolean(activeTmsProviderQuery.data);
-  const enabled = (options?.enabled ?? true) && hasConnection;
-
+  const { client: goSvcClient } = useGoSvcClient();
   return useQuery({
     queryKey: tmsLiveProjectsQueryKey(organizationSlug),
-    enabled,
-    queryFn: () => fetchTmsLiveProjects(organizationSlug),
+    enabled: options?.enabled ?? true,
+    queryFn: () => fetchTmsLiveProjects(goSvcClient.tms, organizationSlug),
   });
 }

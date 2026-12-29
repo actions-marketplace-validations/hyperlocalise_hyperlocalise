@@ -21,23 +21,24 @@ passwordless sudo), with:
 
 | Tool | Version source |
 |------|----------------|
-| Node.js + npm + pnpm 11 | latest of major `NODE_MAJOR` (default **24**) |
-| ripgrep (`rg`) | apt |
+| Node.js + npm + pnpm 11 | pinned (`NODE_VERSION`, currently **24.23.0**) |
+| ripgrep (`rg`) | pinned (`RIPGREP_VERSION`; GitHub release, static musl build) |
 | Volta | `/vercel/.volta` (`VOLTA_VERSION` optional pin) |
-| hyperlocalise CLI (`hl`) | pinned (`HYPERLOCALISE_VERSION`) |
+| hyperlocalise CLI (`hl`) | pinned (`HYPERLOCALISE_VERSION`, currently **1.21.0**) |
 | Playwright + Chromium | pinned (`PLAYWRIGHT_VERSION`), under `/tmp/hyperlocalise-browser-runtime` |
 | Hunspell (`hunspell`) | apt |
-| Hunspell dictionaries (20 locales) | pinned by [`DICTIONARIES.md`](../../internal/i18n/spellcheck/DICTIONARIES.md), under `/usr/share/hunspell` |
+| Hunspell dictionaries (30 locales) | pinned by [`DICTIONARIES.md`](../../internal/i18n/spellcheck/DICTIONARIES.md), under `/usr/share/hunspell` |
 
 Keep those `ARG`s aligned with
-`apps/hyperlocalise-web/src/lib/vercel-sandbox-config.ts`.
+`apps/hyperlocalise-web/src/lib/vercel-sandbox-config.ts`. The CLI pin lives in
+`apps/hyperlocalise-web/src/lib/translation/sandbox-cli-version.ts`.
 
 ## Hunspell
 
 The build context is **this directory**, so
 `vercel vcr build docker apps/sandbox-image` can `COPY` the dictionary fetch
 files. A first stage runs [`fetch-dictionaries.sh`](fetch-dictionaries.sh), a
-copy of the script [`Dockerfile.vercel`](../../Dockerfile.vercel) uses for
+copy of the script [`Dockerfile.ecs`](../go-svc/Dockerfile.ecs) uses for
 `go-svc`. Keep that copy and [`DICTIONARIES.md`](DICTIONARIES.md) identical to
 [`apps/go-svc/build/fetch-dictionaries.sh`](../go-svc/build/fetch-dictionaries.sh)
 and [`internal/i18n/spellcheck/DICTIONARIES.md`](../../internal/i18n/spellcheck/DICTIONARIES.md).
@@ -46,7 +47,7 @@ dictionaries, checked against pinned upstream commits and SHA-256 checksums.
 
 | Path | Contents |
 |------|----------|
-| `/usr/share/hunspell` (override with `HUNSPELL_DICT_DIR`) | 20 `.aff`/`.dic` pairs; `DICPATH` is set to the same path so `hunspell -d en_US` resolves without an absolute path |
+| `/usr/share/hunspell` (override with `HUNSPELL_DICT_DIR`) | 30 `.aff`/`.dic` pairs; `DICPATH` is set to the same path so `hunspell -d en_US` resolves without an absolute path |
 | `/usr/share/doc/hunspell-dictionaries/<locale>` | licence evidence, required because the dictionaries are redistributed under GPL/LGPL/MPL terms |
 | `/usr/share/doc/hunspell-dictionaries/SHA256SUMS` | checksums of the staged dictionaries, asserted at build time |
 
@@ -62,10 +63,10 @@ Dictionary basenames do **not** always follow the BCP 47 tag: `de-DE` maps to
 `spellcheck.LoadRegistry()` rather than transforming the tag.
 
 Four dictionaries declare legacy 8-bit encodings (`de_DE_frami` and `id_ID`
-ISO8859-1, `ms_MY` ISO8859-1, `pl_PL` ISO8859-2). The `hunspell` binary
+ISO8859-1, `pl_PL` ISO8859-2, `el_GR` ISO8859-7). The `hunspell` binary
 transcodes these itself, so pass `-i UTF-8` and send UTF-8 words; no
 caller-side transcoding is needed. The CGO wrapper in
-[`apps/go-svc/internal/hunspell`](../go-svc/internal/hunspell) still needs its
+[`internal/hunspell`](../../internal/hunspell) still needs its
 own transcoding because it talks to the C API directly.
 
 Rebuild and push the image when the canonical `DICTIONARIES.md` or
@@ -80,18 +81,23 @@ Workflow: [`.github/workflows/sandbox-image.yml`](../../.github/workflows/sandbo
 | Event | Behavior |
 |-------|----------|
 | PR touching `apps/sandbox-image/**` | Build `linux/amd64` only, tag `hyperlocalise-sandbox:ci` (no registry auth) |
-| Push to `main` / `workflow_dispatch` | Authenticate to VCR, build and push `:sha` + `:latest` |
+| Push to `prod` / `workflow_dispatch` | Authenticate to VCR, build and push `:sha` + `:latest` |
 
 PR / fork builds do **not** require repository secrets (forks cannot read them).
-Registry login and credential checks run only when pushing. The base OS image
+Registry credentials and checks run only when pushing. The base OS image
 is public, so the Dockerfile build itself does not need VCR.
+
+CI writes `~/.docker/config.json` instead of running `docker login`. VCR's
+`HEAD /v2/` ping returns **404** (while `GET /v2/` correctly returns 401), and
+current Docker Engine treats that as a failed login. The written config still
+sends Basic auth on push (`team_…` + account token).
 
 ### Required GitHub configuration (push / `workflow_dispatch` only)
 
 | Name | Kind | Purpose |
 |------|------|---------|
-| `VERCEL_TOKEN` | repository secret | Vercel access token with access to the web project |
-| `VERCEL_TEAM_ID` | repository secret | Docker login username (`team_…`) |
+| `VERCEL_TOKEN` | repository secret | Vercel [account token](https://vercel.com/account/tokens) with access to the web project |
+| `VERCEL_TEAM_ID` | repository secret | Docker username (`team_…`), not the team slug |
 | `VERCEL_TEAM_SLUG` | repository secret | Image path team slug |
 | `VERCEL_PROJECT_SLUG` | repository secret | Image path project slug (hyperlocalise-web) |
 
@@ -113,6 +119,10 @@ vercel vcr login docker
 # Build + push (recommended). Flags after -- go to Docker.
 vercel vcr build docker apps/sandbox-image hyperlocalise-sandbox:latest --push
 ```
+
+`vercel vcr login docker` calls `docker login`. If that fails with 404 on
+`/v2/`, write `~/.docker/config.json` the same way CI does (`team_…` as the
+username and a Vercel account token as the password) and retry the build.
 
 Or with Docker Buildx:
 
@@ -158,7 +168,22 @@ docker run --rm -v "$PWD/apps/sandbox-image/verify-hunspell.sh:/verify.sh:ro" \
 
 ## App cutover
 
-Set both on the web app deployment:
+### Translation QA (recommended first)
+
+Set on the web app deployment to run `hl validate` spelling checks against the
+baked-in Hunspell dictionaries without cutting over agent sandboxes:
+
+```text
+VERCEL_SANDBOX_IMAGE=vcr.vercel.com/<team-slug>/<project-slug>/hyperlocalise-sandbox:latest
+RELEASE_QA_SANDBOX_VCR_IMAGE=true
+```
+
+`RELEASE_QA_SANDBOX_VCR_IMAGE` backs Flags SDK release flag
+`release-qa-sandbox-vcr-image`. Translation QA (`validateQaPageInSandbox`) passes
+`imageScope: "qa"`, so it uses the VCR image when that flag or the global
+sandbox flag is on.
+
+### All sandboxes
 
 ```text
 VERCEL_SANDBOX_IMAGE=vcr.vercel.com/<team-slug>/<project-slug>/hyperlocalise-sandbox:latest

@@ -16,9 +16,10 @@ import type {
   MarketingFooterColumn,
   MarketingFooterLink,
 } from "@/components/marketing/marketing-page-content";
+import { BrandLogomark } from "@/components/brand/brand-logomark";
 import Image from "next/image";
 import Link from "next/link";
-import { FormattedMessage, useIntl } from "react-intl";
+import { FormattedMessage, useIntl, type MessageDescriptor } from "react-intl";
 
 import { marketingFooterMessages } from "./marketing-footer.messages";
 import { marketingPageMessages } from "./marketing-page-content.messages";
@@ -28,8 +29,10 @@ import type { ProductMessageKey } from "./product/product-page-content.messages"
 import { useCasePageMessages } from "./use-case/use-case-page-content.messages";
 import type { UseCaseMessageKey } from "./use-case/use-case-page-content.messages";
 import type { AppLocale } from "@/lib/app-i18n/locales";
+import { brandLogotypoDarkModeSvgSrc } from "@/lib/brand/brand-assets";
 import { rewriteAppLocalePath } from "@/lib/app-i18n/rewrite-app-locale-path";
 import { useAppLocale } from "@/lib/app-i18n/use-app-locale";
+import { Text } from "@/components/ui/typography";
 
 const FOOTER_IMAGE_SRC = "/images/nasa-yZygONrUBe8-unsplash.jpg";
 
@@ -42,12 +45,18 @@ function FooterLinkLabel({
   labelKey,
   useCaseLabelKey,
   productLabelKey,
+  message,
 }: {
   label?: string;
   labelKey?: string;
   useCaseLabelKey?: UseCaseMessageKey;
   productLabelKey?: ProductMessageKey;
+  message?: MessageDescriptor;
 }) {
+  if (message) {
+    return <FormattedMessage {...message} />;
+  }
+
   if (useCaseLabelKey) {
     return <FormattedMessage {...useCasePageMessages[useCaseLabelKey]} />;
   }
@@ -63,6 +72,28 @@ function FooterLinkLabel({
   return label;
 }
 
+const FOOTER_LINK_CLASS =
+  "inline-flex items-center gap-2 rounded-sm transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background";
+
+function FooterLinkContent({ link }: { link: MarketingFooterLink }) {
+  return (
+    <>
+      <FooterLinkLabel
+        label={link.label}
+        labelKey={link.labelKey}
+        message={link.message}
+        productLabelKey={link.productLabelKey}
+        useCaseLabelKey={link.useCaseLabelKey}
+      />
+      {link.isNew ? (
+        <span className="rounded-full bg-primary-muted px-2 py-0.5 text-[0.7rem] font-semibold text-primary">
+          <FormattedMessage {...marketingPageMessages.footerNewBadge} />
+        </span>
+      ) : null}
+    </>
+  );
+}
+
 function FooterLinkList({
   links,
   isExternalHref,
@@ -73,38 +104,21 @@ function FooterLinkList({
   locale: AppLocale;
 }) {
   return (
-    <ul className="mt-4 space-y-3 text-sm text-muted-foreground">
+    <ul className="mt-5 space-y-3 text-sm text-muted-foreground">
       {links.map((link) => (
-        <li
-          key={
-            link.useCaseLabelKey ?? link.productLabelKey ?? link.labelKey ?? link.label ?? link.href
-          }
-        >
+        <li key={link.href}>
           {isExternalHref(link.href) ? (
             <a
+              className={FOOTER_LINK_CLASS}
               href={link.href}
-              target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex rounded-sm transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+              target="_blank"
             >
-              <FooterLinkLabel
-                label={link.label}
-                labelKey={link.labelKey}
-                useCaseLabelKey={link.useCaseLabelKey}
-                productLabelKey={link.productLabelKey}
-              />
+              <FooterLinkContent link={link} />
             </a>
           ) : (
-            <Link
-              href={rewriteAppLocalePath(link.href, locale)}
-              className="inline-flex rounded-sm transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
-            >
-              <FooterLinkLabel
-                label={link.label}
-                labelKey={link.labelKey}
-                useCaseLabelKey={link.useCaseLabelKey}
-                productLabelKey={link.productLabelKey}
-              />
+            <Link className={FOOTER_LINK_CLASS} href={rewriteAppLocalePath(link.href, locale)}>
+              <FooterLinkContent link={link} />
             </Link>
           )}
         </li>
@@ -122,49 +136,37 @@ export function MarketingFooter({ columns }: MarketingFooterProps) {
 
   return (
     <footer>
-      <div className="grid gap-12 lg:grid-cols-[160px_1fr]">
-        <div className="flex items-center gap-2 text-sm text-muted-foreground">
-          <div className="flex size-8 items-center justify-center overflow-hidden rounded-full border border-border bg-muted">
-            <Image
-              src="/images/logo.png"
-              width={32}
-              height={32}
-              alt={intl.formatMessage(marketingFooterMessages.logoAlt)}
-            />
-          </div>
-        </div>
-
-        <div className="grid gap-10 sm:grid-cols-2 lg:grid-cols-4">
-          {columns.map((column) => (
-            <div key={column.titleKey ?? column.title}>
-              <div className="text-sm font-medium text-foreground">
-                {column.titleKey ? (
-                  <FormattedMessage
-                    {...marketingPageMessages[column.titleKey as MarketingPageMessageKey]}
-                  />
-                ) : (
-                  column.title
-                )}
-              </div>
-              <FooterLinkList
-                links={column.links}
-                isExternalHref={isExternalHref}
-                locale={locale}
-              />
-              {column.nested ? (
-                <div className="mt-10">
-                  <div className="text-sm font-medium text-foreground">{column.nested.title}</div>
-                  <FooterLinkList
-                    links={column.nested.links}
-                    isExternalHref={isExternalHref}
-                    locale={locale}
-                  />
-                </div>
-              ) : null}
-            </div>
-          ))}
-        </div>
+      <div className="flex size-9 items-center justify-center overflow-hidden rounded-full border border-border bg-muted">
+        <BrandLogomark
+          width={36}
+          height={36}
+          alt={intl.formatMessage(marketingFooterMessages.logoAlt)}
+        />
       </div>
+
+      <nav
+        aria-label={intl.formatMessage(marketingFooterMessages.siteMapLabel)}
+        className="mt-10 grid grid-cols-2 gap-x-8 gap-y-12 sm:grid-cols-3 lg:grid-cols-5 xl:grid-cols-6"
+      >
+        {columns.map((column) => (
+          <div key={column.titleKey ?? column.title}>
+            <Text size="small" weight="semibold" tone="content">
+              {column.titleHref ? (
+                <Link
+                  href={rewriteAppLocalePath(column.titleHref, locale)}
+                  className={FOOTER_LINK_CLASS + " hover:underline"}
+                >
+                  <FooterLinkLabel labelKey={column.titleKey} label={column.title} />
+                  <span aria-hidden>↗</span>
+                </Link>
+              ) : (
+                <FooterLinkLabel labelKey={column.titleKey} label={column.title} />
+              )}
+            </Text>
+            <FooterLinkList links={column.links} isExternalHref={isExternalHref} locale={locale} />
+          </div>
+        ))}
+      </nav>
 
       <div className="mt-12 flex flex-col gap-2 border-t border-border pt-8 text-sm text-muted-foreground sm:flex-row sm:items-center sm:justify-between sm:gap-4">
         <p>
@@ -190,15 +192,22 @@ export function MarketingFooter({ columns }: MarketingFooterProps) {
           />
           <div
             aria-hidden
-            className="pointer-events-none absolute -left-10 -top-10 size-40 rounded-full bg-background/50 blur-2xl sm:size-56"
+            className="pointer-events-none absolute -start-10 -top-10 size-40 rounded-full bg-background/50 blur-2xl sm:size-56"
           />
           <div
             aria-hidden
-            className="pointer-events-none absolute -right-10 -top-10 size-40 rounded-full bg-background/50 blur-2xl sm:size-56"
+            className="pointer-events-none absolute -end-10 -top-10 size-40 rounded-full bg-background/50 blur-2xl sm:size-56"
           />
-          <p className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center px-2 text-center font-sans text-7xl font-semibold tracking-tight text-white sm:text-9xl md:text-[10rem] lg:text-[13rem]">
-            <FormattedMessage {...marketingFooterMessages.brandWordmark} />
-          </p>
+          <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center px-4 sm:px-8">
+            <Image
+              src={brandLogotypoDarkModeSvgSrc}
+              alt={intl.formatMessage(marketingFooterMessages.brandWordmark)}
+              width={1246}
+              height={231}
+              sizes="(max-width: 640px) 92vw, (max-width: 1024px) 78vw, 64rem"
+              className="h-auto w-full max-w-[min(92vw,64rem)]"
+            />
+          </div>
         </div>
       </div>
     </footer>

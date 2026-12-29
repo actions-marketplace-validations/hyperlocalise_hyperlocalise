@@ -13,12 +13,15 @@
 import { and, eq, inArray } from "drizzle-orm";
 
 import { db, schema } from "@/lib/database/client";
+import { tagSyncChanges, userOrSystemSyncActor } from "@/lib/sync/sync-changes";
 
 export const maxCatSegmentLockBatch = 200;
 
 export type ContentEditorSegmentLockResult = {
   updatedCount: number;
   isLocked: boolean;
+  /** Segments whose lock rows were inserted or deleted. Unlock omits ids that were already unlocked. */
+  externalStringIds: string[];
 };
 
 function uniqueExternalStringIds(externalStringIds: string[]) {
@@ -84,54 +87,62 @@ export async function setCatSegmentLocks(input: {
     maxCatSegmentLockBatch,
   );
   if (externalStringIds.length === 0) {
-    return { updatedCount: 0, isLocked: input.isLocked };
+    return { updatedCount: 0, isLocked: input.isLocked, externalStringIds: [] };
   }
 
   if (!input.isLocked) {
-    const deleted = await db
-      .delete(schema.projectContentEditorSegmentLocks)
-      .where(
-        and(
-          eq(schema.projectContentEditorSegmentLocks.organizationId, input.organizationId),
-          eq(schema.projectContentEditorSegmentLocks.projectId, input.projectId),
-          eq(schema.projectContentEditorSegmentLocks.targetLocale, input.targetLocale),
-          inArray(schema.projectContentEditorSegmentLocks.externalStringId, externalStringIds),
-        ),
-      )
-      .returning({
-        externalStringId: schema.projectContentEditorSegmentLocks.externalStringId,
-      });
+    const deleted = await db.transaction(async (tx) => {
+      await tagSyncChanges(tx, { actor: userOrSystemSyncActor(input.actorUserId) });
+      return tx
+        .delete(schema.projectContentEditorSegmentLocks)
+        .where(
+          and(
+            eq(schema.projectContentEditorSegmentLocks.organizationId, input.organizationId),
+            eq(schema.projectContentEditorSegmentLocks.projectId, input.projectId),
+            eq(schema.projectContentEditorSegmentLocks.targetLocale, input.targetLocale),
+            inArray(schema.projectContentEditorSegmentLocks.externalStringId, externalStringIds),
+          ),
+        )
+        .returning({
+          externalStringId: schema.projectContentEditorSegmentLocks.externalStringId,
+        });
+    });
+    const deletedIds = new Set(deleted.map((row) => row.externalStringId));
+    const unlockedIds = externalStringIds.filter((id) => deletedIds.has(id));
 
-    return { updatedCount: deleted.length, isLocked: false };
+    return { updatedCount: unlockedIds.length, isLocked: false, externalStringIds: unlockedIds };
   }
 
   const now = new Date();
-  await db
-    .insert(schema.projectContentEditorSegmentLocks)
-    .values(
-      externalStringIds.map((externalStringId) => ({
-        organizationId: input.organizationId,
-        projectId: input.projectId,
-        targetLocale: input.targetLocale,
-        externalStringId,
-        lockedByUserId: input.actorUserId ?? null,
-        updatedAt: now,
-      })),
-    )
-    .onConflictDoUpdate({
-      target: [
-        schema.projectContentEditorSegmentLocks.organizationId,
-        schema.projectContentEditorSegmentLocks.projectId,
-        schema.projectContentEditorSegmentLocks.targetLocale,
-        schema.projectContentEditorSegmentLocks.externalStringId,
-      ],
-      set: {
-        lockedByUserId: input.actorUserId ?? null,
-        updatedAt: now,
-      },
-    });
+  await db.transaction(async (tx) => {
+    await tagSyncChanges(tx, { actor: userOrSystemSyncActor(input.actorUserId) });
+    await tx
+      .insert(schema.projectContentEditorSegmentLocks)
+      .values(
+        externalStringIds.map((externalStringId) => ({
+          organizationId: input.organizationId,
+          projectId: input.projectId,
+          targetLocale: input.targetLocale,
+          externalStringId,
+          lockedByUserId: input.actorUserId ?? null,
+          updatedAt: now,
+        })),
+      )
+      .onConflictDoUpdate({
+        target: [
+          schema.projectContentEditorSegmentLocks.organizationId,
+          schema.projectContentEditorSegmentLocks.projectId,
+          schema.projectContentEditorSegmentLocks.targetLocale,
+          schema.projectContentEditorSegmentLocks.externalStringId,
+        ],
+        set: {
+          lockedByUserId: input.actorUserId ?? null,
+          updatedAt: now,
+        },
+      });
+  });
 
-  return { updatedCount: externalStringIds.length, isLocked: true };
+  return { updatedCount: externalStringIds.length, isLocked: true, externalStringIds };
 }
 
 export async function attachCatSegmentLocks<

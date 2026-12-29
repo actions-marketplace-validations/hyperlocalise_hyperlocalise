@@ -10,8 +10,13 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
+import type { GlossarySourceTerm } from "@/lib/glossary/glossary-term-match";
 import type { StringTranslationJobInput } from "@/api/routes/project/job.schema";
+import type { LaraCharacters } from "@/lib/billing/lara-characters";
 import type * as schema from "@/lib/database/schema";
+import type { TranslationOrigin } from "@/lib/translation/answer-check";
+import type { MessageFormat } from "@/lib/i18n/message-format";
+import type { FailureCause } from "@/lib/job-events/failure-cause";
 import type { ContextGlossaryMatch } from "@/lib/providers/contracts/glossary-match";
 import type { ContextTranslationMemoryMatch } from "@/lib/providers/contracts/translation-memory-match";
 
@@ -75,20 +80,53 @@ export type SandboxTranslationContext = {
   projectName?: string | null;
   projectTranslationContext?: string | null;
   jobContext?: string | null;
+  knowledgeMemory?: string | null;
   glossaryTerms?: Array<{
     sourceTerm: string;
     targetTerm: string;
     targetLocale: string;
     forbidden?: boolean | null;
     caseSensitive?: boolean | null;
+    /** Word forms are off: only the term as written matches the source text. */
+    exactFormOnly?: boolean;
     description?: string | null;
+    /** Admitted terms that also satisfy a preferred term; checked, not prompted. */
+    acceptedTargetTerms?: string[];
+    /** Higher-priority terms: the rule does not apply to source text that holds one of them. */
+    overriddenBy?: GlossarySourceTerm[];
   }>;
+};
+
+/** The screenshot a string is bound to, sent with its translation request. */
+export type StringTranslationVisualContext = {
+  /** Image bytes of the whole screenshot. */
+  data: Uint8Array;
+  mediaType: `image/${string}`;
+  /** Where the string sits on the screenshot, in percent of the image, when known. */
+  marker: { left: number; top: number; width: number; height: number } | null;
+  /** Set when the screenshot was synced from a Figma frame. */
+  figmaFrame: string | null;
+};
+
+/** How a string's file writes its messages and placeholders, for the checks on a translation. */
+export type TranslationFileSettings = {
+  sourcePath?: string | null;
+  messageFormat?: MessageFormat | null;
+  placeholderPatterns?: readonly string[] | null;
 };
 
 export type StringTranslationGeneratorInput = {
   projectName: string;
   projectTranslationContext: string;
   jobInput: StringTranslationJobInput;
+  /** The screenshot of the UI the string appears in; only bound strings have one. */
+  visualContext?: StringTranslationVisualContext | null;
+  /** Lara only: the string's file format and placeholders, for the checks on its answer. */
+  fileSettings?: TranslationFileSettings;
+  /** Lara only: the caller runs the accept checks itself, so they are not run twice. */
+  checkedByCaller?: boolean;
+  /** Which feature and string this is, for the logs. */
+  origin?: TranslationOrigin;
   contextSnapshot?: {
     knowledgeMemory?: string;
     glossaryTerms?: Array<{
@@ -108,13 +146,32 @@ export type StringTranslationGeneratorInput = {
   };
 };
 
+/** A language that got no usable translation, and why. */
+export type StringTranslationFailure = { locale: string; cause: FailureCause };
+
 export type StringTranslationJobResult = {
   translations: Array<{ locale: string; text: string }>;
-  tokenUsage?: {
-    inputTokens: number;
-    outputTokens: number;
-    totalTokens: number;
-  };
+  /** Languages without a usable translation while others worked. */
+  failures?: StringTranslationFailure[];
+  /**
+   * Source characters Lara translated, by target language: the text as sent, with its tags and
+   * placeholders, for each language in `translations`. Set only by Lara, which uses no tokens.
+   */
+  laraCharacters?: LaraCharacters;
+  tokenUsage?: StringTranslationTokenUsage;
+  /** Tokens of the other models, when the languages use more than one. */
+  otherModelUsage?: StringTranslationTokenUsage[];
+};
+
+export type StringTranslationTokenUsage = {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  reasoningTokens?: number;
+  modelId?: string;
+  credentialSource?: "gateway" | "byok";
 };
 
 export type StringTranslationGenerator = (
@@ -130,6 +187,15 @@ export type ContentEditorAiRecommendationInput = {
   targetLocale: string;
   /** Locale for reviewer-facing reasoning text (UI/display locale), not the translation target. */
   displayLocale?: string;
+  /**
+   * A plain translation of `sourceText` answers the request, so it can run on Lara. Leave it out
+   * when the request depends on instructions, the current draft or a reason, which need an LLM.
+   */
+  acceptsMachineTranslation?: boolean;
+  /** Changes `sourceText`, a passage already translated, so it is billed as AI tokens. */
+  rewrite?: boolean;
+  /** Our user ID, a UUID. */
+  actorUserId?: string;
   key: string;
   sourceText: string;
   targetText?: string;
@@ -152,7 +218,8 @@ export type ContentEditorAiRecommendationInput = {
 
 export type ContentEditorAiRecommendationResult = {
   aiSuggestion: string;
-  aiReasoning: string;
+  /** Missing from a machine translation: Lara gives no reason for its choices. */
+  aiReasoning?: string;
 };
 
 export type ContentEditorAiRecommendationError = {
@@ -160,8 +227,13 @@ export type ContentEditorAiRecommendationError = {
     | "translation_project_not_found"
     | "provider_credential_invalid"
     | "provider_credential_missing"
+    | "machine_translation_not_supported"
     | "translation_context_assembly_failed"
-    | "ai_recommendation_failed";
+    | "ai_recommendation_failed"
+    | "ai_disabled"
+    | "ai_features_required"
+    | "ai_features_check_failed"
+    | "ai_credit_exhausted";
   message: string;
 };
 

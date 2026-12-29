@@ -1,7 +1,7 @@
 ---
 title: How to Add AI Translation Without Replacing Phrase, Lokalise, Crowdin, or Smartling
 date: 2026-07-01T00:00:00.000Z
-excerpt: AI translation does not have to mean ripping out your TMS. Learn how to add an intelligence layer around Phrase, Lokalise, Crowdin, Smartling, and the workflows you already run.
+excerpt: AI translation does not mean ripping out your TMS. Add an intelligence layer around Phrase, Lokalise, Crowdin, Smartling, and the workflows you run.
 category: Product
 tags:
   - AI translation
@@ -116,3 +116,5 @@ That is the promise of a TMS-agnostic workflow.
 With Hyperlocalise, teams can bring AI translation intelligence into their existing localisation stack, connect context across tools, support human reviewers, and build a knowledge layer that improves over time.
 
 AI translation should not force teams to start again. It should help them move faster from where they already are.
+
+For the evaluation criteria behind that choice — product context, human review, TMS interoperability, and release-readiness — see [How to Choose a Continuous Localisation Workflow](/blog/how-to-choose-a-continuous-localisation-workflow).

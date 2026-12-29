@@ -13,11 +13,48 @@ reconcile, webhooks, and member mutations.
 | `localization_manager` | Operate projects, integrations, credentials, teams, and guideline resources; approve reviews and write-back. No billing write. |
 | `developer`            | Manage projects and technical jobs (sync, repos); read integrations. No review approval, credentials, members, or billing.     |
 | `reviewer`             | Contribute to jobs, run AI actions, push draft translations; approve reviews and write-back. No org administration.            |
-| `translator`           | Contribute to assigned jobs, run AI actions, push draft translations. No approvals or org administration.                      |
-| `member`               | Read workspace, project, team, glossary, memory, and job surfaces only.                                                        |
+| `translator`           | Contribute to assigned jobs, run AI actions, and push draft translations. No approvals, file imports, or org administration.   |
+| `member`               | Read workspace, project, team, glossary, memory, dictionary, and job surfaces only.                                            |
 
 Unknown WorkOS slugs map to `null` during reconcile and receive **no**
 capabilities (default deny).
+
+## Vendors
+
+A vendor is a person in a vendor team (`teams.is_vendor`): an outside agency's
+people, or a freelancer alone. They keep an ordinary role, which decides what
+they may do inside a task, but they reach nothing in the workspace except the
+open tasks they own. Membership of a vendor team is read where each service
+already looks the person up, and refuses them unless a route was opened on
+purpose:
+
+- **Web app.** `resolveApiAuthContextFromSession` reads it with the membership
+  (`membership.inVendorTeam`) and throws `VendorAccessDeniedError` unless the
+  caller passes `allowVendor`. The API middleware passes it only for the routes
+  in `VENDOR_API_ROUTES`, and a page only when it opts in (`vendor-access.ts`).
+  A route or page added later is closed to vendors without anyone thinking
+  about it.
+- **go-svc and the public API.** Both confirm a person through
+  `internal/publicauth`. `ResolveActorByID`, which every token, agent and
+  plugin sign-in goes through, refuses a vendor. go-svc's
+  `resolveOrganizationActor` refuses one; `resolveOrganizationActorAllowingVendorIf`
+  accepts one only for the handlers opened to vendors (`vendor-access.go`).
+- **Lookups that never read the web session** (plugin sign-ins, the Slack and
+  email assistants, a Human approval reviewer) refuse a vendor where the member
+  is looked up (`lib/workos/vendor-membership.ts`).
+- **A vendor is in no other team, and a vendor team holds no projects.**
+  Joining a vendor team removes the person from their other teams, a vendor
+  cannot join another team, and a vendor team is never a project's team. So
+  queries that ask who is on a project's team never find a vendor.
+- **The workspace keeps an admin outside vendor teams.** The last-admin rule
+  counts only admins outside vendor teams.
+
+Inside an opened route a vendor never goes through the team rule. Their access
+is always "an open post-edit or proofread task on a file that I own"
+(`task-access.ts`, `vendor-access.go`), limited to that task's file and
+languages. The same rule lets any other member whose role works on jobs open a
+task they own outside their teams. Design:
+[`docs/adr/2026-11-20-vendor-teams-design.md`](../../../../../docs/adr/2026-11-20-vendor-teams-design.md).
 
 Legacy workspaces that only use WorkOS `admin` and `member` continue to work:
 `member` stays read-only; `admin` retains full capability.
@@ -38,11 +75,14 @@ membership further limits which projects appear in listings.
 | `teams:read`                 | ✓     | ✓                    | ✓         | ✓        | ✓          | ✓      |
 | `glossaries:read`            | ✓     | ✓                    | ✓         | ✓        | ✓          | ✓      |
 | `memories:read`              | ✓     | ✓                    | ✓         | ✓        | ✓          | ✓      |
+| `dictionaries:read`          | ✓     | ✓                    | ✓         | ✓        | ✓          | ✓      |
 | `jobs:read`                  | ✓     | ✓                    | ✓         | ✓        | ✓          | ✓      |
+| `experiments:read`           | ✓     | ✓                    | ✓         | ✓        | ✓          | ✓      |
 | `jobs:create`                | ✓     | ✓                    | ✓         | ✓        | ✓          |        |
 | `jobs:write`                 | ✓     | ✓                    | ✓         | ✓        | ✓          |        |
 | `ai_actions:run`             | ✓     | ✓                    | ✓         | ✓        | ✓          |        |
 | `write_back:translation`     | ✓     | ✓                    | ✓         | ✓        | ✓          |        |
+| `translations:import`        | ✓     | ✓                    | ✓         | ✓        |            |        |
 | `reviews:read`               | ✓     | ✓                    |           | ✓        |            |        |
 | `reviews:approve`            | ✓     | ✓                    |           | ✓        |            |        |
 | `write_back:approve`         | ✓     | ✓                    |           | ✓        |            |        |
@@ -54,20 +94,26 @@ membership further limits which projects appear in listings.
 | `projects:write`             | ✓     | ✓                    | ✓         |          |            |        |
 | `glossaries:write`           | ✓     | ✓                    |           |          |            |        |
 | `memories:write`             | ✓     | ✓                    |           |          |            |        |
+| `dictionaries:write`         | ✓     | ✓                    |           |          |            |        |
+| `memories:review`            | ✓     | ✓                    |           | ✓        |            |        |
 | `provider_credentials:read`  | ✓     | ✓                    |           |          |            |        |
 | `provider_credentials:write` | ✓     | ✓                    |           |          |            |        |
 | `api_keys:read`              | ✓     | ✓                    |           |          |            |        |
 | `api_keys:write`             | ✓     | ✓                    |           |          |            |        |
 | `integrations:read`          | ✓     | ✓                    | ✓         |          |            |        |
 | `integrations:write`         | ✓     | ✓                    |           |          |            |        |
+| `experiments:write`          | ✓     | ✓                    | ✓         |          |            |        |
 | `billing:read`               | ✓     | ✓                    |           |          |            |        |
 | `billing:write`              | ✓     |                      |           |          |            |        |
+| `activity_logs:read`         | ✓     | ✓                    |           |          |            |        |
 
 Translators and members cannot manage credentials, members, billing, or
 organization-wide settings. Developers can manage projects and technical jobs
 and read integrations, but cannot approve reviews, write credentials, or invite
 members. Reviewers can approve reviews and write-back but cannot manage
-integrations or members. Localization managers share operational administration
+integrations or members, except for connecting their own Linear and Jira
+accounts: QA findings and queries are filed there as the person who sends them.
+Localization managers share operational administration
 with admins except billing write.
 
 `api_keys:read` and `api_keys:write` govern **other members'** personal access

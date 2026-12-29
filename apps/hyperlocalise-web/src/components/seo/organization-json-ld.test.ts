@@ -12,11 +12,11 @@
  */
 import { describe, expect, it } from "vite-plus/test";
 
-import { organizationJsonLd } from "./organization-json-ld";
+import { buildOrganizationJsonLd } from "./organization-json-ld";
 
-describe("organizationJsonLd", () => {
+describe("buildOrganizationJsonLd", () => {
   it("describes Hyperlocalise and its public company profiles", () => {
-    expect(organizationJsonLd).toMatchObject({
+    expect(buildOrganizationJsonLd()).toMatchObject({
       "@context": "https://schema.org",
       "@type": "Organization",
       "@id": "https://www.hyperlocalise.com/#organization",
@@ -24,12 +24,12 @@ describe("organizationJsonLd", () => {
       url: "https://www.hyperlocalise.com",
       logo: {
         "@type": "ImageObject",
-        url: "https://www.hyperlocalise.com/images/logo.png",
+        url: "https://www.hyperlocalise.com/images/logo/logomark-dark-mode.svg",
       },
       description:
         "Agentic localisation platform that connects product change signals, AI translation, human review, and release workflows.",
       foundingDate: "2026",
-      founders: [
+      founder: [
         {
           "@type": "Person",
           name: "Minh Cung",

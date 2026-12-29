@@ -14,6 +14,7 @@ import { Chat, emoji } from "chat";
 import { createSlackAdapter } from "@chat-adapter/slack";
 import type { Message, Thread, UserInfo } from "chat";
 
+import { AiDisabledError } from "@/lib/ai/ai-policy";
 import {
   classifyConversation,
   createConversationToolLoopAgent,
@@ -23,6 +24,8 @@ import {
 } from "@/lib/agent-runtime/loops/hyperlocalise-agent";
 import {
   buildFileTranslationInstructions,
+  getOrCreateConversationBitbucketRepositorySandbox,
+  getOrCreateConversationGitlabRepositorySandbox,
   getOrCreateConversationRepositorySandbox,
   resolveConversationRepositoryContext,
   stopStaleRepositorySandbox,
@@ -30,14 +33,22 @@ import {
 import { resolveOrganizationHasTmsIntegration } from "@/lib/agent-runtime/skills/conversation-tms-integration";
 import { stopRepositorySandbox } from "@/lib/agent-runtime/workspaces/repository-sandbox";
 import { createChatStateAdapter } from "@/lib/agents/runtime/state";
+import { appendSlackImageTextContext } from "@/lib/agents/slack/image-question";
+import { keepBitbucketContextIfConnected } from "@/lib/bitbucket/repository-context";
+import { keepGitLabContextIfCurrent } from "@/lib/gitlab/access";
 import {
   postThreadMessageWithoutTracking,
   wrapThreadPostForInteraction,
 } from "@/lib/agent-runtime/runs/agent-run-events";
+import { ensureAiFeaturesAllowed, formatAiFeaturesRefusal } from "@/lib/billing/ai-features";
 import {
+  agentTurnTokenBilling,
+  extractAiSdkTokenUsage,
+  extractGenerateResultTokenUsage,
   reserveAgentRuntimeUsage,
   trackSucceededAgentRuntimeUsage,
 } from "@/lib/billing/agent-runtime-usage";
+import type { AiTokenUsage } from "@/lib/billing/usage-control";
 import { db } from "@/lib/database/client";
 import { env } from "@/lib/env";
 import { resolveWorkspaceVisualMockFlag } from "@/lib/flags/workspace-flags";
@@ -75,7 +86,7 @@ type SlackBotState = SlackBotThreadState;
 
 const logger = createLogger("slack-bot");
 
-const SLACK_PROCESSING_ACK_MESSAGE = "On it — I'll reply here shortly.";
+const SLACK_PROCESSING_ACK_MESSAGE = "On it. I'll reply here shortly.";
 
 let botInstance: Chat<{ slack: ReturnType<typeof createSlackAdapter> }, SlackBotState> | null =
   null;
@@ -173,6 +184,9 @@ type ProcessSlackMessageOptions = {
   isNewInteraction?: boolean;
 };
 
+const SLACK_JOB_RESULT_INSTRUCTIONS =
+  "When a translation job finishes, its translated files or text are posted in this Slack thread automatically, and so is a failure. Tell the person the result will follow here. Do not wait for the job, and do not send them elsewhere to download it.";
+
 async function postSlackProcessingAck(thread: Thread<SlackBotState>) {
   await postThreadMessageWithoutTracking(thread, {
     markdown: SLACK_PROCESSING_ACK_MESSAGE,
@@ -249,7 +263,7 @@ async function processSlackMessage(
             interactionId,
           })
         : [];
-    const persistedUserText = appendSlackStoredFileContext(message.text, storedFileAttachments);
+    let persistedUserText = appendSlackStoredFileContext(message.text, storedFileAttachments);
     const interactionAttachments = storedFileAttachments.map((file) => ({
       id: file.id,
       filename: file.filename,
@@ -307,22 +321,38 @@ async function processSlackMessage(
       return [{ role: chatMessage.role, content: chatMessage.content }];
     });
     const storedRepositoryContext = threadState?.repositoryGitHubContext ?? null;
+    const storedGitLabContext = await keepGitLabContextIfCurrent({
+      localOrganizationId: organizationId,
+      context: threadState?.repositoryGitLabContext,
+    });
+    const storedBitbucketContext = await keepBitbucketContextIfConnected({
+      localOrganizationId: organizationId,
+      context: threadState?.repositoryBitbucketContext,
+    });
+    const hasStoredRepositoryContext = Boolean(
+      storedRepositoryContext ?? storedGitLabContext ?? storedBitbucketContext,
+    );
     const languageModel = await resolveHyperlocaliseAgentLanguageModel({
       organizationId,
+      projectId,
     });
+    let classificationTokenUsage: AiTokenUsage | null = null;
     const classification = await classifyConversation({
       currentMessage: message.text,
       conversationText,
       hasFileAttachments: hasTranslationAttachments,
-      hasStoredRepositoryContext: Boolean(storedRepositoryContext),
+      hasStoredRepositoryContext,
       surface: "slack",
       model: languageModel.model,
+      onUsage: (usage) => {
+        classificationTokenUsage = extractAiSdkTokenUsage(usage);
+      },
     });
     log.info(
       {
         needsRepositoryTools: classification.needsRepositoryTools,
         continuesRepositoryThread: classification.continuesRepositoryThread,
-        hasStoredRepositoryContext: Boolean(storedRepositoryContext),
+        hasStoredRepositoryContext,
         hasConnectorConfig: Boolean(connectorConfig),
       },
       "slack agent conversation classified",
@@ -331,8 +361,10 @@ async function processSlackMessage(
     const repositoryResolution = await resolveConversationRepositoryContext({
       surface: "slack",
       organizationId,
+      localUserId: membership.localUserId,
       projectId,
       conversationText,
+      currentMessageText: message.text,
       classification,
       repositorySession: threadState,
       connectorConfig,
@@ -347,37 +379,55 @@ async function processSlackMessage(
     }
 
     const resolvedRepositoryContext = repositoryResolution.context;
+    const resolvedGitlabContext = repositoryResolution.gitlabContext;
+    const resolvedBitbucketContext = repositoryResolution.bitbucketContext ?? null;
     const repositoryContextInstructions = repositoryResolution.instructions;
     let updatedThreadState = repositoryResolution.updatedSession;
 
-    if (updatedThreadState?.repositoryGitHubContext) {
+    if (
+      updatedThreadState?.repositoryGitHubContext ||
+      updatedThreadState?.repositoryGitLabContext ||
+      updatedThreadState?.repositoryBitbucketContext
+    ) {
       await thread.setState({
         ...threadState,
         repositoryGitHubContext: updatedThreadState.repositoryGitHubContext,
+        repositoryGitLabContext: updatedThreadState.repositoryGitLabContext,
+        repositoryBitbucketContext: updatedThreadState.repositoryBitbucketContext,
       });
     }
 
-    const chatMessages = replaceLastUserMessage(loadedMessages, persistedUserText);
-
     if (imageAttachments.length > 0) {
-      await removeEyesReaction(thread, message);
-      wrapThreadPost(thread, interactionId);
-      await handleSlackImageAttachments(thread, message, {
+      const imageResult = await handleSlackImageAttachments(thread, message, {
+        languageModel,
         imageAttachments,
         conversationMessages: imageIntentMessages,
         threadState,
         storage: imageStorageContext,
+        beforeLocalize: async () => {
+          await removeEyesReaction(thread, message);
+          wrapThreadPost(thread, interactionId);
+        },
         beforePostGeneratedImage: async () => {
           await removeEyesReaction(thread, message);
         },
       });
 
-      if (storedFileAttachments.length === 0) {
+      if (imageResult.questionImages) {
+        // The assistant answers it, with the text of the screenshot.
+        persistedUserText = await appendSlackImageTextContext(
+          persistedUserText,
+          imageResult.questionImages,
+          { organizationId, projectId },
+        );
+        await updateInteractionMessage(persistedMessage.id, { text: persistedUserText });
+      } else if (storedFileAttachments.length === 0) {
         return;
       }
     } else if (threadHasStoredSlackImages(threadState)) {
       await removeEyesReaction(thread, message);
       const followUpResult = await handleSlackImageFollowUp(thread, message, {
+        languageModel,
         conversationMessages: imageIntentMessages,
         threadState,
         storage: imageStorageContext,
@@ -394,6 +444,7 @@ async function processSlackMessage(
       }
     }
 
+    const chatMessages = replaceLastUserMessage(loadedMessages, persistedUserText);
     const latestThreadState = (await thread.state) as SlackBotThreadState | null;
     let sandboxId: string | null = null;
     if (resolvedRepositoryContext) {
@@ -422,6 +473,61 @@ async function processSlackMessage(
         }
         throw error;
       }
+    } else if (resolvedGitlabContext) {
+      const sandboxResult = await getOrCreateConversationGitlabRepositorySandbox({
+        conversationId: interactionId,
+        surface: "slack",
+        gitlabContext: resolvedGitlabContext,
+        repositorySession: updatedThreadState ?? latestThreadState,
+        organizationId,
+        localUserId: membership.localUserId,
+      });
+      sandboxId = sandboxResult.sandboxId;
+      updatedThreadState = sandboxResult.updatedSession;
+      try {
+        await thread.setState({
+          ...latestThreadState,
+          ...updatedThreadState,
+        });
+        await stopStaleRepositorySandbox(sandboxResult.staleSandboxId, log);
+      } catch (error) {
+        if (sandboxResult.sandboxCreated) {
+          await stopRepositorySandbox(sandboxResult.sandboxId).catch((cleanupError: unknown) => {
+            log.warn(
+              { err: serializeErrorForLog(cleanupError), sandboxId: sandboxResult.sandboxId },
+              "gitlab repository sandbox cleanup failed after slack state write failure",
+            );
+          });
+        }
+        throw error;
+      }
+    } else if (resolvedBitbucketContext) {
+      const sandboxResult = await getOrCreateConversationBitbucketRepositorySandbox({
+        conversationId: interactionId,
+        surface: "slack",
+        bitbucketContext: resolvedBitbucketContext,
+        repositorySession: updatedThreadState ?? latestThreadState,
+        organizationId,
+      });
+      sandboxId = sandboxResult.sandboxId;
+      updatedThreadState = sandboxResult.updatedSession;
+      try {
+        await thread.setState({
+          ...latestThreadState,
+          ...updatedThreadState,
+        });
+        await stopStaleRepositorySandbox(sandboxResult.staleSandboxId, log);
+      } catch (error) {
+        if (sandboxResult.sandboxCreated) {
+          await stopRepositorySandbox(sandboxResult.sandboxId).catch((cleanupError: unknown) => {
+            log.warn(
+              { err: serializeErrorForLog(cleanupError), sandboxId: sandboxResult.sandboxId },
+              "bitbucket repository sandbox cleanup failed after slack state write failure",
+            );
+          });
+        }
+        throw error;
+      }
     }
 
     const [hasTmsIntegration, hasVisualMockSkill] = await Promise.all([
@@ -441,11 +547,17 @@ async function processSlackMessage(
         membershipRole: membership.role,
         projectId,
         db,
+        slackThreadId: thread.id,
         ...(sandboxId
           ? {
               sandboxId,
               githubContext: resolvedRepositoryContext,
-              workMode: hasVisualMockSkill ? ("write" as const) : ("read_only" as const),
+              gitlabContext: resolvedGitlabContext,
+              bitbucketContext: resolvedBitbucketContext,
+              workMode:
+                hasVisualMockSkill && resolvedRepositoryContext
+                  ? ("write" as const)
+                  : ("read_only" as const),
               repositorySource: "slack" as const,
               actor: {
                 sourceUserId: message.author.userId,
@@ -458,14 +570,20 @@ async function processSlackMessage(
       hasFileAttachments: hasTranslationAttachments,
       hasTmsIntegration,
       hasVisualMockSkill,
-      additionalInstructions: [buildFileTranslationInstructions(), repositoryContextInstructions]
+      additionalInstructions: [
+        buildFileTranslationInstructions(),
+        SLACK_JOB_RESULT_INSTRUCTIONS,
+        repositoryContextInstructions,
+      ]
         .filter((instruction): instruction is string => instruction !== null)
         .join("\n\n"),
       languageModel,
     });
     log.info(
       {
-        hasRepositoryContext: Boolean(resolvedRepositoryContext),
+        hasRepositoryContext: Boolean(
+          resolvedRepositoryContext ?? resolvedGitlabContext ?? resolvedBitbucketContext,
+        ),
         hasSandbox: Boolean(sandboxId),
         hasFileAttachments: hasTranslationAttachments,
       },
@@ -477,6 +595,7 @@ async function processSlackMessage(
       surface: "slack",
       agent_surface: "chat",
       repository_tools: Boolean(sandboxId),
+      ...(projectId ? { project_id: projectId } : {}),
     };
     await reserveAgentRuntimeUsage({
       organizationId,
@@ -488,9 +607,17 @@ async function processSlackMessage(
 
     const result = await agent.generate({ messages: chatMessages });
     await trackSucceededAgentRuntimeUsage({
+      meter: { lineItemId: "ai.chat.tokens" },
       organizationId,
       operationKey: usageOperationKey,
       dimensions: usageDimensions,
+      ...agentTurnTokenBilling({
+        classificationTokenUsage,
+        turnTokenUsage: extractGenerateResultTokenUsage(result),
+        languageModel,
+      }),
+      aiCreditSource: "slack_agent_turn",
+      interactionId,
     });
 
     const screenshots = extractSuccessfulCaptureScreenshots(result);
@@ -524,7 +651,9 @@ async function processSlackMessage(
     wrapThreadPost(thread, interactionId);
     await thread.post({
       markdown:
-        "I'm having trouble processing that right now. Attach a supported file or image with a target language and I can help translate it.",
+        error instanceof AiDisabledError
+          ? error.message
+          : "I'm having trouble processing that right now. Attach a supported file or image with a target language and I can help translate it.",
     });
   }
 }
@@ -554,6 +683,17 @@ export async function handleNewConversation(thread: Thread<SlackBotState>, messa
       message,
       logger.child({ slackThreadId: thread.id, organizationId: connector.organizationId }),
     );
+    return;
+  }
+
+  const aiFeatures = await ensureAiFeaturesAllowed({
+    organizationId: connector.organizationId,
+    projectId: null,
+  });
+  if (!aiFeatures.ok) {
+    await thread.post({
+      markdown: formatAiFeaturesRefusal(aiFeatures.error),
+    });
     return;
   }
 
@@ -609,6 +749,9 @@ export async function getSlackBot() {
         logger: createChatLogger("slack"),
       }),
     },
+    // The default drops a message that comes while the bot still works in the same thread. This one
+    // lets it wait for its turn. The library's "queue" would skip messages when several wait.
+    concurrency: { strategy: "concurrent", maxConcurrent: 1 },
     logger: createChatLogger("chat"),
     state: createChatStateAdapter(),
     userName: "hyperlocalise",

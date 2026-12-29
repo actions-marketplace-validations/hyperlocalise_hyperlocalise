@@ -12,12 +12,14 @@
  */
 import { sql } from "drizzle-orm";
 import {
+  bigint,
   boolean,
   check,
   index,
   integer,
   jsonb,
   pgTable,
+  primaryKey,
   text,
   timestamp,
   uniqueIndex,
@@ -119,9 +121,29 @@ export const glossaries = pgTable(
       .$type<Record<string, unknown>>()
       .notNull()
       .default(sql`'{}'::jsonb`),
+    // Matching default for new terms: also match plurals and inflected forms.
+    defaultIncludeWordForms: boolean("default_include_word_forms").notNull().default(true),
+    // Matching default for new terms: match letter case exactly.
+    defaultCaseSensitive: boolean("default_case_sensitive").notNull().default(false),
+    // Languages that need a preferred term before a concept counts as complete.
+    requiredLocales: jsonb("required_locales")
+      .$type<string[]>()
+      .notNull()
+      .default(sql`'[]'::jsonb`),
+    // Whether members who cannot edit the glossary may propose terms for review.
+    allowProposals: boolean("allow_proposals").notNull().default(true),
+    // The icon people picked: an icon or an emoji on a pastel color, as for a project. Null shows
+    // one picked from the glossary ID.
+    icon: jsonb("icon").$type<
+      import("@/packages/projects/choosing-project-icons/project-icon").ProjectIcon
+    >(),
+    // Who last changed the glossary or its content. Null for provider syncs and older rows.
+    updatedByUserId: uuid("updated_by_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
     // When the glossary was first created.
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-    // When glossary metadata last changed.
+    // When the glossary or its content last changed.
     updatedAt: timestamp("updated_at", { withTimezone: true })
       .notNull()
       .defaultNow()
@@ -139,6 +161,7 @@ export const glossaries = pgTable(
       table.targetLocale,
     ),
     index("idx_glossaries_org_created_at").on(table.organizationId, table.createdAt),
+    index("idx_glossaries_org_updated_at").on(table.organizationId, table.updatedAt),
     index("idx_glossaries_org_locale_pair").on(
       table.organizationId,
       table.sourceLocale,
@@ -147,11 +170,6 @@ export const glossaries = pgTable(
     index("idx_glossaries_created_by_user_id").on(table.createdByUserId),
     index("idx_glossaries_team_id").on(table.teamId),
     index("idx_glossaries_sync_state").on(table.syncState),
-    index("idx_glossaries_external_provider").on(
-      table.organizationId,
-      table.externalProviderKind,
-      table.externalProjectId,
-    ),
     check(
       "glossaries_team_control_is_native",
       sql`${table.controlLevel} <> 'team' OR ${table.source} = 'native'`,
@@ -198,6 +216,29 @@ export const glossaryConcepts = pgTable(
       .$type<GlossaryConceptLanguageDetails[]>()
       .notNull()
       .default(sql`'[]'::jsonb`),
+    // Namespaced provider/custom metadata retained for interchange round-trips.
+    metadata: jsonb("metadata")
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    // Concept-level editorial state; term rows retain their own granular state.
+    reviewStatus: text("review_status").notNull().default("approved"),
+    version: integer("version").notNull().default(1),
+    createdByUserId: uuid("created_by_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    modifiedByUserId: uuid("modified_by_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    reviewedByUserId: uuid("reviewed_by_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    reviewedAt: timestamp("reviewed_at", { withTimezone: true }),
+    reviewReason: text("review_reason"),
+    archivedAt: timestamp("archived_at", { withTimezone: true }),
+    archivedByUserId: uuid("archived_by_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
     // Provider timestamps retained independently from local audit timestamps.
     externalCreatedAt: timestamp("external_created_at", { withTimezone: true }),
     externalUpdatedAt: timestamp("external_updated_at", { withTimezone: true }),
@@ -212,6 +253,14 @@ export const glossaryConcepts = pgTable(
   (table) => [
     uniqueIndex("glossary_concepts_glossary_external_key").on(table.glossaryId, table.externalKey),
     index("idx_glossary_concepts_glossary_created_at").on(table.glossaryId, table.createdAt),
+    index("idx_glossary_concepts_glossary_updated_at_id").on(
+      table.glossaryId,
+      table.updatedAt,
+      table.id,
+    ),
+    index("idx_glossary_concepts_glossary_archived_at").on(table.glossaryId, table.archivedAt),
+    index("idx_glossary_concepts_created_by_user_id").on(table.createdByUserId),
+    index("idx_glossary_concepts_reviewed_by_user_id").on(table.reviewedByUserId),
   ],
 );
 
@@ -252,16 +301,42 @@ export const glossaryTerms = pgTable(
     url: text("url"),
     // Optional provider-native lemma.
     lemma: text("lemma"),
+    // Optional spoken form: the term spelled out the way speech should say it.
+    pronunciation: text("pronunciation"),
     // Native concept term status.
     status: text("status").notNull().default("preferred"),
     // Whether source term matching should preserve case sensitivity.
     caseSensitive: boolean("case_sensitive").notNull().default(false),
+    // Whether matching also accepts plurals and inflected forms of the term.
+    includeWordForms: boolean("include_word_forms").notNull().default(true),
     // Whether the source term is explicitly forbidden in output.
     forbidden: boolean("forbidden").notNull().default(false),
     // Optional source label such as manual or sync.
     provenance: glossaryTermProvenanceEnum("provenance").notNull().default("manual"),
     // Review status for agent suggestions vs human-approved terms.
     reviewStatus: text("review_status").notNull().default("approved"),
+    // Where a proposal came from: contributor, content_editor, or qa_check. Null for terms that
+    // were never proposed by a person or a check, such as imported ones.
+    proposalSource: text("proposal_source"),
+    // The proposer's note on why the term is needed.
+    proposalReason: text("proposal_reason"),
+    version: integer("version").notNull().default(1),
+    createdByUserId: uuid("created_by_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    modifiedByUserId: uuid("modified_by_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    reviewedByUserId: uuid("reviewed_by_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    reviewedAt: timestamp("reviewed_at", { withTimezone: true }),
+    reviewReason: text("review_reason"),
+    archivedAt: timestamp("archived_at", { withTimezone: true }),
+    archivedByUserId: uuid("archived_by_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    importBatchId: uuid("import_batch_id"),
     // Extensible metadata for tags, domains, or import provenance.
     metadata: jsonb("metadata")
       .$type<Record<string, unknown>>()
@@ -294,11 +369,37 @@ export const glossaryTerms = pgTable(
         sql`${table.conceptId} is not null and ${table.locale} is not null and ${table.term} is not null`,
       ),
     index("idx_glossary_terms_glossary_created_at").on(table.glossaryId, table.createdAt),
-    index("idx_glossary_terms_concept_id").on(table.conceptId),
     index("idx_glossary_terms_concept_locale").on(table.conceptId, table.locale),
+    index("idx_glossary_terms_glossary_updated_at_id").on(
+      table.glossaryId,
+      table.updatedAt,
+      table.id,
+    ),
+    index("idx_glossary_terms_review_status").on(table.glossaryId, table.reviewStatus),
+    // The sweep that tells reviewers of proposals looks for recent ones in every workspace.
+    index("idx_glossary_terms_proposed")
+      .on(table.createdAt)
+      .where(sql`${table.reviewStatus} = 'proposed' and ${table.archivedAt} is null`),
+    index("idx_glossary_terms_provenance").on(table.glossaryId, table.provenance),
+    index("idx_glossary_terms_created_by_user_id").on(table.glossaryId, table.createdByUserId),
+    index("idx_glossary_terms_reviewed_by_user_id").on(table.glossaryId, table.reviewedByUserId),
+    index("idx_glossary_terms_archived_at").on(table.glossaryId, table.archivedAt),
     index("idx_glossary_terms_search_vector").using("gin", table.searchVector),
   ],
 );
+
+/**
+ * Who sees the people and projects behind a memory's entries: everyone, everyone in the workspace
+ * but people in a vendor team, or only the people who manage memories.
+ */
+export type MemoryProvenanceVisibility = "everyone" | "workspace" | "managers";
+
+/** Matches in `fallbackLocale` are suggested for strings in `locales` that have no match. */
+export type MemoryLocaleFallback = {
+  locales: string[];
+  fallbackLocale: string;
+  enabled: boolean;
+};
 
 /**
  * Stores reusable translation-memory libraries for an organization. Memories can be native or provider-backed and describe sync health, capabilities, locale coverage, and provider metadata.
@@ -340,6 +441,10 @@ export const memories = pgTable(
       .$type<string[]>()
       .notNull()
       .default(sql`'[]'::jsonb`),
+    // Languages chosen for a native TM. Null when nobody chose them; entries may use others. The
+    // source is fixed once the TM has entries.
+    sourceLocale: text("source_locale"),
+    targetLocales: jsonb("target_locales").$type<string[]>(),
     // Segment count reported by the provider when available.
     segmentCount: integer("segment_count"),
     // Sync lifecycle for provider-backed translation memories.
@@ -363,6 +468,25 @@ export const memories = pgTable(
       .$type<Record<string, unknown>>()
       .notNull()
       .default(sql`'{}'::jsonb`),
+    // Lowest score the editor suggests a match of this memory at. 50 is the lowest match band.
+    // Pre-translation has the project's own threshold and does not read this.
+    suggestionMinScore: integer("suggestion_min_score").notNull().default(50),
+    // Percentage points taken off a match from an entry that is not approved yet.
+    draftPenalty: integer("draft_penalty").notNull().default(0),
+    // Whether projects add to this memory by themselves: approved translations and job drafts of
+    // the projects where it is Working, and automatic promotion where it is Master.
+    autoAddFromProjects: boolean("auto_add_from_projects").notNull().default(true),
+    // Who sees the people and projects behind this memory's entries. go-svc and the editor's
+    // concordance leave them out for everyone else.
+    provenanceVisibility: text("provenance_visibility")
+      .$type<MemoryProvenanceVisibility>()
+      .notNull()
+      .default("workspace"),
+    // Target languages the editor borrows matches from when a string has none in its own.
+    localeFallbacks: jsonb("locale_fallbacks")
+      .$type<MemoryLocaleFallback[]>()
+      .notNull()
+      .default(sql`'[]'::jsonb`),
     // When the TM was first created.
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     // When TM metadata last changed.
@@ -382,11 +506,120 @@ export const memories = pgTable(
     index("idx_memories_org_created_at").on(table.organizationId, table.createdAt),
     index("idx_memories_created_by_user_id").on(table.createdByUserId),
     index("idx_memories_sync_state").on(table.syncState),
-    index("idx_memories_external_provider").on(
-      table.organizationId,
-      table.externalProviderKind,
-      table.externalProjectId,
+    check(
+      "memories_suggestion_min_score_check",
+      sql`${table.suggestionMinScore} between 50 and 100`,
     ),
+    check(
+      "memories_provenance_visibility_check",
+      sql`${table.provenanceVisibility} in ('everyone', 'workspace', 'managers')`,
+    ),
+    check("memories_draft_penalty_check", sql`${table.draftPenalty} between 0 and 50`),
+  ],
+);
+
+export type MemoryImportAttemptStatus =
+  | "upload_pending"
+  | "queued"
+  | "running"
+  | "preview_completed"
+  | "completed"
+  | "partially_successful"
+  | "failed";
+
+export type MemoryImportAttemptCounts = {
+  totalRead: number;
+  created: number;
+  updated: number;
+  variantCreated: number;
+  skipped: number;
+  warned: number;
+  failed: number;
+};
+
+export type MemoryExportAttemptCounts = {
+  entries: number;
+};
+
+export type MemoryInterchangeAttemptCounts = MemoryImportAttemptCounts | MemoryExportAttemptCounts;
+
+/**
+ * Append-only identity and canonical summary for a translation-memory import or export.
+ * Only the running attempt may be finalized, and only once.
+ */
+export const memoryImportAttempts = pgTable(
+  "memory_import_attempts",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    organizationId: uuid("organization_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    memoryId: uuid("memory_id")
+      .notNull()
+      .references(() => memories.id, { onDelete: "cascade" }),
+    createdByUserId: uuid("created_by_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    operation: text("operation").$type<"import" | "export">().notNull().default("import"),
+    status: text("status").$type<MemoryImportAttemptStatus>().notNull().default("running"),
+    mode: text("mode").$type<"preview" | "apply" | "export">().notNull().default("apply"),
+    format: text("format").$type<"csv" | "tmx" | "xliff" | "xlsx">().notNull(),
+    options: jsonb("options")
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    sourceFilename: text("source_filename"),
+    sourceByteSize: integer("source_byte_size"),
+    sourceSha256: text("source_sha256"),
+    sourceObjectLocation: text("source_object_location"),
+    sourceObjectKey: text("source_object_key"),
+    resultObjectLocation: text("result_object_location"),
+    resultObjectKey: text("result_object_key"),
+    resultFilename: text("result_filename"),
+    resultContentType: text("result_content_type"),
+    counts: jsonb("counts").$type<MemoryInterchangeAttemptCounts>(),
+    headerSrclang: text("header_srclang"),
+    diagnosticsTruncated: boolean("diagnostics_truncated").notNull().default(false),
+    diagnosticsAvailability: text("diagnostics_availability")
+      .$type<"available" | "expired">()
+      .notNull()
+      .default("available"),
+    diagnosticsExpiresAt: timestamp("diagnostics_expires_at", { withTimezone: true }),
+    failureCode: text("failure_code"),
+    failureMessage: text("failure_message"),
+    processingStartedAt: timestamp("processing_started_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    completedAt: timestamp("completed_at", { withTimezone: true }),
+  },
+  (table) => [
+    index("idx_memory_import_attempts_memory_created_at_id").on(
+      table.memoryId,
+      table.createdAt,
+      table.id,
+    ),
+    index("idx_memory_import_attempts_org_created_at").on(table.organizationId, table.createdAt),
+  ],
+);
+
+/**
+ * Bounded, content-safe unit or row diagnostics belonging to an import attempt.
+ */
+export const memoryImportAttemptDiagnostics = pgTable(
+  "memory_import_attempt_diagnostics",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    attemptId: uuid("attempt_id")
+      .notNull()
+      .references(() => memoryImportAttempts.id, { onDelete: "cascade" }),
+    severity: text("severity").$type<"warning" | "error">().notNull(),
+    code: text("code").notNull(),
+    message: text("message").notNull(),
+    unitIndex: integer("unit_index"),
+    tuid: text("tuid"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index("idx_memory_import_attempt_diagnostics_attempt").on(table.attemptId, table.createdAt),
   ],
 );
 
@@ -407,8 +640,9 @@ export const memoryEntries = pgTable(
     targetLocale: text("target_locale").notNull(),
     // Original source string stored for exact or fuzzy lookup.
     sourceText: text("source_text").notNull(),
-    // Normalized source text used for deterministic uniqueness and search.
-    // Compute this with `normalizeTranslationMemorySourceText()` so every write path dedupes identically.
+    // Normalized source text used for deterministic uniqueness and search. Case is kept, so "US"
+    // and "us" are separate units. Compute this with `normalizeTranslationMemorySourceText()`
+    // (Go: `memoryinterchange.NormalizeSourceText`) so every write path dedupes identically.
     normalizedSourceText: text("normalized_source_text").notNull(),
     // Previously accepted translation for the source string.
     targetText: text("target_text").notNull(),
@@ -443,6 +677,16 @@ export const memoryEntries = pgTable(
       .$type<Record<string, unknown>>()
       .notNull()
       .default(sql`'{}'::jsonb`),
+    // The unit's context identity, part of its uniqueness key: an md5 of the string key
+    // (`metadata.segmentKey`) and context note (`metadata.context`) it was translated under, or
+    // '' when it has neither. One source text keeps a unit per context, so a homograph keeps
+    // both translations and an in-context (101%) match can find its own.
+    // Keep the expression in step with `memoryEntryContextKey()`
+    // (`lib/translation/memory-entry-context.ts`) and `memoryinterchange.ContextKey` (Go).
+    contextKey: text("context_key").notNull().generatedAlwaysAs(sql`case
+      when coalesce(metadata->>'segmentKey', '') = '' and coalesce(metadata->>'context', '') = '' then ''
+      else md5(coalesce(metadata->>'segmentKey', '') || chr(31) || coalesce(metadata->>'context', ''))
+    end`),
     // Generated Postgres full-text document used for fast lexical TM retrieval.
     searchVector: tsvector("search_vector").generatedAlwaysAs(sql`
       setweight(to_tsvector('simple', coalesce(source_text, '')), 'A') ||
@@ -468,24 +712,30 @@ export const memoryEntries = pgTable(
       "memory_entries_match_score_check",
       sql`${table.matchScore} >= 0 AND ${table.matchScore} <= 100`,
     ),
-    uniqueIndex("memory_entries_memory_locale_source_key").on(
+    uniqueIndex("memory_entries_memory_locale_source_context_key").on(
       table.memoryId,
       table.sourceLocale,
       table.targetLocale,
       table.normalizedSourceText,
+      table.contextKey,
     ),
     uniqueIndex("memory_entries_memory_external_key").on(table.memoryId, table.externalKey),
-    index("idx_memory_entries_memory_locale_pair").on(
-      table.memoryId,
-      table.sourceLocale,
-      table.targetLocale,
-    ),
     index("idx_memory_entries_external_key").on(table.externalKey),
-    index("idx_memory_entries_search_vector").using("gin", table.searchVector),
+    // Every fuzzy lookup is scoped to the attached memories; leading with memory_id keeps a
+    // common word from matching every workspace's entries before that filter applies.
+    index("idx_memory_entries_memory_search_vector").using(
+      "gin",
+      table.memoryId,
+      table.searchVector,
+    ),
     index("idx_memory_entries_management_search_vector").using("gin", table.managementSearchVector),
     index("idx_memory_entries_memory_created_at_id").on(table.memoryId, table.createdAt, table.id),
     index("idx_memory_entries_memory_updated_at_id").on(table.memoryId, table.updatedAt, table.id),
     index("idx_memory_entries_memory_review_status").on(table.memoryId, table.reviewStatus),
+    // Counts translations equal to their source for the review summary, without reading every entry.
+    index("idx_memory_entries_memory_same_as_source")
+      .on(table.memoryId)
+      .where(sql`${table.sourceText} = ${table.targetText}`),
     index("idx_memory_entries_memory_provenance").on(table.memoryId, table.provenance),
     index("idx_memory_entries_memory_created_by").on(table.memoryId, table.createdByUserId),
     index("idx_memory_entries_memory_import_batch").on(table.memoryId, table.importBatchId),
@@ -494,10 +744,19 @@ export const memoryEntries = pgTable(
       table.sourceLocale,
       table.normalizedSourceText,
     ),
+    // Finds the entries with a string's translation, for the unedited match check. A translation can
+    // be too long for an index, so it holds the hash.
+    index("idx_memory_entries_memory_target_md5").on(table.memoryId, sql`md5(${table.targetText})`),
   ],
 );
 
-export type MemoryEntryEventType = "created" | "updated" | "reviewed" | "imported" | "synced";
+export type MemoryEntryEventType =
+  | "created"
+  | "updated"
+  | "reviewed"
+  | "imported"
+  | "synced"
+  | "deleted";
 export type MemoryEntryEventActorKind = "user" | "import" | "provider" | "system";
 
 /**
@@ -509,10 +768,9 @@ export const memoryEntryEvents = pgTable(
   {
     // Stable audit event identifier.
     id: uuid("id").defaultRandom().primaryKey(),
-    // Entry this event belongs to.
-    memoryEntryId: uuid("memory_entry_id")
-      .notNull()
-      .references(() => memoryEntries.id, { onDelete: "cascade" }),
+    // Entry this event belongs to. Not a foreign key: the timeline outlives a deleted entry,
+    // so a delete stays audited.
+    memoryEntryId: uuid("memory_entry_id").notNull(),
     // Parent TM container, denormalized for scoped queries.
     memoryId: uuid("memory_id")
       .notNull()
@@ -551,6 +809,48 @@ export const memoryEntryEvents = pgTable(
 );
 
 /**
+ * The texts an entry had before they changed, one row per replaced version, so a person can see a
+ * change and go back. The trigger `memory_entries_keep_version` on `memory_entries` writes the rows,
+ * whoever changes the entry. They are deleted with the entry, unlike its events.
+ */
+export const memoryEntryVersions = pgTable(
+  "memory_entry_versions",
+  {
+    memoryEntryId: uuid("memory_entry_id")
+      .notNull()
+      .references(() => memoryEntries.id, { onDelete: "cascade" }),
+    // The last version of the entry that had these texts.
+    version: integer("version").notNull(),
+    sourceLocale: text("source_locale").notNull(),
+    targetLocale: text("target_locale").notNull(),
+    sourceText: text("source_text").notNull(),
+    targetText: text("target_text").notNull(),
+    // When the next version replaced it.
+    replacedAt: timestamp("replaced_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [primaryKey({ columns: [table.memoryEntryId, table.version] })],
+);
+
+/**
+ * How often an entry was suggested. It is apart from `memory_entries` so that counting never
+ * touches the entry's version, search documents or row lock. go-svc and the file translation job
+ * write it in batches (Go: `internal/memoryusage`). An entry without a row was not suggested since
+ * counting began, which is the earliest `first_suggested_at` of the table.
+ */
+export const memoryEntryUsage = pgTable(
+  "memory_entry_usage",
+  {
+    memoryEntryId: uuid("memory_entry_id")
+      .primaryKey()
+      .references(() => memoryEntries.id, { onDelete: "cascade" }),
+    suggestedCount: bigint("suggested_count", { mode: "number" }).notNull(),
+    firstSuggestedAt: timestamp("first_suggested_at", { withTimezone: true }).notNull(),
+    lastSuggestedAt: timestamp("last_suggested_at", { withTimezone: true }).notNull(),
+  },
+  (table) => [index("idx_memory_entry_usage_first_suggested_at").on(table.firstSuggestedAt)],
+);
+
+/**
  * Attaches glossary libraries to projects with priority ordering so runtime context assembly can load the right terminology for a project.
  */
 export const projectGlossaries = pgTable(
@@ -567,7 +867,9 @@ export const projectGlossaries = pgTable(
       .notNull()
       .references(() => projects.id, { onDelete: "cascade" }),
     // Attached glossary library.
-    glossaryId: uuid("glossary_id").notNull(),
+    glossaryId: uuid("glossary_id")
+      .notNull()
+      .references(() => glossaries.id, { onDelete: "cascade" }),
     // Lower values can be loaded earlier during runtime assembly.
     priority: integer("priority").notNull().default(0),
     // When the attachment was first created.
@@ -582,6 +884,7 @@ export const projectGlossaries = pgTable(
     uniqueIndex("project_glossaries_project_glossary_key").on(table.projectId, table.glossaryId),
     index("idx_project_glossaries_org").on(table.organizationId),
     index("idx_project_glossaries_project_priority").on(table.projectId, table.priority),
+    index("idx_project_glossaries_glossary_id").on(table.glossaryId),
   ],
 );
 
@@ -602,9 +905,24 @@ export const projectMemories = pgTable(
       .notNull()
       .references(() => projects.id, { onDelete: "cascade" }),
     // Attached remote cache library.
-    memoryId: uuid("memory_id").notNull(),
+    memoryId: uuid("memory_id")
+      .notNull()
+      .references(() => memories.id, { onDelete: "cascade" }),
     // Lower values can be searched earlier at runtime.
     priority: integer("priority").notNull().default(0),
+    // Whether approved translations and job drafts are written to this memory (HL-1158). A
+    // read-only attachment is only searched, so one project's work does not land in a shared
+    // memory unless the project chose it.
+    writable: boolean("writable").notNull().default(false),
+    // Makes the attachment the project's Master TM: it is never written while work is in
+    // progress, and receives the project's approved translations only when they are promoted.
+    // 'auto' promotes when a task chain finishes, 'manual' only on request, 'none' is a Working
+    // (writable) or Reference (read-only) attachment. A Master TM is never writable.
+    masterPromotion: text("master_promotion").notNull().default("none"),
+    // Percentage points taken off the score of this memory's matches in this project, for a memory
+    // the project trusts less. 0 leaves scores as they are. A match with a penalty never counts as
+    // exact, so it is never confirmed or locked by itself.
+    matchPenalty: integer("match_penalty").notNull().default(0),
     // When the attachment was first created.
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     // When the attachment last changed.
@@ -617,5 +935,15 @@ export const projectMemories = pgTable(
     uniqueIndex("project_memories_project_memory_key").on(table.projectId, table.memoryId),
     index("idx_project_memories_org").on(table.organizationId),
     index("idx_project_memories_project_priority").on(table.projectId, table.priority),
+    index("idx_project_memories_memory_id").on(table.memoryId),
+    check(
+      "project_memories_master_promotion_check",
+      sql`${table.masterPromotion} in ('none', 'manual', 'auto')`,
+    ),
+    check(
+      "project_memories_master_not_writable",
+      sql`not (${table.masterPromotion} <> 'none' and ${table.writable})`,
+    ),
+    check("project_memories_match_penalty_check", sql`${table.matchPenalty} between 0 and 50`),
   ],
 );

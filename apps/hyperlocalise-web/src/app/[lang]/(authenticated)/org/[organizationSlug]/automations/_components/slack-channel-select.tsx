@@ -13,15 +13,14 @@
  * Version 2.0 or later.
  */
 import { useEffect, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { FormattedMessage, useIntl } from "react-intl";
+import { useQuery, type QueryClient } from "@tanstack/react-query";
 
-import { workspaceAutomationFormMessages } from "@/app/[lang]/(authenticated)/org/[organizationSlug]/automations/_components/workspace-automation-form.messages";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { parseSlackConversationId } from "@/lib/agents/slack/channel-query";
 import { createApiClient } from "@/lib/api-client";
-import { cn } from "@/lib/primitives/cn";
+import {
+  SlackChannelField,
+  type SlackChannelLookup,
+} from "@/packages/automations/choosing-channels/slack-channel-field";
 
 const api = createApiClient();
 const SLACK_CHANNEL_VERIFY_DEBOUNCE_MS = 400;
@@ -37,32 +36,76 @@ async function fetchVerifiedSlackChannel(input: {
     query: { channelId: input.channelId },
   });
   if (response.status === 404) {
-    return null;
+    // Slack not being connected is also a 404, and says nothing about the channel.
+    const body = await response.json();
+    if ("error" in body && body.error === "slack_channel_not_found") {
+      return null;
+    }
+    throw new Error("Couldn't verify Slack channel");
   }
   if (response.status !== 200) {
-    throw new Error("Failed to verify Slack channel");
+    throw new Error("Couldn't verify Slack channel");
   }
   const body = await response.json();
   return body.channel as VerifiedSlackChannel;
 }
 
-function slackChannelLabel(
-  intl: ReturnType<typeof useIntl>,
-  channel: VerifiedSlackChannel | undefined,
-) {
-  if (!channel) {
-    return null;
-  }
-
-  return channel.private
-    ? intl.formatMessage(workspaceAutomationFormMessages.privateChannelSuffix, {
-        name: channel.name,
-      })
-    : intl.formatMessage(workspaceAutomationFormMessages.publicChannelLabel, {
-        name: channel.name,
-      });
+function slackChannelVerifyQueryOptions(organizationSlug: string, channelId: string) {
+  return {
+    queryKey: ["slack-channel-verify", organizationSlug, channelId],
+    queryFn: () => fetchVerifiedSlackChannel({ channelId, organizationSlug }),
+  };
 }
 
+/**
+ * Whether Slack says the channel does not exist, asked before a save. It shares the field's own
+ * lookup, so a channel the field has just checked is not asked about twice. A lookup that fails
+ * is not an answer, and does not count.
+ */
+export async function isSlackChannelMissing(input: {
+  channelId: string;
+  organizationSlug: string;
+  queryClient: QueryClient;
+}): Promise<boolean> {
+  const parsedChannelId = parseSlackConversationId(input.channelId);
+  if (!parsedChannelId) {
+    return false;
+  }
+  try {
+    const channel = await input.queryClient.fetchQuery({
+      ...slackChannelVerifyQueryOptions(input.organizationSlug, parsedChannelId),
+      // A save does not wait on retries.
+      retry: false,
+    });
+    return channel === null;
+  } catch {
+    return false;
+  }
+}
+
+function toLookup(
+  draft: string,
+  parsedChannelId: string | null,
+  query: { isLoading: boolean; isError: boolean; data?: VerifiedSlackChannel | null },
+): SlackChannelLookup {
+  if (!parsedChannelId) {
+    return { status: draft.trim() ? "malformed" : "unknown" };
+  }
+  if (query.isLoading) {
+    return { status: "checking" };
+  }
+  if (query.isError) {
+    return { status: "failed" };
+  }
+  if (query.data === null) {
+    return { status: "not_found" };
+  }
+  return query.data
+    ? { status: "found", name: query.data.name, private: query.data.private }
+    : { status: "unknown" };
+}
+
+/** Asks Slack about the channel once typing pauses. */
 export function SlackChannelSelect({
   disabled,
   error,
@@ -78,14 +121,19 @@ export function SlackChannelSelect({
   slackConnected: boolean;
   value: string;
 }) {
-  const intl = useIntl();
   const [draft, setDraft] = useState(value);
   const [debouncedDraft, setDebouncedDraft] = useState(value);
+  const [lastValue, setLastValue] = useState(value);
 
-  useEffect(() => {
-    setDraft(value);
-    setDebouncedDraft(value);
-  }, [value]);
+  if (value !== lastValue) {
+    setLastValue(value);
+    // Typing has already put this value in the draft. Anything else (undo, discard, the
+    // assistant) replaces the draft at once, with no pause before it is checked.
+    if (value !== draft.trim()) {
+      setDraft(value);
+      setDebouncedDraft(value);
+    }
+  }
 
   useEffect(() => {
     const timeout = setTimeout(() => {
@@ -96,72 +144,24 @@ export function SlackChannelSelect({
 
   const parsedChannelId = parseSlackConversationId(debouncedDraft.trim());
   const verifyQuery = useQuery({
-    queryKey: ["slack-channel-verify", organizationSlug, parsedChannelId],
-    queryFn: () =>
-      fetchVerifiedSlackChannel({
-        channelId: parsedChannelId!,
-        organizationSlug,
-      }),
+    ...slackChannelVerifyQueryOptions(organizationSlug, parsedChannelId ?? ""),
     enabled: slackConnected && Boolean(parsedChannelId),
   });
 
-  const verifiedChannel = verifyQuery.isSuccess ? verifyQuery.data : undefined;
-  const showInvalidFormat = slackConnected && debouncedDraft.trim().length > 0 && !parsedChannelId;
-  const showNotFound =
-    slackConnected &&
-    Boolean(parsedChannelId) &&
-    !verifyQuery.isLoading &&
-    verifyQuery.isSuccess &&
-    verifyQuery.data === null;
-  const verificationError = verifyQuery.isError
-    ? intl.formatMessage(workspaceAutomationFormMessages.slackChannelVerifyFailed)
-    : undefined;
-  const helperError = error ?? verificationError;
-  const verifiedLabel = verifiedChannel === null ? null : slackChannelLabel(intl, verifiedChannel);
-
   return (
-    <div className="grid gap-1.5">
-      <Label className="text-xs text-muted-foreground">
-        <FormattedMessage {...workspaceAutomationFormMessages.channelLabel} />
-      </Label>
-      <Input
-        aria-invalid={Boolean(helperError || showInvalidFormat || showNotFound) || undefined}
-        disabled={disabled || !slackConnected}
-        placeholder={intl.formatMessage(workspaceAutomationFormMessages.channelIdPlaceholder)}
-        value={draft}
-        onChange={(event) => {
-          const nextValue = event.currentTarget.value;
-          setDraft(nextValue);
-          onChange(nextValue.trim());
-        }}
-        spellCheck={false}
-        autoComplete="off"
-        className="h-8 font-mono text-sm"
-      />
-      {verifyQuery.isLoading && parsedChannelId ? (
-        <p className="text-xs text-muted-foreground">
-          <FormattedMessage {...workspaceAutomationFormMessages.verifyingChannel} />
-        </p>
-      ) : null}
-      {verifiedLabel ? (
-        <p className={cn("text-xs text-muted-foreground")}>{verifiedLabel}</p>
-      ) : null}
-      {showInvalidFormat ? (
-        <p className="text-xs text-destructive">
-          <FormattedMessage {...workspaceAutomationFormMessages.invalidChannelId} />
-        </p>
-      ) : null}
-      {showNotFound ? (
-        <p className="text-xs text-destructive">
-          <FormattedMessage {...workspaceAutomationFormMessages.channelNotFound} />
-        </p>
-      ) : null}
-      {helperError ? <p className="text-xs text-destructive">{helperError}</p> : null}
-      {!helperError && !showInvalidFormat && !showNotFound && !verifiedLabel ? (
-        <p className="text-xs text-muted-foreground">
-          <FormattedMessage {...workspaceAutomationFormMessages.channelIdHelp} />
-        </p>
-      ) : null}
-    </div>
+    <SlackChannelField
+      value={draft}
+      lookup={
+        slackConnected
+          ? toLookup(debouncedDraft, parsedChannelId, verifyQuery)
+          : { status: "unknown" }
+      }
+      error={error}
+      disabled={disabled || !slackConnected}
+      onChange={(nextValue) => {
+        setDraft(nextValue);
+        onChange(nextValue.trim());
+      }}
+    />
   );
 }

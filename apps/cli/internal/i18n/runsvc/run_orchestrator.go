@@ -2,6 +2,7 @@ package runsvc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sort"
@@ -10,6 +11,8 @@ import (
 	"time"
 
 	"github.com/hyperlocalise/hyperlocalise/apps/cli/internal/i18n/lockfile"
+	"github.com/hyperlocalise/hyperlocalise/internal/i18n/srx"
+	config "github.com/hyperlocalise/hyperlocalise/pkg/i18nconfig"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -25,6 +28,7 @@ func (s *Service) run(ctx context.Context, in Input) (report Report, err error) 
 	}
 	summaryReportMode := reportJSONDetail == ReportJSONDetailSummary
 
+	s.results = newRunResults(in)
 	emitter := newEventEmitter(in.OnEvent)
 	defer emitter.close()
 	defer func() {
@@ -49,6 +53,7 @@ func (s *Service) run(ctx context.Context, in Input) (report Report, err error) 
 		endRunSpan(planSpan, err, "config_path_root")
 		return Report{}, err
 	}
+	s.srxOverride = strings.TrimSpace(in.SRX)
 
 	planned, planWarnings, err := s.planTasks(cfg, in.Bucket, in.Group, in.TargetLocales, in.SourcePaths, in.FixTargets, in.FixMarkdownScopes)
 	if err != nil {
@@ -67,7 +72,13 @@ func (s *Service) run(ctx context.Context, in Input) (report Report, err error) 
 		in.ContextMemoryMaxChars = maxChars
 		assignContextKeys(planned, reportScope)
 	}
+	copyTasks, translatePlanned := splitCopyTasks(planned)
 	endRunSpan(planSpan, nil, "")
+	if in.CollectEntries {
+		defer func() {
+			report.Entries = s.entriesResult(planned, report.Failures)
+		}()
+	}
 
 	_, lockSpan := startRunSpan(ctx, "run.lock")
 	state, err := s.loadLock(in.LockPath)
@@ -78,20 +89,37 @@ func (s *Service) run(ctx context.Context, in Input) (report Report, err error) 
 	initializeLockState(state)
 
 	activeRunID := ensureActiveRunID(state)
-	report, executable, checkpointStaged, lockMigrated, err := applyLockFilterWithReader(planned, state.RunCompleted, state.RunCheckpoint, activeRunID, in.Force, s.readProjectFile)
+	report, executable, checkpointStaged, _, err := applyLockFilterWithReader(translatePlanned, state.RunCompleted, state.RunCheckpoint, activeRunID, in.Force, s.readProjectFile, s.projectRoot)
 	if err != nil {
 		endRunSpan(lockSpan, err, "lock_filter")
 		return Report{}, err
 	}
-	executable, reusedByPrefill, prefillWarnings, prefillErr := applyPrefilledEntries(executable, checkpointStaged, in.PrefilledEntries, in.PrefilledByLocale, in.PrefilledTargetPath)
+	report.PlannedTotal = len(planned)
+	if checkpointStaged == nil {
+		checkpointStaged = map[string]stagedOutput{}
+	}
+	s.markResumedTasks(translatePlanned, checkpointStaged)
+	beforePrefill := executable
+	executable, reusedByPrefill, prefillWarnings, prefillErr := applyPrefilledEntriesWith(executable, checkpointStaged, in.PrefilledEntries, in.PrefilledByLocale, in.PrefilledTargetPath, s.lookupPrefill)
 	if prefillErr != nil {
 		endRunSpan(lockSpan, prefillErr, "apply_prefilled_entries")
 		return Report{}, prefillErr
 	}
+	s.markRemovedTasks(s.results.reused, beforePrefill, executable)
 	report.Warnings = append(report.Warnings, prefillWarnings...)
 	if reusedByPrefill > 0 {
 		report.SkippedByLock += reusedByPrefill
 		report.ExecutableTotal = len(executable)
+	}
+	executable, copiedAsSource, copyErr := s.copyHTMLSegmentsWithNothingToTranslate(executable, checkpointStaged)
+	if copyErr != nil {
+		endRunSpan(lockSpan, copyErr, "copy_untranslatable")
+		return Report{}, fmt.Errorf("stage strings with nothing to translate: %w", copyErr)
+	}
+	if copiedAsSource > 0 {
+		report.SkippedByLock += copiedAsSource
+		report.ExecutableTotal = len(executable)
+		report.Warnings = append(report.Warnings, fmt.Sprintf("copied_nothing_to_translate count=%d", copiedAsSource))
 	}
 
 	if in.MaxTranslations < 0 {
@@ -99,10 +127,14 @@ func (s *Service) run(ctx context.Context, in Input) (report Report, err error) 
 		endRunSpan(lockSpan, err, "max_translations")
 		return Report{}, err
 	}
+	beforeLimit := executable
 	executable, deferredByLimit := applyMaxTranslationsLimit(executable, in.MaxTranslations)
+	s.markRemovedTasks(s.results.deferred, beforeLimit, executable)
+	markTasks(s.results.executed, s.projectRoot, executable)
+	markTasks(s.results.copied, s.projectRoot, copyTasks)
 	report.DeferredByLimit = deferredByLimit
-	report.ExecutableTotal = len(executable)
-	report.Executable = append([]Task(nil), executable...)
+	report.Executable = append(append([]Task(nil), executable...), copyTasks...)
+	report.ExecutableTotal = len(executable) + len(copyTasks)
 
 	report.GeneratedAt = s.now()
 	report.ConfigPath = in.ConfigPath
@@ -135,36 +167,58 @@ func (s *Service) run(ctx context.Context, in Input) (report Report, err error) 
 	}
 	endRunSpan(pruneSpan, nil, "")
 
-	if in.DryRun || (len(executable) == 0 && len(report.PruneCandidates) == 0 && len(checkpointStaged) == 0) {
+	if in.DryRun || (len(executable) == 0 && len(copyTasks) == 0 && len(report.PruneCandidates) == 0 && len(checkpointStaged) == 0) {
 		if !in.DryRun {
-			lockChanged := lockMigrated
-			if s.reconcileLockEntries(in, planned, state) > 0 {
-				lockChanged = true
-			}
-			if lockChanged {
-				if err := s.saveLock(in.LockPath, *state); err != nil {
-					return report, fmt.Errorf("persist lock state: %w", err)
-				}
+			s.reconcileLockEntries(in, planned, state)
+			if err := s.saveLock(in.LockPath, *state); err != nil {
+				return report, fmt.Errorf("persist lock state: %w", err)
 			}
 		}
 		emitter.emit(completedEvent(report))
 		return report, nil
 	}
 
+	// Prebuild engines for all selected MT profiles before task execution so
+	// invalid runtime configuration fails the run before any work begins.
+	var mtEngines *mtEngineFactory
+	if mtProfileNames := selectedMTProfileNames(executable); len(mtProfileNames) > 0 {
+		mtProfiles := mtProfilesFromConfig(cfg)
+		mtEngines = newMTEngineFactory(mtProfiles)
+		_, mtSpan := startRunSpan(ctx, "run.mt_engines")
+		mtSpan.SetAttributes(
+			attribute.StringSlice("run.mt_profiles", mtProfileNames),
+			attribute.StringSlice("mt.provider", distinctConfiguredProviders(mtProfiles, mtProfileNames)),
+		)
+		if err := mtEngines.BuildSelected(mtProfileNames); err != nil {
+			endRunSpan(mtSpan, err, "mt_engines")
+			emitter.emit(completedEvent(report))
+			return report, err
+		}
+		endRunSpan(mtSpan, nil, "")
+	}
+
+	// Context memory applies only to the LLM execution path.
+	llmTasks, mtTasks := partitionMTTasks(executable)
+
 	contextPlan := contextMemoryPlan{}
-	if in.ExperimentalContextMemory && len(executable) > 0 {
+	if in.ExperimentalContextMemory && len(llmTasks) > 0 {
 		_, cmSpan := startRunSpan(ctx, "run.context_memory")
 		emitter.emit(Event{Kind: EventPhase, Phase: PhaseContextMemory})
-		contextPlan = buildContextMemoryPlan(executable, in.ContextMemoryScope, in.ContextMemoryMaxChars)
+		contextPlan = buildContextMemoryPlan(llmTasks, in.ContextMemoryScope, in.ContextMemoryMaxChars)
 		endRunSpan(cmSpan, nil, "")
 	}
 
-	if len(executable) > 0 {
+	if len(executable) > 0 || len(copyTasks) > 0 {
 		emitter.emit(Event{Kind: EventPhase, Phase: PhaseExecuting})
 		if state.ActiveRunID == "" {
 			state.ActiveRunID = nextRunID(s.now())
 			activeRunID = state.ActiveRunID
 		}
+	} else if len(checkpointStaged) > 0 && state.ActiveRunID == "" {
+		// Prefill-only runs still flush outputs and must leave a lockfile so
+		// platform collect can tell completed keys from source fallbacks.
+		state.ActiveRunID = nextRunID(s.now())
+		activeRunID = state.ActiveRunID
 	}
 	parityRetry := &markdownParityRetryInput{
 		cfg:           cfg,
@@ -173,23 +227,60 @@ func (s *Service) run(ctx context.Context, in Input) (report Report, err error) 
 		targetLocales: in.TargetLocales,
 		sourcePaths:   in.SourcePaths,
 	}
-	execCtx, execSpan := startRunSpan(ctx, "run.execute_pool")
-	execSpan.SetAttributes(attribute.Int("run.workers", in.Workers))
-	staged, flushedTargets, execReport, err := s.executePool(execCtx, executable, checkpointStaged, in.LockPath, state, in.Workers, activeRunID, pruneTargets, contextPlan, emitter, summaryReportMode, parityRetry)
-	endRunSpan(execSpan, err, "execute_pool")
-	report.Succeeded = execReport.Succeeded
-	report.Failed = execReport.Failed
-	report.PersistedToLock = execReport.PersistedToLock
-	report.TokenUsage = addTokenUsage(report.TokenUsage, execReport.TokenUsage)
-	report.LocaleUsage = mergeLocaleUsage(report.LocaleUsage, execReport.LocaleUsage)
-	report.Batches = execReport.Batches
-	report.Failures = append(report.Failures, execReport.Failures...)
-	report.ContextMemoryGenerated = execReport.ContextMemoryGenerated
-	report.ContextMemoryFallbackGroups = execReport.ContextMemoryFallbackGroups
-	report.Warnings = append(report.Warnings, execReport.Warnings...)
-	if err != nil {
-		emitter.emit(completedEvent(report))
-		return report, err
+	staged := checkpointStaged
+	if staged == nil {
+		staged = map[string]stagedOutput{}
+	}
+	flushedTargets := map[string]struct{}{}
+	if len(llmTasks) > 0 || len(mtTasks) > 0 {
+		execCtx, execSpan := startRunSpan(ctx, "run.execute_pool")
+		var translationTypes []string
+		if len(llmTasks) > 0 {
+			translationTypes = append(translationTypes, config.TranslationTypeLLM)
+		}
+		if len(mtTasks) > 0 {
+			translationTypes = append(translationTypes, config.TranslationTypeMT)
+		}
+		execSpan.SetAttributes(
+			attribute.Int("run.workers", in.Workers),
+			attribute.StringSlice("translation.type", translationTypes),
+			attribute.Int("run.llm_task_count", len(llmTasks)),
+			attribute.Int("run.mt_task_count", len(mtTasks)),
+		)
+		var execReport executionReport
+		staged, flushedTargets, execReport, err = s.executePool(execCtx, llmTasks, mtTasks, checkpointStaged, in.LockPath, state, in.Workers, activeRunID, pruneTargets, contextPlan, mtEngines, emitter, summaryReportMode, parityRetry, in.KeepCompletedOnFailure)
+		endRunSpan(execSpan, err, "execute_pool")
+		report.Succeeded = execReport.Succeeded
+		report.Failed = execReport.Failed
+		report.PersistedToLock = execReport.PersistedToLock
+		report.TokenUsage = addTokenUsage(report.TokenUsage, execReport.TokenUsage)
+		report.LocaleUsage = mergeLocaleUsage(report.LocaleUsage, execReport.LocaleUsage)
+		report.MTUsage = addMTUsage(report.MTUsage, execReport.MTUsage)
+		report.LocaleMTUsage = mergeLocaleMTUsage(report.LocaleMTUsage, execReport.LocaleMTUsage)
+		report.MTUsageByProfile = mergeMTUsageByProfile(report.MTUsageByProfile, execReport.MTUsageByProfile)
+		report.Batches = execReport.Batches
+		report.Failures = append(report.Failures, execReport.Failures...)
+		report.ContextMemoryGenerated = execReport.ContextMemoryGenerated
+		report.ContextMemoryFallbackGroups = execReport.ContextMemoryFallbackGroups
+		report.Warnings = append(report.Warnings, execReport.Warnings...)
+		if err != nil {
+			emitter.emit(completedEvent(report))
+			return report, err
+		}
+	}
+
+	if len(copyTasks) > 0 {
+		_, copySpan := startRunSpan(ctx, "run.copy_locales")
+		copied, copyErr := s.applyLocaleCopies(copyTasks, staged)
+		if copyErr != nil {
+			endRunSpan(copySpan, copyErr, "copy_locales")
+			emitter.emit(completedEvent(report))
+			return report, copyErr
+		}
+		report.Succeeded += copied
+		report.PersistedToLock += s.persistCopyLockEntries(state, copyTasks, staged)
+		copySpan.SetAttributes(attribute.Int("run.copy_task_count", len(copyTasks)), attribute.Int("run.copied", copied))
+		endRunSpan(copySpan, nil, "")
 	}
 
 	emitter.emit(Event{Kind: EventPhase, Phase: PhaseFinalizingOutput})
@@ -199,8 +290,32 @@ func (s *Service) run(ctx context.Context, in Input) (report Report, err error) 
 	endRunSpan(outSpan, err, "flush_output")
 	report.Warnings = append(report.Warnings, flushWarnings...)
 	if err != nil {
+		if in.KeepCompletedOnFailure {
+			thisRunTasks := make([]Task, 0, len(executable)+len(copyTasks))
+			thisRunTasks = append(thisRunTasks, executable...)
+			thisRunTasks = append(thisRunTasks, copyTasks...)
+			removed, rbErr := s.rollbackLockAfterFailedFlush(in.LockPath, state, thisRunTasks, err)
+			if rbErr != nil {
+				err = errors.Join(err, rbErr)
+			}
+			report.PersistedToLock -= removed
+			if report.PersistedToLock < 0 {
+				report.PersistedToLock = 0
+			}
+		}
 		emitter.emit(completedEvent(report))
 		return report, err
+	}
+	if len(llmTasks) == 0 && len(mtTasks) == 0 {
+		// executePool already persists LLM/MT completions and rolls them back
+		// when a sibling key fails. Prefill-only runs never enter that path.
+		report.PersistedToLock += s.persistStagedLockEntries(state, translatePlanned, staged)
+	}
+	if s.reconcileRunResults(planned, state, &report) {
+		if err := s.saveLock(in.LockPath, *state); err != nil {
+			emitter.emit(completedEvent(report))
+			return report, fmt.Errorf("persist lock state: %w", err)
+		}
 	}
 	s.reconcileLockEntries(in, planned, state)
 	if err := s.clearRunCheckpoints(in.LockPath, state); err != nil {
@@ -213,12 +328,35 @@ func (s *Service) run(ctx context.Context, in Input) (report Report, err error) 
 	return report, nil
 }
 
+// prefillLookup finds a task's prefilled value. scope is the task's locale for locale-keyed maps
+// and empty for the flat map.
+//
+// settle is called once the value is checked: applied is false when the value was rejected and
+// the task is translated instead.
+type prefillLookup func(task Task, scope string, entries map[string]string) (value string, ok bool, settle func(applied bool))
+
+func directPrefillLookup(task Task, _ string, entries map[string]string) (string, bool, func(bool)) {
+	value, ok := entries[task.EntryKey]
+	return value, ok, func(bool) {}
+}
+
 func applyPrefilledEntries(
 	tasks []Task,
 	staged map[string]stagedOutput,
 	flatEntries map[string]string,
 	byLocale map[string]map[string]string,
 	targetPath string,
+) (filtered []Task, reused int, warnings []string, err error) {
+	return applyPrefilledEntriesWith(tasks, staged, flatEntries, byLocale, targetPath, directPrefillLookup)
+}
+
+func applyPrefilledEntriesWith(
+	tasks []Task,
+	staged map[string]stagedOutput,
+	flatEntries map[string]string,
+	byLocale map[string]map[string]string,
+	targetPath string,
+	lookup prefillLookup,
 ) (filtered []Task, reused int, warnings []string, err error) {
 	hasFlat := len(flatEntries) > 0
 	hasByLocale := len(byLocale) > 0
@@ -233,22 +371,26 @@ func applyPrefilledEntries(
 		if trimmedTargetPath == "" {
 			return nil, 0, nil, fmt.Errorf("prefilled entries: --prefilled-target-path is required for flat entry maps")
 		}
-		filtered, reused, err = applyFlatPrefilledEntries(tasks, staged, flatEntries, trimmedTargetPath)
+		var rejected int
+		filtered, reused, rejected, err = applyFlatPrefilledEntries(tasks, staged, flatEntries, trimmedTargetPath, lookup)
 		if err != nil {
 			return nil, 0, nil, err
 		}
 		if reused > 0 {
 			warnings = append(warnings, fmt.Sprintf("prefilled_entries_reused target=%s count=%d", trimmedTargetPath, reused))
 		}
+		if rejected > 0 {
+			warnings = append(warnings, fmt.Sprintf("prefilled_entries_rejected target=%s count=%d", trimmedTargetPath, rejected))
+		}
 		return filtered, reused, warnings, nil
 	}
 	if strings.TrimSpace(targetPath) != "" {
 		return nil, 0, nil, fmt.Errorf("prefilled entries: --prefilled-target-path must not be set for locale-keyed entry maps")
 	}
-	return applyLocaleKeyedPrefilledEntries(tasks, staged, byLocale)
+	return applyLocaleKeyedPrefilledEntries(tasks, staged, byLocale, lookup)
 }
 
-func applyFlatPrefilledEntries(tasks []Task, staged map[string]stagedOutput, entries map[string]string, targetPath string) (filtered []Task, reused int, err error) {
+func applyFlatPrefilledEntries(tasks []Task, staged map[string]stagedOutput, entries map[string]string, targetPath string, lookup prefillLookup) (filtered []Task, reused, rejected int, err error) {
 	trimmedTargetPath := filepath.Clean(strings.TrimSpace(targetPath))
 	filtered = make([]Task, 0, len(tasks))
 	for _, task := range tasks {
@@ -256,20 +398,29 @@ func applyFlatPrefilledEntries(tasks []Task, staged map[string]stagedOutput, ent
 			filtered = append(filtered, task)
 			continue
 		}
-		value, ok := entries[task.EntryKey]
+		value, ok, settle := lookup(task, "", entries)
 		if !ok || strings.TrimSpace(value) == "" {
 			filtered = append(filtered, task)
 			continue
 		}
-		if err := stageTaskOutput(staged, task.TargetPath, task.SourcePath, task.SourceLocale, task.TargetLocale, task.EntryKey, value, nil); err != nil {
-			return nil, 0, fmt.Errorf("stage prefilled output for %s: %w", taskIdentity(task.TargetPath, task.EntryKey), err)
+		accepted, valid := acceptPrefilledEntry(task, value)
+		settle(valid)
+		if !valid {
+			// Translated like any other task, within this session's limit.
+			filtered = append(filtered, task)
+			rejected++
+			continue
+		}
+		if err := stageTaskOutput(staged, task, accepted, nil); err != nil {
+			return nil, 0, 0, fmt.Errorf("stage prefilled output for %s: %w", taskIdentity(task.TargetPath, task.EntryKey), err)
 		}
 		reused++
 	}
-	return filtered, reused, nil
+	return filtered, reused, rejected, nil
 }
 
-func applyLocaleKeyedPrefilledEntries(tasks []Task, staged map[string]stagedOutput, byLocale map[string]map[string]string) (filtered []Task, reused int, warnings []string, err error) {
+func applyLocaleKeyedPrefilledEntries(tasks []Task, staged map[string]stagedOutput, byLocale map[string]map[string]string, lookup prefillLookup) (filtered []Task, reused int, warnings []string, err error) {
+	var rejected int
 	localeKeys := make([]string, 0, len(byLocale))
 	for locale := range byLocale {
 		localeKeys = append(localeKeys, locale)
@@ -285,12 +436,20 @@ func applyLocaleKeyedPrefilledEntries(tasks []Task, staged map[string]stagedOutp
 			continue
 		}
 		matchedLocales[task.TargetLocale] = struct{}{}
-		value, hasValue := entries[task.EntryKey]
+		value, hasValue, settle := lookup(task, task.TargetLocale, entries)
 		if !hasValue || strings.TrimSpace(value) == "" {
 			filtered = append(filtered, task)
 			continue
 		}
-		if err := stageTaskOutput(staged, task.TargetPath, task.SourcePath, task.SourceLocale, task.TargetLocale, task.EntryKey, value, nil); err != nil {
+		accepted, valid := acceptPrefilledEntry(task, value)
+		settle(valid)
+		if !valid {
+			// Translated like any other task, within this session's limit.
+			filtered = append(filtered, task)
+			rejected++
+			continue
+		}
+		if err := stageTaskOutput(staged, task, accepted, nil); err != nil {
 			return nil, 0, nil, fmt.Errorf("stage prefilled output for %s: %w", taskIdentity(task.TargetPath, task.EntryKey), err)
 		}
 		reused++
@@ -307,6 +466,9 @@ func applyLocaleKeyedPrefilledEntries(tasks []Task, staged map[string]stagedOutp
 	}
 	if reused > 0 {
 		warnings = append(warnings, fmt.Sprintf("prefilled_entries_reused_by_locale count=%d locales=%d", reused, len(matchedLocales)))
+	}
+	if rejected > 0 {
+		warnings = append(warnings, fmt.Sprintf("prefilled_entries_rejected_by_locale count=%d", rejected))
 	}
 	return filtered, reused, warnings, nil
 }
@@ -353,10 +515,10 @@ func initializeLockState(state *lockfile.File) {
 }
 
 func applyLockFilter(planned []Task, completed map[string]lockfile.RunCompletion, checkpoints map[string]lockfile.RunCheckpoint, activeRunID string, force bool) (Report, []Task, map[string]stagedOutput, bool, error) {
-	return applyLockFilterWithReader(planned, completed, checkpoints, activeRunID, force, nil)
+	return applyLockFilterWithReader(planned, completed, checkpoints, activeRunID, force, nil, "")
 }
 
-func applyLockFilterWithReader(planned []Task, completed map[string]lockfile.RunCompletion, checkpoints map[string]lockfile.RunCheckpoint, activeRunID string, force bool, readFile func(string) ([]byte, error)) (Report, []Task, map[string]stagedOutput, bool, error) {
+func applyLockFilterWithReader(planned []Task, completed map[string]lockfile.RunCompletion, checkpoints map[string]lockfile.RunCheckpoint, activeRunID string, force bool, readFile func(string) ([]byte, error), projectRoot string) (Report, []Task, map[string]stagedOutput, bool, error) {
 	report := Report{PlannedTotal: len(planned)}
 	executable := make([]Task, 0, len(planned))
 	checkpointStaged := map[string]stagedOutput{}
@@ -368,11 +530,11 @@ func applyLockFilterWithReader(planned []Task, completed map[string]lockfile.Run
 	}
 
 	for _, task := range planned {
-		identity := taskIdentity(task.TargetPath, task.EntryKey)
+		identity := taskLockIdentity(projectRoot, task.TargetPath, task.TargetLocale, task.EntryKey)
 		sourceHash := taskLockSourceHash(task)
 		taskHashes := lockTaskHashCandidates(task)
 		taskHash := taskHashes[0]
-		if cp, matchedIdentity, ok := findCheckpointForTask(checkpoints, task, activeRunID, sourceHash, taskHashes); ok {
+		if cp, matchedIdentity, ok := findCheckpointForTask(checkpoints, task, projectRoot, activeRunID, sourceHash, taskHashes); ok {
 			if !lockFingerprintEqual(cp.TaskHash, taskHash) {
 				cp.TaskHash = taskHash
 				lockMigrated = true
@@ -395,13 +557,13 @@ func applyLockFilterWithReader(planned []Task, completed map[string]lockfile.Run
 				}
 				stageErr = stageImageOutput(checkpointStaged, task.TargetPath, task.SourcePath, task.SourceLocale, task.TargetLocale, content, nil)
 			} else {
-				stageErr = stageTaskOutput(checkpointStaged, task.TargetPath, task.SourcePath, task.SourceLocale, task.TargetLocale, task.EntryKey, cp.Value, nil)
+				stageErr = stageTaskOutput(checkpointStaged, task, cp.Value, nil)
 			}
 			if stageErr != nil {
 				return Report{}, nil, nil, false, fmt.Errorf("stage checkpoint output for %s: %w", identity, stageErr)
 			}
 		}
-		if completion, matchedIdentity, ok := findCompletionForTask(completed, task, sourceHash, taskHashes); ok {
+		if completion, matchedIdentity, ok := findCompletionForTask(completed, task, projectRoot, sourceHash, taskHashes); ok {
 			if !lockFingerprintEqual(completion.TaskHash, taskHash) {
 				completion.TaskHash = taskHash
 				lockMigrated = true
@@ -432,11 +594,12 @@ func taskLockSourceHash(task Task) string {
 func findCompletionForTask(
 	completed map[string]lockfile.RunCompletion,
 	task Task,
+	projectRoot string,
 	sourceHash string,
 	taskHashes []string,
 ) (lockfile.RunCompletion, string, bool) {
-	for _, identity := range taskIdentityCandidates(task) {
-		if completion, ok := completed[identity]; ok && completionMatchesTask(completion, sourceHash, taskHashes) {
+	for _, identity := range taskIdentityCandidates(task, projectRoot) {
+		if completion, ok := completed[identity]; ok && completionMatchesTask(completion, sourceHash, taskHashes, task) {
 			return completion, identity, true
 		}
 	}
@@ -446,14 +609,15 @@ func findCompletionForTask(
 func findCheckpointForTask(
 	checkpoints map[string]lockfile.RunCheckpoint,
 	task Task,
+	projectRoot string,
 	activeRunID string,
 	sourceHash string,
 	taskHashes []string,
 ) (lockfile.RunCheckpoint, string, bool) {
-	for _, identity := range taskIdentityCandidates(task) {
+	for _, identity := range taskIdentityCandidates(task, projectRoot) {
 		if checkpoint, ok := checkpoints[identity]; ok &&
 			checkpointMatchesActiveRun(checkpoint, activeRunID) &&
-			checkpointMatchesTask(checkpoint, sourceHash, taskHashes) {
+			checkpointMatchesTask(checkpoint, sourceHash, taskHashes, task) {
 			return checkpoint, identity, true
 		}
 	}
@@ -462,10 +626,15 @@ func findCheckpointForTask(
 
 func lockTaskHashCandidates(task Task) []string {
 	candidates := []string{lockTaskHash(task)}
-	if isMarkdownEntryKey(task.EntryKey) {
-		candidates = append(candidates, legacyMarkdownContextSensitiveLockTaskHashCandidates(task)...)
-	} else {
-		candidates = append(candidates, legacyDefaultLockTaskHash(task))
+	if task.TranslationType != config.TranslationTypeMT && task.TranslationType != config.TranslationTypeCopy {
+		// Type-less legacy hashes represent LLM state; MT and copy tasks must match
+		// a hash that explicitly includes translation_type.
+		candidates = append(candidates, legacyPreTranslationTypeLockTaskHash(task))
+		if isMarkdownEntryKey(task.EntryKey) {
+			candidates = append(candidates, legacyMarkdownContextSensitiveLockTaskHashCandidates(task)...)
+		} else {
+			candidates = append(candidates, legacyDefaultLockTaskHash(task))
+		}
 	}
 
 	seen := map[string]struct{}{}
@@ -491,16 +660,24 @@ func checkpointMatchesActiveRun(cp lockfile.RunCheckpoint, activeRunID string) b
 	return activeRunID != "" && cp.RunID == activeRunID
 }
 
-func completionMatchesTask(completion lockfile.RunCompletion, sourceHash string, taskHashes []string) bool {
+func completionMatchesTask(completion lockfile.RunCompletion, sourceHash string, taskHashes []string, task Task) bool {
 	if strings.TrimSpace(completion.TaskHash) != "" {
 		return lockFingerprintEqualAny(completion.TaskHash, taskHashes)
+	}
+	if task.TranslationType == config.TranslationTypeMT || task.TranslationType == config.TranslationTypeCopy {
+		// Source-only legacy rows are LLM-era state. MT and copy must match an
+		// explicit task hash so switching type cannot reuse stale output.
+		return false
 	}
 	return lockFingerprintEqual(completion.SourceHash, sourceHash)
 }
 
-func checkpointMatchesTask(checkpoint lockfile.RunCheckpoint, sourceHash string, taskHashes []string) bool {
+func checkpointMatchesTask(checkpoint lockfile.RunCheckpoint, sourceHash string, taskHashes []string, task Task) bool {
 	if strings.TrimSpace(checkpoint.TaskHash) != "" {
 		return lockFingerprintEqualAny(checkpoint.TaskHash, taskHashes)
+	}
+	if task.TranslationType == config.TranslationTypeMT || task.TranslationType == config.TranslationTypeCopy {
+		return false
 	}
 	return lockFingerprintEqual(checkpoint.SourceHash, sourceHash)
 }
@@ -524,6 +701,42 @@ func assignContextKeys(tasks []Task, scope string) {
 	}
 }
 
+func (s *Service) persistStagedLockEntries(lockState *lockfile.File, tasks []Task, staged map[string]stagedOutput) int {
+	if lockState == nil || len(tasks) == 0 || len(staged) == 0 {
+		return 0
+	}
+	if lockState.RunCompleted == nil {
+		lockState.RunCompleted = map[string]lockfile.RunCompletion{}
+	}
+
+	persisted := 0
+	for _, task := range tasks {
+		if isImageTask(task) {
+			continue
+		}
+		identity := taskLockIdentity(s.projectRoot, task.TargetPath, task.TargetLocale, task.EntryKey)
+		if _, exists := lockState.RunCompleted[identity]; exists {
+			continue
+		}
+		output, ok := staged[stagedOutputKey(task.TargetPath, task.TargetLocale)]
+		if !ok {
+			output, ok = staged[task.TargetPath]
+		}
+		if !ok {
+			continue
+		}
+		if _, exists := output.entries[task.EntryKey]; !exists {
+			continue
+		}
+		lockState.RunCompleted[identity] = lockfile.RunCompletion{
+			SourceHash: taskLockSourceHash(task),
+			TaskHash:   lockTaskHash(task),
+		}
+		persisted++
+	}
+	return persisted
+}
+
 func (s *Service) clearRunCheckpoints(lockPath string, state *lockfile.File) error {
 	if len(state.RunCheckpoint) == 0 && state.ActiveRunID == "" {
 		return nil
@@ -541,6 +754,14 @@ func (s *Service) collectPruneTargets(in Input, planned []Task, report *Report, 
 	pruneMetadata := map[string]stagedOutput{}
 	if !in.Prune {
 		return pruneTargets, pruneMetadata, nil
+	}
+
+	// A target written through import filters keeps the values its filters leave out (context
+	// and limit fields), which prune would read as stale keys and delete.
+	for _, task := range planned {
+		if task.ImportSettings != "" {
+			return nil, nil, fmt.Errorf("prune: %s is read through import_settings; run without --prune", task.SourcePath)
+		}
 	}
 
 	emitter.emit(Event{Kind: EventPhase, Phase: PhaseScanningPrune})
@@ -578,16 +799,54 @@ func remainingPruneTargets(pruneTargets map[string]map[string]struct{}, pruneMet
 
 // applyMaxTranslationsLimit keeps the first max tasks in plan order and reports
 // how many executable tasks were deferred for a later session. max <= 0 means unlimited.
+//
+// SRX sibling spans that share a target path and original file key are kept atomic:
+// the limit never cuts between them, otherwise flush would join a partial span set
+// and historically fell back to source text for the missing siblings.
 func applyMaxTranslationsLimit(executable []Task, max int) (limited []Task, deferred int) {
 	if max <= 0 || len(executable) <= max {
 		return executable, 0
 	}
-	return executable[:max], len(executable) - max
+	cut := 0
+	for cut < len(executable) {
+		groupEnd := nextSRXSiblingGroupEnd(executable, cut)
+		if cut > 0 && groupEnd > max {
+			break
+		}
+		cut = groupEnd
+		if cut >= max {
+			break
+		}
+	}
+	if cut == 0 {
+		cut = nextSRXSiblingGroupEnd(executable, 0)
+	}
+	return executable[:cut], len(executable) - cut
+}
+
+func nextSRXSiblingGroupEnd(executable []Task, start int) int {
+	if start < 0 || start >= len(executable) {
+		return start
+	}
+	end := start + 1
+	fileKey, _, ok := srx.SplitSpanKey(executable[start].EntryKey)
+	if !ok {
+		return end
+	}
+	targetPath := executable[start].TargetPath
+	for end < len(executable) {
+		nextKey, _, isSpan := srx.SplitSpanKey(executable[end].EntryKey)
+		if !isSpan || nextKey != fileKey || executable[end].TargetPath != targetPath {
+			break
+		}
+		end++
+	}
+	return end
 }
 
 func completedEvent(report Report) Event {
 	usage := NormalizeTokenUsage(report.TokenUsage)
-	return eventWithTokenUsage(Event{
+	return eventWithMTUsage(eventWithTokenUsage(Event{
 		Kind:            EventCompleted,
 		PlannedTotal:    report.PlannedTotal,
 		SkippedByLock:   report.SkippedByLock,
@@ -598,7 +857,7 @@ func completedEvent(report Report) Event {
 		PersistedToLock: report.PersistedToLock,
 		PruneCandidates: len(report.PruneCandidates),
 		PruneApplied:    report.PruneApplied,
-	}, usage)
+	}, usage), report.MTUsage)
 }
 
 func eventWithTokenUsage(event Event, usage TokenUsage) Event {
@@ -620,5 +879,13 @@ func eventWithTokenUsage(event Event, usage TokenUsage) Event {
 	event.ToolInputTokens = usage.ToolInputTokens
 	event.AcceptedPredictionTokens = usage.AcceptedPredictionTokens
 	event.RejectedPredictionTokens = usage.RejectedPredictionTokens
+	return event
+}
+
+func eventWithMTUsage(event Event, usage MTUsage) Event {
+	event.SourceChars = usage.SourceChars
+	event.TranslatedChars = usage.TranslatedChars
+	event.RequestCount = usage.RequestCount
+	event.DurationMillis = usage.DurationMillis
 	return event
 }

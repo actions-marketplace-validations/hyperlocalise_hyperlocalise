@@ -11,12 +11,25 @@
  * Version 2.0 or later.
  */
 import { redirect } from "next/navigation";
+import { generateAuthenticatedPageMetadata } from "@/lib/seo/authenticated-page-metadata";
 
-export default async function LinkedDomainsSettingsPage({
+export async function generateMetadata({ params }: { params: Promise<{ lang: string }> }) {
+  return generateAuthenticatedPageMetadata(params, "settingsLinkedDomains");
+}
+
+export default function LinkedDomainsSettingsPage({
+  params,
+}: {
+  params: Promise<{ organizationSlug: string }>;
+}) {
+  return <LinkedDomainsSettingsPageLoader params={params} />;
+}
+
+async function LinkedDomainsSettingsPageLoader({
   params,
 }: {
   params: Promise<{ organizationSlug: string }>;
 }) {
   const { organizationSlug } = await params;
-  redirect(`/org/${organizationSlug}/domains`);
+  return redirect(`/org/${organizationSlug}/settings/domains`);
 }

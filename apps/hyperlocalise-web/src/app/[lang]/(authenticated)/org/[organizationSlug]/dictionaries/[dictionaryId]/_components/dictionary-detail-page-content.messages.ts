@@ -1,0 +1,145 @@
+"use client";
+
+/*
+ * Copyright (c) 2026 Hyperlocalise Pty Ltd
+ *
+ * Use of this software is governed by the Business Source License 1.1
+ * included in this application's LICENSE file.
+ *
+ * Change Date: Four years after publication of the applicable version.
+ *
+ * On the Change Date, in accordance with the Business Source License, use
+ * of this software will be governed by the GNU General Public License
+ * Version 2.0 or later.
+ */
+import { defineMessages } from "react-intl";
+
+export const dictionaryDetailMessages = defineMessages({
+  loadFailed: {
+    defaultMessage: "Couldn't load this dictionary.",
+    id: "DKK7hY7xly",
+    description: "Error when a dictionary detail page cannot load",
+  },
+  wordsTitle: {
+    defaultMessage: "Accepted words",
+    id: "EWqf+wk5hx",
+    description: "Heading for the dictionary word list",
+  },
+  importWords: {
+    defaultMessage: "Import",
+    id: "pHj5D5hJU+",
+    description: "Button to import dictionary words from a text file",
+  },
+  exportWords: {
+    defaultMessage: "Export .txt",
+    id: "W4qYapn7Ip",
+    description: "Button to export dictionary words for a locale",
+  },
+  addFailed: {
+    defaultMessage: "Couldn't add that word.",
+    id: "RqsgZCBSyB",
+    description: "Error when adding a dictionary word fails",
+  },
+  exportFailed: {
+    defaultMessage: "Couldn't export words for this language.",
+    id: "Ryc/+M2rsA",
+    description: "Error when exporting dictionary words fails",
+  },
+  attachFailed: {
+    defaultMessage: "Couldn't attach that project.",
+    id: "AC0sYEPIur",
+    description: "Error when attaching a dictionary to a project fails",
+  },
+  deleteDictionaryFailed: {
+    defaultMessage: "Couldn't delete the dictionary",
+    id: "bSAbhodrxD",
+    description: "Fallback error when deleting a dictionary fails",
+  },
+  dictionaryDeleted: {
+    defaultMessage: "Dictionary deleted",
+    id: "Nfgyq1HnJz",
+    description: "Toast after a dictionary is deleted successfully",
+  },
+  localeHelp: {
+    defaultMessage: "Choose the language to view or manage its words.",
+    id: "SMsIgB4gTt",
+    description: "Help text for the locale input when the user can edit dictionary words",
+  },
+  readOnlyLocaleHelp: {
+    defaultMessage: "Choose the language to view or export its words.",
+    id: "n7A1t1/bqt",
+    description: "Help text for the locale input on a read-only dictionary",
+  },
+  addMany: {
+    defaultMessage: "Add many",
+    id: "3Yet9b+/H5",
+    description: "Opens the dialog for pasting many words",
+  },
+  updateFailed: {
+    defaultMessage: "Couldn't save the dictionary.",
+    id: "isBr9hdO0c",
+    description: "Error when saving dictionary details or status fails",
+  },
+  matchCaseFailed: {
+    defaultMessage: "Couldn't change Match case for this word.",
+    id: "u4nq8+XBRS",
+    description: "Error when turning Match case on or off for a dictionary word fails",
+  },
+  duplicateFailed: {
+    defaultMessage: "Couldn't duplicate the dictionary.",
+    id: "nAWIrjot3r",
+    description: "Error when duplicating fails",
+  },
+  copyName: {
+    defaultMessage: "{name} (copy)",
+    id: "ast1jF9sRP",
+    description: "Name of a duplicated dictionary",
+  },
+  wordsRemoved: {
+    defaultMessage: "{count, plural, one {Removed # word} other {Removed # words}} from {locale}",
+    id: "XSEKvev4aI",
+    description: "Toast after several words are removed",
+  },
+  wordsMoved: {
+    defaultMessage:
+      "{count, plural, one {Moved # word to {locale}} other {Moved # words to {locale}}}",
+    id: "ubYQSgazJS",
+    description: "Toast after words move to another locale",
+  },
+  wordsMovedSkipped: {
+    defaultMessage:
+      "{count, plural, one {# word was already there and stayed put.} other {# words were already there and stayed put.}}",
+    id: "MG/ka6vUKq",
+    description: "Detail under the move toast when some words were already in the target locale",
+  },
+  removeFailed: {
+    defaultMessage: "Couldn't remove that word.",
+    id: "9cBw3DFLKv",
+    description: "Error when removing a word fails",
+  },
+  bulkFailed: {
+    defaultMessage: "Couldn't change those words.",
+    id: "kbIeuDVMCC",
+    description: "Error when a bulk word action fails",
+  },
+  detachFailed: {
+    defaultMessage: "Couldn't remove that project.",
+    id: "Xj5V1m4m+M",
+    description: "Error when removing the dictionary from a project fails",
+  },
+  archivedReadOnly: {
+    defaultMessage: "Archived dictionaries can't be edited. Restore it to make changes.",
+    id: "/aJO77A96v",
+    description: "Help shown instead of the add field on an archived dictionary",
+  },
+  restoreWordsFailed: {
+    defaultMessage: "Couldn't bring back these words",
+    id: "/xJlf8Qshx",
+    description: "Error shown above the word list when undoing a removal from a dictionary fails",
+  },
+  exportAllFailed: {
+    defaultMessage: "Couldn't export this dictionary",
+    id: "A4A5KfKM/x",
+    description: "Error shown under the page title when exporting the words of every locale fails",
+  },
+});

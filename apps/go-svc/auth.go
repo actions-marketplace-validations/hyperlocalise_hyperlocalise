@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -12,7 +13,10 @@ import (
 	"time"
 
 	"github.com/hyperlocalise/hyperlocalise/apps/go-svc/internal/ironsession"
-	"github.com/workos/workos-go/v10"
+	"github.com/hyperlocalise/hyperlocalise/internal/publicauth"
+	"github.com/hyperlocalise/hyperlocalise/internal/servicelog"
+	"github.com/hyperlocalise/hyperlocalise/internal/webworkflow"
+	"github.com/workos/workos-go/v11"
 )
 
 const (
@@ -22,11 +26,7 @@ const (
 
 type authContextKey struct{}
 
-type AuthClaims struct {
-	UserID    string
-	OrgID     string
-	SessionID string
-}
+type AuthClaims = publicauth.SessionClaims
 
 type SessionResult struct {
 	Claims       AuthClaims
@@ -35,25 +35,18 @@ type SessionResult struct {
 
 type SessionVerifier interface {
 	Verify(ctx context.Context, sealedSession string) (SessionResult, error)
+	VerifyAccessToken(ctx context.Context, accessToken string) (AuthClaims, error)
 }
 
-type authError struct {
-	reason  string
-	message string
-}
-
-func (e authError) Error() string {
-	return e.message
-}
+type authError = publicauth.SessionError
 
 func newAuthError(reason, message string) error {
-	return authError{reason: reason, message: message}
+	return publicauth.NewSessionError(reason, message)
 }
 
 func authReason(err error) string {
-	var ae authError
-	if errors.As(err, &ae) {
-		return ae.reason
+	if ae, ok := errors.AsType[authError](err); ok {
+		return ae.Reason
 	}
 	return "invalid_session"
 }
@@ -61,9 +54,9 @@ func authReason(err error) string {
 type sessionRefreshFunc func(ctx context.Context, refreshToken, organizationID string) (accessToken, newRefreshToken string, err error)
 
 type WorkOSSessionVerifier struct {
+	*publicauth.AccessTokenVerifier
 	cookiePassword string
 	apiKey         string
-	clientID       string
 	refresh        sessionRefreshFunc
 }
 
@@ -94,9 +87,9 @@ func NewWorkOSSessionVerifier(cookiePassword string) (*WorkOSSessionVerifier, er
 		return nil, errors.New("WORKOS_COOKIE_PASSWORD must be at least 32 characters")
 	}
 	verifier := &WorkOSSessionVerifier{
-		cookiePassword: cookiePassword,
-		apiKey:         strings.TrimSpace(os.Getenv("WORKOS_API_KEY")),
-		clientID:       strings.TrimSpace(os.Getenv("WORKOS_CLIENT_ID")),
+		AccessTokenVerifier: publicauth.NewAccessTokenVerifierFromEnv(),
+		cookiePassword:      cookiePassword,
+		apiKey:              strings.TrimSpace(os.Getenv("WORKOS_API_KEY")),
 	}
 	verifier.refresh = verifier.refreshWithWorkOS
 	return verifier, nil
@@ -169,8 +162,7 @@ func (v *WorkOSSessionVerifier) refreshAuthKit(ctx context.Context, session auth
 	claims, _ := parseSessionJWT(session.AccessToken)
 	accessToken, refreshToken, err := v.refresh(ctx, session.RefreshToken, claims.OrganizationID)
 	if err != nil {
-		var ae authError
-		if errors.As(err, &ae) {
+		if _, ok := errors.AsType[authError](err); ok {
 			return session, err
 		}
 		return session, newAuthError("refresh_failed", "invalid session: refresh_failed")
@@ -181,11 +173,11 @@ func (v *WorkOSSessionVerifier) refreshAuthKit(ctx context.Context, session auth
 }
 
 func (v *WorkOSSessionVerifier) refreshWithWorkOS(ctx context.Context, refreshToken, organizationID string) (string, string, error) {
-	if v.apiKey == "" || v.clientID == "" {
+	if v.apiKey == "" || v.ClientID == "" {
 		return "", "", newAuthError("session_expired", "invalid session: session_expired")
 	}
 
-	client := workos.NewClient(v.apiKey, workos.WithClientID(v.clientID))
+	client := workos.NewClient(v.apiKey, workos.WithClientID(v.ClientID), workos.WithBaseURL(v.APIBaseURL))
 	var orgID *string
 	if organizationID != "" {
 		orgID = &organizationID
@@ -206,7 +198,11 @@ func (v *WorkOSSessionVerifier) refreshWithWorkOS(ctx context.Context, refreshTo
 }
 
 func (v *WorkOSSessionVerifier) verifyGoSDK(ctx context.Context, sealedSession string) (SessionResult, error) {
-	result, err := workos.AuthenticateSession(sealedSession, v.cookiePassword)
+	if v.apiKey == "" || v.ClientID == "" {
+		return SessionResult{}, newAuthError("invalid_session_cookie", "invalid session: invalid_session_cookie")
+	}
+	client := workos.NewClient(v.apiKey, workos.WithClientID(v.ClientID), workos.WithBaseURL(v.APIBaseURL))
+	result, err := client.AuthenticateSession(ctx, sealedSession, v.cookiePassword)
 	if err != nil {
 		return SessionResult{}, newAuthError("invalid_session_cookie", "invalid session: invalid_session_cookie")
 	}
@@ -239,11 +235,11 @@ func (v *WorkOSSessionVerifier) verifyGoSDK(ctx context.Context, sealedSession s
 }
 
 func (v *WorkOSSessionVerifier) refreshGoSDK(ctx context.Context, sealedSession string) (SessionResult, error) {
-	if v.apiKey == "" || v.clientID == "" {
+	if v.apiKey == "" || v.ClientID == "" {
 		return SessionResult{}, newAuthError("session_expired", "invalid session: session_expired")
 	}
 
-	client := workos.NewClient(v.apiKey, workos.WithClientID(v.clientID))
+	client := workos.NewClient(v.apiKey, workos.WithClientID(v.ClientID), workos.WithBaseURL(v.APIBaseURL))
 	refreshed, err := client.RefreshSession(ctx, sealedSession, v.cookiePassword)
 	if err != nil {
 		reason := "refresh_failed"
@@ -342,48 +338,83 @@ func newSessionCookie(r *http.Request, value string) *http.Cookie {
 	return cookie
 }
 
+func bearerAccessToken(r *http.Request) string {
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	const prefix = "Bearer "
+	if len(auth) < len(prefix) || !strings.EqualFold(auth[:len(prefix)], prefix) {
+		return ""
+	}
+	return strings.TrimSpace(auth[len(prefix):])
+}
+
 func authMiddleware(verifier SessionVerifier) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			sealedSession, err := sessionCookieValue(r)
-			if err != nil {
-				logAuthRejected(r, "missing_session_cookie")
-				writeUnauthorized(w, "missing session cookie")
+			sealedSession, cookieErr := sessionCookieValue(r)
+			if cookieErr == nil {
+				result, err := verifier.Verify(r.Context(), sealedSession)
+				if err != nil {
+					logAuthRejected(r, authReason(err))
+					writeUnauthorized(w, err.Error())
+					return
+				}
+
+				if result.SealedCookie != "" {
+					http.SetCookie(w, newSessionCookie(r, result.SealedCookie))
+				}
+
+				logAuthOK(r, result.Claims.UserID)
+				ctx := context.WithValue(r.Context(), authContextKey{}, result.Claims)
+				next.ServeHTTP(w, r.WithContext(ctx))
 				return
 			}
 
-			result, err := verifier.Verify(r.Context(), sealedSession)
+			accessToken := bearerAccessToken(r)
+			if accessToken == "" {
+				logAuthRejected(r, "missing_credentials")
+				writeUnauthorized(w, "missing credentials")
+				return
+			}
+
+			var claims AuthClaims
+			var err error
+			if isDelegatedUserToken(accessToken) {
+				claims, err = verifyDelegatedUserToken(r, accessToken, time.Now())
+			} else {
+				claims, err = verifier.VerifyAccessToken(r.Context(), accessToken)
+			}
 			if err != nil {
 				logAuthRejected(r, authReason(err))
 				writeUnauthorized(w, err.Error())
 				return
 			}
 
-			if result.SealedCookie != "" {
-				http.SetCookie(w, newSessionCookie(r, result.SealedCookie))
-			}
-
-			logAuthOK(r, result.Claims.UserID)
-			ctx := context.WithValue(r.Context(), authContextKey{}, result.Claims)
+			logAuthOK(r, claims.UserID)
+			ctx := context.WithValue(r.Context(), authContextKey{}, claims)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
 }
 
 func logAuthRejected(r *http.Request, reason string) {
-	attrs := []any{"reason", reason}
+	route := requestRoute(r)
+	noteRequest(r, "auth", reason)
+	attrs := []any{"reason", reason, "method", r.Method, "route", route}
 	if id := requestID(r); id != "" {
 		attrs = append(attrs, "request_id", id)
 	}
-	slog.Info("auth rejected", attrs...)
+	slog.InfoContext(r.Context(), "auth rejected "+r.Method+" "+route, attrs...)
 }
 
 func logAuthOK(r *http.Request, userID string) {
-	attrs := []any{"user_id", userID}
+	route := requestRoute(r)
+	noteRequest(r, "user_id", userID)
+	servicelog.IdentifyPath(r)
+	attrs := []any{"user_id", userID, "method", r.Method, "route", route}
 	if id := requestID(r); id != "" {
 		attrs = append(attrs, "request_id", id)
 	}
-	slog.Info("auth ok", attrs...)
+	slog.InfoContext(r.Context(), "auth ok "+r.Method+" "+route, attrs...)
 }
 
 func writeUnauthorized(w http.ResponseWriter, message string) {
@@ -393,4 +424,35 @@ func writeUnauthorized(w http.ResponseWriter, message string) {
 		"error":   "unauthorized",
 		"message": message,
 	})
+}
+
+// Keep the existing research wire format so deployed web clients continue to work.
+// These credentials are derived from the existing WorkOS cookie password; there
+// is no separately configured service secret. The caller must authorize each
+// resource before forwarding the user's session to a privileged Go route.
+const serverCallTokenHeader = webworkflow.TokenHeader
+
+func serverCallAuthMiddleware(verifier SessionVerifier) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return authMiddleware(verifier)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !requireServerCallToken(w, r) {
+				return
+			}
+			next.ServeHTTP(w, r)
+		}))
+	}
+}
+
+func serverCallToken() string {
+	return webworkflow.ServerCallToken()
+}
+
+func requireServerCallToken(w http.ResponseWriter, r *http.Request) bool {
+	provided := strings.TrimSpace(r.Header.Get(serverCallTokenHeader))
+	expected := serverCallToken()
+	if provided == "" || subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) != 1 {
+		writeUnauthorized(w, "missing server call token")
+		return false
+	}
+	return true
 }

@@ -13,6 +13,7 @@
 import { and, eq, inArray, ne, notInArray } from "drizzle-orm";
 
 import { db, schema } from "@/lib/database/client";
+import { insertJobs, updateJobs } from "@/lib/job-change-events/job-writes";
 import type { ExternalTmsProviderKind } from "@/lib/providers/credentials/organization-external-tms-provider-credentials";
 import type { TmsProviderLiveProject } from "@/lib/providers/jobs/tms-provider-live";
 import {
@@ -193,6 +194,51 @@ export class ExternalTmsSyncService extends ProjectServiceBase {
     return deactivated.length;
   }
 
+  /**
+   * Deactivates every synced project of one TMS kind in a workspace and cancels their
+   * jobs. Used when the connection is removed: the projects' credential is about to go
+   * away, so later syncs could never reach them again.
+   */
+  async deactivateAllProjectsForProvider(input: {
+    organizationId: string;
+    providerKind: ExternalTmsProviderKind;
+  }) {
+    const deactivated = await this.database
+      .update(schema.projects)
+      .set({
+        isActive: false,
+        updatedAt: new Date(),
+      })
+      .where(
+        and(
+          eq(schema.projects.organizationId, input.organizationId),
+          eq(schema.projects.source, "external_tms"),
+          eq(schema.projects.externalProviderKind, input.providerKind),
+          eq(schema.projects.isActive, true),
+        ),
+      )
+      .returning({ id: schema.projects.id });
+
+    await this.removeJobsForProjects({
+      organizationId: input.organizationId,
+      providerKind: input.providerKind,
+      projectIds: deactivated.map((project) => project.id),
+    });
+
+    if (deactivated.length > 0) {
+      this.log.info(
+        {
+          organizationId: input.organizationId,
+          providerKind: input.providerKind,
+          deactivatedCount: deactivated.length,
+        },
+        "deactivated external TMS projects for removed connection",
+      );
+    }
+
+    return deactivated.length;
+  }
+
   async deactivateMissingProjects(input: {
     organizationId: string;
     providerCredentialId: string;
@@ -343,9 +389,8 @@ export class ExternalTmsSyncService extends ProjectServiceBase {
       });
 
       await this.database.transaction(async (tx) => {
-        await tx
-          .insert(schema.jobs)
-          .values({
+        await insertJobs(tx, {
+          values: {
             id: jobId,
             organizationId: input.organizationId,
             projectId: input.projectId,
@@ -355,9 +400,9 @@ export class ExternalTmsSyncService extends ProjectServiceBase {
             status,
             inputPayload,
             completedAt,
-          })
-          .onConflictDoUpdate({
-            target: schema.jobs.id,
+          },
+          onConflict: {
+            action: "doUpdate",
             set: {
               projectId: input.projectId,
               kind: task.kind ?? "translation",
@@ -366,7 +411,8 @@ export class ExternalTmsSyncService extends ProjectServiceBase {
               completedAt,
               updatedAt: now,
             },
-          });
+          },
+        });
 
         await tx
           .insert(schema.externalJobDetails)
@@ -377,7 +423,7 @@ export class ExternalTmsSyncService extends ProjectServiceBase {
             externalJobId: task.externalJobId,
             externalTaskId: task.externalTaskId ?? null,
             externalStatus: task.externalStatus,
-            title: task.title ?? "Untitled task",
+            title: task.title ?? "Untitled job",
             dueDate,
             targetLocales: task.targetLocales ?? [],
             assignedUsers: task.assignedUsers ?? [],
@@ -395,7 +441,7 @@ export class ExternalTmsSyncService extends ProjectServiceBase {
             set: {
               externalTaskId: task.externalTaskId ?? null,
               externalStatus: task.externalStatus,
-              title: task.title ?? "Untitled task",
+              title: task.title ?? "Untitled job",
               dueDate,
               targetLocales: task.targetLocales ?? [],
               assignedUsers: task.assignedUsers ?? [],
@@ -550,14 +596,14 @@ export class ExternalTmsSyncService extends ProjectServiceBase {
     const now = new Date();
 
     await this.database.transaction(async (tx) => {
-      await tx
-        .update(schema.jobs)
-        .set({
+      await updateJobs(tx, {
+        set: {
           status: "cancelled",
           completedAt: now,
           updatedAt: now,
-        })
-        .where(inArray(schema.jobs.id, jobIds));
+        },
+        where: inArray(schema.jobs.id, jobIds),
+      });
 
       await tx
         .update(schema.externalJobDetails)

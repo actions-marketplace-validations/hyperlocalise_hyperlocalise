@@ -22,6 +22,8 @@ import {
 import {
   buildWorkspaceContentfulWebhookAutomationIdempotencyKey,
   buildWorkspaceGithubPushAutomationIdempotencyKey,
+  buildWorkspaceGoogleDriveChangeAutomationIdempotencyKey,
+  buildWorkspaceIntercomPushAutomationIdempotencyKey,
   buildWorkspaceManualAutomationIdempotencyKey,
   buildWorkspaceScheduledAutomationIdempotencyKey,
   buildWorkspaceSourceUploadAutomationIdempotencyKey,
@@ -38,19 +40,26 @@ import {
   enqueueWorkspaceAutomationRunOnce,
   getWorkspaceAutomationById,
   getWorkspaceAutomationRunByIdempotencyKey,
+  listContentSyncAutomations,
   listDueContentfulWorkspaceAutomations,
+  listGoogleDriveTriggerWorkspaceAutomations,
   listSourceUploadWorkspaceAutomations,
   listWorkspaceAutomations,
 } from "./workspace-automations";
 import {
   hasWorkspaceAutomationContentfulWorkflow,
   hasWorkspaceAutomationCreateNativeTmsJobTool,
+  isContentSyncAutomation,
   type WorkspaceAutomationRecord,
   type WorkspaceAutomationRunRecord,
   type WorkspaceAutomationRunTriggerSource,
 } from "./workspace-automation-types";
 import type { WorkspaceAutomationExecutionQueue } from "@/lib/workflow/types";
 import { createWorkspaceAutomationExecutionQueue } from "@/workflows/adapters";
+import type { ActivityActorKind } from "@/lib/activity-log/activity-log-contract";
+import { computeGoogleDriveSelectionFingerprint } from "@/lib/google-drive/import-google-drive-files";
+import { mapWithConcurrency } from "@/lib/primitives/map-with-concurrency/map-with-concurrency";
+import { isErr } from "@/lib/primitives/result/results";
 
 const logger = createLogger("workspace-automation-dispatch");
 
@@ -155,6 +164,45 @@ function resolveContentfulDispatchSkipReason(input: {
   return null;
 }
 
+/** What a run records as its input, and why it would be skipped. Writes nothing. */
+function buildWorkspaceAutomationRunInput(input: {
+  automation: WorkspaceAutomationRecord;
+  inputSnapshot?: Record<string, unknown>;
+  preDispatchSkipReason?: string | null;
+}): { inputSnapshot: Record<string, unknown>; skipReason: string | null } {
+  const snapshot = {
+    automationConfigVersion: input.automation.configVersion,
+    automationName: input.automation.name,
+    instructions: input.automation.instructions,
+    ...input.inputSnapshot,
+    skillIds: input.automation.skillIds ?? [],
+  };
+
+  const templateSkillId = resolveTemplateSkillId(snapshot);
+  const operation =
+    typeof input.inputSnapshot?.operation === "string" ? input.inputSnapshot.operation : null;
+  const plan = buildWorkspaceOrchestratorPlan(input.automation, { templateSkillId, operation });
+  const skipReason =
+    input.preDispatchSkipReason ??
+    (!isContentSyncAutomation(input.automation) && !planHasActionableTool(plan)
+      ? "no_enabled_tools"
+      : null);
+
+  return {
+    inputSnapshot: {
+      ...snapshot,
+      effectiveInstructions: composeWorkspaceAutomationInstructions({
+        templateSkillId,
+        skillIds: snapshot.skillIds,
+        userOverride: input.automation.instructions,
+        triggerMode: input.automation.triggerConfig.mode,
+        plan,
+      }),
+    },
+    skipReason,
+  };
+}
+
 async function dispatchWorkspaceAutomationViaOrchestrator(input: {
   organizationId: string;
   automation: WorkspaceAutomationRecord;
@@ -163,21 +211,12 @@ async function dispatchWorkspaceAutomationViaOrchestrator(input: {
   inputSnapshot?: Record<string, unknown>;
   preDispatchSkipReason?: string | null;
   retryFailedRuns?: boolean;
+  actorKind?: ActivityActorKind;
+  actorUserId?: string | null;
+  actorCredentialId?: string | null;
   queue?: WorkspaceAutomationExecutionQueue;
 }): Promise<WorkspaceAutomationDispatchResult> {
-  const snapshot = {
-    automationConfigVersion: input.automation.configVersion,
-    automationName: input.automation.name,
-    instructions: input.automation.instructions,
-    ...input.inputSnapshot,
-  };
-
-  const templateSkillId = resolveTemplateSkillId(snapshot);
-  const plan = buildWorkspaceOrchestratorPlan(input.automation, { templateSkillId });
-  const skipReason =
-    input.preDispatchSkipReason ??
-    (!planHasActionableTool(plan) ? "no_enabled_tools" : null) ??
-    null;
+  const { inputSnapshot, skipReason } = buildWorkspaceAutomationRunInput(input);
 
   const { idempotencyKey, existing } = await resolveDispatchTargetRun({
     organizationId: input.organizationId,
@@ -214,17 +253,12 @@ async function dispatchWorkspaceAutomationViaOrchestrator(input: {
       triggerSource: input.triggerSource,
       status: skipReason ? "skipped" : "queued",
       idempotencyKey,
-      inputSnapshot: {
-        ...snapshot,
-        effectiveInstructions: composeWorkspaceAutomationInstructions({
-          templateSkillId,
-          userOverride: input.automation.instructions,
-          triggerMode: input.automation.triggerConfig.mode,
-          plan,
-        }),
-      },
+      inputSnapshot,
       completedAt: skipReason ? new Date() : null,
       outputSummary: skipReason ? { skipReason } : {},
+      actorKind: input.actorKind,
+      actorUserId: input.actorUserId,
+      actorCredentialId: input.actorCredentialId,
     }));
 
   const inserted = !existing;
@@ -275,31 +309,39 @@ async function dispatchWorkspaceAutomationViaOrchestrator(input: {
   };
 }
 
-export async function dispatchManualWorkspaceAutomationRun(input: {
+/** A manual run's key, input and skip reason, or null when the automation cannot run by hand. */
+function buildManualWorkspaceAutomationRun(input: {
   automation: WorkspaceAutomationRecord;
   idempotencyKey: string;
   inputSnapshot?: Record<string, unknown>;
-  queue?: WorkspaceAutomationExecutionQueue;
-}): Promise<WorkspaceAutomationDispatchResult | null> {
+}) {
   if (input.automation.status !== "active") {
     return null;
   }
 
+  const isContentSync = isContentSyncAutomation(input.automation);
   if (
+    !isContentSync &&
     input.automation.triggerConfig.mode !== "manual" &&
-    input.automation.triggerConfig.mode !== "scheduled"
+    input.automation.triggerConfig.mode !== "scheduled" &&
+    input.automation.triggerConfig.mode !== "google_drive"
   ) {
     return null;
   }
 
-  const plan = buildWorkspaceOrchestratorPlan(input.automation, {
-    templateSkillId:
-      typeof input.inputSnapshot?.templateSkillId === "string"
-        ? input.inputSnapshot.templateSkillId
-        : null,
-  });
-  if (!planHasActionableTool(plan)) {
-    return null;
+  if (!isContentSync) {
+    const operation =
+      typeof input.inputSnapshot?.operation === "string" ? input.inputSnapshot.operation : null;
+    const plan = buildWorkspaceOrchestratorPlan(input.automation, {
+      templateSkillId:
+        typeof input.inputSnapshot?.templateSkillId === "string"
+          ? input.inputSnapshot.templateSkillId
+          : null,
+      operation,
+    });
+    if (!planHasActionableTool(plan)) {
+      return null;
+    }
   }
 
   const contentfulEntryId =
@@ -307,15 +349,21 @@ export async function dispatchManualWorkspaceAutomationRun(input: {
       ? input.inputSnapshot.entryId
       : (input.automation.toolConfig.contentful?.entryId ?? null);
 
-  return dispatchWorkspaceAutomationViaOrchestrator({
-    organizationId: input.automation.organizationId,
-    automation: input.automation,
-    triggerSource: "manual",
-    idempotencyKey: buildWorkspaceManualAutomationIdempotencyKey({
-      automationId: input.automation.id,
-      configVersion: input.automation.configVersion,
-      idempotencyKey: input.idempotencyKey,
-    }),
+  const isIntercomPush = input.inputSnapshot?.operation === "push_approved";
+  const idempotencyKey = isIntercomPush
+    ? buildWorkspaceIntercomPushAutomationIdempotencyKey({
+        automationId: input.automation.id,
+        configVersion: input.automation.configVersion,
+        clientKey: input.idempotencyKey,
+      })
+    : buildWorkspaceManualAutomationIdempotencyKey({
+        automationId: input.automation.id,
+        configVersion: input.automation.configVersion,
+        idempotencyKey: input.idempotencyKey,
+      });
+
+  return {
+    idempotencyKey,
     inputSnapshot: {
       ...input.inputSnapshot,
       manualIdempotencyKey: input.idempotencyKey,
@@ -326,7 +374,55 @@ export async function dispatchManualWorkspaceAutomationRun(input: {
       entryId: contentfulEntryId,
       triggerSource: "manual",
     }),
+  };
+}
+
+/**
+ * Works out a manual run without saving it. go-svc saves the run and then asks for its workflow
+ * (`apps/go-svc/automations-run-start.go`).
+ */
+export function prepareManualWorkspaceAutomationRun(input: {
+  automation: WorkspaceAutomationRecord;
+  idempotencyKey: string;
+  inputSnapshot?: Record<string, unknown>;
+}): {
+  idempotencyKey: string;
+  inputSnapshot: Record<string, unknown>;
+  skipReason: string | null;
+} | null {
+  const manual = buildManualWorkspaceAutomationRun(input);
+  if (!manual) {
+    return null;
+  }
+  return {
+    idempotencyKey: manual.idempotencyKey,
+    ...buildWorkspaceAutomationRunInput({ automation: input.automation, ...manual }),
+  };
+}
+
+export async function dispatchManualWorkspaceAutomationRun(input: {
+  automation: WorkspaceAutomationRecord;
+  idempotencyKey: string;
+  inputSnapshot?: Record<string, unknown>;
+  queue?: WorkspaceAutomationExecutionQueue;
+  actorKind?: ActivityActorKind;
+  actorUserId?: string | null;
+  actorCredentialId?: string | null;
+}): Promise<WorkspaceAutomationDispatchResult | null> {
+  const manual = buildManualWorkspaceAutomationRun(input);
+  if (!manual) {
+    return null;
+  }
+
+  return dispatchWorkspaceAutomationViaOrchestrator({
+    organizationId: input.automation.organizationId,
+    automation: input.automation,
+    triggerSource: "manual",
+    ...manual,
     queue: input.queue,
+    actorKind: input.actorKind,
+    actorUserId: input.actorUserId,
+    actorCredentialId: input.actorCredentialId,
   });
 }
 
@@ -377,6 +473,8 @@ export async function dispatchWorkspaceAutomationsForGithubPush(input: {
   organizationId: string;
   githubInstallationRepositoryId: string;
   branch: string;
+  /** The repository's default branch, from the push; a content sync without a branch reads it. */
+  defaultBranch?: string;
   commitBefore: string;
   commitAfter: string;
   queue?: WorkspaceAutomationExecutionQueue;
@@ -392,7 +490,9 @@ export async function dispatchWorkspaceAutomationsForGithubPush(input: {
       automation.repositoryTarget.kind === "github" &&
       automation.repositoryTarget.githubInstallationRepositoryId ===
         input.githubInstallationRepositoryId &&
-      workspaceAutomationShouldDispatchOnGithubPush(automation, input.branch),
+      workspaceAutomationShouldDispatchOnGithubPush(automation, input.branch, {
+        defaultBranch: input.defaultBranch,
+      }),
   );
 
   const results: WorkspaceAutomationDispatchResult[] = [];
@@ -529,16 +629,32 @@ export async function dispatchWorkspaceAutomationsForContentfulWebhook(input: {
   contentTypeId?: string | null;
   queue?: WorkspaceAutomationExecutionQueue;
 }): Promise<WorkspaceAutomationDispatchResult[]> {
-  const candidateAutomations = await listWorkspaceAutomations({
-    organizationId: input.organizationId,
-    status: "active",
-    contentfulWebhookConnectionId: input.connectionId,
-    contentfulWebhookContentTypeId: input.contentTypeId,
-    limit: 100,
-  });
-  const automations = candidateAutomations.filter((automation) =>
-    hasWorkspaceAutomationContentfulWorkflow(automation.toolConfig),
-  );
+  const [candidateAutomations, contentSyncAutomations] = await Promise.all([
+    listWorkspaceAutomations({
+      organizationId: input.organizationId,
+      status: "active",
+      contentfulWebhookConnectionId: input.connectionId,
+      contentfulWebhookContentTypeId: input.contentTypeId,
+      limit: 100,
+    }),
+    listContentSyncAutomations({
+      organizationId: input.organizationId,
+      contentfulConnectionId: input.connectionId,
+      status: "active",
+    }),
+  ]);
+  const automations = [
+    ...candidateAutomations.filter((automation) =>
+      hasWorkspaceAutomationContentfulWorkflow(automation.toolConfig),
+    ),
+    ...contentSyncAutomations.filter((automation) => {
+      const types = automation.syncConfig?.contentTypeIds ?? [];
+      if (types.length === 0 || !input.contentTypeId) {
+        return true;
+      }
+      return types.includes(input.contentTypeId);
+    }),
+  ];
 
   logger.info(
     {
@@ -674,6 +790,104 @@ export async function dispatchDueContentfulWorkspaceAutomations(input?: {
   }
 
   return results;
+}
+
+const GOOGLE_DRIVE_CHANGE_CHECK_CONCURRENCY = 4;
+
+/**
+ * Starts a run for each Google Drive-triggered automation whose watched files changed since its
+ * last run. Unchanged files resolve to the run that already exists for that state, so a tick
+ * that finds nothing new starts nothing.
+ */
+export async function dispatchChangedGoogleDriveWorkspaceAutomations(input?: {
+  limit?: number;
+  queue?: WorkspaceAutomationExecutionQueue;
+  skipAutomationIds?: ReadonlySet<string>;
+}): Promise<WorkspaceAutomationDispatchResult[]> {
+  const automations = (
+    await listGoogleDriveTriggerWorkspaceAutomations({ limit: input?.limit })
+  ).filter((automation) => !input?.skipAutomationIds?.has(automation.id));
+
+  const results = await mapWithConcurrency(
+    automations,
+    GOOGLE_DRIVE_CHANGE_CHECK_CONCURRENCY,
+    async (automation) => {
+      try {
+        return await dispatchGoogleDriveChangeToAutomation({ automation, queue: input?.queue });
+      } catch (error) {
+        logger.error(
+          {
+            automationId: automation.id,
+            error: error instanceof Error ? error.message : String(error),
+          },
+          "workspace automation google drive change dispatch failed",
+        );
+        return null;
+      }
+    },
+  );
+
+  return results.filter((result): result is WorkspaceAutomationDispatchResult => result !== null);
+}
+
+async function dispatchGoogleDriveChangeToAutomation(input: {
+  automation: WorkspaceAutomationRecord;
+  queue?: WorkspaceAutomationExecutionQueue;
+}): Promise<WorkspaceAutomationDispatchResult | null> {
+  const { automation } = input;
+  if (automation.status !== "active" || automation.triggerConfig.mode !== "google_drive") {
+    return null;
+  }
+
+  const selection = await computeGoogleDriveSelectionFingerprint({
+    organizationId: automation.organizationId,
+    automation,
+  });
+  if (isErr(selection) && selection.error.code === "google_drive_access_lost") {
+    // Without a run, nobody would learn that files stopped arriving. One a day fails and says why.
+    return dispatchWorkspaceAutomationViaOrchestrator({
+      organizationId: automation.organizationId,
+      automation,
+      triggerSource: "google_drive",
+      idempotencyKey: buildWorkspaceGoogleDriveChangeAutomationIdempotencyKey({
+        automationId: automation.id,
+        configVersion: automation.configVersion,
+        selectionFingerprint: `access-lost:${new Date().toISOString().slice(0, 10)}`,
+      }),
+      inputSnapshot: {},
+      retryFailedRuns: false,
+      queue: input.queue,
+    });
+  }
+  if (isErr(selection)) {
+    logger.warn(
+      { automationId: automation.id, code: selection.error.code },
+      "workspace automation google drive change check skipped",
+    );
+    return null;
+  }
+  // Nothing to import yet; the first file added starts the first run.
+  if (selection.value.fileCount === 0 && selection.value.missingCount === 0) {
+    return null;
+  }
+
+  return dispatchWorkspaceAutomationViaOrchestrator({
+    organizationId: automation.organizationId,
+    automation,
+    triggerSource: "google_drive",
+    idempotencyKey: buildWorkspaceGoogleDriveChangeAutomationIdempotencyKey({
+      automationId: automation.id,
+      configVersion: automation.configVersion,
+      selectionFingerprint: selection.value.fingerprint,
+    }),
+    inputSnapshot: {
+      googleDriveSelectionFingerprint: selection.value.fingerprint,
+      googleDriveFileCount: selection.value.fileCount,
+    },
+    // A failed run is not retried every tick; the next change to the files starts a new one.
+    retryFailedRuns: false,
+    queue: input.queue,
+  });
 }
 
 type WorkspaceAutomationSourceUploadInput = {

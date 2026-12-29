@@ -5,6 +5,10 @@
       "schedule": "*/15 * * * *"
     },
     {
+      "path": "/api/cron/localisation-audit-schedule",
+      "schedule": "0 13,14 * * *"
+    },
+    {
       "path": "/api/cron/sandbox-cleanup",
       "schedule": "0 3 * * *"
     },
@@ -13,7 +17,43 @@
       "schedule": "0 4 * * *"
     },
     {
+      "path": "/api/cron/sync-changes-retention",
+      "schedule": "17 * * * *"
+    },
+    {
+      "path": "/api/cron/work-ledger-partitions",
+      "schedule": "30 2 * * *"
+    },
+    {
       "path": "/api/cron/issue-notification-digest",
+      "schedule": "*/15 * * * *"
+    },
+    {
+      "path": "/api/cron/reporting-capture",
+      "schedule": "*/15 * * * *"
+    },
+    {
+      "path": "/api/cron/report-emails",
+      "schedule": "*/15 * * * *"
+    },
+    {
+      "path": "/api/cron/guideline-ingest-sweep",
+      "schedule": "*/15 * * * *"
+    },
+    {
+      "path": "/api/cron/source-ingest-sweep",
+      "schedule": "*/15 * * * *"
+    },
+    {
+      "path": "/api/cron/translation-qa-scan",
+      "schedule": "*/15 * * * *"
+    },
+    {
+      "path": "/api/cron/job-change-events",
+      "schedule": "* * * * *"
+    },
+    {
+      "path": "/api/cron/project-content-sync",
       "schedule": "*/15 * * * *"
     }
   ]

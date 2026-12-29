@@ -101,10 +101,7 @@ func phpArrayEntryCapacityHint(content []byte) int {
 	// => inside string literals and comments. Cap against a size-based hint so a
 	// single large value cannot drive eager slice/map allocation toward len/2.
 	delimiterCount := bytes.Count(content, []byte("=>"))
-	sizeHint := len(content) / 32
-	if sizeHint < phpArrayEntryMinCapacity {
-		sizeHint = phpArrayEntryMinCapacity
-	}
+	sizeHint := max(len(content)/32, phpArrayEntryMinCapacity)
 	if delimiterCount < phpArrayEntryMinCapacity {
 		return phpArrayEntryMinCapacity
 	}
@@ -485,17 +482,17 @@ func isPHPHex(ch byte) bool {
 
 func readPHPOctalEscape(text string, start int) (byte, int, error) {
 	end := start
+	// Accumulate in a byte so three-digit octal values wrap as PHP does
+	// (\400 → NUL, \777 → 0xff) without converting a wider integer type.
+	var v byte
 	for end < len(text) && end-start < 3 && isPHPOctalDigit(text[end]) {
+		v = v*8 + (text[end] - '0')
 		end++
 	}
 	if end == start {
 		return 0, 0, fmt.Errorf("missing octal digits")
 	}
-	v, err := strconv.ParseUint(text[start:end], 8, 16)
-	if err != nil {
-		return 0, 0, fmt.Errorf("octal escape out of byte range")
-	}
-	return byte(v), end - start, nil
+	return v, end - start, nil
 }
 
 func isPHPOctalDigit(ch byte) bool {

@@ -16,18 +16,29 @@ import { validator } from "hono/validator";
 import { hasCapability } from "@/api/auth/policy";
 import { workosAuthMiddleware, type AuthVariables } from "@/api/auth/workos";
 import {
+  apiErrorResponse,
   badRequestResponse,
   conflictResponse,
   forbiddenResponse,
   notFoundResponse,
 } from "@/api/response.schema";
 import {
+  enqueueIntegrationConnectedActivity,
+  enqueueIntegrationDisconnectedActivity,
+} from "@/lib/activity-log/integration-events";
+import { sessionActivityActor } from "@/lib/activity-log/file-segment-events";
+import { PRODUCT_USAGE_ANALYTICS_EVENTS } from "@/lib/analytics/events";
+import { serverAnalytics } from "@/lib/analytics/server";
+import {
   createMcpServerConnection,
   deleteMcpServerConnection,
   getMcpServerConnection,
   listMcpServerConnections,
+  loadMcpServerConnectionWithSecret,
+  recordMcpServerValidation,
   updateMcpServerConnection,
 } from "@/lib/mcp-server-connections/connections";
+import { listMcpServerTools } from "@/lib/mcp-server-connections/server-client";
 import type { McpServerConnectionError } from "@/lib/mcp-server-connections/types";
 import { isErr } from "@/lib/primitives/result/results";
 
@@ -88,6 +99,11 @@ function mapMcpServerConnectionError(
       return notFoundResponse(c, error.code, error.message);
     case "mcp_server_connection_duplicate_url":
       return conflictResponse(c, error.code, error.message);
+    case "mcp_server_unreachable":
+    case "mcp_server_timeout":
+    case "mcp_server_sign_in_refused":
+    case "mcp_server_invalid_response":
+      return apiErrorResponse(c, 502, error.code, error.message);
     default:
       return badRequestResponse(c, error.code, error.message);
   }
@@ -129,6 +145,17 @@ export function createMcpServerConnectionRoutes() {
         return mapMcpServerConnectionError(c, result.error);
       }
 
+      serverAnalytics.track(PRODUCT_USAGE_ANALYTICS_EVENTS.integrationConnected, {
+        status: "created",
+        source: "mcp",
+      });
+      await enqueueIntegrationConnectedActivity({
+        ...sessionActivityActor(c.var.auth.user.localUserId),
+        connectionId: result.value.id,
+        integrationKind: "mcp",
+        organizationId: c.var.auth.organization.localOrganizationId,
+      });
+
       return c.json({ mcpServerConnection: result.value }, 201);
     })
     .get("/:connectionId", validateConnectionParams, async (c) => {
@@ -148,6 +175,34 @@ export function createMcpServerConnectionRoutes() {
 
       return c.json({ mcpServerConnection }, 200);
     })
+    .get("/:connectionId/tools", validateConnectionParams, async (c) => {
+      // Asks the server with the stored secret, so only those who may set that secret can do it.
+      if (!canWriteMcpServers(c.var.auth.membership.role)) {
+        return forbiddenResponse(c);
+      }
+
+      const organizationId = c.var.auth.organization.localOrganizationId;
+      const { connectionId } = c.req.valid("param");
+      const loaded = await loadMcpServerConnectionWithSecret({ organizationId, connectionId });
+      if (isErr(loaded)) {
+        return mapMcpServerConnectionError(c, loaded.error);
+      }
+
+      const tools = await listMcpServerTools({ ...loaded.value, signal: c.req.raw.signal });
+      if (c.req.raw.signal.aborted) {
+        return apiErrorResponse(c, 502, "mcp_server_timeout");
+      }
+      await recordMcpServerValidation({
+        organizationId,
+        connectionId,
+        error: isErr(tools) ? tools.error : null,
+      });
+      if (isErr(tools)) {
+        return mapMcpServerConnectionError(c, tools.error);
+      }
+
+      return c.json({ mcpServerTools: tools.value }, 200);
+    })
     .patch("/:connectionId", validateConnectionParams, validateUpdateBody, async (c) => {
       if (!canWriteMcpServers(c.var.auth.membership.role)) {
         return forbiddenResponse(c);
@@ -166,6 +221,7 @@ export function createMcpServerConnectionRoutes() {
         bearerToken: body.bearerToken,
         headers: body.headers,
         enabled: body.enabled,
+        allowedTools: body.allowedTools,
       });
 
       if (isErr(result)) {
@@ -192,6 +248,13 @@ export function createMcpServerConnectionRoutes() {
       if (!deleted) {
         return notFoundResponse(c, "mcp_server_connection_not_found");
       }
+
+      await enqueueIntegrationDisconnectedActivity({
+        ...sessionActivityActor(c.var.auth.user.localUserId),
+        connectionId,
+        integrationKind: "mcp",
+        organizationId: c.var.auth.organization.localOrganizationId,
+      });
 
       return c.body(null, 204);
     });

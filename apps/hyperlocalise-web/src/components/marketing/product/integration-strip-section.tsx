@@ -14,7 +14,8 @@
 import Image from "next/image";
 import { FormattedMessage, defineMessages, useIntl } from "react-intl";
 
-import { heroSectionMessages } from "@/components/marketing/hero-section.messages";
+import { TRUSTED_BY_LOGOS } from "@/components/marketing/trusted-by-logos";
+import { Row } from "@/components/ui/layout/row";
 
 const messages = defineMessages({
   label: {
@@ -24,36 +25,6 @@ const messages = defineMessages({
   },
 });
 
-const TRUSTED_BY_LOGOS = [
-  {
-    id: "heidi-health",
-    href: "https://www.heidihealth.com",
-    src: "/images/customers/heidi-health-logo.png",
-    altKey: "heidiHealthAlt" as const,
-    width: 800,
-    height: 332,
-    className: "h-7 sm:h-8",
-  },
-  {
-    id: "tourfinder",
-    href: "https://tourfinder.vn",
-    src: "/images/customers/tourfinder-logo.png",
-    altKey: "tourfinderAlt" as const,
-    width: 1177,
-    height: 294,
-    className: "h-6 sm:h-7",
-  },
-  {
-    id: "tourmatic",
-    href: "https://tourmatic.io",
-    src: "/images/customers/tourmatic-logo.svg",
-    altKey: "tourmaticAlt" as const,
-    width: 315,
-    height: 58,
-    className: "h-6 sm:h-7",
-  },
-] as const;
-
 export function IntegrationStripSection() {
   const intl = useIntl();
 
@@ -62,25 +33,26 @@ export function IntegrationStripSection() {
       <p className="shrink-0 whitespace-nowrap text-[0.68rem] font-semibold uppercase tracking-[0.22em] text-muted-foreground">
         <FormattedMessage {...messages.label} />
       </p>
-      <div className="flex flex-wrap items-center gap-6">
+      <Row spacing="3u" alignY="center" wrap="wrap" constrainChildren={false} width="auto">
         {TRUSTED_BY_LOGOS.map((logo) => (
           <a
             key={logo.id}
             href={logo.href}
             target="_blank"
             rel="noopener noreferrer"
-            className="opacity-50 grayscale-[80%] transition-all duration-300 hover:opacity-100 hover:grayscale-0 hover:scale-105 dark:invert dark:opacity-40 dark:hover:opacity-80"
+            className="opacity-50 grayscale-[80%] transition-[opacity,filter] duration-150 hover:opacity-100 hover:grayscale-0 dark:invert dark:opacity-40 dark:hover:opacity-80"
           >
             <Image
               src={logo.src}
-              alt={intl.formatMessage(heroSectionMessages[logo.altKey])}
+              alt={intl.formatMessage(logo.alt)}
+              unoptimized={logo.src.endsWith(".svg")}
               width={logo.width}
               height={logo.height}
               className={logo.className + " w-auto object-contain"}
             />
           </a>
         ))}
-      </div>
+      </Row>
     </div>
   );
 }

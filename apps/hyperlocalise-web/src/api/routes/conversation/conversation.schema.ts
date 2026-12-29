@@ -18,15 +18,19 @@ export const conversationIdParamsSchema = z.object({
   conversationId: z.uuid(),
 });
 
+export const conversationToolOutputParamsSchema = z.object({
+  conversationId: z.uuid(),
+  messageId: z.uuid(),
+  toolCallId: z.string().min(1).max(200),
+});
+
+export const repositoryProviderSchema = z.enum(["github", "gitlab", "bitbucket"]);
+
+export type RepositoryProvider = z.infer<typeof repositoryProviderSchema>;
+
 export const createConversationRequestSchema = z.object({
   text: z.string().trim().max(10000).default(""),
   projectId: optionalProjectIdSchema,
   repositoryFullName: z.string().trim().min(1).max(255).optional(),
-});
-
-export const listConversationsQuerySchema = z.object({
-  status: z.enum(["active", "archived"]).optional(),
-  projectId: optionalProjectIdSchema,
-  limit: z.coerce.number().int().min(1).max(100).optional().default(50),
-  cursor: z.string().optional(),
+  repositoryProvider: repositoryProviderSchema.optional(),
 });

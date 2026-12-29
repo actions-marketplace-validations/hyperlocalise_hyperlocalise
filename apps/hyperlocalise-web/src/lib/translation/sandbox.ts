@@ -16,23 +16,29 @@ import { Sandbox, StreamError, type Command } from "@vercel/sandbox";
 
 import { env } from "@/lib/env";
 import {
-  resolveSandboxLlmProfile,
   resolveSandboxTranslationEnv,
+  sandboxTranslationConfigLines,
   type SandboxByokCredential,
 } from "@/lib/translation/sandbox-llm";
-import { createConfiguredVercelSandbox } from "@/lib/vercel-sandbox-config";
+import { createConfiguredVercelSandbox, disposeVercelSandbox } from "@/lib/vercel-sandbox-config";
 import {
   inferSupportedFileTranslationFileFormat,
   isSupportedFileTranslationFileFormat,
   type SupportedTranslationFileFormat,
 } from "@/lib/translation/file-formats";
 import { translationPromptPolicy } from "@/lib/translation/generation";
+import {
+  appendHlRunReportOutput,
+  parseCliTokenUsage,
+  type CliTokenUsage,
+} from "@/lib/translation/cli-token-usage";
 import type { SandboxTranslationContext } from "@/lib/translation/domain";
 import {
   hlEntriesPayloadToStringMap,
   parseHlEntriesJson,
   type HlEntriesPayload,
 } from "@/lib/projects/files/hl-entries";
+import { safeErrorMessage } from "@/lib/safe-error-log-fields";
 
 export const sandboxTimeoutMs = 10 * 60 * 1000;
 export const sandboxTranslationCommandTimeoutMs = 4 * 60 * 1000 + 30 * 1000;
@@ -41,6 +47,7 @@ export const crowdinSandboxConfigPath = "/tmp/crowdin.yml";
  *  Reserved name so a user source named i18n.yml is not overwritten. */
 export const sandboxI18nConfigPath = ".hl-sandbox-i18n.yml";
 export const sandboxFileBucketName = "file";
+export const sandboxCliReportPath = "/tmp/hl-run-report.json";
 
 export type { SandboxTranslationContext };
 
@@ -53,9 +60,33 @@ export class SandboxCommandTimeoutError extends Error {
   }
 }
 
+export function isSandboxTimeoutError(error: unknown): boolean {
+  if (error instanceof SandboxCommandTimeoutError) {
+    return true;
+  }
+  if (!error || typeof error !== "object") {
+    return false;
+  }
+  const err = error as { name?: unknown; code?: unknown };
+  return err.name === "SandboxCommandTimeoutError" || err.code === "sandbox_timeout";
+}
+
 export type ExtractSandboxEntriesResult =
   | { ok: true; entries: HlEntriesPayload }
   | { ok: false; exitCode: number; output: string };
+
+export type ExtractSandboxEntriesOptions = {
+  /** Source column for files that keep locales in columns, such as `.xlsx`. */
+  sourceLocale?: string;
+  locale?: string;
+  sourcePath?: string;
+  srx?: string;
+  /** Sandbox path of the file's import filters (`hl entries --import-settings`). */
+  importSettingsPath?: string;
+};
+
+/** One `hl run` file mapping; `importSettings` is the sandbox path of its import filters. */
+export type SandboxRunFileMapping = { from: string; to: string; importSettings?: string | null };
 
 export { hlEntriesPayloadToStringMap };
 
@@ -203,7 +234,7 @@ export class SandboxErrorMapper {
           : "the file couldn't be parsed for translation.";
       }
       if (supportedFormat && detected) {
-        return `translating the ${detected} file failed. This is usually temporary — try again.`;
+        return `translating the ${detected} file failed. This is usually temporary. Try again.`;
       }
       if (detected) {
         return `the detected file format (${detected}) may not be supported, or the content didn't match what the translator expected.`;
@@ -216,10 +247,10 @@ export class SandboxErrorMapper {
     }
 
     if (isSandboxDisconnectError(error)) {
-      return "the translation environment disconnected mid-run. This is usually temporary — try again.";
+      return "the translation environment disconnected mid-run. This is usually temporary. Try again.";
     }
 
-    if (message.includes("sandbox_timeout")) {
+    if (isSandboxTimeoutError(error)) {
       return "the translation took too long to finish. Try the job again.";
     }
 
@@ -238,9 +269,12 @@ export class SandboxLifecycle {
     await sandbox.update({ timeout: timeoutMs });
   }
 
-  async stop(sandboxId: string): Promise<void> {
-    const sandbox = await Sandbox.get({ name: sandboxId });
-    await sandbox.stop();
+  /**
+   * Ends a translation sandbox for good once its job is done. Deleting rather than stopping keeps
+   * the persistent sandbox from saving a snapshot that nothing will restore.
+   */
+  async dispose(sandboxId: string): Promise<void> {
+    await disposeVercelSandbox(sandboxId);
   }
 
   /**
@@ -256,7 +290,7 @@ export class SandboxLifecycle {
       if (!isSandboxDisconnectError(error)) {
         console.warn("[sandbox] stop before resume failed", {
           sandboxId,
-          error: error instanceof Error ? error.message : "unknown",
+          error: safeErrorMessage(error),
         });
       }
     }
@@ -276,14 +310,14 @@ export class SandboxLifecycle {
         sandboxId,
         streamClosed: isSandboxStreamClosedError(error),
         transientNetwork: isSandboxTransientNetworkError(error),
-        error: error instanceof Error ? error.message : "unknown",
+        error: safeErrorMessage(error),
       });
       try {
         await this.recoverSession(sandboxId);
       } catch (recoverError) {
         console.warn("[sandbox] session recovery failed", {
           sandboxId,
-          error: recoverError instanceof Error ? recoverError.message : "unknown",
+          error: safeErrorMessage(recoverError),
         });
         throw error;
       }
@@ -354,7 +388,7 @@ export class SandboxLifecycle {
           cmdId: started.cmdId,
           streamClosed: isSandboxStreamClosedError(error),
           transientNetwork: isSandboxTransientNetworkError(error),
-          error: error instanceof Error ? error.message : "unknown",
+          error: safeErrorMessage(error),
         });
 
         if (isSandboxStreamClosedError(error)) {
@@ -371,7 +405,7 @@ export class SandboxLifecycle {
             console.warn("[sandbox] reconnect wait failed; recovering session", {
               sandboxId,
               cmdId: started.cmdId,
-              error: reconnectError instanceof Error ? reconnectError.message : "unknown",
+              error: safeErrorMessage(reconnectError),
             });
           }
 
@@ -380,7 +414,7 @@ export class SandboxLifecycle {
           } catch (recoverError) {
             console.warn("[sandbox] session recovery failed", {
               sandboxId,
-              error: recoverError instanceof Error ? recoverError.message : "unknown",
+              error: safeErrorMessage(recoverError),
             });
             throw error;
           }
@@ -410,14 +444,14 @@ export class SandboxLifecycle {
           sandboxId,
           streamClosed: isSandboxStreamClosedError(error),
           transientNetwork: isSandboxTransientNetworkError(error),
-          error: error instanceof Error ? error.message : "unknown",
+          error: safeErrorMessage(error),
         });
         try {
           await this.recoverSession(sandboxId);
         } catch (recoverError) {
           console.warn("[sandbox] session recovery failed", {
             sandboxId,
-            error: recoverError instanceof Error ? recoverError.message : "unknown",
+            error: safeErrorMessage(recoverError),
           });
           throw error;
         }
@@ -475,10 +509,9 @@ export class SandboxLifecycle {
       // back to the last snapshot and can discard output files from a just-finished run.
       console.warn("[sandbox] disconnect during sandbox read; retrying read", {
         sandboxId,
-        outputFile,
         streamClosed: isSandboxStreamClosedError(error),
         transientNetwork: isSandboxTransientNetworkError(error),
-        error: error instanceof Error ? error.message : "unknown",
+        error: safeErrorMessage(error),
       });
       return readOnce();
     }
@@ -514,9 +547,10 @@ export class HyperlocaliseCliConfigBuilder {
     instructions: string | null = null,
     context: SandboxTranslationContext | null = null,
     byok?: SandboxByokCredential | null,
+    importSettings?: string | null,
   ): string {
     return this.buildMultiFileMultiLocale(
-      [{ from: inputFile, to: outputPattern }],
+      [{ from: inputFile, to: outputPattern, importSettings }],
       sourceLocale,
       targetLocales,
       instructions,
@@ -527,7 +561,7 @@ export class HyperlocaliseCliConfigBuilder {
 
   /** One i18n.yml bucket with many source files for a single `hl run`. */
   buildMultiFileMultiLocale(
-    files: Array<{ from: string; to: string }>,
+    files: SandboxRunFileMapping[],
     sourceLocale: string | null,
     targetLocales: string[],
     instructions: string | null = null,
@@ -545,8 +579,10 @@ export class HyperlocaliseCliConfigBuilder {
     const fileLines = files.flatMap((file) => [
       `      - from: ${yamlString(file.from)}`,
       `        to: ${yamlString(file.to)}`,
+      ...(file.importSettings?.trim()
+        ? [`        import_settings: ${yamlString(file.importSettings.trim())}`]
+        : []),
     ]);
-    const llmProfile = resolveSandboxLlmProfile(env, byok);
 
     return [
       "locales:",
@@ -559,13 +595,7 @@ export class HyperlocaliseCliConfigBuilder {
       "    files:",
       ...fileLines,
       "",
-      "llm:",
-      "  profiles:",
-      "    default:",
-      `      provider: ${llmProfile.provider}`,
-      `      model: ${llmProfile.model}`,
-      `      system_prompt: ${yamlString(systemPrompt)}`,
-      `      user_prompt: ${yamlString(userPrompt)}`,
+      ...sandboxTranslationConfigLines(env, byok, { system: systemPrompt, user: userPrompt }),
     ].join("\n");
   }
 }
@@ -777,6 +807,7 @@ export class HyperlocaliseCliRunner {
     instructions: string | null = null,
     context: SandboxTranslationContext | null = null,
     byok?: SandboxByokCredential | null,
+    importSettings?: string | null,
   ): string {
     return this.configBuilder.buildMultiLocale(
       inputFile,
@@ -786,11 +817,12 @@ export class HyperlocaliseCliRunner {
       instructions,
       context,
       byok,
+      importSettings,
     );
   }
 
   buildMultiFileMultiLocaleConfig(
-    files: Array<{ from: string; to: string }>,
+    files: SandboxRunFileMapping[],
     sourceLocale: string | null,
     targetLocales: string[],
     instructions: string | null = null,
@@ -822,7 +854,7 @@ export class HyperlocaliseCliRunner {
     sourceLocale: string | null,
     targetLocale: string,
     instructions: string | null,
-  ): Promise<{ exitCode: number; output: string }> {
+  ): Promise<{ exitCode: number; output: string; tokenUsage: CliTokenUsage | null }> {
     const config = this.configBuilder.build(
       inputFile,
       outputFile,
@@ -832,15 +864,29 @@ export class HyperlocaliseCliRunner {
     );
     await this.writeTempConfig(sandboxId, config, sandboxI18nConfigPath);
 
-    return this.lifecycle.runCommand(
+    const result = await this.lifecycle.runCommand(
       sandboxId,
       "bash",
       [
         "-lc",
-        `hl run --config ${shellQuote(sandboxI18nConfigPath)} --locale ${shellQuote(targetLocale)} --force --progress off`,
+        appendHlRunReportOutput(
+          `hl run --config ${shellQuote(sandboxI18nConfigPath)} --locale ${shellQuote(targetLocale)} --force --progress off`,
+          sandboxCliReportPath,
+        ),
       ],
       { env: getSandboxTranslationEnv() },
     );
+    const tokenUsage = await this.readCliTokenUsage(sandboxId, sandboxCliReportPath);
+    return { ...result, tokenUsage };
+  }
+
+  async readCliTokenUsage(sandboxId: string, reportPath: string): Promise<CliTokenUsage | null> {
+    try {
+      const content = await this.lifecycle.readFile(sandboxId, reportPath);
+      return parseCliTokenUsage(JSON.parse(content.toString("utf8")));
+    } catch {
+      return null;
+    }
   }
 
   async readTranslatedFile(sandboxId: string, outputFile: string): Promise<Buffer> {
@@ -850,27 +896,30 @@ export class HyperlocaliseCliRunner {
   async extractEntries(
     sandboxId: string,
     path: string,
-    options?: { locale?: string; sourcePath?: string },
+    options?: ExtractSandboxEntriesOptions,
   ): Promise<ExtractSandboxEntriesResult> {
+    const sourceLocale = options?.sourceLocale?.trim();
+    const sourceLocaleFlag = sourceLocale ? ` --source-locale ${shellQuote(sourceLocale)}` : "";
     const locale = options?.locale?.trim();
     const localeFlag = locale ? ` --locale ${shellQuote(locale)}` : "";
     const sourcePath = options?.sourcePath?.trim();
     const sourceFlag = sourcePath ? ` --source ${shellQuote(sourcePath)}` : "";
+    const srx = options?.srx?.trim();
+    const srxFlag = srx ? ` --srx ${shellQuote(srx)}` : "";
+    const importSettingsPath = options?.importSettingsPath?.trim();
+    const importSettingsFlag = importSettingsPath
+      ? ` --import-settings ${shellQuote(importSettingsPath)}`
+      : "";
     // Sandbox command.output() concatenates NDJSON log chunks as JS strings. When a
     // UTF-8 multi-byte character (e.g. Vietnamese ề = E1 BB 81) is split across
     // chunks, each orphaned byte becomes U+FFFD (�). Write entries to a file and
     // read bytes instead so CAT / pull persist valid Unicode.
     const outputPath = `/tmp/hl-entries-${randomUUID()}.json`;
     try {
-      const result = await this.lifecycle.runCommand(
-        sandboxId,
-        "bash",
-        [
-          "-lc",
-          `hl entries ${shellQuote(path)}${localeFlag}${sourceFlag} > ${shellQuote(outputPath)}`,
-        ],
-        { env: getSandboxTranslationEnv() },
-      );
+      const result = await this.lifecycle.runCommand(sandboxId, "bash", [
+        "-lc",
+        `hl entries ${shellQuote(path)}${sourceLocaleFlag}${localeFlag}${sourceFlag}${srxFlag}${importSettingsFlag} > ${shellQuote(outputPath)}`,
+      ]);
       if (result.exitCode !== 0) {
         return { ok: false, exitCode: result.exitCode, output: result.output };
       }
@@ -948,8 +997,8 @@ export async function updateTranslationSandboxTimeout(sandboxId: string, timeout
   return defaultLifecycle.updateTimeout(sandboxId, timeoutMs);
 }
 
-export async function stopTranslationSandbox(sandboxId: string) {
-  return defaultLifecycle.stop(sandboxId);
+export async function disposeTranslationSandbox(sandboxId: string) {
+  return defaultLifecycle.dispose(sandboxId);
 }
 
 export async function recoverTranslationSandboxSession(sandboxId: string) {
@@ -1016,6 +1065,7 @@ export function buildMultiLocaleTempConfig(
   instructions: string | null = null,
   context: SandboxTranslationContext | null = null,
   byok?: SandboxByokCredential | null,
+  importSettings?: string | null,
 ) {
   return defaultRunner.buildMultiLocaleConfig(
     inputFile,
@@ -1025,11 +1075,12 @@ export function buildMultiLocaleTempConfig(
     instructions,
     context,
     byok,
+    importSettings,
   );
 }
 
 export function buildMultiFileMultiLocaleTempConfig(
-  files: Array<{ from: string; to: string }>,
+  files: SandboxRunFileMapping[],
   sourceLocale: string | null,
   targetLocales: string[],
   instructions: string | null = null,
@@ -1070,6 +1121,10 @@ export async function runTranslationCommand(
     targetLocale,
     instructions,
   );
+}
+
+export async function readSandboxCliTokenUsage(sandboxId: string, reportPath: string) {
+  return defaultRunner.readCliTokenUsage(sandboxId, reportPath);
 }
 
 export async function readTranslatedFile(sandboxId: string, outputFile: string) {
@@ -1113,7 +1168,7 @@ export async function writeCrowdinFileSandboxConfig(input: {
 export async function extractSandboxEntries(
   sandboxId: string,
   path: string,
-  options?: { locale?: string; sourcePath?: string },
+  options?: ExtractSandboxEntriesOptions,
 ): Promise<ExtractSandboxEntriesResult> {
   return defaultRunner.extractEntries(sandboxId, path, options);
 }

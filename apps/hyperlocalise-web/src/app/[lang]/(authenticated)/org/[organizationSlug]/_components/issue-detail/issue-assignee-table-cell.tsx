@@ -16,12 +16,15 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useIntl } from "react-intl";
 import { toast } from "sonner";
 
-import { apiClient } from "@/lib/api-client-instance";
-import { readApiResponseError } from "@/lib/api-error";
+import type { FailureNoticeState } from "@/components/ui/failure-notice";
+import { goSvcErrorMessage } from "@/lib/go-svc/go-svc-error";
+import { useGoSvcClient } from "@/lib/go-svc/use-go-svc-client";
+import { useHarmoniaReads } from "@/lib/harmonia/harmonia-provider";
+import { queryChange, sendQueryEdit, whenOnline } from "@/lib/harmonia/query-edits";
 
-import { IssueAssigneePicker } from "./issue-assignee-picker";
-import { issueDetailPanelMessages } from "./issue-detail-panel.messages";
-import { isIssueDetailIssue } from "./issue-detail-utils";
+import { IssueAssigneePicker } from "@/packages/queries/tracking-queries/issue-assignee-picker";
+import { issueDetailPanelMessages } from "@/packages/queries/answering-queries/issue-detail-panel.messages";
+import { isIssueDetailIssue } from "@/packages/queries/answering-queries/issue-detail";
 import {
   patchIssueSheetListCacheForAssignee,
   patchOrganizationIssueListCaches,
@@ -33,19 +36,26 @@ export function IssueAssigneeTableCell({
   organizationSlug,
   projectId,
   issueId,
+  targetLocale,
   assigneeUserId,
   assigneeLabel,
   disabled = false,
+  failure,
 }: {
   organizationSlug: string;
   projectId: string;
   issueId: string;
+  targetLocale: string | null;
   assigneeUserId: string | null;
   assigneeLabel: string | null;
   disabled?: boolean;
+  /** Shown under the row, because the cell has room for one icon. */
+  failure: FailureNoticeState;
 }) {
   const intl = useIntl();
   const queryClient = useQueryClient();
+  const { client: goSvcClient } = useGoSvcClient();
+  const reads = useHarmoniaReads();
   const membersQuery = useAssignableIssueMembersQuery({
     organizationSlug,
     projectId,
@@ -53,24 +63,38 @@ export function IssueAssigneeTableCell({
   const actorUserId = membersQuery.data?.members.find((member) => member.isCurrentUser)?.userId;
 
   const updateAssignee = useMutation({
+    // Without this a change made offline would wait in the page, and be lost with it.
+    networkMode: reads ? "always" : "online",
+    onMutate: failure.clear,
     mutationFn: async (nextAssigneeUserId: string | null) => {
-      const response = await apiClient.api.orgs[":organizationSlug"].projects[":projectId"][
-        "issue-sheet"
-      ][":issueId"].$patch({
-        param: { organizationSlug, projectId, issueId },
-        json: { assigneeUserId: nextAssigneeUserId },
-      } as never);
-      if (response.status !== 200) {
-        throw await readApiResponseError(
-          response,
-          intl.formatMessage(issueDetailPanelMessages.updateFailed),
+      const intent = queryChange(issueId, { assigneeUserId: nextAssigneeUserId });
+      if (intent && reads?.canEditQueries(projectId)) {
+        const assignee =
+          membersQuery.data?.members.find((member) => member.userId === nextAssigneeUserId)
+            ?.displayName ?? null;
+        await sendQueryEdit(
+          reads,
+          projectId,
+          intent,
+          // Comes much later, once the connection is back.
+          (error) => toast.error(error.message),
+          { assigneeName: assignee ?? undefined },
         );
+        return { issue: { id: issueId, assigneeUserId: nextAssigneeUserId, assignee } };
       }
-      const body = await response.json();
-      if (!isIssueDetailIssue(body.issue)) {
-        throw new Error(intl.formatMessage(issueDetailPanelMessages.updateFailed));
+      await whenOnline();
+      const failed = intl.formatMessage(issueDetailPanelMessages.updateFailed);
+      try {
+        const body = await goSvcClient.issueSheet.update(organizationSlug, projectId, issueId, {
+          assigneeUserId: nextAssigneeUserId,
+        });
+        if (!isIssueDetailIssue(body.issue)) {
+          throw new Error(failed);
+        }
+        return { issue: body.issue };
+      } catch (error) {
+        throw new Error(goSvcErrorMessage(error, failed), { cause: error });
       }
-      return { issue: body.issue };
     },
     onSuccess: async (result) => {
       if (actorUserId) {
@@ -95,17 +119,12 @@ export function IssueAssigneeTableCell({
         queryClient.invalidateQueries({ queryKey: ["issue-sheet", organizationSlug, projectId] }),
         queryClient.invalidateQueries({ queryKey: ["organization-issues", organizationSlug] }),
         queryClient.invalidateQueries({
-          queryKey: issueFeedQueryKey(organizationSlug, projectId, issueId),
+          queryKey: issueFeedQueryKey(organizationSlug, projectId, result.issue.id),
         }),
       ]);
     },
-    onError: (error) => {
-      toast.error(
-        error instanceof Error
-          ? error.message
-          : intl.formatMessage(issueDetailPanelMessages.updateFailed),
-      );
-    },
+    onError: (error) =>
+      failure.show(intl.formatMessage(issueDetailPanelMessages.updateFailed), error),
   });
 
   return (
@@ -113,6 +132,7 @@ export function IssueAssigneeTableCell({
       value={assigneeUserId}
       currentLabel={assigneeLabel}
       members={membersQuery.data?.members ?? []}
+      locales={targetLocale ? [targetLocale] : undefined}
       isLoading={membersQuery.isLoading}
       disabled={disabled || updateAssignee.isPending}
       size="sm"

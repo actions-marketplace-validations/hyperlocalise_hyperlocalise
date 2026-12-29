@@ -16,11 +16,6 @@ import {
   type OrganizationCapability,
 } from "@/api/auth/policy";
 import type { OrganizationMembershipRole } from "@/lib/database/types";
-import { assertNever } from "@/lib/primitives/assert-never/assert-never";
-import {
-  isJobProviderActionId,
-  type JobProviderActionId,
-} from "@/lib/providers/jobs/job-provider-action-ids";
 
 export function roleHasCapability(
   role: OrganizationMembershipRole,
@@ -70,6 +65,19 @@ export function isReviewApproveAllowed(role: OrganizationMembershipRole): boolea
   return hasCapability(role, "reviews:approve");
 }
 
+/** Translation memories are shared across projects, so changing or deleting entries is for managers. */
+export function isMemoryWriteAllowed(role: OrganizationMembershipRole): boolean {
+  return hasCapability(role, "memories:write");
+}
+
+/**
+ * Whether this role may make a job confirm or lock exact memory matches. The same people who may
+ * change the project's pre-translation settings in go-svc (`canManageContentEditorBehavior`).
+ */
+export function isPretranslationApprovalOverrideAllowed(role: OrganizationMembershipRole): boolean {
+  return role === "admin" || role === "localization_manager";
+}
+
 export function isWriteBackApproveAllowed(role: OrganizationMembershipRole): boolean {
   return hasCapability(role, "write_back:approve");
 }
@@ -78,40 +86,15 @@ export function isWriteBackTranslationAllowed(role: OrganizationMembershipRole):
   return hasCapability(role, "write_back:translation");
 }
 
+/** Importing translated or bilingual files into a project. */
+export function isTranslationImportAllowed(role: OrganizationMembershipRole): boolean {
+  return hasCapability(role, "translations:import");
+}
+
 export function isIntegrationsReadAllowed(role: OrganizationMembershipRole): boolean {
   return hasCapability(role, "integrations:read");
 }
 
 export function isProviderCredentialReadAllowed(role: OrganizationMembershipRole): boolean {
   return hasCapability(role, "provider_credentials:read");
-}
-
-function isKnownJobProviderActionAllowed(
-  role: OrganizationMembershipRole,
-  action: JobProviderActionId,
-): boolean {
-  switch (action) {
-    case "push_approved_changes":
-      return isWriteBackApproveAllowed(role);
-    case "translate_with_agent":
-    case "review_with_agent":
-    case "run_qa_checks":
-    case "fix_qa_issues":
-    case "leave_provider_comment":
-      return isAiActionAllowed(role);
-    default:
-      return assertNever(action);
-  }
-}
-
-/** Provider job agent actions: write-back approval vs AI execution. */
-export function isJobProviderActionAllowed(
-  role: OrganizationMembershipRole,
-  action: string,
-): boolean {
-  if (!isJobProviderActionId(action)) {
-    return false;
-  }
-
-  return isKnownJobProviderActionAllowed(role, action);
 }

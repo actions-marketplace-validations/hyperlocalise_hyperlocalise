@@ -10,25 +10,36 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 const {
   classifyConversationMock,
   createConversationToolLoopAgentMock,
   loadInteractionModelMessagesMock,
   resolveConversationRepositoryGitHubContextMock,
+  resolveConversationRepositoryGitLabContextMock,
   createRepositorySandboxMock,
+  createGitlabRepositorySandboxMock,
   isRepositorySandboxAvailableMock,
   resolveOrganizationHasTmsIntegrationMock,
   resolveWorkspaceVisualMockFlagMock,
   getOrganizationRepositoryConnectorConfigMock,
   resolveHyperlocaliseAgentLanguageModelMock,
+  resolveGitLabPipesWorkosUserIdMock,
+  getGitLabConnectionMock,
+  loadGitLabConnectionCredentialsMock,
+  resolveConversationRepositoryBitbucketContextMock,
+  keepBitbucketContextIfConnectedMock,
+  createBitbucketRepositorySandboxMock,
+  resolveBitbucketCredentialOwnerMock,
 } = vi.hoisted(() => ({
   classifyConversationMock: vi.fn(),
   createConversationToolLoopAgentMock: vi.fn(() => ({ stream: vi.fn() })),
   loadInteractionModelMessagesMock: vi.fn(),
   resolveConversationRepositoryGitHubContextMock: vi.fn(),
+  resolveConversationRepositoryGitLabContextMock: vi.fn(),
   createRepositorySandboxMock: vi.fn(),
+  createGitlabRepositorySandboxMock: vi.fn(),
   isRepositorySandboxAvailableMock: vi.fn(async () => true),
   resolveOrganizationHasTmsIntegrationMock: vi.fn(),
   resolveWorkspaceVisualMockFlagMock: vi.fn(),
@@ -38,8 +49,21 @@ const {
   resolveHyperlocaliseAgentLanguageModelMock: vi.fn(async () => ({
     model: "org-model",
     source: "gateway" as const,
-    modelId: "openai/gpt-5.6-luna",
+    modelId: "openai/gpt-6-luna",
   })),
+  resolveGitLabPipesWorkosUserIdMock: vi.fn(async () => "user_workos"),
+  getGitLabConnectionMock: vi.fn(async (..._args: unknown[]): Promise<unknown> => null),
+  loadGitLabConnectionCredentialsMock: vi.fn(async (..._args: unknown[]): Promise<unknown> => null),
+  resolveConversationRepositoryBitbucketContextMock: vi.fn(
+    async (..._args: unknown[]): Promise<unknown> => ({ status: "not_applicable" }),
+  ),
+  keepBitbucketContextIfConnectedMock: vi.fn(
+    async (input: { context?: unknown }): Promise<unknown> => input.context ?? null,
+  ),
+  createBitbucketRepositorySandboxMock: vi.fn(),
+  resolveBitbucketCredentialOwnerMock: vi.fn(
+    async (..._args: unknown[]): Promise<string | null> => "bitbucket-connection:user_admin",
+  ),
 }));
 
 vi.mock("@/lib/env", () => ({
@@ -86,6 +110,42 @@ vi.mock("@/lib/agents/repository-context", () => ({
   resolveConversationRepositoryGitHubContext: resolveConversationRepositoryGitHubContextMock,
 }));
 
+vi.mock("@/lib/gitlab/repository-context", () => ({
+  buildRepositoryGitLabContextInstructions: vi.fn(() => "resolved-gitlab-context"),
+  resolveConversationRepositoryGitLabContext: resolveConversationRepositoryGitLabContextMock,
+}));
+
+vi.mock("@/lib/gitlab/gitlab-repository-sandbox", () => ({
+  createGitlabRepositorySandbox: createGitlabRepositorySandboxMock,
+}));
+
+vi.mock("@/lib/gitlab/connections", () => ({
+  getGitLabConnection: (...args: unknown[]) => getGitLabConnectionMock(...args),
+  loadGitLabConnectionCredentials: (...args: unknown[]) =>
+    loadGitLabConnectionCredentialsMock(...args),
+}));
+
+vi.mock("@/lib/gitlab/pipes", () => ({
+  resolveGitLabPipesWorkosUserId: resolveGitLabPipesWorkosUserIdMock,
+}));
+
+vi.mock("@/lib/bitbucket/repository-context", () => ({
+  buildRepositoryBitbucketContextInstructions: vi.fn(() => "resolved-bitbucket-context"),
+  keepBitbucketContextIfConnected: (input: { context?: unknown }) =>
+    keepBitbucketContextIfConnectedMock(input),
+  resolveConversationRepositoryBitbucketContext: (...args: unknown[]) =>
+    resolveConversationRepositoryBitbucketContextMock(...args),
+}));
+
+vi.mock("@/lib/bitbucket/bitbucket-repository-sandbox", () => ({
+  createBitbucketRepositorySandbox: createBitbucketRepositorySandboxMock,
+}));
+
+vi.mock("@/lib/bitbucket/pipes", () => ({
+  resolveBitbucketCredentialOwner: (...args: unknown[]) =>
+    resolveBitbucketCredentialOwnerMock(...args),
+}));
+
 vi.mock("@/lib/agent-runtime/workspaces/repository-sandbox", () => ({
   createRepositorySandbox: createRepositorySandboxMock,
   isRepositorySandboxAvailable: isRepositorySandboxAvailableMock,
@@ -100,25 +160,27 @@ vi.mock("@/lib/flags/workspace-flags", () => ({
   resolveWorkspaceVisualMockFlag: resolveWorkspaceVisualMockFlagMock,
 }));
 
-vi.mock("@/lib/log", () => ({
-  createLogger: vi.fn(() => ({
-    child: vi.fn(() => ({
-      info: vi.fn(),
-      warn: vi.fn(),
-      error: vi.fn(),
-    })),
-  })),
-  serializeErrorForLog: vi.fn((error: unknown) => ({ error })),
-}));
+vi.mock("@/lib/log", async () => {
+  const { createTestLogger } = await import("@/test/create-test-logger");
+  return {
+    createLogger: vi.fn(() => createTestLogger()),
+    serializeErrorForLog: vi.fn((error: unknown) => ({ error })),
+  };
+});
 
 import {
   buildFileTranslationInstructions,
+  getOrCreateConversationBitbucketRepositorySandbox,
+  getOrCreateConversationGitlabRepositorySandbox,
   getOrCreateConversationRepositorySandbox,
   prepareConversationAgentTurn,
   REPOSITORY_ACCESS_CONTENTION_FOLLOW_UP,
   resolveConversationRepositoryContext,
   resolveVirtualAttachedProjectContext,
 } from "./conversation-turn";
+import { err, ok } from "@/lib/primitives/result/results";
+
+loadGitLabConnectionCredentialsMock.mockResolvedValue(ok(null));
 
 const baseClassification = {
   needsRepositoryTools: false,
@@ -213,6 +275,215 @@ describe("conversation repository sandbox reuse", () => {
   });
 });
 
+describe("conversation gitlab repository sandbox reuse", () => {
+  const gitlabContext = {
+    resolved: true as const,
+    provider: "gitlab" as const,
+    projectId: 11,
+    repositoryFullName: "acme/web",
+    httpUrlToRepo: "https://gitlab.com/acme/web.git",
+  };
+  const repositoryContextKey = JSON.stringify({
+    provider: "gitlab",
+    projectId: gitlabContext.projectId,
+    repositoryFullName: gitlabContext.repositoryFullName,
+    mergeRequestIid: null,
+    branch: null,
+    commitSha: null,
+  });
+  const repositorySession = {
+    repositoryGitLabContext: gitlabContext,
+    repositorySandboxSession: {
+      sandboxId: "sandbox_gitlab_stored",
+      repositoryContextKey,
+      credentialOwnerWorkosUserId: "user_workos",
+      createdAt: "2026-07-01T12:00:00.000Z",
+      lastUsedAt: "2026-07-01T12:00:00.000Z",
+    },
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    isRepositorySandboxAvailableMock.mockResolvedValue(true);
+    resolveGitLabPipesWorkosUserIdMock.mockResolvedValue("user_workos");
+    getGitLabConnectionMock.mockResolvedValue(null);
+  });
+
+  describe("with a workspace's own server", () => {
+    const connectionId = "11111111-1111-4111-8111-111111111111";
+    const serverOwner = `gitlab-connection:${connectionId}:https://git.acme.example:2026-11-03T00:00:00.000Z`;
+    const serverSession = {
+      ...repositorySession,
+      repositorySandboxSession: {
+        ...repositorySession.repositorySandboxSession,
+        credentialOwnerWorkosUserId: serverOwner,
+      },
+    };
+    const run = () =>
+      getOrCreateConversationGitlabRepositorySandbox({
+        conversationId: "conv_123",
+        surface: "web",
+        gitlabContext,
+        repositorySession: serverSession,
+        organizationId: "org_123",
+        localUserId: "user_123",
+      });
+
+    it("reuses the clone while the connection is unchanged", async () => {
+      getGitLabConnectionMock.mockResolvedValue({
+        id: connectionId,
+        serverUrl: "https://git.acme.example",
+        updatedAt: "2026-11-03T00:00:00.000Z",
+      });
+
+      const result = await run();
+
+      expect(createGitlabRepositorySandboxMock).not.toHaveBeenCalled();
+      expect(result).toMatchObject({ sandboxId: "sandbox_gitlab_stored", sandboxCreated: false });
+    });
+
+    it("clones again once the connection is saved again", async () => {
+      getGitLabConnectionMock.mockResolvedValue({
+        id: connectionId,
+        serverUrl: "https://git.acme.example",
+        updatedAt: "2026-11-03T00:05:00.000Z",
+      });
+      createGitlabRepositorySandboxMock.mockResolvedValueOnce("sandbox_gitlab_new");
+
+      const result = await run();
+
+      expect(result).toMatchObject({
+        sandboxId: "sandbox_gitlab_new",
+        sandboxCreated: true,
+        updatedSession: {
+          repositorySandboxSession: {
+            credentialOwnerWorkosUserId: `gitlab-connection:${connectionId}:https://git.acme.example:2026-11-03T00:05:00.000Z`,
+          },
+        },
+      });
+    });
+  });
+
+  it("reuses a matching stored gitlab sandbox after the availability probe", async () => {
+    const result = await getOrCreateConversationGitlabRepositorySandbox({
+      conversationId: "conv_123",
+      surface: "web",
+      gitlabContext,
+      repositorySession,
+      organizationId: "org_123",
+      localUserId: "user_123",
+    });
+
+    expect(resolveGitLabPipesWorkosUserIdMock).toHaveBeenCalledWith({
+      workosUserId: undefined,
+      localUserId: "user_123",
+    });
+    expect(isRepositorySandboxAvailableMock).toHaveBeenCalledWith("sandbox_gitlab_stored");
+    expect(createGitlabRepositorySandboxMock).not.toHaveBeenCalled();
+    expect(result).toMatchObject({
+      sandboxId: "sandbox_gitlab_stored",
+      sandboxCreated: false,
+      staleSandboxId: null,
+    });
+  });
+
+  it("creates a gitlab sandbox when the stored sandbox is missing", async () => {
+    isRepositorySandboxAvailableMock.mockResolvedValueOnce(false);
+    createGitlabRepositorySandboxMock.mockResolvedValueOnce("sandbox_gitlab_new");
+
+    const result = await getOrCreateConversationGitlabRepositorySandbox({
+      conversationId: "conv_123",
+      surface: "web",
+      gitlabContext,
+      repositorySession,
+      organizationId: "org_123",
+      localUserId: "user_123",
+    });
+
+    expect(createGitlabRepositorySandboxMock).toHaveBeenCalledWith({
+      localOrganizationId: "org_123",
+      workosUserId: "user_workos",
+      gitlabContext,
+    });
+    expect(result).toMatchObject({
+      sandboxId: "sandbox_gitlab_new",
+      sandboxCreated: true,
+      staleSandboxId: "sandbox_gitlab_stored",
+      updatedSession: {
+        repositorySandboxSession: {
+          sandboxId: "sandbox_gitlab_new",
+          repositoryContextKey,
+          credentialOwnerWorkosUserId: "user_workos",
+        },
+      },
+    });
+  });
+
+  it("creates a gitlab sandbox when the stored credential owner differs", async () => {
+    createGitlabRepositorySandboxMock.mockResolvedValueOnce("sandbox_gitlab_other_owner");
+
+    const result = await getOrCreateConversationGitlabRepositorySandbox({
+      conversationId: "conv_123",
+      surface: "web",
+      gitlabContext,
+      repositorySession: {
+        ...repositorySession,
+        repositorySandboxSession: {
+          ...repositorySession.repositorySandboxSession,
+          credentialOwnerWorkosUserId: "user_other",
+        },
+      },
+      organizationId: "org_123",
+      localUserId: "user_123",
+    });
+
+    expect(isRepositorySandboxAvailableMock).not.toHaveBeenCalled();
+    expect(createGitlabRepositorySandboxMock).toHaveBeenCalledWith({
+      localOrganizationId: "org_123",
+      workosUserId: "user_workos",
+      gitlabContext,
+    });
+    expect(result).toMatchObject({
+      sandboxId: "sandbox_gitlab_other_owner",
+      sandboxCreated: true,
+      staleSandboxId: "sandbox_gitlab_stored",
+    });
+  });
+
+  it("creates a gitlab sandbox when the stored credential owner is missing", async () => {
+    createGitlabRepositorySandboxMock.mockResolvedValueOnce("sandbox_gitlab_legacy");
+
+    const result = await getOrCreateConversationGitlabRepositorySandbox({
+      conversationId: "conv_123",
+      surface: "web",
+      gitlabContext,
+      repositorySession: {
+        ...repositorySession,
+        repositorySandboxSession: {
+          sandboxId: "sandbox_gitlab_stored",
+          repositoryContextKey,
+          createdAt: "2026-07-01T12:00:00.000Z",
+          lastUsedAt: "2026-07-01T12:00:00.000Z",
+        },
+      },
+      organizationId: "org_123",
+      localUserId: "user_123",
+    });
+
+    expect(isRepositorySandboxAvailableMock).not.toHaveBeenCalled();
+    expect(createGitlabRepositorySandboxMock).toHaveBeenCalledWith({
+      localOrganizationId: "org_123",
+      workosUserId: "user_workos",
+      gitlabContext,
+    });
+    expect(result).toMatchObject({
+      sandboxId: "sandbox_gitlab_legacy",
+      sandboxCreated: true,
+      staleSandboxId: "sandbox_gitlab_stored",
+    });
+  });
+});
+
 describe("resolveVirtualAttachedProjectContext", () => {
   it("recovers Crowdin provider metadata from live encoded project ids", () => {
     expect(resolveVirtualAttachedProjectContext("ext:crowdin:42")).toEqual({
@@ -241,6 +512,9 @@ describe("conversation turn preparation", () => {
     resolveConversationRepositoryGitHubContextMock.mockResolvedValue({
       status: "not_applicable",
     });
+    resolveConversationRepositoryGitLabContextMock.mockResolvedValue({
+      status: "not_applicable",
+    });
   });
 
   it("runs the shared agent for web chat without requiring attachments", async () => {
@@ -263,6 +537,7 @@ describe("conversation turn preparation", () => {
     expect(resolveHyperlocaliseAgentLanguageModelMock).toHaveBeenCalledOnce();
     expect(resolveHyperlocaliseAgentLanguageModelMock).toHaveBeenCalledWith({
       organizationId: "org_123",
+      projectId: null,
     });
     expect(classifyConversationMock).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -278,7 +553,7 @@ describe("conversation turn preparation", () => {
         languageModel: {
           model: "org-model",
           source: "gateway",
-          modelId: "openai/gpt-5.6-luna",
+          modelId: "openai/gpt-6-luna",
         },
         toolContext: expect.objectContaining({
           reportToolProgress,
@@ -532,6 +807,37 @@ describe("conversation turn preparation", () => {
     expect(result.chatMessages.at(-1)?.content).not.toContain("Knowledge");
   });
 
+  it("gives the agent the focused string but classifies the person's own words", async () => {
+    loadInteractionModelMessagesMock.mockResolvedValue([
+      { role: "user", content: "Is this formal?" },
+    ]);
+
+    const result = await prepareConversationAgentTurn({
+      surface: "web",
+      conversationId: "conv_123",
+      organizationId: "org_123",
+      localUserId: "user_123",
+      membershipRole: "admin",
+      projectId: null,
+      messageText: "Is this formal?",
+      pageContext: {
+        kind: "content-editor-segment",
+        sourceText: "Welcome back",
+        sourcePath: "acme/web.json",
+        sourceLocale: "en-US",
+        targetLocale: "fr-FR",
+      },
+      hasTranslationAttachments: false,
+      db: {} as never,
+    });
+
+    const sent = result.chatMessages.at(-1)?.content;
+    expect(sent).toContain("Is this formal?");
+    expect(sent).toContain('Source string: "Welcome back"');
+    expect(sent).toContain('Target language: "fr-FR"');
+    expect(JSON.stringify(classifyConversationMock.mock.calls)).not.toContain("Welcome back");
+  });
+
   it("skips creating a sandbox when only a committed sandbox may be reused", async () => {
     const storedContext = {
       resolved: true as const,
@@ -596,5 +902,352 @@ describe("conversation turn preparation", () => {
     expect(result.updatedRepositorySession?.repositorySandboxSession?.sandboxId).toBe(
       "sandbox_committed",
     );
+  });
+
+  it("creates a gitlab sandbox when gitlab repository context resolves", async () => {
+    const gitlabContext = {
+      resolved: true as const,
+      provider: "gitlab" as const,
+      projectId: 11,
+      repositoryFullName: "acme/platform/web",
+      httpUrlToRepo: "https://gitlab.com/acme/platform/web.git",
+      branch: "main",
+    };
+    classifyConversationMock.mockResolvedValue({
+      ...baseClassification,
+      needsRepositoryTools: true,
+    });
+    resolveConversationRepositoryGitLabContextMock.mockResolvedValue({
+      status: "resolved",
+      context: gitlabContext,
+    });
+    createGitlabRepositorySandboxMock.mockResolvedValue("sandbox_gitlab");
+
+    const result = await prepareConversationAgentTurn({
+      surface: "web",
+      conversationId: "conv_123",
+      organizationId: "org_123",
+      localUserId: "user_123",
+      membershipRole: "admin",
+      projectId: null,
+      messageText: "where is the login copy in https://gitlab.com/acme/platform/web?",
+      hasTranslationAttachments: false,
+      db: {} as never,
+    });
+
+    expect(createGitlabRepositorySandboxMock).toHaveBeenCalledWith({
+      localOrganizationId: "org_123",
+      workosUserId: "user_workos",
+      gitlabContext,
+    });
+    expect(createConversationToolLoopAgentMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        toolContext: expect.objectContaining({
+          sandboxId: "sandbox_gitlab",
+          gitlabContext,
+          githubContext: null,
+          workMode: "read_only",
+        }),
+      }),
+    );
+    expect(result.updatedRepositorySession?.repositoryGitLabContext).toEqual(gitlabContext);
+  });
+});
+
+const bitbucketContext = {
+  resolved: true as const,
+  provider: "bitbucket" as const,
+  repositoryUuid: "{repo-uuid}",
+  repositoryFullName: "acme/web",
+  branch: "main",
+};
+
+describe("conversation bitbucket repository context", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    classifyConversationMock.mockResolvedValue({
+      ...baseClassification,
+      needsRepositoryTools: true,
+    });
+    loadInteractionModelMessagesMock.mockResolvedValue([
+      { role: "user", content: "where is Checkout in https://bitbucket.org/acme/web?" },
+    ]);
+    resolveOrganizationHasTmsIntegrationMock.mockResolvedValue(false);
+    resolveWorkspaceVisualMockFlagMock.mockResolvedValue(false);
+    resolveConversationRepositoryGitHubContextMock.mockResolvedValue({
+      status: "not_applicable",
+    });
+    resolveConversationRepositoryGitLabContextMock.mockResolvedValue({
+      status: "not_applicable",
+    });
+    resolveConversationRepositoryBitbucketContextMock.mockResolvedValue({
+      status: "not_applicable",
+    });
+    keepBitbucketContextIfConnectedMock.mockImplementation(
+      async (input: { context?: unknown }) => input.context ?? null,
+    );
+    resolveBitbucketCredentialOwnerMock.mockResolvedValue("bitbucket-connection:user_admin");
+    isRepositorySandboxAvailableMock.mockResolvedValue(true);
+  });
+
+  const turnInput = {
+    surface: "web" as const,
+    conversationId: "conv_123",
+    organizationId: "org_123",
+    localUserId: "user_123",
+    membershipRole: "admin" as const,
+    projectId: null,
+    messageText: "where is Checkout in https://bitbucket.org/acme/web?",
+    hasTranslationAttachments: false,
+    db: {} as never,
+  };
+
+  it("clones a linked Bitbucket repository and gives the agent read-only tools", async () => {
+    resolveConversationRepositoryBitbucketContextMock.mockResolvedValue({
+      status: "resolved",
+      context: bitbucketContext,
+    });
+    createBitbucketRepositorySandboxMock.mockResolvedValue("sandbox_bitbucket");
+    classifyConversationMock.mockResolvedValue({
+      ...baseClassification,
+      needsRepositoryTools: true,
+      currentMessageSpecifiesRepository: true,
+    });
+
+    const result = await prepareConversationAgentTurn({
+      ...turnInput,
+      repositorySession: {
+        repositoryGitLabContext: {
+          resolved: true,
+          provider: "gitlab",
+          projectId: 11,
+          repositoryFullName: "acme/old",
+          httpUrlToRepo: "https://gitlab.com/acme/old.git",
+        },
+      },
+    });
+
+    expect(resolveConversationRepositoryBitbucketContextMock).toHaveBeenCalledWith({
+      organizationId: "org_123",
+      text: turnInput.messageText,
+    });
+    expect(createBitbucketRepositorySandboxMock).toHaveBeenCalledWith({
+      localOrganizationId: "org_123",
+      bitbucketContext,
+    });
+    expect(createConversationToolLoopAgentMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        additionalInstructions: expect.stringContaining("resolved-bitbucket-context"),
+        toolContext: expect.objectContaining({
+          sandboxId: "sandbox_bitbucket",
+          bitbucketContext,
+          gitlabContext: null,
+          githubContext: null,
+          workMode: "read_only",
+          repositorySource: "chat_ui",
+        }),
+      }),
+    );
+    expect(result.updatedRepositorySession).toEqual(
+      expect.objectContaining({
+        repositoryBitbucketContext: bitbucketContext,
+        repositoryGitLabContext: undefined,
+        repositoryGitHubContext: undefined,
+        repositorySandboxSession: expect.objectContaining({
+          sandboxId: "sandbox_bitbucket",
+          credentialOwnerWorkosUserId: "bitbucket-connection:user_admin",
+        }),
+      }),
+    );
+  });
+
+  it("asks the follow-up when a Bitbucket link can't be opened", async () => {
+    resolveConversationRepositoryBitbucketContextMock.mockResolvedValue({
+      status: "unresolved",
+      followUp: "Bitbucket couldn't be reached just now. Try again shortly.",
+    });
+
+    const result = await prepareConversationAgentTurn(turnInput);
+
+    expect(result.clarificationFollowUp).toBe(
+      "Bitbucket couldn't be reached just now. Try again shortly.",
+    );
+    expect(createBitbucketRepositorySandboxMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps using a remembered Bitbucket repository on a follow-up", async () => {
+    const resolution = await resolveConversationRepositoryContext({
+      surface: "web",
+      organizationId: "org_123",
+      projectId: null,
+      conversationText: "and the nearby copy?",
+      classification: { ...baseClassification, needsRepositoryTools: true },
+      repositorySession: { repositoryBitbucketContext: bitbucketContext },
+    });
+
+    expect(resolution.bitbucketContext).toEqual(bitbucketContext);
+    expect(resolution.instructions).toContain("resolved-bitbucket-context");
+    expect(resolveConversationRepositoryBitbucketContextMock).not.toHaveBeenCalled();
+  });
+
+  it("forgets a remembered Bitbucket repository once Bitbucket is disconnected", async () => {
+    keepBitbucketContextIfConnectedMock.mockResolvedValue(null);
+
+    const resolution = await resolveConversationRepositoryContext({
+      surface: "web",
+      organizationId: "org_123",
+      projectId: null,
+      conversationText: "and the nearby copy?",
+      classification: { ...baseClassification, needsRepositoryTools: true },
+      repositorySession: { repositoryBitbucketContext: bitbucketContext },
+    });
+
+    expect(resolution.bitbucketContext ?? null).toBeNull();
+    expect(resolution.updatedSession?.repositoryBitbucketContext).toBeUndefined();
+  });
+
+  it("reuses a Bitbucket clone made under the same connection", async () => {
+    const repositorySession = {
+      repositoryBitbucketContext: bitbucketContext,
+      repositorySandboxSession: {
+        sandboxId: "sandbox_existing",
+        repositoryContextKey: JSON.stringify({
+          provider: "bitbucket",
+          repositoryUuid: "{repo-uuid}",
+          repositoryFullName: "acme/web",
+          pullRequestId: null,
+          branch: "main",
+        }),
+        credentialOwnerWorkosUserId: "bitbucket-connection:user_admin",
+        createdAt: "2026-11-28T00:00:00.000Z",
+        lastUsedAt: "2026-11-28T00:00:00.000Z",
+      },
+    };
+
+    const result = await getOrCreateConversationBitbucketRepositorySandbox({
+      conversationId: "conv_123",
+      surface: "web",
+      bitbucketContext,
+      repositorySession,
+      organizationId: "org_123",
+    });
+
+    expect(result.sandboxId).toBe("sandbox_existing");
+    expect(result.sandboxCreated).toBe(false);
+    expect(createBitbucketRepositorySandboxMock).not.toHaveBeenCalled();
+  });
+
+  it("clones again once a different admin has connected Bitbucket", async () => {
+    resolveBitbucketCredentialOwnerMock.mockResolvedValue("bitbucket-connection:user_other");
+    createBitbucketRepositorySandboxMock.mockResolvedValue("sandbox_new");
+
+    const result = await getOrCreateConversationBitbucketRepositorySandbox({
+      conversationId: "conv_123",
+      surface: "web",
+      bitbucketContext,
+      repositorySession: {
+        repositorySandboxSession: {
+          sandboxId: "sandbox_existing",
+          repositoryContextKey: JSON.stringify({
+            provider: "bitbucket",
+            repositoryUuid: "{repo-uuid}",
+            repositoryFullName: "acme/web",
+            pullRequestId: null,
+            branch: "main",
+          }),
+          credentialOwnerWorkosUserId: "bitbucket-connection:user_admin",
+          createdAt: "2026-11-28T00:00:00.000Z",
+          lastUsedAt: "2026-11-28T00:00:00.000Z",
+        },
+      },
+      organizationId: "org_123",
+    });
+
+    expect(result.sandboxId).toBe("sandbox_new");
+    expect(result.staleSandboxId).toBe("sandbox_existing");
+  });
+
+  it("refuses to clone when Bitbucket isn't connected", async () => {
+    resolveBitbucketCredentialOwnerMock.mockResolvedValue(null);
+
+    await expect(
+      getOrCreateConversationBitbucketRepositorySandbox({
+        conversationId: "conv_123",
+        surface: "web",
+        bitbucketContext,
+        repositorySession: null,
+        organizationId: "org_123",
+      }),
+    ).rejects.toThrow("bitbucket_not_connected");
+    expect(createBitbucketRepositorySandboxMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("a remembered GitLab project that can't be used any more", () => {
+  const oldServerContext = {
+    resolved: true as const,
+    provider: "gitlab" as const,
+    projectId: 11,
+    repositoryFullName: "acme/web",
+    httpUrlToRepo: "https://git.old.example/acme/web.git",
+  };
+  const resolveFollowUp = () =>
+    resolveConversationRepositoryContext({
+      surface: "web",
+      organizationId: "org_123",
+      projectId: null,
+      conversationText: "and where is the footer copy?",
+      currentMessageText: "and where is the footer copy?",
+      classification: {
+        ...baseClassification,
+        needsRepositoryTools: true,
+        continuesRepositoryThread: true,
+      },
+      repositorySession: { repositoryGitLabContext: oldServerContext },
+    });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    resolveConversationRepositoryGitHubContextMock.mockResolvedValue({ status: "not_applicable" });
+    resolveConversationRepositoryGitLabContextMock.mockResolvedValue({ status: "not_applicable" });
+  });
+
+  afterEach(() => {
+    loadGitLabConnectionCredentialsMock.mockResolvedValue(ok(null));
+  });
+
+  it("isn't reused after the server changes, and the agent is told to ask for a new link", async () => {
+    loadGitLabConnectionCredentialsMock.mockResolvedValue(
+      ok({ baseUrl: "https://git.new.example", accessToken: "glpat-new" }),
+    );
+
+    const result = await resolveFollowUp();
+
+    expect(result.gitlabContext).toBeNull();
+    expect(result.instructions).toContain("current GitLab server");
+    expect(result.updatedSession?.repositoryGitLabContext).toBeUndefined();
+  });
+
+  it("isn't reused when the saved token can't be read, and the agent says who can fix it", async () => {
+    loadGitLabConnectionCredentialsMock.mockResolvedValue(
+      err({ code: "gitlab_connection_decrypt_failed", message: "Unable to read" }),
+    );
+
+    const result = await resolveFollowUp();
+
+    expect(result.gitlabContext).toBeNull();
+    expect(result.instructions).toContain("under Integrations");
+    expect(result.updatedSession?.repositoryGitLabContext).toBeUndefined();
+  });
+
+  it("is still reused while the server is unchanged", async () => {
+    loadGitLabConnectionCredentialsMock.mockResolvedValue(
+      ok({ baseUrl: "https://git.old.example", accessToken: "glpat-old" }),
+    );
+
+    const result = await resolveFollowUp();
+
+    expect(result.gitlabContext).toEqual(oldServerContext);
+    expect(result.updatedSession?.repositoryGitLabContext).toEqual(oldServerContext);
   });
 });

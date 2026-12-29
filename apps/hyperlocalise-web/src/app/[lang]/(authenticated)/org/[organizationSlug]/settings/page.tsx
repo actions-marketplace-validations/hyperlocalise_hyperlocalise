@@ -10,24 +10,32 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { evaluateWorkspaceFeatureFlags } from "@/lib/flags/workspace-flags";
 import { requireAppAuthContext } from "@/lib/workos/app-auth";
-import { SettingsPageContent } from "./_components/settings-pages";
+import { generateAuthenticatedPageMetadata } from "@/lib/seo/authenticated-page-metadata";
+import { GeneralSettingsPageContent } from "./_components/settings-pages";
 
-export default async function SettingsPage({
+export async function generateMetadata({ params }: { params: Promise<{ lang: string }> }) {
+  return generateAuthenticatedPageMetadata(params, "settings");
+}
+
+export default function SettingsPage({
   params,
 }: {
   params: Promise<{ organizationSlug: string }>;
 }) {
+  return <SettingsPageLoader params={params} />;
+}
+
+async function SettingsPageLoader({ params }: { params: Promise<{ organizationSlug: string }> }) {
   const { organizationSlug } = await params;
   const auth = await requireAppAuthContext({ organizationSlug });
-  const flags = await evaluateWorkspaceFeatureFlags(auth);
 
   return (
-    <SettingsPageContent
+    <GeneralSettingsPageContent
+      canManageSampleData={auth.capabilities.includes("workspace:update")}
+      canUpdateWorkspace={auth.capabilities.includes("workspace:manage")}
+      organizationName={auth.activeOrganization.name}
       organizationSlug={organizationSlug}
-      capabilities={auth.capabilities}
-      domainsEnabled={flags.domains}
     />
   );
 }

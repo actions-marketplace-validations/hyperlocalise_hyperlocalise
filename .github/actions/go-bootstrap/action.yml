@@ -1,5 +1,6 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-action.json
 name: Go bootstrap
-description: Setup Go toolchain and bootstrap deps
+description: Setup Go toolchain and restore module cache
 inputs:
   go-version-file:
     description: Path to the go.mod file
@@ -8,10 +9,10 @@ runs:
   using: composite
   steps:
     - name: Setup Go
-      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
       with:
         go-version-file: ${{ inputs.go-version-file }}
         cache: true
-    - name: Bootstrap dependencies
-      run: make bootstrap
+    - name: Download modules
+      run: go mod download
       shell: bash

@@ -1,22 +1,24 @@
 ---
 title: "Development"
-description: "Develop and validate the hyperlocalise CLI in Go."
+description: "Develop and validate the Hyperlocalise CLI and Platform web app locally."
 ---
 
-## Prerequisites
+## CLI (Go)
+
+### Prerequisites
 
 - Go 1.26+
 - `git`
 - `make` available in your shell
 
-## Clone repository
+### Clone repository
 
 ```bash
 git clone https://github.com/hyperlocalise/hyperlocalise.git
 cd hyperlocalise
 ```
 
-## Bootstrap tools and modules
+### Bootstrap tools and modules
 
 ```bash
 make bootstrap
@@ -24,7 +26,7 @@ make bootstrap
 
 This downloads Go modules and installs the pinned lint toolchain.
 
-## Daily development loop
+### Daily development loop
 
 ```bash
 make fmt
@@ -33,7 +35,27 @@ make test
 make check-build
 ```
 
-## Run the CLI locally
+### Tests and benchmarks for speed
+
+Tests that need Postgres and Valkey use `internal/testenv`. Its pools (`testenv.Seed`, `testenv.NewPool` and `testenv.PoolWithConnections`) fail a test when the code it calls asks for a second database connection while it holds one, in an open transaction or in rows it is still reading. A service task has few connections, so requests that do this at the same time can wait for each other until they time out. Run the query on the open transaction, or read and close the rows first. Open test pools with these helpers, not with `pgxpool.New`. The check does not follow work that a caller hands to other goroutines.
+
+Three helpers catch code that is slow only in production:
+
+- `testenv.PoolWithConnections` gives the test as few database connections as one production task has. Send several requests with `testenv.AtOnce` to find code that waits for a second connection.
+- The same helper counts statements. Check that a page of a large project, or an import, needs only a few.
+- `testgrowth.Require` fails when eight times the data takes far more than eight times as long.
+
+`make bench-database` measures the editor and file lists, saves, QA findings, merges, imports and progress on large projects, and the translation memory library (its counts, search and totals). `make bench-large` adds large files and glossaries. To see whether your change made something slower, run it on `main` and on your branch, on the same machine and a freshly migrated database, and compare the two outputs:
+
+```bash
+make bench-large | tee before.txt   # on main
+make bench-large | tee after.txt    # on your branch
+node scripts/compare-benchmarks.mjs before.txt after.txt
+```
+
+The script fails when a benchmark got more than 20% slower.
+
+### Run the CLI locally
 
 ```bash
 make run
@@ -41,14 +63,14 @@ make run
 go run -ldflags "-X main.version=dev" ./apps/cli
 ```
 
-## Install local binary
+### Install local binary
 
 ```bash
 make install
 hyperlocalise version
 ```
 
-## Key code locations
+### Key code locations
 
 - `apps/cli/cmd/`: Cobra commands, flags, and CLI output behavior
 - `pkg/i18nconfig/`: `i18n.yml` and `i18n.jsonc` parsing and validation
@@ -56,10 +78,68 @@ hyperlocalise version
 - `apps/cli/internal/i18n/syncsvc/`: sync orchestration and conflict logic
 - `internal/i18n/storage/`: adapter contracts and provider integrations
 
-## Before opening a PR
+### Before opening a PR
 
 ```bash
 make precommit
 ```
 
 This runs formatting, linting, tests, and build checks in the same flow used by contributors.
+
+## Go Lambda workers
+
+Queue-backed Go Lambdas under `apps/*-lambda` deploy to production through the **Lambda Deploy** GitHub Actions workflow on `prod`. Path filters decide which functions build on each push; concurrency is scoped per deploy job so unrelated merges do not cancel another function’s deploy.
+
+See [Lambda deployment](lambda-deploy) for filters, concurrency rules, and adding a worker.
+
+## Platform web app
+
+The Next.js app lives in `apps/hyperlocalise-web`. See [`apps/hyperlocalise-web/README.md`](https://github.com/hyperlocalise/hyperlocalise/blob/main/apps/hyperlocalise-web/README.md) for setup, `.env`, Postgres, and `vp run dev`.
+
+Contributor conventions (Hono routes, Drizzle migrations, API envelopes, E2E) are in [`apps/hyperlocalise-web/AGENTS.md`](https://github.com/hyperlocalise/hyperlocalise/blob/main/apps/hyperlocalise-web/AGENTS.md).
+
+Canva app OAuth (Developer Portal URLs, `CANVA_OAUTH_*` env): [Canva app OAuth](canva-app-oauth).
+
+### Prerequisites
+
+- Docker for PostgreSQL (`docker compose up -d` from the repo root)
+- [`vp`](https://vite.plus) with `vp env setup`
+- `make bootstrap` from the repository root
+
+### Daily loop
+
+From `apps/hyperlocalise-web`:
+
+```bash
+vp install
+vp run db:migrate   # after schema changes: vp run db:generate first
+vp run dev          # Next.js on http://localhost:3000
+vp check --fix
+vp test
+```
+
+### go-svc sidecar
+
+[`apps/go-svc`](https://github.com/hyperlocalise/hyperlocalise/blob/main/apps/go-svc/README.md) hosts segment validation, native CRUD APIs (dictionaries, glossaries, translation memory, teams, native projects, native job reads), personal access token management, public PAT/agent job reads, public translation download, Domains research, Search Console proxies, and Hyperlab OFREP evaluate routes.
+
+The web app uses two call paths:
+
+| Caller | Env var | Auth | Typical routes |
+| --- | --- | --- | --- |
+| Browser (`GoSvcClient` via `useGoSvcClient`) | `NEXT_PUBLIC_API_BASE_URL` (defaults to `https://api.hyperlocalise.com`) | WorkOS session access token (`Authorization: Bearer`) | CAT validation, dictionaries, teams, native projects, QA reports |
+| Next.js server (guideline checks, QA scans) | `NEXT_PUBLIC_API_BASE_URL` (same default) | `X-Go-Svc-Research-Token` | `/internal/*` |
+| CLI, agents, and integrations | `https://public-api.hyperlocalise.com` (not the web `/api` host) | `X-API-Key` or Agent Registration JWT with `jobs:read` / `files:read` / `memories:read` | `GET /v1/jobs/*`, `GET /v1/projects/{id}/translations/download`, TMX import/export on `/v1/translation-memories/{id}/entries/*` |
+
+Job creation (`POST /api/v1/jobs` on the web app) and the Platform **Jobs** UI still use Hono `/api/orgs/.../jobs`. Session-authenticated native job reads are also implemented on go-svc at `/v1/orgs/{slug}/projects/{id}/jobs...` and `/v1/orgs/{slug}/jobs...` (see [`apps/go-svc/README.md`](https://github.com/hyperlocalise/hyperlocalise/blob/main/apps/go-svc/README.md#native-job-reads)). Public PAT/agent job **reads** (`GET /v1/jobs/latest`, `/v1/jobs/{jobId}`, `/v1/jobs/{jobId}/status`, `/v1/jobs/{jobId}/analysis`) are served on `https://public-api.hyperlocalise.com` — do not re-add them to Hono.
+
+For local development, start Postgres and Valkey (`docker compose up -d`), run migrations, then run go-svc with matching `WORKOS_*`, `WORKOS_COOKIE_PASSWORD`, and `VALKEY_URL=redis://localhost:6379`. Set `NEXT_PUBLIC_API_BASE_URL=http://127.0.0.1:8080` in `apps/hyperlocalise-web/.env`, plus `GO_SVC_CORS_ORIGINS=http://localhost:3000` on go-svc. Domains research also needs `DATAFORSEO_API_KEY` on go-svc. Full steps: [`apps/go-svc/README.md#local-development`](https://github.com/hyperlocalise/hyperlocalise/blob/main/apps/go-svc/README.md#local-development).
+
+Design notes: [`docs/adr/2026-09-22-web-go-svc-api-client-design.md`](https://github.com/hyperlocalise/hyperlocalise/blob/main/docs/adr/2026-09-22-web-go-svc-api-client-design.md) and [`docs/adr/2026-09-20-go-svc-workos-access-token-design.md`](https://github.com/hyperlocalise/hyperlocalise/blob/main/docs/adr/2026-09-20-go-svc-workos-access-token-design.md).
+
+### Harmonia sync service
+
+[`apps/harmonia`](https://github.com/hyperlocalise/hyperlocalise/blob/main/apps/harmonia/README.md) is the content editor's sync service, at `https://harmonia.hyperlocalise.com` in production and `http://localhost:8082` locally. Start it with `go run ./apps/harmonia`. Set `NEXT_PUBLIC_HARMONIA_BASE_URL=http://localhost:8082` in `apps/hyperlocalise-web/.env` to point the editor at it. The editor connects only in workspaces with the `workspace-harmonia-reads` flag, so you need it only to work on live editing. Deploys, logs and metrics: [Operating Harmonia](/contributing/harmonia).
+
+### Before opening a web PR
+
+Run `vp check --fix` and `vp test` in `apps/hyperlocalise-web`. Go changes in the monorepo still need `make fmt`, `make lint`, and `make test` from the root when touched.

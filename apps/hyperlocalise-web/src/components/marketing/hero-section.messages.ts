@@ -26,10 +26,11 @@ export const heroSectionMessages = defineMessages({
     id: "Gx82rosgM3",
     description: "Marketing homepage hero supporting copy below the headline",
   },
-  joinWaitlist: {
-    defaultMessage: "Request a Demo",
-    id: "5lnOyXIzKl",
-    description: "Primary call-to-action button on the marketing homepage hero",
+  bookDemo: {
+    defaultMessage: "Book a demo",
+    id: "ND/zOXuanC",
+    description:
+      "Secondary call-to-action on the marketing homepage closing section that opens the demo booking calendar",
   },
   goToDashboard: {
     defaultMessage: "Go to dashboard",
@@ -37,8 +38,8 @@ export const heroSectionMessages = defineMessages({
     description: "Primary call-to-action on the marketing homepage hero when the user is signed in",
   },
   trustedBy: {
-    defaultMessage: "Trusted by",
-    id: "ZeZBOe2pAC",
+    defaultMessage: "Trusted by teams at",
+    id: "FXvq+2/Qcr",
     description: "Label above customer logos at the bottom of the marketing homepage hero",
   },
   heidiHealthAlt: {
@@ -51,9 +52,9 @@ export const heroSectionMessages = defineMessages({
     id: "DRxt7oXd6u",
     description: "Alt text for the Tourfinder logo in the hero trusted-by strip",
   },
-  tourmaticAlt: {
-    defaultMessage: "Tourmatic",
-    id: "kFLYRBqx6+",
-    description: "Alt text for the Tourmatic logo in the hero trusted-by strip",
+  weexAlt: {
+    defaultMessage: "WEEX",
+    id: "aukb2GB1UB",
+    description: "Alt text for the WEEX logo in the hero trusted-by strip",
   },
 });

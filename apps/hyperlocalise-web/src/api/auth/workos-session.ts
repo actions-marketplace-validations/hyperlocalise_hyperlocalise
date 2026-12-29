@@ -10,11 +10,14 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { and, eq, inArray, isNotNull, ne } from "drizzle-orm";
+import { and, eq, inArray, isNotNull } from "drizzle-orm";
+import { cache } from "react";
 import { withAuth } from "@/lib/workos/server-auth";
 
 import { getVisibleTeamIds, hasOrganizationWideProjectAccess } from "@/api/auth/team-access";
 import { enrichAuthContextWithCapabilities } from "@/api/auth/policy";
+import { refuseVendorUnlessAllowed } from "@/api/auth/vendor-access";
+import { vendorTeamMemberSql } from "@/lib/workos/vendor-membership";
 import {
   assertWorkosMembershipReconcileAllowsAccess,
   reconcileWorkosMembershipsForUser,
@@ -22,7 +25,7 @@ import {
 import { promoteInvitedPlaceholderUser } from "@/api/auth/workos-sync";
 import type { ApiAuthContext } from "@/api/auth/workos";
 import { db, schema } from "@/lib/database/client";
-import { REPLACING_WORKOS_MEMBERSHIP_ID } from "@/lib/workos/constants";
+import { excludeReplacingWorkosMembershipSql } from "@/lib/workos/constants";
 import { hasPendingOrganizationMembershipForWorkosUser } from "@/lib/workos/missing-organization-access";
 import { resolveOrganizationMembershipAccessSource } from "@/lib/workos/membership-access";
 
@@ -31,6 +34,11 @@ type ResolveApiAuthContextOptions = {
   organizationSlug?: string;
   teamSlug?: string;
   session?: Awaited<ReturnType<typeof withAuth>>;
+  /**
+   * Only the routes and pages opened to vendors pass true (`vendor-access.ts`). Everywhere
+   * else a vendor is refused here with `VendorAccessDeniedError`.
+   */
+  allowVendor?: boolean;
 };
 
 type OrganizationMembershipRecord = {
@@ -43,12 +51,15 @@ type OrganizationMembershipRecord = {
   organizationSlug: string | null;
   workosMembershipId: string | null;
   role: ApiAuthContext["membership"]["role"];
+  inVendorTeam: boolean;
 };
 
+/** The requested slug is an archived workspace's, and the person has another workspace. */
 export class StaleOrganizationSlugError extends Error {
   constructor(
     readonly requestedSlug: string,
     readonly currentSlug: string,
+    readonly inVendorTeam = false,
   ) {
     super("stale_organization_slug");
   }
@@ -62,31 +73,18 @@ export class OrganizationSlugUnresolvableError extends Error {
 }
 
 /**
- * Best-effort redirect target when a URL still uses an old organization slug.
+ * Where to send someone who asks for a workspace they archived: another of their workspaces.
  *
- * Without slug history we can only infer renames when (a) the WorkOS session's
- * active organization id matches a renamed workspace, or (b) the stale slug still
- * exists on an archived organization row. Members who follow shared links to a
- * renamed-but-still-active workspace while their session points elsewhere cannot
- * be auto-redirected; they receive {@link OrganizationSlugUnresolvableError}
- * and are sent to the organization picker instead of access denied.
+ * A workspace's old slug has no target. After a slug change, old links must not work, and no
+ * history of slugs is kept, so an unknown slug gives {@link OrganizationSlugUnresolvableError}
+ * and the workspace picker, never another workspace.
  */
-async function resolveStaleSlugRedirectTarget(input: {
+async function resolveArchivedSlugRedirectTarget(input: {
   requestedSlug: string;
   organizations: ApiAuthContext["organizations"];
-  workosOrganizationId?: string | null;
   workosUserId: string;
 }): Promise<string | null> {
-  const { organizations, workosOrganizationId, requestedSlug, workosUserId } = input;
-
-  if (workosOrganizationId) {
-    const sessionOrganization = organizations.find(
-      (item) => item.workosOrganizationId === workosOrganizationId && item.slug,
-    );
-    if (sessionOrganization?.slug && sessionOrganization.slug !== requestedSlug) {
-      return sessionOrganization.slug;
-    }
-  }
+  const { organizations, requestedSlug, workosUserId } = input;
 
   const [archivedMembership] = await db
     .select({ id: schema.organizations.id })
@@ -129,10 +127,9 @@ async function selectActiveOrganization(
     const organization = organizations.find((item) => item.slug === options.organizationSlug);
 
     if (!organization) {
-      const currentSlug = await resolveStaleSlugRedirectTarget({
+      const currentSlug = await resolveArchivedSlugRedirectTarget({
         requestedSlug: options.organizationSlug,
         organizations,
-        workosOrganizationId: options.workosOrganizationId,
         workosUserId: options.workosUserId,
       });
 
@@ -181,6 +178,8 @@ async function resolveActiveTeam(
   const teamConditions = [
     eq(schema.teams.organizationId, organizationId),
     inArray(schema.teams.id, visibleTeamIds),
+    // A vendor team is never anyone's working team: it holds no projects.
+    eq(schema.teams.isVendor, false),
   ];
 
   if (teamSlug) {
@@ -204,6 +203,33 @@ async function resolveActiveTeam(
 
   return resolveActiveTeamMembership(auth, team);
 }
+
+/** Shared within one server render, like `loadSessionMemberships`, whose rows are its key. */
+const loadActiveTeam = cache(async function loadActiveTeam(
+  membership: OrganizationMembershipRecord,
+  teamSlug: string | undefined,
+) {
+  const accessSource = resolveOrganizationMembershipAccessSource(membership.workosMembershipId);
+  const { workosMembershipId, role, inVendorTeam } = membership;
+  return resolveActiveTeam(
+    {
+      user: {
+        workosUserId: membership.workosUserId,
+        localUserId: membership.localUserId,
+        email: membership.email,
+      },
+      activeOrganization: {
+        workosOrganizationId: membership.workosOrganizationId,
+        localOrganizationId: membership.localOrganizationId,
+        name: membership.organizationName,
+        slug: membership.organizationSlug,
+        membership: { workosMembershipId, role, accessSource },
+      },
+      membership: { workosMembershipId, role, accessSource, inVendorTeam },
+    },
+    teamSlug,
+  );
+});
 
 async function resolveActiveTeamMembership(
   auth: Pick<ApiAuthContext, "user" | "membership">,
@@ -241,43 +267,88 @@ async function resolveActiveTeamMembership(
   };
 }
 
-export async function resolveApiAuthContextFromSession(
-  options: ResolveApiAuthContextOptions = {},
-): Promise<ApiAuthContext | null> {
-  const session = options.session ?? (await withAuth());
+async function hasActiveLocalMembershipInWorkosOrganization(
+  workosUserId: string,
+  workosOrganizationId: string,
+): Promise<boolean> {
+  const [row] = await db
+    .select({ id: schema.organizationMemberships.id })
+    .from(schema.organizationMemberships)
+    .innerJoin(schema.users, eq(schema.organizationMemberships.userId, schema.users.id))
+    .innerJoin(
+      schema.organizations,
+      eq(schema.organizationMemberships.organizationId, schema.organizations.id),
+    )
+    .where(
+      and(
+        eq(schema.users.workosUserId, workosUserId),
+        eq(schema.organizations.workosOrganizationId, workosOrganizationId),
+        eq(schema.organizations.lifecycleStatus, "active"),
+        isNotNull(schema.organizationMemberships.workosMembershipId),
+        excludeReplacingWorkosMembershipSql(schema.organizationMemberships.workosMembershipId),
+      ),
+    )
+    .limit(1);
 
-  if (!session.user) {
-    return null;
-  }
+  return Boolean(row);
+}
 
-  const promotedPlaceholder = session.user.email
+/**
+ * The person's active memberships, after WorkOS has been reconciled.
+ *
+ * `cache` shares one result between the layouts and the page of one server render, which each check
+ * access themselves. It never outlives that render, and does nothing in API routes. It compares
+ * arguments one by one, so they are plain values and not the session object. The vendor refusal is
+ * not in here: it depends on who asks.
+ */
+const loadSessionMemberships = cache(async function loadSessionMemberships(
+  workosUserId: string,
+  email: string,
+  firstName: string | undefined,
+  lastName: string | undefined,
+  avatarUrl: string | undefined,
+  sessionOrganizationId: string | undefined,
+): Promise<OrganizationMembershipRecord[]> {
+  const promotedPlaceholder = email
     ? await promoteInvitedPlaceholderUser(db, {
-        email: session.user.email,
-        workosUserId: session.user.id,
+        email,
+        workosUserId,
       })
     : false;
 
-  const hasPendingLocalMembership = await hasPendingOrganizationMembershipForWorkosUser(
-    session.user.id,
-  );
+  // A session organization with no local membership yet (an invitation just accepted in
+  // WorkOS) must reconcile now. Once it is synced, the reconcile TTL applies: forcing it on
+  // every request costs a WorkOS call and a dozen queries per page load.
+  const [hasPendingLocalMembership, sessionOrganizationNeedsSync] = await Promise.all([
+    hasPendingOrganizationMembershipForWorkosUser(workosUserId),
+    sessionOrganizationId
+      ? hasActiveLocalMembershipInWorkosOrganization(workosUserId, sessionOrganizationId).then(
+          (isActive) => !isActive,
+        )
+      : false,
+  ]);
 
   const reconcileResult = await reconcileWorkosMembershipsForUser(db, {
-    workosUserId: session.user.id,
-    email: session.user.email,
-    firstName: session.user.firstName ?? undefined,
-    lastName: session.user.lastName ?? undefined,
-    avatarUrl: session.user.profilePictureUrl ?? undefined,
-    // Pending local invites may belong to a different org than the WorkOS session
-    // pointer. Always reconcile all active WorkOS memberships before denying access.
-    workosOrganizationId: hasPendingLocalMembership
-      ? undefined
-      : (session.organizationId ?? undefined),
-    force: promotedPlaceholder || Boolean(session.organizationId) || hasPendingLocalMembership,
+    workosUserId,
+    email,
+    firstName,
+    lastName,
+    avatarUrl,
+    // Check only the session organization when it is not synced yet: that is the one access
+    // waits on. Otherwise reconcile every membership. A scoped check never refreshes the
+    // reconcile TTL, so scoping it here would call WorkOS on every request once the TTL
+    // expired. Pending local invites may belong to another organization, so they reconcile
+    // everything too.
+    workosOrganizationId:
+      sessionOrganizationNeedsSync && !hasPendingLocalMembership
+        ? sessionOrganizationId
+        : undefined,
+    force: promotedPlaceholder || sessionOrganizationNeedsSync || hasPendingLocalMembership,
   });
 
-  await assertWorkosMembershipReconcileAllowsAccess(db, session.user.id, reconcileResult);
+  await assertWorkosMembershipReconcileAllowsAccess(db, workosUserId, reconcileResult);
 
-  const memberships = await db
+  return db
     .select({
       workosUserId: schema.users.workosUserId,
       localUserId: schema.users.id,
@@ -288,6 +359,7 @@ export async function resolveApiAuthContextFromSession(
       organizationSlug: schema.organizations.slug,
       workosMembershipId: schema.organizationMemberships.workosMembershipId,
       role: schema.organizationMemberships.role,
+      inVendorTeam: vendorTeamMemberSql(schema.users.id, schema.organizations.id),
     })
     .from(schema.organizationMemberships)
     .innerJoin(schema.users, eq(schema.organizationMemberships.userId, schema.users.id))
@@ -297,13 +369,33 @@ export async function resolveApiAuthContextFromSession(
     )
     .where(
       and(
-        eq(schema.users.workosUserId, session.user.id),
+        eq(schema.users.workosUserId, workosUserId),
         eq(schema.organizations.lifecycleStatus, "active"),
         isNotNull(schema.organizationMemberships.workosMembershipId),
-        ne(schema.organizationMemberships.workosMembershipId, REPLACING_WORKOS_MEMBERSHIP_ID),
+        excludeReplacingWorkosMembershipSql(schema.organizationMemberships.workosMembershipId),
       ),
     )
     .orderBy(schema.organizations.name);
+});
+
+export async function resolveApiAuthContextFromSession(
+  options: ResolveApiAuthContextOptions = {},
+): Promise<ApiAuthContext | null> {
+  const session = options.session ?? (await withAuth());
+
+  if (!session.user) {
+    return null;
+  }
+
+  const { user, organizationId } = session;
+  const memberships = await loadSessionMemberships(
+    user.id,
+    user.email,
+    user.firstName ?? undefined,
+    user.lastName ?? undefined,
+    user.profilePictureUrl ?? undefined,
+    organizationId ?? undefined,
+  );
 
   const organizations =
     memberships.length === 0
@@ -323,10 +415,9 @@ export async function resolveApiAuthContextFromSession(
   if (organizations.length === 0) {
     if (options.organizationSlug) {
       try {
-        await resolveStaleSlugRedirectTarget({
+        await resolveArchivedSlugRedirectTarget({
           requestedSlug: options.organizationSlug,
           organizations,
-          workosOrganizationId: session.organizationId,
           workosUserId: session.user.id,
         });
       } catch (error) {
@@ -339,11 +430,24 @@ export async function resolveApiAuthContextFromSession(
     return null;
   }
 
-  const activeOrganization = await selectActiveOrganization(organizations, {
-    organizationSlug: options.organizationSlug,
-    workosOrganizationId: session.organizationId,
-    workosUserId: session.user.id,
-  });
+  let activeOrganization;
+  try {
+    activeOrganization = await selectActiveOrganization(organizations, {
+      organizationSlug: options.organizationSlug,
+      workosOrganizationId: session.organizationId,
+      workosUserId: session.user.id,
+    });
+  } catch (error) {
+    if (error instanceof StaleOrganizationSlugError) {
+      const current = memberships.find((item) => item.organizationSlug === error.currentSlug);
+      throw new StaleOrganizationSlugError(
+        error.requestedSlug,
+        error.currentSlug,
+        current?.inVendorTeam === true,
+      );
+    }
+    throw error;
+  }
 
   if (!activeOrganization) {
     return null;
@@ -356,6 +460,11 @@ export async function resolveApiAuthContextFromSession(
   if (!membership) {
     return null;
   }
+
+  refuseVendorUnlessAllowed(
+    { membership: { inVendorTeam: membership.inVendorTeam }, activeOrganization },
+    options.allowVendor,
+  );
 
   const authBase = {
     user: {
@@ -370,10 +479,11 @@ export async function resolveApiAuthContextFromSession(
       workosMembershipId: activeOrganization.membership.workosMembershipId,
       role: activeOrganization.membership.role,
       accessSource: activeOrganization.membership.accessSource,
+      inVendorTeam: membership.inVendorTeam,
     },
   };
 
-  const activeTeam = await resolveActiveTeam(authBase, options.teamSlug);
+  const activeTeam = await loadActiveTeam(membership, options.teamSlug);
 
   return enrichAuthContextWithCapabilities({
     ...authBase,

@@ -11,50 +11,26 @@
  * Version 2.0 or later.
  */
 import type { Meta, StoryObj } from "@storybook/nextjs-vite";
-import { expect, fn, userEvent, waitFor, within } from "storybook/test";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { useState, type ReactNode } from "react";
+import { expect, fn, userEvent, within } from "storybook/test";
+
+import { ContentEditorGroupingProvider } from "@/components/content-editor/groups/content-editor-grouping-context";
+import type { GoSvcClient } from "@/lib/go-svc/go-svc-client";
+import type { CatGroupVariant } from "@/lib/go-svc/go-svc-cat-groups.types";
 
 import {
   contentEditorSegmentsFixture,
   contentEditorIntelligenceFixture,
 } from "@/components/content-editor/shared/content-editor.fixture";
-import type { ContentEditorSegmentIntelligence } from "@/components/content-editor/shared/types";
 
 import { ContentEditorIntelligencePanel } from "./content-editor-intelligence-panel";
-import { requestCatGlossaryGuidance } from "./content-editor-glossary-guidance-event";
-import {
-  matchedGlossaryConceptFixture,
-  primaryTermFallbackGlossaryConceptFixture,
-  sourceOnlyGlossaryConceptFixture,
-  untranslatableGlossaryConceptFixture,
-  amountSourceOnlyFixture,
-  amountWithViTargetFixture,
-} from "./content-editor-glossary-concept-card.fixture";
-import { DEFAULT_WORKSPACE_TEAM_SLUG } from "@/lib/teams/default-workspace-team-constants";
-
-const teamProductId = "team-product";
-const teamMarketingId = "team-marketing";
-const teamLinguistsId = "team-linguists";
-const teamDefaultId = "team-default";
 
 const defaultTargetText = contentEditorSegmentsFixture[1]?.targetText ?? "";
 
-const conceptIntelligence: ContentEditorSegmentIntelligence = {
-  ...contentEditorIntelligenceFixture,
-  glossaryConcepts: [
-    matchedGlossaryConceptFixture,
-    {
-      id: "concept-review",
-      glossaryId: "glossary-product",
-      glossaryName: "Product UI",
-      glossaryUrl: "/org/acme/glossaries/glossary-product",
-      conceptUrl: "/org/acme/glossaries/glossary-product/concepts/concept-review",
-      primaryTerm: "Review",
-      translatable: true,
-      sourceTerms: [{ id: "review-en", locale: "en", text: "Review", preferred: true }],
-      targetTerms: [{ id: "review-vi", locale: "vi", text: "Đánh giá", preferred: true }],
-    },
-  ],
-};
+const STORY_SCREENSHOT_URL = `data:image/svg+xml,${encodeURIComponent(
+  '<svg xmlns="http://www.w3.org/2000/svg" width="800" height="450"><rect width="800" height="450" fill="#f4f4f5"/><rect x="48" y="48" width="704" height="120" rx="16" fill="#fff" stroke="#e4e4e7"/><text x="80" y="104" font-family="sans-serif" font-size="28" fill="#18181b">Dashboard</text><text x="80" y="140" font-family="sans-serif" font-size="18" fill="#71717a">3 translations need review</text></svg>',
+)}`;
 
 const meta = {
   title: "CAT/Translation Intelligence",
@@ -70,7 +46,7 @@ const meta = {
     ),
   ],
   args: {
-    intelligence: conceptIntelligence,
+    intelligence: contentEditorIntelligenceFixture,
     targetText: defaultTargetText,
     isLookingUpContext: false,
     isConcordanceLoading: false,
@@ -79,51 +55,70 @@ const meta = {
     showVisualContext: false,
     canEditTranslations: true,
     canLookupFreshContext: true,
-    teamName: "Product",
+    showMaxLengthEditor: true,
+    onSetMaxLength: fn(),
   },
 } satisfies Meta<typeof ContentEditorIntelligencePanel>;
 
 export default meta;
 type Story = StoryObj<typeof meta>;
 
+export const UnicodeTable: Story = {
+  args: {
+    intelligence: {
+      ...contentEditorIntelligenceFixture,
+      glossaryConcepts: undefined,
+      translationMemoryMatches: [],
+    },
+    onInsertCharacter: fn(),
+  },
+  play: async ({ canvas, args }) => {
+    await expect(canvas.getByRole("heading", { name: "Unicode table" })).toBeInTheDocument();
+    await userEvent.click(canvas.getByRole("button", { name: /^Unicode/ }));
+    await expect(canvas.getByLabelText("Search unicode symbols")).toBeInTheDocument();
+    await userEvent.click(canvas.getByRole("button", { name: "Insert EURO SIGN, €, U+20AC" }));
+    await expect(args.onInsertCharacter).toHaveBeenCalledWith("€");
+  },
+};
+
 export const Results: Story = {
+  args: {
+    showVisualContext: true,
+    intelligence: {
+      ...contentEditorIntelligenceFixture,
+      visualContext: {
+        screenshots: [
+          {
+            id: "shot-dashboard",
+            name: "Dashboard",
+            imageUrl: STORY_SCREENSHOT_URL,
+            width: 800,
+            height: 450,
+            markers: [],
+          },
+        ],
+      },
+    },
+  },
   play: async ({ canvas }) => {
     await expect(
       canvas.getByRole("heading", { name: "Translation Intelligence" }),
     ).toBeInTheDocument();
-    await waitFor(() => {
-      requestCatGlossaryGuidance();
-      void expect(canvas.getByRole("region", { name: "Glossary guidance" })).toBeInTheDocument();
-    });
-    await expect(canvas.getAllByText("Reseller").length).toBeGreaterThan(0);
-    await expect(canvas.getByText("Partner Program")).toBeInTheDocument();
-    await expect(canvas.getByText("Product UI")).toBeInTheDocument();
-    await expect(canvas.getAllByText("Product", { exact: true })).toHaveLength(2);
-    await expect(
-      canvas.getByText("A company or individual authorized to resell our product."),
-    ).toBeInTheDocument();
-    await expect(canvas.getByText("Đại lý")).toBeInTheDocument();
-    await expect(canvas.getByText("Nhà bán lại")).toBeInTheDocument();
-    const openGlossaryLinks = canvas.getAllByRole("link", { name: "Open glossary" });
-    await expect(openGlossaryLinks).toHaveLength(2);
-    await expect(openGlossaryLinks.map((link) => link.getAttribute("href"))).toEqual(
-      expect.arrayContaining([
-        "/org/acme/glossaries/glossary-partner",
-        "/org/acme/glossaries/glossary-product",
-      ]),
-    );
-
-    const openConceptLinks = canvas.getAllByRole("link", { name: "Open concept" });
-    await expect(openConceptLinks).toHaveLength(2);
-    await expect(openConceptLinks.map((link) => link.getAttribute("href"))).toEqual(
-      expect.arrayContaining([
-        "/org/acme/glossaries/glossary-partner/concepts/concept-reseller",
-        "/org/acme/glossaries/glossary-product/concepts/concept-review",
-      ]),
-    );
     await expect(canvas.getByText("Dashboard card", { exact: true })).toBeInTheDocument();
-    await expect(canvas.queryByRole("heading", { name: "Add concept" })).not.toBeInTheDocument();
-    await expect(canvas.queryByRole("button", { name: "Add concept" })).not.toBeInTheDocument();
+    await expect(
+      canvas.queryByRole("region", { name: "Glossary guidance" }),
+    ).not.toBeInTheDocument();
+  },
+};
+
+export const NoScreenshotYet: Story = {
+  args: {
+    showVisualContext: true,
+    canUploadVisualContext: true,
+    onUploadVisualContext: fn(),
+  },
+  play: async ({ canvas }) => {
+    await expect(canvas.getByRole("button", { name: /Add screenshot/ })).toBeInTheDocument();
   },
 };
 
@@ -132,33 +127,8 @@ export const Loading: Story = {
     isConcordanceLoading: true,
   },
   play: async ({ canvas }) => {
-    await waitFor(() => {
-      requestCatGlossaryGuidance();
-      void expect(canvas.getByRole("region", { name: "Glossary guidance" })).toBeInTheDocument();
-    });
     await expect(canvas.getByText("Translation memory")).toBeInTheDocument();
     await expect(canvas.queryByText("Dashboard card", { exact: true })).not.toBeInTheDocument();
-  },
-};
-
-export const Empty: Story = {
-  args: {
-    intelligence: {
-      ...contentEditorIntelligenceFixture,
-      glossaryTerms: [],
-      glossaryConcepts: [],
-      translationMemoryMatches: [],
-    },
-  },
-  play: async ({ canvas }) => {
-    await waitFor(() => {
-      requestCatGlossaryGuidance();
-      void expect(canvas.getByRole("region", { name: "Glossary guidance" })).toBeInTheDocument();
-    });
-    await expect(canvas.getByText("No glossary matches")).toBeInTheDocument();
-    await expect(
-      canvas.getByText("No project glossary concepts match this string."),
-    ).toBeInTheDocument();
   },
 };
 
@@ -169,87 +139,75 @@ export const ReadOnly: Story = {
   play: async ({ canvas }) => {
     await expect(canvas.getByText("Dashboard card", { exact: true })).toBeInTheDocument();
     await expect(canvas.queryByRole("button", { name: "Use" })).not.toBeInTheDocument();
+    await expect(
+      canvas.queryByRole("button", { name: "Set character limit" }),
+    ).not.toBeInTheDocument();
+    await expect(
+      canvas.queryByRole("spinbutton", { name: "Character limit" }),
+    ).not.toBeInTheDocument();
+    await expect(canvas.getByText("No limit")).toBeInTheDocument();
   },
 };
 
-const untranslatableConceptIntelligence: ContentEditorSegmentIntelligence = {
-  ...contentEditorIntelligenceFixture,
-  glossaryConcepts: [untranslatableGlossaryConceptFixture],
-};
-
-export const UntranslatableConcept: Story = {
-  args: {
-    intelligence: untranslatableConceptIntelligence,
-  },
-  play: async ({ canvas }) => {
-    await waitFor(() => {
-      requestCatGlossaryGuidance();
-      void expect(canvas.getByRole("region", { name: "Glossary guidance" })).toBeInTheDocument();
-    });
-    await expect(canvas.getByText("Untranslatable")).toBeInTheDocument();
-    await expect(canvas.getByText("Hyperlocalise FR")).not.toBeInTheDocument();
-
-    await userEvent.click(canvas.getByRole("button", { name: "Show glossary concept details" }));
-    await expect(canvas.getByText("Brand name that must stay in English.")).toBeInTheDocument();
-    await expect(canvas.getByText("Hyperlocalise FR")).not.toBeInTheDocument();
-  },
-};
-
-const sourceOnlyConceptIntelligence: ContentEditorSegmentIntelligence = {
-  ...contentEditorIntelligenceFixture,
-  glossaryConcepts: [sourceOnlyGlossaryConceptFixture],
-};
-
-export const SourceOnlyConcept: Story = {
-  args: {
-    intelligence: sourceOnlyConceptIntelligence,
-    targetLocale: "vi-VN",
-    sourceLocale: "en-US",
-  },
-  play: async ({ canvas }) => {
-    await waitFor(() => {
-      requestCatGlossaryGuidance();
-      void expect(canvas.getByRole("region", { name: "Glossary guidance" })).toBeInTheDocument();
-    });
-    await expect(canvas.getByText("No glossary matches")).toBeInTheDocument();
-    await expect(canvas.queryByText("Dashboard", { exact: true })).not.toBeInTheDocument();
-  },
-};
-
-export const PrimaryTermFallback: Story = {
+export const CharacterLimit: Story = {
   args: {
     intelligence: {
       ...contentEditorIntelligenceFixture,
-      glossaryConcepts: [primaryTermFallbackGlossaryConceptFixture],
+      maxLength: 32,
     },
-    targetLocale: "vi-VN",
-    sourceLocale: "en-US",
+    targetText: "Short label",
+    onSetMaxLength: fn(),
   },
-  play: async ({ canvas }) => {
-    await waitFor(() => {
-      requestCatGlossaryGuidance();
-      void expect(canvas.getByRole("region", { name: "Glossary guidance" })).toBeInTheDocument();
-    });
-    await expect(canvas.getByText("No glossary matches")).toBeInTheDocument();
-    await expect(canvas.queryByText("API", { exact: true })).not.toBeInTheDocument();
+  play: async ({ canvas, args }) => {
+    await userEvent.click(canvas.getByRole("button", { name: "Set character limit" }));
+    const input = canvas.getByRole("textbox", { name: "Character limit" });
+    await expect(input).toHaveValue("32");
+    await expect(canvas.getByText("11 /")).toBeInTheDocument();
+
+    await userEvent.clear(input);
+    await userEvent.type(input, "24");
+    await userEvent.tab();
+    await expect(args.onSetMaxLength).toHaveBeenCalledWith(24);
   },
 };
 
-export const ConceptOnlyEmpty: Story = {
+/** A match with the string's own number and tags put in, and entries that translate parts of it. */
+export const MemoryPartsAndAdaptedMatch: Story = {
   args: {
     intelligence: {
       ...contentEditorIntelligenceFixture,
-      glossaryConcepts: undefined,
+      translationMemoryMatches: [
+        {
+          id: "tm-adapted",
+          sourceText: "Order <b>1027</b> has shipped to your home address",
+          targetText: "La commande <b>5512</b> est partie vers votre domicile",
+          originalTargetText: "La commande <b>1027</b> est partie vers votre domicile",
+          matchPercent: 92,
+          matchKind: "fuzzy",
+          contextLabel: "Product TM",
+        },
+      ],
+      translationMemoryFragments: [
+        { id: "part-1", sourceText: "has shipped", targetText: "est partie" },
+        {
+          id: "part-2",
+          sourceText: "your home address",
+          targetText: "l’adresse de votre domicile",
+          needsReview: true,
+        },
+      ],
     },
+    onUseTmMatch: fn(),
+    onInsertCharacter: fn(),
   },
-  play: async ({ canvas }) => {
-    await waitFor(() => {
-      requestCatGlossaryGuidance();
-      void expect(canvas.getByRole("region", { name: "Glossary guidance" })).toBeInTheDocument();
-    });
-    await expect(canvas.getByText("No glossary matches")).toBeInTheDocument();
-    await expect(canvas.queryByText("Dashboard", { exact: true })).not.toBeInTheDocument();
-    await expect(canvas.queryByText("Bảng điều khiển", { exact: true })).not.toBeInTheDocument();
+  play: async ({ canvas, args }) => {
+    await expect(await canvas.findByText("Numbers and tags updated")).toBeInTheDocument();
+    const parts = within(canvas.getByRole("region", { name: "Parts of this string" }));
+    await expect(parts.getAllByRole("listitem")).toHaveLength(2);
+    await userEvent.click(
+      parts.getByRole("button", { name: "Insert the translation of “has shipped”" }),
+    );
+    await expect(args.onInsertCharacter).toHaveBeenCalledWith("est partie");
   },
 };
 
@@ -269,255 +227,107 @@ export const LowMatchConfirmation: Story = {
     },
     onUseTmMatch: fn(),
   },
-  play: async ({ canvas, args }) => {
+  play: async ({ canvas, canvasElement, args }) => {
+    // The confirmation opens in a portal, outside the story's canvas.
+    const body = within(canvasElement.ownerDocument.body);
     await userEvent.click(canvas.getByRole("button", { name: "Use" }));
-    await expect(canvas.getByRole("dialog")).toBeInTheDocument();
-    await expect(canvas.getByText("Apply low-quality TM match?")).toBeInTheDocument();
-    await expect(canvas.getByText(/only 62% similar/)).toBeInTheDocument();
+    const dialog = await body.findByRole("alertdialog");
+    await expect(within(dialog).getByText("Apply low-quality TM match?")).toBeInTheDocument();
+    await expect(within(dialog).getByText(/only 62% similar/)).toBeInTheDocument();
 
-    await userEvent.click(canvas.getByRole("button", { name: "Apply anyway" }));
+    await userEvent.click(within(dialog).getByRole("button", { name: "Apply anyway" }));
     await expect(args.onUseTmMatch).toHaveBeenCalledWith(
       expect.objectContaining({ id: "tm-low-match", matchPercent: 62 }),
     );
   },
 };
 
-export const AddToTeamGlossary: Story = {
+export const LockedString: Story = {
   args: {
-    sourceText: "Dashboard",
-    targetText: "Bảng điều khiển",
-    sourceLocale: "en",
-    targetLocale: "vi",
-    organizationSlug: "acme",
-    projectId: "project_1",
-    canContributeTeamGlossary: true,
-    teamName: "Product",
-    projectTeamId: teamProductId,
-    contributorTeams: [
-      { id: teamProductId, name: "Product" },
-      { id: teamMarketingId, name: "Marketing" },
-    ],
-    teamGlossaries: [
-      { id: "glossary-team-1", name: "Product team terms", teamId: teamProductId },
-      { id: "glossary-team-2", name: "Marketing team terms", teamId: teamMarketingId },
-    ],
-  },
-  play: async ({ canvas, canvasElement }) => {
-    await waitFor(() => {
-      requestCatGlossaryGuidance();
-      void expect(canvas.getByRole("region", { name: "Glossary guidance" })).toBeInTheDocument();
-    });
-    await expect(canvas.getByRole("heading", { name: "Product", level: 3 })).toBeInTheDocument();
-    await expect(canvas.getByRole("heading", { name: "Marketing", level: 3 })).toBeInTheDocument();
-    await expect(canvas.getAllByRole("button", { name: "Add concept" })).toHaveLength(2);
-    await expect(canvas.queryByRole("textbox", { name: "Primary term" })).not.toBeInTheDocument();
-    await userEvent.click(canvas.getAllByRole("button", { name: "Add concept" })[0]!);
-    await expect(canvas.getByRole("heading", { name: "Add concept" })).toBeInTheDocument();
-    await expect(canvas.getByRole("textbox", { name: "Primary term" })).toHaveValue("Dashboard");
-    await expect(canvas.getByText("Shared with Product.")).toBeInTheDocument();
-    await expect(canvas.getByRole("combobox", { name: "Team glossary" })).toHaveTextContent(
-      "Product team terms",
-    );
-    await expect(canvas.getByRole("button", { name: "Add concept" })).toBeEnabled();
-    await expect(canvas.getAllByRole("combobox", { name: "Status" })[0]).toHaveTextContent(
-      "Preferred",
-    );
-    const body = within(canvasElement.ownerDocument.body);
-    await userEvent.click(canvas.getByRole("combobox", { name: "Team glossary" }));
-    await expect(await body.findByRole("option", { name: "Create new" })).toBeInTheDocument();
-    await expect(
-      body.queryByRole("option", { name: "Marketing team terms" }),
-    ).not.toBeInTheDocument();
-  },
-};
-
-export const AddToSingleTeamGlossary: Story = {
-  args: {
-    sourceText: "Dashboard",
-    targetText: "Bảng điều khiển",
-    sourceLocale: "en",
-    targetLocale: "vi",
-    organizationSlug: "acme",
-    projectId: "project_1",
-    canContributeTeamGlossary: true,
-    teamName: "Product",
-    projectTeamId: teamProductId,
-    contributorTeams: [{ id: teamProductId, name: "Product" }],
-    teamGlossaries: [{ id: "glossary-team-1", name: "Product team terms", teamId: teamProductId }],
-  },
-  play: async ({ canvas }) => {
-    await waitFor(() => {
-      requestCatGlossaryGuidance();
-      void expect(canvas.getByRole("region", { name: "Glossary guidance" })).toBeInTheDocument();
-    });
-    await expect(canvas.getByRole("heading", { name: "Product", level: 3 })).toBeInTheDocument();
-    await userEvent.click(canvas.getByRole("button", { name: "Add concept" }));
-    await expect(canvas.getByRole("heading", { name: "Add concept" })).toBeInTheDocument();
-    await expect(canvas.getByText("Shared with Product.")).toBeInTheDocument();
-    await expect(canvas.getByRole("combobox", { name: "Team glossary" })).toHaveTextContent(
-      "Product team terms",
-    );
-    await expect(canvas.getByRole("button", { name: "Add concept" })).toBeEnabled();
-  },
-};
-
-export const TeamSectionsWithOrgAndTeamMatches: Story = {
-  args: {
-    intelligence: conceptIntelligence,
-    canContributeTeamGlossary: true,
-    projectTeamId: teamProductId,
-    contributorTeams: [
-      { id: teamProductId, name: "Product" },
-      { id: teamMarketingId, name: "Marketing" },
-    ],
-    teamGlossaries: [
-      { id: "glossary-product", name: "Product UI", teamId: teamProductId },
-      { id: "glossary-team-2", name: "Marketing team terms", teamId: teamMarketingId },
-    ],
-  },
-  play: async ({ canvas }) => {
-    await waitFor(() => {
-      requestCatGlossaryGuidance();
-      void expect(canvas.getByRole("region", { name: "Glossary guidance" })).toBeInTheDocument();
-    });
-    await expect(canvas.getByText("Partner Program")).toBeInTheDocument();
-    await expect(canvas.getByText("Reseller")).toBeInTheDocument();
-    await expect(canvas.getByRole("heading", { name: "Product", level: 3 })).toBeInTheDocument();
-    await expect(canvas.getByRole("heading", { name: "Marketing", level: 3 })).toBeInTheDocument();
-    await expect(canvas.getByText("Review")).toBeInTheDocument();
-    await expect(canvas.getAllByRole("button", { name: "Add concept" })).toHaveLength(2);
-    await expect(
-      canvas.queryByText("Attach a team glossary to this project."),
-    ).not.toBeInTheDocument();
-  },
-};
-
-export const AddToTeamGlossaryEmpty: Story = {
-  args: {
-    sourceText: "Dashboard",
-    targetText: "Bảng điều khiển",
-    sourceLocale: "en",
-    targetLocale: "vi",
-    organizationSlug: "acme",
-    projectId: "project_1",
-    canContributeTeamGlossary: true,
-    teamName: "Product",
-    projectTeamId: teamProductId,
-    contributorTeams: [{ id: teamProductId, name: "Product" }],
-    teamGlossaries: [],
-    intelligence: {
-      ...contentEditorIntelligenceFixture,
-      glossaryConcepts: [],
-      translationMemoryMatches: [],
-    },
-  },
-  play: async ({ canvas }) => {
-    await waitFor(() => {
-      requestCatGlossaryGuidance();
-      void expect(canvas.getByRole("region", { name: "Glossary guidance" })).toBeInTheDocument();
-    });
-    await expect(canvas.getByText("No matching terms for Product.")).toBeInTheDocument();
-    await expect(canvas.getByText("Attach a team glossary to this project.")).toBeInTheDocument();
-    await userEvent.click(canvas.getByRole("button", { name: "Add concept" }));
-    await expect(canvas.getByRole("combobox", { name: "Team glossary" })).toHaveTextContent(
-      "Select team glossary",
-    );
-    await expect(canvas.getByRole("button", { name: "Add concept" })).toBeDisabled();
-    await expect(canvas.getAllByRole("combobox", { name: "Status" })[0]).toHaveTextContent(
-      "Preferred",
-    );
-  },
-};
-
-export const NamedTeamWithoutDefaultSection: Story = {
-  args: {
-    sourceText: "Amount",
-    targetText: "Số tiền",
-    sourceLocale: "en-US",
-    targetLocale: "vi-VN",
-    organizationSlug: "acme",
-    projectId: "project_1",
-    projectTeamId: teamDefaultId,
-    projectTeamSlug: DEFAULT_WORKSPACE_TEAM_SLUG,
-    contributorTeams: [{ id: teamLinguistsId, name: "Linguists" }],
-    teamGlossaries: [
-      { id: "glossary-linguists", name: "Internal Linguists", teamId: teamLinguistsId },
-    ],
-    intelligence: {
-      ...contentEditorIntelligenceFixture,
-      glossaryConcepts: [],
-      translationMemoryMatches: [],
-    },
-  },
-  play: async ({ canvas }) => {
-    await waitFor(() => {
-      requestCatGlossaryGuidance();
-      void expect(canvas.getByRole("region", { name: "Glossary guidance" })).toBeInTheDocument();
-    });
-    await expect(canvas.getByRole("heading", { name: "Linguists", level: 3 })).toBeInTheDocument();
-    await expect(
-      canvas.queryByText("Attach a team glossary to this project."),
-    ).not.toBeInTheDocument();
-    await expect(canvas.queryByText("No matching terms.", { exact: true })).not.toBeInTheDocument();
-  },
-};
-
-export const FiltersSourceOnlyDuplicateConcepts: Story = {
-  args: {
-    sourceText: "Amount",
-    targetText: "Số tiền",
-    sourceLocale: "en-US",
-    targetLocale: "vi-VN",
-    organizationSlug: "acme",
-    projectId: "project_1",
-    contributorTeams: [{ id: teamLinguistsId, name: "Linguists" }],
-    teamGlossaries: [
-      { id: "glossary-linguists", name: "Internal Linguists", teamId: teamLinguistsId },
-    ],
-    intelligence: {
-      ...contentEditorIntelligenceFixture,
-      glossaryConcepts: [amountWithViTargetFixture, amountSourceOnlyFixture],
-      translationMemoryMatches: [],
-    },
-  },
-  play: async ({ canvas }) => {
-    await waitFor(() => {
-      requestCatGlossaryGuidance();
-      void expect(canvas.getByRole("region", { name: "Glossary guidance" })).toBeInTheDocument();
-    });
-    await expect(canvas.getByText("Số tiền")).toBeInTheDocument();
-    await expect(canvas.getAllByText("Amount", { exact: true })).toHaveLength(1);
-  },
-};
-
-export const LockedStringAddConcept: Story = {
-  args: {
-    sourceText: "Dashboard",
-    targetText: "Bảng điều khiển",
-    sourceLocale: "en",
-    targetLocale: "vi",
-    organizationSlug: "acme",
-    projectId: "project_1",
-    canContributeTeamGlossary: true,
     isTranslationLocked: true,
     onUseTmMatch: fn(),
-    teamName: "Product",
-    projectTeamId: teamProductId,
-    contributorTeams: [{ id: teamProductId, name: "Product" }],
-    teamGlossaries: [{ id: "glossary-team-1", name: "Product team terms", teamId: teamProductId }],
   },
-  play: async ({ canvas, canvasElement }) => {
-    await waitFor(() => {
-      requestCatGlossaryGuidance();
-      void expect(canvas.getByRole("region", { name: "Glossary guidance" })).toBeInTheDocument();
-    });
-    const addButton = canvas.getByRole("button", { name: "Add concept" });
-    await expect(addButton).toBeDisabled();
+  play: async ({ canvas }) => {
+    await expect(canvas.getByText("Dashboard card", { exact: true })).toBeInTheDocument();
     await expect(canvas.queryByRole("button", { name: "Use" })).not.toBeInTheDocument();
-    await userEvent.hover(addButton.parentElement ?? addButton);
-    const body = within(canvasElement.ownerDocument.body);
+  },
+};
+
+const mergedRowVariants: CatGroupVariant[] = [
+  {
+    text: "",
+    isApproved: false,
+    occurrences: [
+      {
+        id: "merged-1",
+        key: "header.cta.start",
+        sourcePath: "locales/en/common.json",
+        isLocked: false,
+        context: "Header button. Keep it short.",
+        maxLength: 12,
+      },
+      {
+        id: "merged-2",
+        key: "footer.links.start",
+        sourcePath: "locales/en/footer.json",
+        isLocked: false,
+        context: "Footer link to the onboarding guide.",
+      },
+    ],
+  },
+];
+
+function MergedRowGrouping({ children }: { children: ReactNode }) {
+  const [queryClient] = useState(
+    () => new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+  );
+  const client = {
+    cat: { groupVariants: fn().mockResolvedValue({ variants: mergedRowVariants }) },
+  } as unknown as GoSvcClient;
+  return (
+    <QueryClientProvider client={queryClient}>
+      <ContentEditorGroupingProvider
+        value={{
+          view: "grouped",
+          preference: null,
+          changeView: fn(),
+          client,
+          organizationSlug: "acme",
+          projectId: "p1",
+          sourcePath: "*",
+          canEdit: true,
+          saveVariant: fn().mockResolvedValue(undefined),
+        }}
+      >
+        {children}
+      </ContentEditorGroupingProvider>
+    </QueryClientProvider>
+  );
+}
+
+export const MergedRowWithDifferentNotes: Story = {
+  decorators: [
+    (Story) => (
+      <MergedRowGrouping>
+        <Story />
+      </MergedRowGrouping>
+    ),
+  ],
+  args: {
+    intelligence: {
+      ...contentEditorIntelligenceFixture,
+      productMeaning: "Header button. Keep it short.",
+    },
+    segmentId: "merged-1",
+    occurrenceCount: 2,
+    targetLocale: "fr-FR",
+  },
+  play: async ({ canvas }) => {
     await expect(
-      await body.findByText("This string is locked. Unlock it to add a concept."),
+      await canvas.findByText("The 2 copies merged into this row have different context notes."),
     ).toBeInTheDocument();
+    await expect(canvas.getByText("Footer link to the onboarding guide.")).toBeInTheDocument();
+    await expect(canvas.getByText("header.cta.start")).toBeInTheDocument();
+    await expect(canvas.getByText("12 chars max")).toBeInTheDocument();
   },
 };

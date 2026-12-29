@@ -12,132 +12,547 @@
  */
 import {
   Alert,
-  Badge,
-  Box,
   Button,
-  CheckboxGroup,
   FormField,
   LinkButton,
   ProgressBar,
   Rows,
   Select,
-  Switch,
   Text,
-  TextInput,
   Title,
 } from "@canva/app-ui-kit";
-import { getDesignToken } from "@canva/design";
-import { useEffect, useMemo, useState } from "react";
+import { ReloadIcon, RestrictedMagicGradientIcon } from "@canva/app-ui-kit/icons";
+import { getDesignMetadata, getDesignToken } from "@canva/design";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import * as styles from "../../../styles/components.css";
 import { applyTranslationsToDesign, extractDesignContent, listDesignPages } from "./design-content";
+import { FEATURE_FLAGS } from "./features";
+import { normalizeSegmentText } from "./segment-file";
 import {
+  bindCanvaProject,
+  buildCanvaProjectUrl,
+  deauthorizeHyperlocalise,
+  fetchCanvaLocaleStatuses,
+  fetchCanvaSession,
+  collectAndGenerateCanvaLocaleJobs,
+  generateCanvaLocaleJob,
+  getHyperlocaliseAccessToken,
+  waitForCanvaJobs,
   HyperlocaliseClientError,
-  pollLocalizeDesign,
-  startLocalizeDesign,
+  pullCanvaLocalePages,
+  requestHyperlocaliseAuthorization,
+  type CanvaResourceAuth,
+  collectCanvaDesign,
+  openExternalUrl,
 } from "./hyperlocalise-client";
 import {
   loadSettings,
   parseSelectedPageValues,
   parseTargetLocales,
+  projectLocalesToSettings,
+  recordAppliedLocales,
   saveSettings,
+  selectedPagesShowSourceLocale,
   selectedPageValues,
+  settingsForDesign,
 } from "./settings";
-import type { AppSettings, DesignPageInfo, WorkflowStep } from "./types";
+import type {
+  AppSettings,
+  ApplyResult,
+  CanvaLocaleStatus,
+  CanvaSession,
+  CanvaSessionProject,
+  DesignPageInfo,
+  ExtractedDesignContent,
+} from "./types";
 
-const LOCALE_OPTIONS = [
-  { value: "en", label: "English (en)" },
-  { value: "es", label: "Spanish (es)" },
-  { value: "fr", label: "French (fr)" },
-  { value: "de", label: "German (de)" },
-  { value: "it", label: "Italian (it)" },
-  { value: "pt", label: "Portuguese (pt)" },
-  { value: "ja", label: "Japanese (ja)" },
-  { value: "ko", label: "Korean (ko)" },
-  { value: "zh-CN", label: "Chinese Simplified (zh-CN)" },
-  { value: "vi-VN", label: "Vietnamese (vi-VN)" },
-];
+type BusyAction = "connect" | "bind" | "upload" | "apply" | "translate" | null;
+type ToastTone = "positive" | "critical" | "warn" | "info";
+type AppToast = {
+  tone: ToastTone;
+  message: string;
+};
 
-const WORKFLOW_STEPS: Array<{ id: WorkflowStep; label: string }> = [
-  { id: "extracting", label: "Extract text" },
-  { id: "uploading", label: "Upload file" },
-  { id: "translating", label: "Translate" },
-  { id: "applying", label: "Sync to design" },
-];
+type StepProgress = {
+  label: string;
+  value: number;
+};
 
-function workflowProgress(step: WorkflowStep): number {
-  switch (step) {
-    case "extracting":
-      return 0.2;
-    case "uploading":
-      return 0.45;
-    case "translating":
-      return 0.7;
-    case "applying":
-      return 0.9;
-    case "done":
-      return 1;
-    default:
-      return 0;
+function localeLabel(locale: string) {
+  const tag = locale.trim();
+  if (!tag) {
+    return tag;
   }
-}
 
-function activeStepLabel(step: WorkflowStep): string {
-  return WORKFLOW_STEPS.find((workflowStep) => workflowStep.id === step)?.label ?? "Ready";
+  try {
+    const language =
+      new Intl.DisplayNames(["en"], { type: "language" }).of(new Intl.Locale(tag).language) ?? tag;
+    return `${language} (${tag})`;
+  } catch {
+    return tag;
+  }
 }
 
 function defaultSelectedPages(pages: DesignPageInfo[]): number[] {
   return pages.filter((page) => page.editable).map((page) => page.index);
 }
 
-function pageDescription(page: DesignPageInfo): string {
-  if (!page.editable) {
-    return page.locked ? "Locked page" : "Unsupported page type";
+function defaultSelectedLocale(project: CanvaSessionProject | null, current: string) {
+  if (!project) {
+    return "";
+  }
+  const locales = [project.sourceLocale, ...project.targetLocales].filter(Boolean);
+  if (current && locales.includes(current)) {
+    return current;
+  }
+  return locales[0] ?? "";
+}
+
+function localeOptions(project: CanvaSessionProject | null) {
+  if (!project) {
+    return [];
+  }
+  const seen = new Set<string>();
+  return [project.sourceLocale, ...project.targetLocales]
+    .map((locale) => locale.trim())
+    .filter((locale) => {
+      if (!locale || seen.has(locale)) {
+        return false;
+      }
+      seen.add(locale);
+      return true;
+    })
+    .map((locale) => ({
+      value: locale,
+      label: localeLabel(locale),
+    }));
+}
+
+function pageHasPullableTranslations(
+  entry: CanvaLocaleStatus,
+  page: CanvaLocaleStatus["pages"][number],
+) {
+  if (page.needsReupload) {
+    return false;
+  }
+  if (entry.isSource) {
+    return page.status === "succeeded";
+  }
+  return page.status === "succeeded" || page.status === "waiting_for_review";
+}
+
+function formatPageList(pageIndices: number[]) {
+  return pageIndices.map((index) => `Page ${index + 1}`).join(", ");
+}
+
+function selectedPagesNeedingReupload(
+  entry: CanvaLocaleStatus | undefined,
+  selected: number[],
+): number[] {
+  if (!entry) {
+    return [];
+  }
+  return selected.filter((index) => {
+    const page = entry.pages.find((item) => item.pageIndex === index);
+    return page?.needsReupload === true;
+  });
+}
+
+function selectedPagesMissingFromCollect(
+  entry: CanvaLocaleStatus | undefined,
+  selected: number[],
+): number[] {
+  if (!entry) {
+    return selected;
+  }
+  return selected.filter((index) => !entry.pages.some((page) => page.pageIndex === index));
+}
+
+function selectedPagesCollected(entry: CanvaLocaleStatus | undefined, selected: number[]) {
+  return (
+    selected.length > 0 &&
+    selectedPagesMissingFromCollect(entry, selected).length === 0 &&
+    selectedPagesNeedingReupload(entry, selected).length === 0
+  );
+}
+
+function persistAppliedLocale(
+  settings: AppSettings,
+  locale: string,
+  appliedPageIndices: number[],
+): AppSettings {
+  return {
+    ...settings,
+    appliedLocaleByPage: recordAppliedLocales(
+      settings.appliedLocaleByPage,
+      appliedPageIndices,
+      locale,
+    ),
+  };
+}
+
+function uniqueUploadedTextCount(segments: ExtractedDesignContent["segments"]) {
+  const seen = new Set<string>();
+  for (const segment of segments) {
+    const normalized = normalizeSegmentText(segment.text);
+    if (!normalized) {
+      continue;
+    }
+    seen.add(`${segment.pageIndex}\0${normalized}`);
+  }
+  return seen.size;
+}
+
+function applyOutcomeMessage(
+  locale: string,
+  pageCount: number,
+  result: ApplyResult,
+): { message: string; tone: ToastTone } {
+  const matched = result.replaced + result.alreadyApplied;
+  if (result.pagesNeedingUpload.length > 0 && matched === 0) {
+    return {
+      message: `Upload ${formatPageList(result.pagesNeedingUpload)} again to apply translations.`,
+      tone: "critical",
+    };
+  }
+  if (matched === 0 && result.skipped > 0) {
+    return {
+      message: "Text on the selected pages changed since upload. Upload again, then apply.",
+      tone: "critical",
+    };
+  }
+  if (matched === 0 && result.untranslated > 0) {
+    return {
+      message: `No ${localeLabel(locale)} translations for the selected pages yet.`,
+      tone: "critical",
+    };
+  }
+  if (result.replaced === 0 && result.resetToSource === 0 && result.alreadyApplied > 0) {
+    return {
+      message: `${localeLabel(locale)} is already applied to the selected pages.`,
+      tone: "positive",
+    };
+  }
+  if (result.replaced > 0 || result.resetToSource > 0) {
+    return {
+      message: `Applied ${localeLabel(locale)} to ${pageCount} page${pageCount === 1 ? "" : "s"}.${applyNotes(locale, result)}`,
+      tone: "positive",
+    };
+  }
+  return {
+    message: "No matching text on those pages. Upload the pages again, then apply.",
+    tone: "critical",
+  };
+}
+
+/** Extra sentences for a successful Apply: untranslated boxes, then boxes edited since upload. */
+function applyNotes(locale: string, result: ApplyResult) {
+  const untranslatedNote =
+    result.untranslated > 0
+      ? ` ${result.untranslated} text box${result.untranslated === 1 ? " has" : "es have"} no ${localeLabel(locale)} translation yet and show${result.untranslated === 1 ? "s" : ""} the original.`
+      : "";
+  const skippedNote =
+    result.skipped > 0
+      ? ` ${result.skipped} text box${result.skipped === 1 ? "" : "es"} changed since upload — Upload again to include them.`
+      : "";
+  return `${untranslatedNote}${skippedNote}`;
+}
+
+function settingsFromSession(session: CanvaSession, next: AppSettings): AppSettings {
+  if (!session.project) {
+    return {
+      ...next,
+      organizationSlug: session.organization.slug ?? "",
+      organizationName: session.organization.name,
+      projectId: "",
+      projectName: "",
+      sourceLocale: "",
+      targetLocales: "",
+      selectedLocale: "",
+      appliedLocaleByPage: {},
+    };
   }
 
-  return "Editable page";
+  return {
+    ...next,
+    organizationSlug: session.organization.slug ?? "",
+    organizationName: session.organization.name,
+    projectId: session.project.id,
+    projectName: session.project.name,
+    ...projectLocalesToSettings(session.project),
+    selectedLocale: defaultSelectedLocale(session.project, next.selectedLocale),
+  };
+}
+
+function canApplySelectedPages(entry: CanvaLocaleStatus | undefined, selected: number[]) {
+  if (!entry || selected.length === 0) {
+    return false;
+  }
+  return selected.every((index) => {
+    const page = entry.pages.find((item) => item.pageIndex === index);
+    if (!page) {
+      return false;
+    }
+    return pageHasPullableTranslations(entry, page);
+  });
+}
+
+function uploadPreviewSummary(pageCount: number, textCount: number) {
+  const pages = `${pageCount} page${pageCount === 1 ? "" : "s"}`;
+  const texts = `${textCount} text${textCount === 1 ? "" : "s"}`;
+  return `${pages} · ${texts}`;
+}
+
+function isReconnectError(error: unknown) {
+  if (!(error instanceof HyperlocaliseClientError)) {
+    return false;
+  }
+
+  return (
+    error.code === "unauthorized" ||
+    error.code === "canva_connection_token_required" ||
+    error.code === "canva_connection_not_found" ||
+    error.code === "canva_connection_disabled" ||
+    error.code === "canva_access_token_invalid" ||
+    error.code === "canva_user_token_required" ||
+    error.code === "canva_user_token_invalid"
+  );
+}
+
+function formatActionError(error: unknown): string {
+  if (error instanceof HyperlocaliseClientError) {
+    switch (error.code) {
+      case "canva_project_not_bound":
+        return "Choose a project in the app before applying.";
+      case "canva_project_not_found":
+        return "That project is no longer available to you. Choose another project.";
+      case "canva_design_not_collected":
+        return "Upload the selected pages first, then apply.";
+      case "job_target_locale_not_in_project":
+        return "That language is not in the project. Reload languages or update project settings.";
+      default:
+        return error.message;
+    }
+  }
+
+  return error instanceof Error ? error.message : "Something went wrong.";
 }
 
 export const App = () => {
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
   const [designPages, setDesignPages] = useState<DesignPageInfo[]>([]);
   const [pagesLoading, setPagesLoading] = useState(true);
-  const [pagesError, setPagesError] = useState<string | null>(null);
-  const [workflowStep, setWorkflowStep] = useState<WorkflowStep>("idle");
-  const [segmentCount, setSegmentCount] = useState(0);
-  const [selectedLocale, setSelectedLocale] = useState("");
-  const [statusMessage, setStatusMessage] = useState<string | null>(null);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [localesLoading, setLocalesLoading] = useState(false);
+  const [projectsLoading, setProjectsLoading] = useState(false);
+  const [applyStatusLoading, setApplyStatusLoading] = useState(false);
+  const [localeStatuses, setLocaleStatuses] = useState<CanvaLocaleStatus[]>([]);
+  const [projects, setProjects] = useState<CanvaSessionProject[]>([]);
+  const [busy, setBusy] = useState<BusyAction>(null);
+  const [oauthReady, setOauthReady] = useState(false);
+  const [pickingProject, setPickingProject] = useState(() => !loadSettings().projectId);
+  const [pagesReloadKey, setPagesReloadKey] = useState(0);
+  const [uploadPreview, setUploadPreview] = useState<ExtractedDesignContent | null>(null);
+  const [bindProgress, setBindProgress] = useState<StepProgress | null>(null);
+  const [applyProgress, setApplyProgress] = useState<StepProgress | null>(null);
+  const [translateProgress, setTranslateProgress] = useState<StepProgress | null>(null);
+  const [toast, setToast] = useState<AppToast | null>(null);
+  const didInitializePages = useRef(false);
 
-  const targetLocales = useMemo(
-    () => parseTargetLocales(settings.targetLocales),
-    [settings.targetLocales],
-  );
-  const editablePages = useMemo(() => designPages.filter((page) => page.editable), [designPages]);
-  const selectedPageIndices = useMemo(() => {
-    if (settings.selectedPageIndices.length > 0) {
-      return settings.selectedPageIndices.filter((index) =>
-        editablePages.some((page) => page.index === index),
-      );
+  const showToast = (message: string, tone: ToastTone = "positive") => {
+    setToast({ message, tone });
+  };
+
+  useEffect(() => {
+    if (!toast) {
+      return;
     }
+    const timeout = window.setTimeout(() => setToast(null), 5_000);
+    return () => window.clearTimeout(timeout);
+  }, [toast]);
 
-    return defaultSelectedPages(designPages);
-  }, [designPages, editablePages, settings.selectedPageIndices]);
-  const isBusy = workflowStep !== "idle" && workflowStep !== "done";
-  const canLocalize =
-    settings.connectionToken.trim().length > 0 &&
-    settings.sourceLocale.trim().length > 0 &&
-    targetLocales.length > 0 &&
+  const editablePages = useMemo(() => designPages.filter((page) => page.editable), [designPages]);
+  const selectedPageIndices = useMemo(
+    () =>
+      settings.selectedPageIndices.filter((index) =>
+        editablePages.some((page) => page.index === index),
+      ),
+    [editablePages, settings.selectedPageIndices],
+  );
+  const selectedPagesKey = useMemo(() => {
+    const sorted = [...selectedPageIndices];
+    sorted.sort((left, right) => left - right);
+    return sorted.join(",");
+  }, [selectedPageIndices]);
+  const hasStoredSession =
+    settings.organizationSlug.trim().length > 0 && settings.projectId.trim().length > 0;
+  const connected = oauthReady || hasStoredSession;
+  const selectedProject =
+    projects.find((project) => project.id === settings.projectId) ??
+    (settings.projectId
+      ? {
+          id: settings.projectId,
+          name: settings.projectName,
+          sourceLocale: settings.sourceLocale,
+          targetLocales: parseTargetLocales(settings.targetLocales),
+        }
+      : null);
+  const selectedProjectWebUrl = useMemo(
+    () =>
+      selectedProject
+        ? buildCanvaProjectUrl({
+            organizationSlug: settings.organizationSlug,
+            projectId: selectedProject.id,
+          })
+        : null,
+    [selectedProject, settings.organizationSlug],
+  );
+  const selectedLocaleStatus = localeStatuses.find(
+    (entry) => entry.locale === settings.selectedLocale,
+  );
+
+  const resolveAuth = async (): Promise<CanvaResourceAuth> => {
+    const accessToken = await getHyperlocaliseAccessToken();
+    if (!accessToken) {
+      throw new Error("Hyperlocalise is not connected.");
+    }
+    return { accessToken };
+  };
+
+  const sourceLocaleStatus =
+    localeStatuses.find((entry) => entry.isSource) ??
+    localeStatuses.find((entry) => entry.locale === selectedProject?.sourceLocale);
+  const pagesNeedReupload = selectedPagesNeedingReupload(
+    selectedLocaleStatus ?? sourceLocaleStatus,
+    selectedPageIndices,
+  );
+  const sourceLocale = selectedProject?.sourceLocale || settings.sourceLocale;
+  const canUploadSource = selectedPagesShowSourceLocale(
+    settings.appliedLocaleByPage,
+    selectedPageIndices,
+    sourceLocale,
+  );
+  const canUpload =
+    connected &&
+    Boolean(settings.projectId) &&
     selectedPageIndices.length > 0 &&
-    !pagesLoading &&
-    !isBusy;
+    canUploadSource &&
+    busy == null;
+  const applyEligible =
+    connected &&
+    Boolean(settings.projectId) &&
+    selectedPageIndices.length > 0 &&
+    Boolean(settings.selectedLocale) &&
+    canApplySelectedPages(selectedLocaleStatus, selectedPageIndices);
+  const applyButtonLoading = busy === "apply";
+  const applyButtonDisabled =
+    (!applyEligible && busy !== "apply") ||
+    applyStatusLoading ||
+    (busy != null && busy !== "apply");
+  const pagesUploaded = selectedPagesCollected(sourceLocaleStatus, selectedPageIndices);
+  const canTranslate =
+    connected &&
+    Boolean(settings.projectId) &&
+    selectedPageIndices.length > 0 &&
+    Boolean(settings.selectedLocale) &&
+    settings.selectedLocale !== selectedProject?.sourceLocale &&
+    !localesLoading &&
+    (pagesUploaded || canUploadSource) &&
+    busy == null;
+
+  const uploadTooltip = !canUpload
+    ? selectedPageIndices.length === 0
+      ? "Select at least one page to upload."
+      : !canUploadSource
+        ? `Apply ${localeLabel(sourceLocale)} to the design before uploading.`
+        : busy != null
+          ? "Wait for the current step to finish."
+          : undefined
+    : undefined;
+  const translateTooltip = !canTranslate
+    ? settings.selectedLocale === selectedProject?.sourceLocale
+      ? "Choose a target language to translate."
+      : selectedPageIndices.length === 0
+        ? "Select at least one page to translate."
+        : localesLoading
+          ? "Loading translation status..."
+          : !pagesUploaded && !canUploadSource
+            ? `Apply ${localeLabel(sourceLocale)} to the design before translating.`
+            : busy != null
+              ? "Wait for the current step to finish."
+              : undefined
+    : undefined;
+  const applyTooltip = applyButtonDisabled
+    ? !settings.selectedLocale
+      ? "Choose a language."
+      : selectedPageIndices.length === 0
+        ? "Select at least one page to apply."
+        : pagesNeedReupload.length > 0
+          ? `Upload ${formatPageList(pagesNeedReupload)} again to use Apply.`
+          : applyStatusLoading
+            ? "Loading translation status..."
+            : busy != null && busy !== "apply"
+              ? "Wait for the current step to finish."
+              : "No translations for the selected pages yet."
+    : "Apply Hyperlocalise translations to the selected pages";
+
+  /**
+   * Saves settings derived from the latest state. Async work must use this instead of the
+   * `settings` it closed over, or it overwrites changes made while it was waiting
+   * (default page selection, design id, applied locales).
+   */
+  const persistSettings = (update: (current: AppSettings) => AppSettings) => {
+    setSettings((current) => {
+      const next = update(current);
+      saveSettings(next);
+      return next;
+    });
+  };
+
+  const rememberDesign = (designId: string | undefined) => {
+    if (!designId) {
+      return;
+    }
+    persistSettings((current) => settingsForDesign(current, designId));
+  };
+
+  const applySession = (session: CanvaSession) => {
+    setProjects(session.projects);
+    setPickingProject(!session.project);
+    persistSettings((current) => settingsFromSession(session, current));
+  };
+
+  const updateSettings = (patch: Partial<AppSettings>) => {
+    persistSettings((current) => ({ ...current, ...patch }));
+  };
+
+  const disconnect = (message?: string, tone: ToastTone = "info") => {
+    void deauthorizeHyperlocalise();
+    setOauthReady(false);
+    persistSettings((current) => ({
+      ...current,
+      organizationSlug: "",
+      organizationName: "",
+      projectId: "",
+      projectName: "",
+      selectedLocale: "",
+      designId: "",
+      appliedLocaleByPage: {},
+      lastJobId: "",
+    }));
+    setProjects([]);
+    setLocaleStatuses([]);
+    setPickingProject(true);
+    if (message) {
+      showToast(message, tone);
+    }
+  };
 
   useEffect(() => {
     let cancelled = false;
 
     async function loadPages() {
       setPagesLoading(true);
-      setPagesError(null);
 
       try {
         const pages = await listDesignPages();
@@ -146,12 +561,13 @@ export const App = () => {
         }
 
         setDesignPages(pages);
-
         setSettings((current) => {
-          if (current.selectedPageIndices.length > 0) {
+          if (current.selectedPageIndices.length > 0 || didInitializePages.current) {
+            didInitializePages.current = true;
             return current;
           }
 
+          didInitializePages.current = true;
           const next = {
             ...current,
             selectedPageIndices: defaultSelectedPages(pages),
@@ -161,7 +577,10 @@ export const App = () => {
         });
       } catch (error) {
         if (!cancelled) {
-          setPagesError(error instanceof Error ? error.message : "Unable to load design pages.");
+          showToast(
+            error instanceof Error ? error.message : "Unable to load design pages.",
+            "warn",
+          );
         }
       } finally {
         if (!cancelled) {
@@ -175,320 +594,782 @@ export const App = () => {
     return () => {
       cancelled = true;
     };
+  }, [pagesReloadKey]);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function restoreOauthSession() {
+      const accessToken = await getHyperlocaliseAccessToken();
+      if (!cancelled && accessToken) {
+        setOauthReady(true);
+      }
+    }
+
+    void restoreOauthSession();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => {
-    if (targetLocales.length === 0) {
-      setSelectedLocale("");
+    if (!connected) {
       return;
     }
 
-    if (!targetLocales.includes(selectedLocale)) {
-      setSelectedLocale(targetLocales[0] ?? "");
-    }
-  }, [selectedLocale, targetLocales]);
+    let cancelled = false;
 
-  const updateSettings = (patch: Partial<AppSettings>) => {
-    setSettings((current) => {
-      const next = { ...current, ...patch };
-      saveSettings(next);
-      return next;
+    async function hydrateSession() {
+      try {
+        const session = await fetchCanvaSession(await resolveAuth());
+        if (cancelled) {
+          return;
+        }
+
+        applySession(session);
+        if (!session.project) {
+          setLocaleStatuses([]);
+          return;
+        }
+
+        const { token } = await getDesignToken();
+        const statuses = await fetchCanvaLocaleStatuses({
+          auth: await resolveAuth(),
+          designToken: token,
+        });
+        if (!cancelled) {
+          setLocaleStatuses(statuses.locales);
+          rememberDesign(statuses.designId);
+        }
+      } catch (error) {
+        if (cancelled) {
+          return;
+        }
+        if (isReconnectError(error)) {
+          disconnect("Reconnect Hyperlocalise to continue.", "critical");
+          return;
+        }
+        showToast(
+          `Couldn't load your project from Hyperlocalise. Reload languages to try again. ${formatActionError(error)}`,
+          "warn",
+        );
+      }
+    }
+
+    void hydrateSession();
+
+    return () => {
+      cancelled = true;
+    };
+    // Session hydrate runs once after OAuth or a fallback token is present.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connected]);
+
+  useEffect(() => {
+    if (
+      !connected ||
+      !settings.projectId ||
+      selectedPageIndices.length === 0 ||
+      !settings.selectedLocale
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+
+    async function refreshApplyEligibility() {
+      setApplyStatusLoading(true);
+      try {
+        const { token } = await getDesignToken();
+        const statuses = await fetchCanvaLocaleStatuses({
+          auth: await resolveAuth(),
+          designToken: token,
+        });
+        if (!cancelled) {
+          setLocaleStatuses(statuses.locales);
+          rememberDesign(statuses.designId);
+        }
+      } catch (error) {
+        if (cancelled) {
+          return;
+        }
+        if (isReconnectError(error)) {
+          disconnect("Reconnect Hyperlocalise to continue.", "critical");
+          return;
+        }
+        showToast(
+          `Couldn't load translation status. Reload languages to try again. ${formatActionError(error)}`,
+          "warn",
+        );
+      } finally {
+        if (!cancelled) {
+          setApplyStatusLoading(false);
+        }
+      }
+    }
+
+    void refreshApplyEligibility();
+
+    return () => {
+      cancelled = true;
+    };
+    // Refetch when the target locale or selected pages change so Apply reflects latest jobs.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connected, settings.projectId, settings.selectedLocale, selectedPagesKey]);
+
+  const runAction = async (action: Exclude<BusyAction, null>, work: () => Promise<void>) => {
+    setBusy(action);
+    try {
+      await work();
+    } catch (error) {
+      if (isReconnectError(error)) {
+        disconnect("Reconnect Hyperlocalise to continue.", "critical");
+        return;
+      }
+      showToast(formatActionError(error), "critical");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleConnectOauth = () =>
+    runAction("connect", async () => {
+      const status = await requestHyperlocaliseAuthorization();
+      if (status !== "completed") {
+        throw new Error("Canva authorization was cancelled.");
+      }
+      const accessToken = await getHyperlocaliseAccessToken();
+      if (!accessToken) {
+        throw new Error("Canva did not return a Hyperlocalise access token.");
+      }
+      const session = await fetchCanvaSession({ accessToken });
+      setOauthReady(true);
+      applySession(session);
+    });
+
+  const refreshLocaleStatuses = async () => {
+    if (!settings.projectId) {
+      setLocaleStatuses([]);
+      return;
+    }
+    const { token } = await getDesignToken();
+    const statuses = await fetchCanvaLocaleStatuses({
+      auth: await resolveAuth(),
+      designToken: token,
+    });
+    setLocaleStatuses(statuses.locales);
+    rememberDesign(statuses.designId);
+    return statuses;
+  };
+
+  const reloadProjectOptions = async () => {
+    setProjectsLoading(true);
+    try {
+      const session = await fetchCanvaSession(await resolveAuth());
+      setProjects(session.projects);
+      applySession(session);
+      if (!session.project) {
+        setLocaleStatuses([]);
+        return;
+      }
+      await refreshLocaleStatuses();
+    } catch (error) {
+      if (isReconnectError(error)) {
+        disconnect("Reconnect Hyperlocalise to continue.", "critical");
+        return;
+      }
+      showToast(error instanceof Error ? error.message : "Unable to reload projects.", "warn");
+    } finally {
+      setProjectsLoading(false);
+    }
+  };
+
+  const reloadLocaleOptions = async () => {
+    if (!settings.projectId) {
+      return;
+    }
+
+    setLocalesLoading(true);
+    try {
+      const session = await fetchCanvaSession(await resolveAuth());
+      applySession(session);
+      if (!session.project) {
+        setLocaleStatuses([]);
+        return;
+      }
+      await refreshLocaleStatuses();
+    } catch (error) {
+      if (isReconnectError(error)) {
+        disconnect("Reconnect Hyperlocalise to continue.", "critical");
+        return;
+      }
+      showToast(error instanceof Error ? error.message : "Unable to reload languages.", "warn");
+    } finally {
+      setLocalesLoading(false);
+    }
+  };
+
+  const handleProjectChange = (projectId: string) =>
+    runAction("bind", async () => {
+      const setStep = (label: string, value: number) => {
+        setBindProgress({ label, value });
+      };
+
+      try {
+        setStep("Connecting project...", 20);
+        const session = await bindCanvaProject({
+          auth: await resolveAuth(),
+          projectId,
+        });
+        setStep("Loading languages...", 55);
+        applySession(session);
+        if (!session.project) {
+          setLocaleStatuses([]);
+          setPickingProject(true);
+          return;
+        }
+        const { token } = await getDesignToken();
+        const statuses = await fetchCanvaLocaleStatuses({
+          auth: await resolveAuth(),
+          designToken: token,
+        });
+        setLocaleStatuses(statuses.locales);
+        rememberDesign(statuses.designId);
+        setStep("Almost ready...", 90);
+      } finally {
+        setBindProgress(null);
+      }
+    });
+
+  const pullSourcePagesForUpload = async () => {
+    const sourceLocale = selectedProject?.sourceLocale || settings.sourceLocale;
+    if (!sourceLocale) {
+      return [];
+    }
+    try {
+      const { token } = await getDesignToken();
+      const pulled = await pullCanvaLocalePages({
+        auth: await resolveAuth(),
+        designToken: token,
+        locale: sourceLocale,
+      });
+      return pulled.pages;
+    } catch (error) {
+      if (
+        error instanceof HyperlocaliseClientError &&
+        error.code === "canva_design_not_collected"
+      ) {
+        return [];
+      }
+      throw error;
+    }
+  };
+
+  const extractSelectedSourcePages = async () => {
+    const sourcePages = await pullSourcePagesForUpload();
+    const extracted = await extractDesignContent(selectedPageIndices, sourcePages);
+    if (extracted.segments.length === 0) {
+      throw new Error("Add text to the selected pages before uploading.");
+    }
+    return extracted;
+  };
+
+  const collectSegments = async (segments: ExtractedDesignContent["segments"]) => {
+    const [{ token }, metadata] = await Promise.all([getDesignToken(), getDesignMetadata()]);
+    return collectCanvaDesign({
+      auth: await resolveAuth(),
+      designToken: token,
+      designTitle: metadata.title,
+      segments,
     });
   };
 
-  const selectAllEditablePages = () => {
-    updateSettings({ selectedPageIndices: defaultSelectedPages(designPages) });
-  };
-
-  const clearPageSelection = () => {
-    updateSettings({ selectedPageIndices: [] });
-  };
-
-  const localizeDesignFlow = async () => {
-    setErrorMessage(null);
-    setStatusMessage(null);
-
-    try {
-      setWorkflowStep("extracting");
-      const extracted = await extractDesignContent(
-        selectedPageIndices,
-        settings.preserveFormatting,
-      );
-      setSegmentCount(extracted.segments.length);
-
-      if (extracted.segments.length === 0) {
-        throw new Error("Add text to the selected pages before localizing.");
+  const openUploadPreview = () =>
+    runAction("upload", async () => {
+      if (selectedPageIndices.length === 0) {
+        throw new Error("Select at least one editable page.");
       }
-
-      const { token } = await getDesignToken();
-
-      setWorkflowStep("uploading");
-      const started = await startLocalizeDesign({
-        connectionToken: settings.connectionToken.trim(),
-        projectId: settings.projectId.trim() || undefined,
-        sourceLocale: settings.sourceLocale.trim(),
-        targetLocales,
-        designToken: token,
-        segments: extracted.segments,
-        preserveFormatting: settings.preserveFormatting,
-      });
-
-      setWorkflowStep("translating");
-      const response = await pollLocalizeDesign({
-        connectionToken: settings.connectionToken.trim(),
-        jobId: started.jobId,
-      });
-
-      const localeToApply = selectedLocale || targetLocales[0] || "";
-      const translations = localeToApply ? response.translationsByLocale[localeToApply] : undefined;
-      if (!translations) {
-        throw new Error(`No translated content returned for ${localeToApply}.`);
+      if (
+        !selectedPagesShowSourceLocale(
+          settings.appliedLocaleByPage,
+          selectedPageIndices,
+          sourceLocale,
+        )
+      ) {
+        throw new Error(`Apply ${localeLabel(sourceLocale)} to the design before uploading.`);
       }
+      setUploadPreview(await extractSelectedSourcePages());
+    });
 
-      setWorkflowStep("applying");
-      await applyTranslationsToDesign(
-        translations,
-        selectedPageIndices,
-        settings.preserveFormatting,
-      );
-
-      setWorkflowStep("done");
-      setStatusMessage(
-        `Localized ${extracted.segments.length} text segments across ${selectedPageIndices.length} page(s) and synced ${localeToApply} back to your design.`,
-      );
-    } catch (error) {
-      setWorkflowStep("idle");
-      if (error instanceof HyperlocaliseClientError) {
-        setErrorMessage(error.message);
+  const confirmUpload = () =>
+    runAction("upload", async () => {
+      if (!uploadPreview) {
         return;
       }
+      const collected = await collectSegments(uploadPreview.segments);
+      setUploadPreview(null);
+      await refreshLocaleStatuses();
+      showToast(
+        `Uploaded ${collected.pages.length} page file${collected.pages.length === 1 ? "" : "s"}.`,
+      );
+    });
 
-      setErrorMessage(error instanceof Error ? error.message : "Localization failed.");
-    }
-  };
+  const handleApply = () =>
+    runAction("apply", async () => {
+      const setStep = (label: string, value: number) => {
+        setApplyProgress({ label, value });
+      };
+
+      const locale = settings.selectedLocale;
+      try {
+        if (!locale) {
+          throw new Error("Choose a language.");
+        }
+        setUploadPreview(null);
+        setStep("Loading translations from Hyperlocalise...", 10);
+        const { token } = await getDesignToken();
+        const pulled = await pullCanvaLocalePages({
+          auth: await resolveAuth(),
+          designToken: token,
+          locale,
+        });
+        const selected = new Set(selectedPageIndices);
+        const pages = pulled.pages.filter((page) => selected.has(page.pageIndex));
+        if (pages.length === 0) {
+          throw new Error("No translations to apply for the selected pages.");
+        }
+        setStep("Writing translations to selected pages...", 70);
+        const applied = await applyTranslationsToDesign(pages);
+        const outcome = applyOutcomeMessage(locale, pages.length, applied);
+        if (outcome.tone === "critical") {
+          throw new Error(outcome.message);
+        }
+        persistSettings((current) =>
+          persistAppliedLocale(current, locale, applied.appliedPageIndices),
+        );
+        setStep("Finishing up...", 95);
+        showToast(outcome.message);
+      } finally {
+        setApplyProgress(null);
+      }
+    });
+
+  const handleTranslate = () =>
+    runAction("translate", async () => {
+      const setStep = (label: string, value: number) => {
+        setTranslateProgress({ label, value });
+      };
+
+      try {
+        if (!settings.selectedLocale) {
+          throw new Error("Choose a language.");
+        }
+        if (settings.selectedLocale === selectedProject?.sourceLocale) {
+          throw new Error("Choose a target language to translate.");
+        }
+        if (selectedPageIndices.length === 0) {
+          throw new Error("Select at least one editable page.");
+        }
+
+        const { token } = await getDesignToken();
+        const auth = await resolveAuth();
+
+        let generated: { locale: string; projectId: string; jobIds: string[] };
+        if (!pagesUploaded) {
+          if (!canUploadSource) {
+            throw new Error(`Apply ${localeLabel(sourceLocale)} to the design before translating.`);
+          }
+          setStep("Uploading source text...", 6);
+          const extracted = await extractSelectedSourcePages();
+          const metadata = await getDesignMetadata();
+          setStep("Starting translation...", 12);
+          generated = await collectAndGenerateCanvaLocaleJobs({
+            auth,
+            designToken: token,
+            designTitle: metadata.title,
+            locale: settings.selectedLocale,
+            segments: extracted.segments,
+          });
+        } else {
+          setStep("Starting translation...", 12);
+          generated = await generateCanvaLocaleJob({
+            auth,
+            designToken: token,
+            locale: settings.selectedLocale,
+          });
+        }
+        persistSettings((current) => ({
+          ...current,
+          lastJobId: generated.jobIds[0] ?? current.lastJobId,
+        }));
+
+        setStep("Translating with AI...", 42);
+        await waitForCanvaJobs({
+          auth,
+          jobIds: generated.jobIds,
+          onProgress: (completed, total) => {
+            const jobSpan = 40;
+            const value = 42 + Math.round((completed / Math.max(total, 1)) * jobSpan);
+            setStep("Translating with AI...", Math.min(value, 82));
+          },
+        });
+
+        setStep("Applying to your design...", 88);
+        const pulled = await pullCanvaLocalePages({
+          auth,
+          designToken: token,
+          locale: settings.selectedLocale,
+        });
+        const selected = new Set(selectedPageIndices);
+        const pages = pulled.pages.filter((page) => selected.has(page.pageIndex));
+        if (pages.length === 0) {
+          throw new Error("No translations to apply.");
+        }
+        const applied = await applyTranslationsToDesign(pages);
+        const outcome = applyOutcomeMessage(settings.selectedLocale, pages.length, applied);
+        if (outcome.tone === "critical") {
+          throw new Error(outcome.message);
+        }
+
+        persistSettings((current) =>
+          persistAppliedLocale(current, settings.selectedLocale, applied.appliedPageIndices),
+        );
+        setStep("Finishing up...", 96);
+        try {
+          await refreshLocaleStatuses();
+        } catch {
+          // Jobs may already be running; a stale status panel must not fail a completed translate.
+        }
+        showToast(
+          `Translated ${localeLabel(settings.selectedLocale)} and applied to ${pages.length} page${pages.length === 1 ? "" : "s"}.${applyNotes(settings.selectedLocale, applied)}`,
+        );
+      } finally {
+        setTranslateProgress(null);
+      }
+    });
+
+  const showProjectScreen = connected && (pickingProject || !selectedProject);
+  const showTranslateScreen = connected && !showProjectScreen;
+
+  const toastMarkup = toast ? (
+    <div className={styles.toast}>
+      <Alert tone={toast.tone} onDismiss={() => setToast(null)}>
+        <Text>{toast.message}</Text>
+      </Alert>
+    </div>
+  ) : null;
 
   return (
-    <div className={styles.scrollContainer}>
-      <Rows spacing="2u">
-        <Rows spacing="1u">
-          <Title size="small">Hyperlocalise for Canva</Title>
-          <Text>
-            Upload selected pages from your design as a JSON translation file, run localization in
-            Hyperlocalise, then sync the translated text back into Canva.
-          </Text>
-        </Rows>
-
-        {pagesError ? (
-          <Alert tone="warn" title="Pages unavailable">
-            <Text>{pagesError}</Text>
-          </Alert>
-        ) : null}
-
-        {errorMessage ? (
-          <Alert tone="critical" title="Localization failed">
-            <Text>{errorMessage}</Text>
-          </Alert>
-        ) : null}
-
-        {statusMessage ? (
-          <Alert tone="positive" title="Design updated">
-            <Text>{statusMessage}</Text>
-          </Alert>
-        ) : null}
-
-        <Box padding="2u" className={styles.panel}>
-          <Rows spacing="1.5u">
-            <Rows spacing="0.5u">
-              <Title size="xsmall">Pages to localize</Title>
-              <Text size="small" tone="secondary">
-                Choose which pages to include in the upload and sync workflow.
-              </Text>
-            </Rows>
-
-            {pagesLoading ? (
-              <Text size="small" tone="secondary">
-                Loading pages from your design...
-              </Text>
-            ) : (
-              <Rows spacing="1u">
-                <Rows spacing="0.5u">
-                  <Text size="small">
-                    {selectedPageIndices.length} of {editablePages.length} editable pages selected
-                  </Text>
-                  <div className={styles.pageActions}>
-                    <LinkButton onClick={selectAllEditablePages}>Select all</LinkButton>
-                    <LinkButton onClick={clearPageSelection}>Clear</LinkButton>
-                  </div>
-                </Rows>
-
-                <CheckboxGroup
-                  value={selectedPageValues(selectedPageIndices)}
-                  onChange={(values) =>
-                    updateSettings({
-                      selectedPageIndices: parseSelectedPageValues(values),
-                    })
-                  }
-                  options={designPages.map((page) => ({
-                    value: String(page.index),
-                    label: page.label,
-                    description: pageDescription(page),
-                    disabled: !page.editable,
-                  }))}
+    <div className={styles.appShell}>
+      {showProjectScreen ? (
+        <div className={styles.body}>
+          <FormField
+            label="Project"
+            value={settings.projectId}
+            control={(props) => (
+              <div className={styles.pageFieldRow}>
+                <div className={styles.pageFieldSelect}>
+                  <Select
+                    {...props}
+                    stretch
+                    placeholder={
+                      busy === "bind"
+                        ? "Connecting..."
+                        : projectsLoading
+                          ? "Loading projects..."
+                          : "Select a project"
+                    }
+                    disabled={busy === "bind" || projectsLoading}
+                    options={projects.map((project) => ({
+                      value: project.id,
+                      label: project.name,
+                    }))}
+                    onChange={(value) => {
+                      void handleProjectChange(value);
+                    }}
+                  />
+                </div>
+                <Button
+                  variant="tertiary"
+                  size="small"
+                  icon={ReloadIcon}
+                  ariaLabel="Reload projects"
+                  tooltipLabel="Reload projects"
+                  onClick={() => void reloadProjectOptions()}
+                  loading={projectsLoading}
+                  disabled={projectsLoading || busy === "bind"}
                 />
-              </Rows>
+              </div>
             )}
-          </Rows>
-        </Box>
-
-        <Box padding="2u" className={styles.panel}>
-          <Rows spacing="1.5u">
-            <Rows spacing="0.5u">
-              <Title size="xsmall">Connection settings</Title>
+          />
+          {busy === "bind" && bindProgress ? (
+            <div className={styles.stepProgress}>
               <Text size="small" tone="secondary">
-                Paste the connection token from your Hyperlocalise workspace Canva integration.
+                {bindProgress.label}
               </Text>
-            </Rows>
-
-            <FormField
-              label="Connection token"
-              value={settings.connectionToken}
-              control={(props) => (
-                <TextInput
-                  {...props}
-                  placeholder="hl_canva_..."
-                  onChange={(value) => updateSettings({ connectionToken: value })}
-                />
+              <ProgressBar size="small" value={bindProgress.value} ariaLabel={bindProgress.label} />
+            </div>
+          ) : null}
+          <div className={styles.projectCta}>
+            {selectedProject ? (
+              <LinkButton onClick={() => setPickingProject(false)}>Cancel</LinkButton>
+            ) : null}
+            <LinkButton onClick={() => disconnect("Disconnected.")}>Switch Account</LinkButton>
+          </div>
+          {toastMarkup}
+        </div>
+      ) : showTranslateScreen && uploadPreview ? (
+        <>
+          <div className={styles.body}>
+            <Title size="small">Upload to Hyperlocalise</Title>
+            <Text size="small">
+              {uploadPreviewSummary(
+                uploadPreview.pageIndices.length,
+                uniqueUploadedTextCount(uploadPreview.segments),
               )}
-            />
-
-            <FormField
-              label="Project ID override"
-              description="Optional. Leave blank to use the project configured on the connection."
-              value={settings.projectId}
-              control={(props) => (
-                <TextInput
-                  {...props}
-                  placeholder="project_..."
-                  onChange={(value) => updateSettings({ projectId: value })}
-                />
-              )}
-            />
-
-            <FormField
-              label="Source locale"
-              value={settings.sourceLocale}
-              control={(props) => (
-                <Select
-                  {...props}
-                  options={LOCALE_OPTIONS}
-                  onChange={(value) => updateSettings({ sourceLocale: value })}
-                />
-              )}
-            />
-
-            <FormField
-              label="Target locales"
-              description="Comma-separated locale codes"
-              value={settings.targetLocales}
-              control={(props) => (
-                <TextInput
-                  {...props}
-                  placeholder="es, fr, de"
-                  onChange={(value) => updateSettings({ targetLocales: value })}
-                />
-              )}
-            />
-
-            <FormField
-              label="Apply locale"
-              value={selectedLocale}
-              control={(props) => (
-                <Select
-                  {...props}
-                  stretch
-                  disabled={targetLocales.length === 0}
-                  options={targetLocales.map((locale) => ({
-                    value: locale,
-                    label: locale,
-                  }))}
-                  onChange={setSelectedLocale}
-                />
-              )}
-            />
-
-            <FormField
-              label="Preserve inline formatting"
-              value={settings.preserveFormatting}
-              control={(props) => (
-                <Switch
-                  {...props}
-                  value={settings.preserveFormatting}
-                  onChange={(value) => updateSettings({ preserveFormatting: value })}
-                />
-              )}
-            />
-          </Rows>
-        </Box>
-
-        <Box padding="2u" className={styles.panel}>
-          <Rows spacing="1.5u">
-            <Rows spacing="0.5u">
-              <Title size="xsmall">Workflow</Title>
-              <Text size="small" tone="secondary">
-                Extract text from selected pages, upload a source file, translate, then write
-                results back to Canva.
-              </Text>
-            </Rows>
-
+              {selectedProject ? ` to ${selectedProject.name}` : ""}.
+            </Text>
+          </div>
+          <div className={styles.footer}>
             <Rows spacing="1u">
-              {WORKFLOW_STEPS.map((step) => {
-                const isComplete =
-                  workflowStep === "done" ||
-                  WORKFLOW_STEPS.findIndex((item) => item.id === workflowStep) >
-                    WORKFLOW_STEPS.findIndex((item) => item.id === step.id);
-                const isActive = workflowStep === step.id;
-
-                return (
-                  <div key={step.id} className={styles.workflowStep}>
-                    <Badge
-                      text={isComplete ? "Done" : isActive ? "Active" : "Pending"}
-                      tone={isComplete ? "positive" : isActive ? "info" : "contrast"}
-                    />
-                    <Text size="small">{step.label}</Text>
-                  </div>
-                );
-              })}
+              <Button
+                variant="primary"
+                stretch
+                onClick={confirmUpload}
+                loading={busy === "upload"}
+                disabled={busy != null}
+              >
+                Upload pages
+              </Button>
+              <Button
+                variant="secondary"
+                stretch
+                onClick={() => setUploadPreview(null)}
+                disabled={busy != null}
+              >
+                Cancel
+              </Button>
             </Rows>
-
-            {isBusy ? (
-              <Rows spacing="1u">
-                <ProgressBar value={workflowProgress(workflowStep)} />
+          </div>
+          {toastMarkup}
+        </>
+      ) : showTranslateScreen ? (
+        <>
+          <div className={styles.body}>
+            {selectedProject ? (
+              <div className={styles.projectCta}>
                 <Text size="small" tone="secondary">
-                  {activeStepLabel(workflowStep)}
-                  {segmentCount > 0 ? ` · ${segmentCount} segments` : ""}
-                  {selectedPageIndices.length > 0 ? ` · ${selectedPageIndices.length} pages` : ""}
+                  Project: {selectedProject.name}
                 </Text>
-              </Rows>
-            ) : (
+                <Text size="small" tone="secondary">
+                  ·
+                </Text>
+                <LinkButton onClick={() => setPickingProject(true)}>Change</LinkButton>
+                {selectedProjectWebUrl ? (
+                  <>
+                    <Text size="small" tone="secondary">
+                      ·
+                    </Text>
+                    <LinkButton
+                      onClick={() => {
+                        if (selectedProjectWebUrl) {
+                          void openExternalUrl(selectedProjectWebUrl);
+                        }
+                      }}
+                    >
+                      Edit project
+                    </LinkButton>
+                  </>
+                ) : null}
+                <Text size="small" tone="secondary">
+                  ·
+                </Text>
+                <LinkButton onClick={() => disconnect("Disconnected.")}>Switch Account</LinkButton>
+              </div>
+            ) : null}
+            <FormField
+              label="Language"
+              value={settings.selectedLocale}
+              control={(props) => (
+                <div className={styles.pageFieldRow}>
+                  <div className={styles.pageFieldSelect}>
+                    <Select
+                      {...props}
+                      stretch
+                      placeholder={localesLoading ? "Loading languages..." : "Select a language"}
+                      disabled={localesLoading || !selectedProject}
+                      options={localeOptions(selectedProject)}
+                      onChange={(value) => updateSettings({ selectedLocale: value })}
+                    />
+                  </div>
+                  <Button
+                    variant="tertiary"
+                    size="small"
+                    icon={ReloadIcon}
+                    ariaLabel="Reload languages"
+                    tooltipLabel="Reload languages"
+                    onClick={() => void reloadLocaleOptions()}
+                    loading={localesLoading}
+                    disabled={localesLoading || !selectedProject}
+                  />
+                </div>
+              )}
+            />
+            {selectedProject ? (
               <Text size="small" tone="secondary">
-                {selectedPageIndices.length > 0
-                  ? `${selectedPageIndices.length} page(s) selected for localization.`
-                  : "Select at least one editable page to continue."}
+                Original language: {localeLabel(selectedProject.sourceLocale)}
               </Text>
-            )}
-
-            <Button
-              variant="primary"
-              stretch
-              onClick={localizeDesignFlow}
-              disabled={!canLocalize}
-              loading={isBusy}
-            >
-              Localize and sync design
-            </Button>
-          </Rows>
-        </Box>
-      </Rows>
+            ) : null}
+            <hr className={styles.sectionRule} />
+            <FormField
+              label="Pages"
+              value={selectedPageValues(selectedPageIndices).join(",")}
+              control={(props) => (
+                <div className={styles.pageField}>
+                  <div className={styles.pageFieldRow}>
+                    <div className={styles.pageFieldSelect}>
+                      <Select
+                        {...props}
+                        type="multi"
+                        stretch
+                        placeholder={pagesLoading ? "Loading pages..." : "Select pages"}
+                        disabled={pagesLoading}
+                        value={selectedPageValues(selectedPageIndices)}
+                        options={designPages.map((page) => ({
+                          value: String(page.index),
+                          label: page.label,
+                          disabled: !page.editable,
+                        }))}
+                        onChange={(values) =>
+                          updateSettings({
+                            selectedPageIndices: parseSelectedPageValues(values),
+                          })
+                        }
+                      />
+                    </div>
+                    <Button
+                      variant="tertiary"
+                      size="small"
+                      icon={ReloadIcon}
+                      ariaLabel="Reload pages"
+                      tooltipLabel="Reload pages"
+                      onClick={() => setPagesReloadKey((current) => current + 1)}
+                      loading={pagesLoading}
+                      disabled={pagesLoading}
+                    />
+                  </div>
+                  <div className={styles.pageMenuActions}>
+                    <LinkButton
+                      onClick={() =>
+                        updateSettings({
+                          selectedPageIndices: defaultSelectedPages(designPages),
+                        })
+                      }
+                      disabled={
+                        pagesLoading ||
+                        editablePages.length === 0 ||
+                        selectedPageIndices.length === editablePages.length
+                      }
+                    >
+                      Select all
+                    </LinkButton>
+                    <LinkButton
+                      onClick={() => updateSettings({ selectedPageIndices: [] })}
+                      disabled={pagesLoading || selectedPageIndices.length === 0}
+                    >
+                      Clear all
+                    </LinkButton>
+                  </div>
+                </div>
+              )}
+            />
+            <div className={styles.stepActions}>
+              <Button
+                variant="secondary"
+                stretch
+                onClick={openUploadPreview}
+                disabled={!canUpload}
+                loading={busy === "upload"}
+                tooltipLabel={uploadTooltip}
+              >
+                Upload
+              </Button>
+              <Button
+                // Apply is the main action while AI translation is hidden.
+                variant={FEATURE_FLAGS.aiTranslation ? "secondary" : "primary"}
+                stretch
+                onClick={handleApply}
+                disabled={applyButtonDisabled}
+                loading={applyButtonLoading}
+                tooltipLabel={applyTooltip}
+              >
+                Apply
+              </Button>
+            </div>
+            {pagesNeedReupload.length > 0 ? (
+              <Text size="small" tone="secondary">
+                Upload {formatPageList(pagesNeedReupload)} again to use Apply.
+              </Text>
+            ) : null}
+            {busy === "apply" && applyProgress ? (
+              <div className={styles.stepProgress}>
+                <Text size="small" tone="secondary">
+                  {applyProgress.label}
+                </Text>
+                <ProgressBar
+                  size="small"
+                  value={applyProgress.value}
+                  ariaLabel={applyProgress.label}
+                />
+              </div>
+            ) : null}
+            {toastMarkup}
+          </div>
+          {FEATURE_FLAGS.aiTranslation ? (
+            <div className={styles.footer}>
+              <Rows spacing="1u">
+                {busy === "translate" && translateProgress ? (
+                  <div className={styles.stepProgress}>
+                    <Text size="small" tone="secondary">
+                      {translateProgress.label}
+                    </Text>
+                    <ProgressBar
+                      size="small"
+                      value={translateProgress.value}
+                      ariaLabel={translateProgress.label}
+                    />
+                  </div>
+                ) : null}
+                <Button
+                  variant="primary"
+                  stretch
+                  icon={RestrictedMagicGradientIcon}
+                  onClick={handleTranslate}
+                  disabled={!canTranslate}
+                  loading={busy === "translate"}
+                  tooltipLabel={translateTooltip}
+                >
+                  Translate
+                </Button>
+              </Rows>
+            </div>
+          ) : null}
+        </>
+      ) : (
+        <div className={styles.body}>
+          <Text>Connect your Hyperlocalise account to translate your Canva designs.</Text>
+          <Button
+            variant="primary"
+            stretch
+            onClick={handleConnectOauth}
+            loading={busy === "connect"}
+            disabled={busy != null}
+          >
+            Connect Hyperlocalise
+          </Button>
+          {toastMarkup}
+        </div>
+      )}
     </div>
   );
 };

@@ -12,744 +12,355 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { useEffect, useState } from "react";
+import { needsLargerText } from "@/lib/i18n/content-language";
+import { useCallback, useLayoutEffect, useState, type CSSProperties } from "react";
 import { observer } from "mobx-react-lite";
-import { FormattedMessage } from "react-intl";
+import { FormattedMessage, useIntl } from "react-intl";
 
+import { Rows } from "@/components/ui/layout/rows";
+import { Box } from "@/components/ui/layout/box";
+import { Text } from "@/components/ui/typography";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/primitives/cn";
 
-import { ContentEditorEditorPanel } from "@/components/content-editor/editor/content-editor-editor-panel";
-import { ContentEditorFileViewPanel } from "@/components/content-editor/file-view/content-editor-file-view-panel";
-import { ContentEditorIntelligencePanel } from "@/components/content-editor/intelligence/content-editor-intelligence-panel";
-import { resolveCatLinkedIssueTranslationKeyId } from "@/components/content-editor/issues/content-editor-linked-issue-translation-key";
 import { ContentEditorEditorIssuesSection } from "@/components/content-editor/issues/content-editor-editor-issues-section";
-import { ContentEditorQueuePanel } from "@/components/content-editor/queue/content-editor-queue-panel";
-import { ContentEditorSegmentKeyMeta } from "@/components/content-editor/segment/content-editor-segment-key-meta";
-import { ContentEditorSideBySidePanel } from "@/components/content-editor/side-by-side/content-editor-side-by-side-panel";
+import { ContentEditorSegmentKeyMeta } from "@/packages/strings/describing-strings/string-key";
+import { contentEditorWorkspaceSkeletonMessages } from "@/packages/content-editor/arranging-panels/panel-skeletons.messages";
 import type { ContentEditorWorkspaceViewProps } from "@/components/content-editor/shared/dependencies";
+import type { ContentEditorSegment } from "@/packages/strings/describing-strings/string-types";
 import { contentEditorWorkspaceMessages } from "@/components/content-editor/shared/content-editor.messages";
 
-import { resolveCatFileViewCapabilities } from "./content-editor-file-view-capabilities";
-import { ContentEditorPanelErrorBoundary } from "./content-editor-panel-error-boundary";
+import {
+  ContentEditorCompactToolSheet,
+  ContentEditorCompactTools,
+} from "./content-editor-compact-tools";
 import { useContentEditorWorkspace } from "./content-editor-workspace-context";
+import { ContentEditorWorkspaceTmMatchShortcuts } from "./content-editor-workspace-tm-match-shortcuts";
 import { contentEditorWorkspaceViewMessages } from "./content-editor-workspace.messages";
-import { ContentEditorComfortableResizableLayout } from "./content-editor-workspace-resizable-layout";
-import { resolveSegmentIntelligenceForDisplay } from "./store/content-editor-workspace-store-utils";
+import { ShowSpacesProvider } from "@/packages/strings/showing-messages/hidden-character-marks";
+import { ContentEditorWorkspaceHost } from "./content-editor-workspace-host";
+import { ContentEditorCompactWorkspaceSkeleton } from "@/packages/content-editor/arranging-panels/panel-skeletons";
+import type { ContentEditorCompactPanel } from "@/packages/content-editor/arranging-panels/visible-panels";
+import {
+  CONTENT_EDITOR_COMPACT_LAYOUT,
+  CONTENT_EDITOR_FILE_LAYOUT,
+} from "@/packages/content-editor/arranging-panels/fixed-layouts";
+import { ContentEditorLayoutPane } from "./views/content-editor-view-outlet";
+import {
+  selectDetailsSegment,
+  selectEditorNavigation,
+  selectIssueStringLink,
+  selectWorkspacePermissions,
+} from "./views/content-editor-workspace-view-model";
 
 const COMPACT_WORKSPACE_QUERY = "(max-width: 1023px)";
-
-type ContentEditorWorkspacePanel = "edit" | "queue" | "ai";
+/** Narrower than this, in rem, the docked panels don't fit and the workspace uses its tabs. */
+const DOCKED_WORKSPACE_MIN_WIDTH_REM = 41;
 
 function useIsCompactWorkspace() {
-  const [isCompact, setIsCompact] = useState(
-    () => typeof window !== "undefined" && window.matchMedia(COMPACT_WORKSPACE_QUERY).matches,
-  );
-
-  useEffect(() => {
+  const [isCompact, setIsCompact] = useState(false);
+  const [element, setElement] = useState<HTMLDivElement | null>(null);
+  const workspaceRef = useCallback((node: HTMLDivElement | null) => setElement(node), []);
+  useLayoutEffect(() => {
     const mediaQuery = window.matchMedia(COMPACT_WORKSPACE_QUERY);
-    const sync = () => setIsCompact(mediaQuery.matches);
-
+    const sync = () => {
+      const rootRem = Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+      const minimumWidth = DOCKED_WORKSPACE_MIN_WIDTH_REM * rootRem;
+      const width = element?.getBoundingClientRect().width ?? 0;
+      setIsCompact(mediaQuery.matches || (width > 0 && width < minimumWidth));
+    };
     sync();
+    const resizeObserver = new ResizeObserver(sync);
+    if (element) resizeObserver.observe(element);
     mediaQuery.addEventListener("change", sync);
     return () => {
+      resizeObserver.disconnect();
       mediaQuery.removeEventListener("change", sync);
     };
-  }, []);
-
-  return isCompact;
+  }, [element]);
+  return { isCompact, workspaceRef };
 }
 
+/** `globals.css` multiplies the size of sources and translations by this. */
+function contentEditorTextSizeStyle(textSize: number) {
+  return { "--editor-text-scale": textSize / 100 } as CSSProperties;
+}
+
+/** Keep the same panel geometry while the project and then the file load. */
+export const ContentEditorWorkspaceSkeleton = observer(function ContentEditorWorkspaceSkeleton() {
+  const intl = useIntl();
+  const { isCompact, workspaceRef } = useIsCompactWorkspace();
+  const { ui } = useContentEditorWorkspace();
+  return (
+    <Box
+      role="status"
+      ref={workspaceRef}
+      display="flex"
+      height="full"
+      minHeight="0"
+      minWidth="0"
+      flexDirection="column"
+      overflow="hidden"
+      background="canvas"
+      aria-busy="true"
+      aria-label={intl.formatMessage(contentEditorWorkspaceSkeletonMessages.loadingWorkspace)}
+      data-density={ui.density}
+    >
+      {isCompact ? (
+        <ContentEditorCompactWorkspaceSkeleton />
+      ) : (
+        <ContentEditorWorkspaceHost loading />
+      )}
+    </Box>
+  );
+});
+
+/**
+ * Lays out the workspace's views for its width: docked panels when wide, tabs when narrow.
+ * The views read what they show from the workspace stores; this component only syncs the
+ * page's inputs into them and decides which views go where.
+ */
 export const ContentEditorWorkspaceView = observer(function ContentEditorWorkspaceView({
-  shell,
-  queueSegments,
-  selectedSegment,
-  dependencies,
-  isValidating: _isValidating = false,
-  isApproving = false,
-  isSavingDraft = false,
-  isPostingComment = false,
-  isResolvingComment = false,
-  resolvingCommentId = null,
-  commentPostError,
-  isLookingUpContext = false,
-  isConcordanceLoading = false,
-  isVisualContextLoading = false,
-  isAiSuggestionLoading = false,
-  isFormatChecksLoading = false,
-  canLookupContext = false,
-  canUseAiRecommendation = false,
-  showAgentContext = false,
-  showVisualContext = false,
-  revealedAgentContextSegmentIds,
-  dirtySegmentIds,
   className,
-  queueSearch,
-  isQueueFetchingPage = false,
-  isQueueLoading = false,
-  isCommentsLoading = false,
-  isSegmentTargetLoading = false,
-  isImageBusy = false,
-  isMaxLengthSaving = false,
-  queuePagination = null,
-  hasMoreQueue = false,
-  onLoadMoreQueue,
-  queueFilter,
-  checkedSegmentIds,
-  onToggleSegmentChecked,
-  buildSegmentShareUrl,
-  onIntelligencePanelVisible,
-  organizationSlug,
-  projectId,
-  nativeIssuesEnabled = false,
-  onReloadConcordance,
+  ...inputs
 }: ContentEditorWorkspaceViewProps) {
   const store = useContentEditorWorkspace();
-  const viewMode = store.ui.viewMode;
-  const intelligenceSegmentId = store.intelligenceSegmentId;
-  const intelligenceSegment = store.intelligenceSegmentView ?? null;
-  const loadingSegmentIds = store.loadingSegmentIds;
-  const isIntelligenceCommentsLoading = store.isIntelligenceCommentsLoading;
-  const navigationSegments = queueSegments;
-  const selectedSegmentIndex = selectedSegment
-    ? navigationSegments.findIndex(
-        (segment) =>
-          segment.id === shell.selectedSegmentId || segment.key === shell.selectedSegmentId,
-      )
-    : -1;
-  const isCompact = useIsCompactWorkspace();
-  const [activePanel, setActivePanel] = useState<ContentEditorWorkspacePanel>("edit");
-  const isSideBySideDesktop = viewMode === "side-by-side" && !isCompact;
-  const isFileView = viewMode === "file";
-  const selectedSegmentIdForIntelligence = intelligenceSegmentId;
-  const [isIssuePanelOpen, setIsIssuePanelOpen] = useState(false);
-  const isIntelligencePanelVisible = Boolean(
-    selectedSegmentIdForIntelligence &&
-    (!isCompact || activePanel === "ai") &&
-    !isSideBySideDesktop,
+  const views = store.viewInputs;
+  // The loading panels already observe the store. Publish inputs before paint, outside render.
+  useLayoutEffect(() => {
+    views.showCompactPanel("edit");
+  }, [views]);
+  useLayoutEffect(() => {
+    views.sync(inputs);
+  });
+
+  const { selectedSegment } = inputs;
+  const density = store.ui.density;
+  const oneLine = store.ui.oneLine ? "true" : undefined;
+  const textSizeStyle = contentEditorTextSizeStyle(store.ui.textSize);
+  const { isCompact, workspaceRef } = useIsCompactWorkspace();
+  useLayoutEffect(() => {
+    views.setCompact(isCompact);
+  }, [views, isCompact]);
+  const activePanel = views.compactPanel;
+
+  // Wide workspaces always dock their panels; the narrow one keeps its tabs, or shows the
+  // file preview for the files whose docked layout centres on it.
+  const isDocked = !isCompact;
+  const showsFilePane = store.compactShowsFilePane;
+
+  const showTranslationViewSkeleton = store.ui.translationViewLoading;
+  const workspaceClassName = cn(
+    "flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-background",
+    className,
   );
 
-  useEffect(() => {
-    if (!selectedSegmentIdForIntelligence) {
-      return;
-    }
-
-    if (!isIntelligencePanelVisible && !isSideBySideDesktop) {
-      return;
-    }
-
-    onIntelligencePanelVisible?.(selectedSegmentIdForIntelligence);
-  }, [
-    isIntelligencePanelVisible,
-    isSideBySideDesktop,
-    onIntelligencePanelVisible,
-    selectedSegmentIdForIntelligence,
-  ]);
-
-  if (!selectedSegment && isQueueLoading) {
-    return (
-      <div
-        className={cn(
-          "flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-background",
-          className,
-        )}
-      >
-        <ContentEditorPanelErrorBoundary scope="queue" resetKeys={[queueSearch, queueFilter]}>
-          <ContentEditorQueuePanel
-            segments={[]}
-            selectedSegmentId=""
-            onSelectSegment={() => undefined}
-            search={queueSearch}
-            queueFilter={queueFilter}
-            showSelection={store.selectionMode}
-            isFetchingPage={isQueueFetchingPage}
-            isQueueLoading
-            pagination={queuePagination}
-            hasMoreQueue={hasMoreQueue}
-            onLoadMoreQueue={onLoadMoreQueue}
-          />
-        </ContentEditorPanelErrorBoundary>
-      </div>
-    );
+  if (!views.isReady) {
+    return <div ref={workspaceRef} className={workspaceClassName} />;
   }
+
+  const queuePane = <ContentEditorLayoutPane views={CONTENT_EDITOR_COMPACT_LAYOUT.panes.queue} />;
 
   if (!selectedSegment) {
     return (
       <div
-        className={cn(
-          "flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-background",
-          className,
-        )}
+        ref={workspaceRef}
+        data-density={density}
+        style={textSizeStyle}
+        data-one-line={oneLine}
+        className={workspaceClassName}
       >
-        <ContentEditorPanelErrorBoundary scope="queue" resetKeys={[queueSearch, queueFilter]}>
-          <ContentEditorQueuePanel
-            segments={queueSegments}
-            selectedSegmentId=""
-            onSelectSegment={dependencies.navigation.onSelectSegment}
-            search={queueSearch}
-            queueFilter={queueFilter}
-            checkedSegmentIds={checkedSegmentIds}
-            onToggleSegmentChecked={onToggleSegmentChecked}
-            showSelection={store.selectionMode}
-            isFetchingPage={isQueueFetchingPage}
-            isQueueLoading={isQueueLoading}
-            pagination={queuePagination}
-            hasMoreQueue={hasMoreQueue}
-            onLoadMoreQueue={onLoadMoreQueue}
-          />
-        </ContentEditorPanelErrorBoundary>
+        {showTranslationViewSkeleton ? (
+          isCompact ? (
+            <ContentEditorCompactWorkspaceSkeleton />
+          ) : (
+            <ContentEditorWorkspaceHost loading />
+          )
+        ) : (
+          queuePane
+        )}
       </div>
     );
   }
 
-  const editorSegment = selectedSegment;
-
-  const segmentPosition =
-    editorSegment.index ??
-    (queuePagination
-      ? queuePagination.offset + (selectedSegmentIndex >= 0 ? selectedSegmentIndex + 1 : 1)
-      : selectedSegmentIndex >= 0
-        ? selectedSegmentIndex + 1
-        : 1);
-  const totalSegments = hasMoreQueue
-    ? null
-    : (queuePagination?.totalCount ?? navigationSegments.length);
-  const hasPreviousSegment = segmentPosition > 1;
-  const hasNextSegment =
-    hasMoreQueue ||
-    (totalSegments != null
-      ? segmentPosition < totalSegments
-      : selectedSegmentIndex < navigationSegments.length - 1);
-  const { navigation, editing, review } = dependencies;
-  const selectedSegmentIntelligence = resolveSegmentIntelligenceForDisplay(
-    {
-      intelligence: shell.intelligence,
-      segmentIntelligence: shell.segmentIntelligence,
-    },
-    editorSegment.id,
+  const editorPane = <ContentEditorLayoutPane views={CONTENT_EDITOR_COMPACT_LAYOUT.panes.editor} />;
+  const detailsPane = (
+    <ContentEditorLayoutPane views={CONTENT_EDITOR_COMPACT_LAYOUT.panes.intelligence} />
   );
-  const selectedSegmentFormatChecks =
-    shell.segmentFormatChecks?.[editorSegment.id] ?? shell.formatChecks;
-  const aiRecommendationError = selectedSegmentFormatChecks.find(
-    (check) => check.id === `ai-recommendation-failed-${editorSegment.id}`,
-  )?.message;
-  const isEditorBusy = isApproving || isSavingDraft;
-  const canApprove = shell.fileContext.canEditTranslations !== false;
-  const canAddComment = shell.fileContext.canAddComments === true;
-  const isTargetDirty = dirtySegmentIds?.has(editorSegment.id) ?? false;
-  const segmentShareUrl = buildSegmentShareUrl?.(editorSegment) ?? null;
-  const intelligenceSegmentIntelligence = intelligenceSegment
-    ? resolveSegmentIntelligenceForDisplay(
-        {
-          intelligence: shell.intelligence,
-          segmentIntelligence: shell.segmentIntelligence,
-        },
-        intelligenceSegment.id,
-      )
-    : null;
-  const supportsIssueComments = shell.fileContext.providerKind === "crowdin" && canAddComment;
-  const isNativeProject = shell.fileContext.providerKind === null;
-  const showNativeIssues = nativeIssuesEnabled && isNativeProject;
-  const issueTargetLocale = showNativeIssues ? shell.fileContext.targetLocale : null;
-  const editorTranslationKeyId = showNativeIssues
-    ? resolveCatLinkedIssueTranslationKeyId({
-        isNativeProject: true,
-        segmentId: editorSegment.id,
-        contentKind: editorSegment.contentKind,
-      })
-    : null;
-  const editorIssueStringLink =
-    showNativeIssues && editorTranslationKeyId
-      ? {
-          segmentId: editorSegment.id,
-          sourcePath: editorSegment.sourcePath ?? shell.fileContext.sourcePath,
-          targetLocale: shell.fileContext.targetLocale,
-          translationKeyId: editorTranslationKeyId,
-          defaultTitle: editorSegment.sourceText,
-        }
-      : null;
-  const intelligenceTranslationKeyId =
-    showNativeIssues && intelligenceSegment
-      ? resolveCatLinkedIssueTranslationKeyId({
-          isNativeProject: true,
-          segmentId: intelligenceSegment.id,
-          contentKind: intelligenceSegment.contentKind,
-        })
-      : null;
-  const intelligenceIssueStringLink =
-    showNativeIssues && intelligenceSegment && intelligenceTranslationKeyId
-      ? {
-          segmentId: intelligenceSegment.id,
-          sourcePath: intelligenceSegment.sourcePath ?? shell.fileContext.sourcePath,
-          targetLocale: shell.fileContext.targetLocale,
-          translationKeyId: intelligenceTranslationKeyId,
-          defaultTitle: intelligenceSegment.sourceText,
-        }
-      : null;
-  const issueSegment = isSideBySideDesktop ? intelligenceSegment : editorSegment;
-  const issueTranslationKeyId = isSideBySideDesktop
-    ? intelligenceTranslationKeyId
-    : editorTranslationKeyId;
-  const issueStringLink = isSideBySideDesktop ? intelligenceIssueStringLink : editorIssueStringLink;
-
-  function renderSideBySidePanel() {
-    if (!selectedSegment) {
-      return null;
-    }
-
-    return (
-      <ContentEditorPanelErrorBoundary
-        scope="editor"
-        resetKeys={[viewMode, queueSearch, queueFilter, editorSegment.id]}
-      >
-        <ContentEditorSideBySidePanel
-          segments={queueSegments}
-          focusedSegmentId={editorSegment.id}
-          intelligenceSegment={intelligenceSegment}
-          intelligence={intelligenceSegmentIntelligence}
-          dirtySegmentIds={dirtySegmentIds}
-          loadingSegmentIds={loadingSegmentIds}
-          canEditTranslations={canApprove}
-          canAddComment={canAddComment}
-          supportsIssueComments={supportsIssueComments}
-          isCommentsLoading={isIntelligenceCommentsLoading}
-          isPostingComment={isPostingComment}
-          isResolvingComment={isResolvingComment}
-          resolvingCommentId={resolvingCommentId}
-          commentPostError={commentPostError}
-          isLookingUpContext={isLookingUpContext}
-          isApproving={isApproving}
-          isSavingDraft={isSavingDraft}
-          isAiSuggestionLoading={isAiSuggestionLoading}
-          isFormatChecksLoading={isFormatChecksLoading}
-          isImageBusy={isImageBusy}
-          canUseAiRecommendation={canUseAiRecommendation}
-          focusedIntelligence={selectedSegmentIntelligence}
-          aiRecommendationError={aiRecommendationError}
-          formatChecks={selectedSegmentFormatChecks}
-          segmentFormatChecks={shell.segmentFormatChecks}
-          formatCheckLoadingSegmentIds={store.formatCheckLoadingSegmentIds}
-          isConcordanceLoading={isConcordanceLoading}
-          isVisualContextLoading={isVisualContextLoading}
-          showAgentContext={
-            revealedAgentContextSegmentIds?.has(intelligenceSegmentId) ?? showAgentContext
-          }
-          showVisualContext={showVisualContext}
-          canLookupFreshContext={canLookupContext}
-          search={queueSearch}
-          queueFilter={queueFilter}
-          isFetchingPage={isQueueFetchingPage}
-          isQueueLoading={isQueueLoading}
-          pagination={queuePagination}
-          hasMoreQueue={hasMoreQueue}
-          onLoadMoreQueue={onLoadMoreQueue}
-          onFocusSegment={dependencies.navigation.onSelectSegment}
-          onTargetChange={(segmentId, value) => editing.onTargetChange(segmentId, value)}
-          onApprove={(segmentId) => {
-            const targetText = store.getSegmentView(segmentId)?.targetText;
-            if (targetText === undefined) {
-              return;
-            }
-            void review.onApprove(segmentId, targetText);
-          }}
-          onSaveDraft={
-            review.onSaveDraft
-              ? (segmentId) => {
-                  const targetText = store.getSegmentView(segmentId)?.targetText;
-                  if (targetText === undefined) {
-                    return;
-                  }
-                  void review.onSaveDraft?.(segmentId, targetText);
-                }
-              : undefined
-          }
-          onAddToIssueSheet={
-            review.onAddToIssueSheet
-              ? (segmentId) => void review.onAddToIssueSheet?.(segmentId)
-              : undefined
-          }
-          onUseAiSuggestion={(segmentId) => editing.onUseAiSuggestion(segmentId)}
-          onGenerateAiRecommendation={
-            canUseAiRecommendation
-              ? (segmentId) => void review.onReviewWithAi(segmentId)
-              : undefined
-          }
-          onTreatAsImage={
-            editing.onTreatAsImage
-              ? (segmentId, treatAsImage) => void editing.onTreatAsImage?.(segmentId, treatAsImage)
-              : undefined
-          }
-          onTreatAsVideo={
-            editing.onTreatAsVideo
-              ? (segmentId, treatAsVideo) => void editing.onTreatAsVideo?.(segmentId, treatAsVideo)
-              : undefined
-          }
-          onRegenerateImage={
-            editing.onRegenerateImage
-              ? (segmentId) => void editing.onRegenerateImage?.(segmentId)
-              : undefined
-          }
-          onUploadImage={
-            editing.onUploadImage
-              ? (segmentId, file) => void editing.onUploadImage?.(segmentId, file)
-              : undefined
-          }
-          onAskQuestion={
-            intelligenceSegment ? () => review.onAskQuestion(intelligenceSegment.id) : undefined
-          }
-          onRefreshContext={() =>
-            intelligenceSegment
-              ? review.onAskQuestion(intelligenceSegment.id, { forceRefresh: true })
-              : undefined
-          }
-          onUseTmMatch={(segmentId, match) => editing.onUseTmMatch(segmentId, match)}
-          onAddComment={
-            review.onAddComment
-              ? (segmentId, input) => review.onAddComment?.(segmentId, input)
-              : undefined
-          }
-          onResolveComment={
-            review.onResolveComment
-              ? (segmentId, commentId) => review.onResolveComment?.(segmentId, commentId)
-              : undefined
-          }
-          showMaxLengthEditor={isNativeProject}
-          isMaxLengthSaving={isMaxLengthSaving}
-          onSetMaxLength={
-            editing.onSetMaxLength
-              ? (maxLength) => editing.onSetMaxLength!(intelligenceSegmentId, maxLength)
-              : undefined
-          }
-          primaryActionLabel={shell.primaryActionLabel}
-          segmentShareUrl={segmentShareUrl}
-          organizationSlug={organizationSlug}
-          projectId={projectId}
-          onGlossaryTermAdded={
-            intelligenceSegment ? () => onReloadConcordance?.(intelligenceSegment.id) : undefined
-          }
-        />
-      </ContentEditorPanelErrorBoundary>
-    );
-  }
-
-  function renderFileViewPanel() {
-    const capabilities = resolveCatFileViewCapabilities({
-      sourcePath: editorSegment.sourcePath ?? shell.fileContext.sourcePath,
-      contentKind: editorSegment.contentKind,
-    });
-
-    return (
-      <ContentEditorPanelErrorBoundary scope="editor" resetKeys={[viewMode, editorSegment.id]}>
-        <ContentEditorFileViewPanel
-          segment={editorSegment}
-          viewerId={capabilities.viewerId}
-          filename={shell.fileContext.filename}
-          canEdit={canApprove && !editorSegment.isLocked}
-          canApprove={canApprove && !editorSegment.isLocked}
-          isApproving={isApproving}
-          isImageBusy={isImageBusy}
-          isSegmentTargetLoading={isSegmentTargetLoading}
-          primaryActionLabel={shell.primaryActionLabel}
-          hasPreviousSegment={hasPreviousSegment}
-          hasNextSegment={hasNextSegment}
-          onPrevious={navigation.onPreviousSegment}
-          onNext={navigation.onNextSegment}
-          onApprove={() => void review.onApprove(editorSegment.id, editorSegment.targetText)}
-          onUpload={
-            editing.onUploadImage
-              ? (file) => void editing.onUploadImage?.(editorSegment.id, file)
-              : undefined
-          }
-          onRegenerate={
-            (capabilities.viewerId === "image" || capabilities.viewerId === "video") &&
-            editing.onRegenerateImage
-              ? () => void editing.onRegenerateImage?.(editorSegment.id)
-              : undefined
-          }
-        />
-      </ContentEditorPanelErrorBoundary>
-    );
-  }
-
-  function renderEditorPanel() {
-    if (isFileView) {
-      return renderFileViewPanel();
-    }
-
-    return (
-      <ContentEditorPanelErrorBoundary scope="editor" resetKeys={[editorSegment.id]}>
-        <ContentEditorEditorPanel
-          segment={editorSegment}
-          segmentPosition={segmentPosition}
-          totalSegments={totalSegments ?? navigationSegments.length}
-          formatChecks={selectedSegmentFormatChecks}
-          intelligence={selectedSegmentIntelligence}
-          isEditorBusy={isEditorBusy}
-          isApproving={isApproving}
-          isSavingDraft={isSavingDraft}
-          isLookingUpContext={isLookingUpContext}
-          isAiSuggestionLoading={isAiSuggestionLoading}
-          isFormatChecksLoading={isFormatChecksLoading}
-          isCommentsLoading={isCommentsLoading}
-          isSegmentTargetLoading={isSegmentTargetLoading}
-          isImageBusy={isImageBusy}
-          isPostingComment={isPostingComment}
-          isResolvingComment={isResolvingComment}
-          resolvingCommentId={resolvingCommentId}
-          commentPostError={commentPostError}
-          providerKind={shell.fileContext.providerKind ?? null}
-          canApprove={canApprove}
-          canAddComment={canAddComment}
-          canEditTranslations={canApprove}
-          isTargetDirty={isTargetDirty}
-          canLookupContext={canLookupContext}
-          canUseAiRecommendation={canUseAiRecommendation}
-          segmentShareUrl={segmentShareUrl}
-          onTargetChange={(value) => editing.onTargetChange(editorSegment.id, value)}
-          onCopySource={() => editing.onTargetChange(editorSegment.id, editorSegment.sourceText)}
-          onClearTarget={() => editing.onTargetChange(editorSegment.id, "")}
-          onUseAiSuggestion={() => editing.onUseAiSuggestion(editorSegment.id)}
-          onApprove={() => void review.onApprove(editorSegment.id, editorSegment.targetText)}
-          onSaveDraft={
-            review.onSaveDraft
-              ? () => void review.onSaveDraft?.(editorSegment.id, editorSegment.targetText)
-              : undefined
-          }
-          onAddComment={
-            review.onAddComment
-              ? (input) => review.onAddComment?.(editorSegment.id, input)
-              : undefined
-          }
-          onAddToIssueSheet={
-            review.onAddToIssueSheet
-              ? () => void review.onAddToIssueSheet?.(editorSegment.id)
-              : undefined
-          }
-          onResolveComment={
-            review.onResolveComment
-              ? (commentId) => review.onResolveComment?.(editorSegment.id, commentId)
-              : undefined
-          }
-          primaryActionLabel={shell.primaryActionLabel}
-          onAskQuestion={() => review.onAskQuestion(editorSegment.id)}
-          onGenerateAiRecommendation={
-            canUseAiRecommendation ? () => void review.onReviewWithAi(editorSegment.id) : undefined
-          }
-          onTreatAsImage={
-            editing.onTreatAsImage
-              ? (treatAsImage) => void editing.onTreatAsImage?.(editorSegment.id, treatAsImage)
-              : undefined
-          }
-          onTreatAsVideo={
-            editing.onTreatAsVideo
-              ? (treatAsVideo) => void editing.onTreatAsVideo?.(editorSegment.id, treatAsVideo)
-              : undefined
-          }
-          onRegenerateImage={
-            editing.onRegenerateImage
-              ? () => void editing.onRegenerateImage?.(editorSegment.id)
-              : undefined
-          }
-          onUploadImage={
-            editing.onUploadImage
-              ? (file) => void editing.onUploadImage?.(editorSegment.id, file)
-              : undefined
-          }
-          onToggleLocked={
-            review.onSetLocked
-              ? () => void review.onSetLocked?.([editorSegment.id], !editorSegment.isLocked)
-              : undefined
-          }
-          aiRecommendationError={aiRecommendationError}
-          onPrevious={navigation.onPreviousSegment}
-          onNext={navigation.onNextSegment}
-          hasPreviousSegment={hasPreviousSegment}
-          hasNextSegment={hasNextSegment}
-        />
-      </ContentEditorPanelErrorBoundary>
-    );
-  }
-
-  function renderQueuePanel() {
-    return (
-      <ContentEditorPanelErrorBoundary
-        scope="queue"
-        resetKeys={[queueSegments.length, editorSegment.id, queueSearch, queueFilter]}
-      >
-        <ContentEditorQueuePanel
-          segments={queueSegments}
-          selectedSegmentId={editorSegment.id}
-          dirtySegmentIds={dirtySegmentIds}
-          onSelectSegment={(segmentId) => {
-            navigation.onSelectSegment(segmentId);
-            if (isCompact) {
-              setActivePanel("edit");
-            }
-          }}
-          search={queueSearch}
-          queueFilter={queueFilter}
-          checkedSegmentIds={checkedSegmentIds}
-          onToggleSegmentChecked={onToggleSegmentChecked}
-          showSelection={store.selectionMode}
-          isFetchingPage={isQueueFetchingPage}
-          isQueueLoading={isQueueLoading}
-          pagination={queuePagination}
-          hasMoreQueue={hasMoreQueue}
-          onLoadMoreQueue={onLoadMoreQueue}
-        />
-      </ContentEditorPanelErrorBoundary>
-    );
-  }
-
-  function renderIntelligencePanel() {
-    return (
-      <ContentEditorPanelErrorBoundary
-        scope="intelligence"
-        resetKeys={[editorSegment.id, editorSegment.targetText]}
-      >
-        <ContentEditorIntelligencePanel
-          intelligence={selectedSegmentIntelligence}
-          segmentId={editorSegment.id}
-          sourceText={editorSegment.sourceText}
-          targetText={editorSegment.targetText}
-          sourceLocale={editorSegment.sourceLocale}
-          targetLocale={editorSegment.targetLocale}
-          organizationSlug={organizationSlug}
-          projectId={projectId}
-          teamGlossaries={shell.fileContext.teamGlossaries ?? []}
-          contributorTeams={shell.fileContext.contributorTeams ?? []}
-          projectTeamId={shell.fileContext.projectTeamId}
-          canContributeTeamGlossary={
-            Boolean(shell.fileContext.canContributeTeamGlossary) && isNativeProject
-          }
-          teamName={shell.fileContext.teamName}
-          projectTeamSlug={shell.fileContext.projectTeamSlug}
-          isLookingUpContext={isLookingUpContext}
-          isConcordanceLoading={isConcordanceLoading}
-          isVisualContextLoading={isVisualContextLoading}
-          showAgentContext={showAgentContext}
-          showVisualContext={showVisualContext}
-          showMaxLengthEditor={isNativeProject}
-          isMaxLengthSaving={isMaxLengthSaving}
-          canEditTranslations={shell.fileContext.canEditTranslations !== false}
-          isTranslationLocked={Boolean(editorSegment.isLocked)}
-          canLookupFreshContext={canLookupContext}
-          onRefreshContext={() => review.onAskQuestion(editorSegment.id, { forceRefresh: true })}
-          onUseTmMatch={(match) => editing.onUseTmMatch(editorSegment.id, match)}
-          onSetMaxLength={
-            editing.onSetMaxLength
-              ? (maxLength) => editing.onSetMaxLength!(editorSegment.id, maxLength)
-              : undefined
-          }
-          onGlossaryTermAdded={() => onReloadConcordance?.(editorSegment.id)}
-        />
-      </ContentEditorPanelErrorBoundary>
-    );
-  }
+  const filePane = <ContentEditorLayoutPane views={CONTENT_EDITOR_FILE_LAYOUT.panes.editor} />;
 
   return (
     <div
-      className={cn(
-        "flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-background",
-        className,
-      )}
+      ref={workspaceRef}
+      data-density={density}
+      style={textSizeStyle}
+      data-larger-text={
+        needsLargerText(selectedSegment.sourceLocale) ||
+        needsLargerText(selectedSegment.targetLocale)
+          ? ""
+          : undefined
+      }
+      data-one-line={oneLine}
+      className={workspaceClassName}
     >
-      {isCompact ? (
-        isFileView ? (
-          renderFileViewPanel()
+      <ShowSpacesProvider value={store.ui.showSpaces}>
+        {isDocked ? (
+          <ContentEditorWorkspaceHost />
+        ) : showsFilePane ? (
+          <Box
+            display="flex"
+            minHeight="0"
+            flexSize="grow"
+            flexDirection="column"
+            overflow="hidden"
+          >
+            <Box
+              display="flex"
+              flexSize="fixed"
+              alignX="end"
+              border="bottom"
+              paddingX="1u"
+              paddingY="0.5u"
+            >
+              <ContentEditorCompactTools />
+            </Box>
+            <Box flexSize="grow" minHeight="0">
+              {filePane}
+            </Box>
+          </Box>
         ) : (
-          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-            <div className="shrink-0 border-b border-border px-4 py-3">
-              <div className="min-w-0 space-y-1">
-                <p className="font-mono text-xs text-muted-foreground tabular-nums">
-                  {totalSegments != null ? (
-                    <FormattedMessage
-                      {...contentEditorWorkspaceViewMessages.segmentPosition}
-                      values={{
-                        position: String(segmentPosition).padStart(2, "0"),
-                        total: String(totalSegments).padStart(2, "0"),
-                      }}
-                    />
-                  ) : (
-                    <FormattedMessage
-                      {...contentEditorWorkspaceViewMessages.segmentPositionOpenEnded}
-                      values={{
-                        position: String(segmentPosition).padStart(2, "0"),
-                      }}
-                    />
-                  )}
-                </p>
-                <ContentEditorSegmentKeyMeta
-                  segmentKey={editorSegment.key}
-                  sourcePath={editorSegment.sourcePath}
-                  keyClassName="text-sm font-medium text-foreground"
-                />
-              </div>
-            </div>
+          <Box
+            display="flex"
+            minHeight="0"
+            flexSize="grow"
+            flexDirection="column"
+            overflow="hidden"
+          >
+            <ContentEditorCompactSegmentHeader segment={selectedSegment} />
 
             <Tabs
               value={activePanel}
-              onValueChange={(value) => setActivePanel(value as ContentEditorWorkspacePanel)}
-              className="min-h-0 flex-1 gap-0 overflow-hidden"
+              onValueChange={(value) => views.showCompactPanel(value as ContentEditorCompactPanel)}
+              spacing="1.5u"
+              height="fill"
             >
-              <TabsList className="mx-4 mt-3 grid h-10 w-auto grid-cols-3">
-                <TabsTrigger value="edit">
-                  <FormattedMessage {...contentEditorWorkspaceMessages.tabEdit} />
-                </TabsTrigger>
-                <TabsTrigger value="queue">
-                  <FormattedMessage {...contentEditorWorkspaceMessages.tabQueue} />
-                </TabsTrigger>
-                <TabsTrigger value="ai">
-                  <FormattedMessage {...contentEditorWorkspaceMessages.tabAi} />
-                </TabsTrigger>
-              </TabsList>
-              <TabsContent
-                value="edit"
-                className="mt-3 min-h-0 flex-1 overflow-hidden data-[state=active]:flex data-[state=active]:flex-col"
-              >
-                {renderEditorPanel()}
+              <Box paddingX="2u" paddingTop="1.5u">
+                <TabsList width="fill">
+                  <TabsTrigger value="edit">
+                    <FormattedMessage {...contentEditorWorkspaceMessages.tabEdit} />
+                  </TabsTrigger>
+                  <TabsTrigger value="queue">
+                    <FormattedMessage {...contentEditorWorkspaceMessages.tabQueue} />
+                  </TabsTrigger>
+                  <TabsTrigger value="ai">
+                    <FormattedMessage {...contentEditorWorkspaceMessages.tabAi} />
+                  </TabsTrigger>
+                </TabsList>
+              </Box>
+              <TabsContent value="edit" overflow="hidden">
+                {editorPane}
               </TabsContent>
-              <TabsContent
-                value="queue"
-                className="mt-3 min-h-0 flex-1 overflow-hidden data-[state=active]:flex data-[state=active]:flex-col"
-              >
-                {renderQueuePanel()}
+              <TabsContent value="queue" overflow="hidden">
+                {queuePane}
               </TabsContent>
-              <TabsContent
-                value="ai"
-                className="mt-3 min-h-0 flex-1 overflow-hidden data-[state=active]:flex data-[state=active]:flex-col"
-              >
-                {activePanel === "ai" ? renderIntelligencePanel() : null}
+              <TabsContent value="ai" overflow="hidden">
+                {activePanel === "ai" ? detailsPane : null}
               </TabsContent>
             </Tabs>
-          </div>
-        )
-      ) : isFileView ? (
-        renderFileViewPanel()
-      ) : isSideBySideDesktop ? (
-        renderSideBySidePanel()
-      ) : (
-        <ContentEditorComfortableResizableLayout
-          queue={renderQueuePanel()}
-          editor={renderEditorPanel()}
-          intelligence={renderIntelligencePanel()}
-        />
-      )}
-      {showNativeIssues && organizationSlug && projectId && issueSegment ? (
-        <ContentEditorEditorIssuesSection
-          organizationSlug={organizationSlug}
-          projectId={projectId}
-          translationKeyId={issueTranslationKeyId}
-          targetLocale={issueTargetLocale}
-          stringLink={issueStringLink}
-          canCreate={canAddComment}
-          open={isIssuePanelOpen}
-          onOpenChange={setIsIssuePanelOpen}
-          onOpenIssueCountChange={(openIssueCount) => {
-            store.applySegmentOpenIssueCount(issueSegment.id, openIssueCount);
-          }}
-        />
-      ) : null}
+          </Box>
+        )}
+        {isCompact ? <ContentEditorCompactToolSheet /> : null}
+        <ContentEditorWorkspaceSegmentExtras />
+      </ShowSpacesProvider>
     </div>
   );
 });
+
+/** The selected string's position and key, above the tabs of the narrow workspace. */
+const ContentEditorCompactSegmentHeader = observer(function ContentEditorCompactSegmentHeader({
+  segment,
+}: {
+  segment: ContentEditorSegment;
+}) {
+  const store = useContentEditorWorkspace();
+  const { segmentPosition, totalSegments } = selectEditorNavigation(store);
+
+  return (
+    <Box
+      display="flex"
+      flexSize="fixed"
+      alignX="spaceBetween"
+      spacing="1u"
+      border="bottom"
+      paddingX="2u"
+      paddingY="1.5u"
+    >
+      <Rows spacing="0.5u" minWidth="0">
+        <Text font="mono" size="xsmall" tone="subtle" numeric="tabular">
+          {totalSegments != null ? (
+            <FormattedMessage
+              {...contentEditorWorkspaceViewMessages.segmentPosition}
+              values={{
+                position: String(segmentPosition).padStart(2, "0"),
+                total: String(totalSegments).padStart(2, "0"),
+              }}
+            />
+          ) : (
+            <FormattedMessage
+              {...contentEditorWorkspaceViewMessages.segmentPositionOpenEnded}
+              values={{
+                position: String(segmentPosition).padStart(2, "0"),
+              }}
+            />
+          )}
+        </Text>
+        <ContentEditorSegmentKeyMeta
+          segmentKey={segment.key}
+          sourcePath={segment.sourcePath}
+          keyClassName="text-sm font-medium text-foreground"
+        />
+      </Rows>
+      <Box flexSize="fixed">
+        <ContentEditorCompactTools />
+      </Box>
+    </Box>
+  );
+});
+
+/** What has no panel of its own, for the string the Details tools follow. */
+const ContentEditorWorkspaceSegmentExtras = observer(
+  function ContentEditorWorkspaceSegmentExtras() {
+    const store = useContentEditorWorkspace();
+    const inputs = store.viewInputs.inputs;
+    const segment = inputs ? selectDetailsSegment(store) : null;
+    if (!inputs || !segment) {
+      return null;
+    }
+
+    const { shell, organizationSlug, projectId } = inputs;
+    const { canAddComment } = selectWorkspacePermissions(store);
+    const issue = selectIssueStringLink(store, segment);
+
+    return (
+      <>
+        <ContentEditorWorkspaceTmMatchShortcuts segment={segment} />
+        {issue.showNativeIssues && organizationSlug && projectId ? (
+          <ContentEditorEditorIssuesSection
+            organizationSlug={organizationSlug}
+            projectId={projectId}
+            translationKeyId={issue.translationKeyId}
+            targetLocale={shell.fileContext.targetLocale}
+            stringLink={issue.stringLink}
+            canCreate={canAddComment}
+            createOpen={store.viewInputs.isNewIssueOpen}
+            onCreateOpenChange={(open) => store.viewInputs.setNewIssueOpen(open)}
+            onQueryCreated={() => store.firstStrings.complete("query")}
+            onOpenIssueCountChange={(openIssueCount) => {
+              store.applySegmentOpenIssueCount(segment.id, openIssueCount);
+            }}
+          />
+        ) : null}
+      </>
+    );
+  },
+);

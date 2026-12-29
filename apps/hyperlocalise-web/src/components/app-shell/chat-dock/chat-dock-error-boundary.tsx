@@ -12,8 +12,7 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { AlertCircleIcon } from "@hugeicons/core-free-icons";
-import { HugeiconsIcon } from "@hugeicons/react";
+import { WarningCircleIcon } from "@phosphor-icons/react";
 import { type ErrorInfo, type ReactNode, useRef } from "react";
 import { ErrorBoundary, type FallbackProps } from "react-error-boundary";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
@@ -21,12 +20,16 @@ import { observer } from "mobx-react-lite";
 import { FormattedMessage } from "react-intl";
 
 import { useAppShellStore } from "@/components/app-shell/store/app-shell-store-context";
+import { Box } from "@/components/ui/layout/box";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { capturePostHogClientException } from "@/lib/analytics/posthog-client";
+import { Row } from "@/components/ui/layout/row";
+import { Text } from "@/components/ui/typography";
 
 import { chatDockMessages } from "./chat-dock.messages";
-import { ChatDockStore } from "./chat-dock-store";
-import { getChatStreamManager } from "./chat-stream-manager";
+import { ChatDockStore } from "./store/chat-dock-store";
+import { getChatStreamController } from "./chat-stream-controllers";
 
 function logChatDockError(error: Error, info: ErrorInfo) {
   // Omit message/stack — render errors can include conversation text or API bodies.
@@ -43,7 +46,7 @@ function recoverFailedTab(
   queryClient: QueryClient,
 ) {
   if (tabId) {
-    getChatStreamManager(organizationSlug, chatDock).stop(tabId);
+    getChatStreamController(organizationSlug, chatDock).stop(tabId);
     chatDock.clearStreamSnapshot(tabId);
     chatDock.setLastError(tabId, null);
     void queryClient.invalidateQueries({
@@ -60,30 +63,32 @@ function ChatDockErrorFallback({ resetErrorBoundary }: FallbackProps) {
 
   return (
     <div className="flex min-h-48 items-center justify-center border-b border-border p-4">
-      <Alert variant="destructive" className="max-w-md">
-        <HugeiconsIcon icon={AlertCircleIcon} />
-        <AlertTitle className="text-balance">
-          <FormattedMessage {...chatDockMessages.panelErrorTitle} />
-        </AlertTitle>
-        <AlertDescription className="space-y-3">
-          <p className="text-pretty">
-            <FormattedMessage {...chatDockMessages.panelErrorDescription} />
-          </p>
-          <div className="flex flex-wrap gap-2">
-            <Button type="button" variant="outline" size="sm" onClick={resetErrorBoundary}>
-              <FormattedMessage {...chatDockMessages.tryAgain} />
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              onClick={() => chatDock.setPanelOpen(false)}
-            >
-              <FormattedMessage {...chatDockMessages.closeChat} />
-            </Button>
-          </div>
-        </AlertDescription>
-      </Alert>
+      <Box width="full" maxWidth="form">
+        <Alert variant="destructive">
+          <WarningCircleIcon />
+          <AlertTitle>
+            <FormattedMessage {...chatDockMessages.panelErrorTitle} />
+          </AlertTitle>
+          <AlertDescription spacing="1.5u">
+            <Text wrapStyle="pretty" size="inherit">
+              <FormattedMessage {...chatDockMessages.panelErrorDescription} />
+            </Text>
+            <Row spacing="1u" wrap="wrap" constrainChildren={false} width="auto">
+              <Button type="button" variant="outline" size="sm" onClick={resetErrorBoundary}>
+                <FormattedMessage {...chatDockMessages.tryAgain} />
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => chatDock.setPanelOpen(false)}
+              >
+                <FormattedMessage {...chatDockMessages.closeChat} />
+              </Button>
+            </Row>
+          </AlertDescription>
+        </Alert>
+      </Box>
     </div>
   );
 }
@@ -107,6 +112,10 @@ export const ChatDockErrorBoundary = observer(function ChatDockErrorBoundary({
         if (error instanceof Error) {
           logChatDockError(error, info);
         }
+        capturePostHogClientException(error, {
+          source: "component_error_boundary",
+          feature: "chat_dock",
+        });
       }}
       onReset={() => {
         const failedTabId = failedTabIdRef.current;

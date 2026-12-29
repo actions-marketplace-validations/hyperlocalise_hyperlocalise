@@ -1,10 +1,12 @@
 package runsvc
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/hyperlocalise/hyperlocalise/apps/cli/internal/i18n/lockfile"
+	config "github.com/hyperlocalise/hyperlocalise/pkg/i18nconfig"
 )
 
 func baseLockTask() Task {
@@ -208,6 +210,20 @@ func TestLockTaskHashStillIncludesNonMarkdownSourceContext(t *testing.T) {
 	}
 }
 
+func TestLockTaskHashChangesWhenSRXFingerprintChanges(t *testing.T) {
+	task := baseLockTask()
+	without := lockTaskHash(task)
+	task.SRXFingerprint = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	with := lockTaskHash(task)
+	if with == without {
+		t.Fatal("expected srx fingerprint to change lock hash")
+	}
+	task.SRXFingerprint = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	if lockTaskHash(task) == with {
+		t.Fatal("expected different fingerprints to change lock hash")
+	}
+}
+
 func TestLockTaskHashReusesCachedNonMarkdownContextFingerprint(t *testing.T) {
 	task := baseLockTask()
 	task.TargetPath = "/tmp/out.json"
@@ -217,12 +233,35 @@ func TestLockTaskHashReusesCachedNonMarkdownContextFingerprint(t *testing.T) {
 	precomputeStableTaskCacheFields(&task)
 
 	got := lockTaskHash(task)
-	want := lockTaskHashWithContextFingerprint(task, task.sourceContextFingerprint, false)
+	want := lockTaskHashWithContextFingerprint(task, task.sourceContextFingerprint, false, true)
 	if got != want {
 		t.Fatalf("expected non-markdown lock hash to reuse cached context fingerprint")
 	}
-	if got != lockTaskHashWithContextFingerprint(task, lockSourceContextFingerprint(task), false) {
+	if got != lockTaskHashWithContextFingerprint(task, lockSourceContextFingerprint(task), false, true) {
 		t.Fatalf("expected lockSourceContextFingerprint to match cached non-markdown fingerprint")
+	}
+}
+
+func TestLockTaskHashKeepsPlainTextLockContextOverCachedFingerprint(t *testing.T) {
+	task := baseLockTask()
+	task.TargetPath = "/tmp/out.txt"
+	task.SourcePath = "/tmp/source.txt"
+	task.EntryKey = "txt.0001"
+	task.SourceText = "Keep this translated."
+	task.ParserMode = "other"
+	task.SourceContext = strings.Join([]string{
+		"Plain text paragraph. Preserve line breaks inside the paragraph exactly.",
+		"Structural path: paragraph[2]",
+	}, "\n")
+	precomputeStableTaskCacheFields(&task)
+
+	got := lockTaskHash(task)
+	if got == lockTaskHashWithContextFingerprint(task, task.sourceContextFingerprint, false, true) {
+		t.Fatalf("expected plain text lock hash to ignore cached prompt context fingerprint")
+	}
+	want := lockTaskHashWithContextFingerprint(task, sourceContextFingerprintForLock(task), false, true)
+	if got != want {
+		t.Fatalf("expected plain text lock hash to use lock-specific context fingerprint")
 	}
 }
 
@@ -240,10 +279,10 @@ func TestLockTaskHashKeepsMarkdownLockContextOverCachedFingerprint(t *testing.T)
 	precomputeStableTaskCacheFields(&task)
 
 	got := lockTaskHash(task)
-	if got == lockTaskHashWithContextFingerprint(task, task.sourceContextFingerprint, false) {
+	if got == lockTaskHashWithContextFingerprint(task, task.sourceContextFingerprint, false, true) {
 		t.Fatalf("expected markdown lock hash to ignore cached prompt context fingerprint")
 	}
-	want := lockTaskHashWithContextFingerprint(task, sourceContextFingerprintForLock(task), false)
+	want := lockTaskHashWithContextFingerprint(task, sourceContextFingerprintForLock(task), false, true)
 	if got != want {
 		t.Fatalf("expected markdown lock hash to use lock-specific context fingerprint")
 	}
@@ -304,10 +343,8 @@ func TestLockTaskHashCandidatesOmitsMarkdownLegacyDefaultLockTaskHash(t *testing
 	}
 
 	contextSensitiveLegacyDefault := legacyDefaultContextSensitiveLockTaskHash(task)
-	for _, candidate := range candidates {
-		if candidate == contextSensitiveLegacyDefault {
-			return
-		}
+	if slices.Contains(candidates, contextSensitiveLegacyDefault) {
+		return
 	}
 	t.Fatalf("expected markdown candidates to include context-sensitive legacy default task hash")
 }
@@ -384,6 +421,80 @@ func TestApplyLockFilterFallsBackToLegacySourceHash(t *testing.T) {
 	}
 }
 
+func TestApplyLockFilterDoesNotReuseSourceOnlyLegacyLockForMTTask(t *testing.T) {
+	task := baseLockTask()
+	task.TargetPath = "/tmp/out.json"
+	task.SourcePath = "/tmp/source.json"
+	task.EntryKey = "hello"
+	task.SourceLocale = "en"
+	task.TargetLocale = "fr"
+	task.TranslationType = config.TranslationTypeMT
+	task.Provider = "google"
+	task.Model = ""
+	task.PromptVersion = ""
+	task.ProfileName = "google-default"
+
+	completed := map[string]lockfile.RunCompletion{
+		taskIdentity(task.TargetPath, task.EntryKey): {
+			SourceHash: hashSourceText(task.SourceText),
+		},
+	}
+
+	report, executable, _, migrated, err := applyLockFilter([]Task{task}, completed, nil, "", false)
+	if err != nil {
+		t.Fatalf("applyLockFilter: %v", err)
+	}
+	if report.SkippedByLock != 0 {
+		t.Fatalf("expected MT task to ignore a source-only legacy lock entry, got report %+v", report)
+	}
+	if len(executable) != 1 {
+		t.Fatalf("expected MT task to remain executable, got %d", len(executable))
+	}
+	if migrated {
+		t.Fatal("expected source-only MT mismatch not to migrate the lock entry")
+	}
+}
+
+func TestApplyLockFilterDoesNotReuseSourceOnlyCheckpointForMTTask(t *testing.T) {
+	task := baseLockTask()
+	task.TargetPath = "/tmp/out.json"
+	task.SourcePath = "/tmp/source.json"
+	task.EntryKey = "hello"
+	task.SourceLocale = "en"
+	task.TargetLocale = "fr"
+	task.TranslationType = config.TranslationTypeMT
+	task.Provider = "google"
+	task.Model = ""
+	task.PromptVersion = ""
+	task.ProfileName = "google-default"
+
+	checkpoints := map[string]lockfile.RunCheckpoint{
+		taskIdentity(task.TargetPath, task.EntryKey): {
+			RunID:        "run_1",
+			TargetPath:   task.TargetPath,
+			SourcePath:   task.SourcePath,
+			TargetLocale: task.TargetLocale,
+			EntryKey:     task.EntryKey,
+			Value:        "Bonjour",
+			SourceHash:   hashSourceText(task.SourceText),
+		},
+	}
+
+	report, executable, checkpointStaged, _, err := applyLockFilter([]Task{task}, nil, checkpoints, "run_1", false)
+	if err != nil {
+		t.Fatalf("applyLockFilter: %v", err)
+	}
+	if report.SkippedByLock != 0 {
+		t.Fatalf("expected no skip from a source-only MT checkpoint, got report %+v", report)
+	}
+	if len(executable) != 1 {
+		t.Fatalf("expected MT task to remain executable, got %d", len(executable))
+	}
+	if len(checkpointStaged) != 0 {
+		t.Fatalf("expected source-only MT checkpoint not to be staged, got %+v", checkpointStaged)
+	}
+}
+
 func TestApplyLockFilterDoesNotStageCheckpointWhenTaskHashChanges(t *testing.T) {
 	task := baseLockTask()
 	task.TargetPath = "/tmp/out.json"
@@ -420,5 +531,119 @@ func TestApplyLockFilterDoesNotStageCheckpointWhenTaskHashChanges(t *testing.T) 
 	}
 	if len(checkpointStaged) != 0 {
 		t.Fatalf("expected stale checkpoint not to be staged, got %+v", checkpointStaged)
+	}
+}
+
+func TestLockTaskHashChangesWhenTranslationTypeChanges(t *testing.T) {
+	llm := baseLockTask()
+	llm.TranslationType = config.TranslationTypeLLM
+
+	mt := llm
+	mt.TranslationType = config.TranslationTypeMT
+
+	if lockTaskHash(llm) == lockTaskHash(mt) {
+		t.Fatal("expected translation type to change the lock task hash")
+	}
+}
+
+func TestLockTaskHashCandidatesIncludesLegacyPreTranslationTypeHashForLLM(t *testing.T) {
+	task := baseLockTask()
+	task.TranslationType = config.TranslationTypeLLM
+
+	legacy := legacyPreTranslationTypeLockTaskHash(task)
+	found := slices.Contains(lockTaskHashCandidates(task), legacy)
+	if !found {
+		t.Fatal("expected legacy pre-translation-type hash to be a candidate for an LLM task")
+	}
+}
+
+func TestLockTaskHashCandidatesOmitsLegacyPreTranslationTypeHashForMT(t *testing.T) {
+	task := baseLockTask()
+	task.TranslationType = config.TranslationTypeMT
+	task.Model = ""
+
+	legacy := legacyPreTranslationTypeLockTaskHash(task)
+	for _, candidate := range lockTaskHashCandidates(task) {
+		if candidate == legacy {
+			t.Fatal("expected MT task candidates to exclude the type-less legacy hash")
+		}
+	}
+}
+
+func TestApplyLockFilterMigratesLegacyTypelessHashForLLMTask(t *testing.T) {
+	task := baseLockTask()
+	task.TargetPath = "/tmp/out.json"
+	task.SourcePath = "/tmp/source.json"
+	task.EntryKey = "hello"
+	task.SourceLocale = "en"
+	task.TargetLocale = "fr"
+	task.TranslationType = config.TranslationTypeLLM
+
+	completed := map[string]lockfile.RunCompletion{
+		taskIdentity(task.TargetPath, task.EntryKey): {
+			SourceHash: hashSourceText(task.SourceText),
+			TaskHash:   legacyPreTranslationTypeLockTaskHash(task),
+		},
+	}
+
+	report, executable, _, migrated, err := applyLockFilter([]Task{task}, completed, nil, "", false)
+	if err != nil {
+		t.Fatalf("applyLockFilter: %v", err)
+	}
+	if report.SkippedByLock != 1 || len(executable) != 0 {
+		t.Fatalf("expected legacy type-less LLM lock entry to skip, report=%+v executable=%d", report, len(executable))
+	}
+	if !migrated {
+		t.Fatal("expected legacy type-less hash to migrate to the translation_type-inclusive hash")
+	}
+	if got, want := completed[taskIdentity(task.TargetPath, task.EntryKey)].TaskHash, lockTaskHash(task); got != want {
+		t.Fatalf("expected migrated task hash %q, got %q", want, got)
+	}
+}
+
+func TestApplyLockFilterDoesNotReuseLegacyTypelessHashForMTTask(t *testing.T) {
+	task := baseLockTask()
+	task.TargetPath = "/tmp/out.json"
+	task.SourcePath = "/tmp/source.json"
+	task.EntryKey = "hello"
+	task.SourceLocale = "en"
+	task.TargetLocale = "fr"
+	task.TranslationType = config.TranslationTypeMT
+	task.Provider = "google"
+	task.Model = ""
+	task.PromptVersion = ""
+	task.ProfileName = "google-default"
+
+	completed := map[string]lockfile.RunCompletion{
+		taskIdentity(task.TargetPath, task.EntryKey): {
+			SourceHash: hashSourceText(task.SourceText),
+			TaskHash:   legacyPreTranslationTypeLockTaskHash(task),
+		},
+	}
+
+	report, executable, _, _, err := applyLockFilter([]Task{task}, completed, nil, "", false)
+	if err != nil {
+		t.Fatalf("applyLockFilter: %v", err)
+	}
+	if report.SkippedByLock != 0 {
+		t.Fatalf("expected MT task to force re-translation instead of reusing a type-less lock entry, got report %+v", report)
+	}
+	if len(executable) != 1 {
+		t.Fatalf("expected MT task to remain executable, got %d", len(executable))
+	}
+}
+
+func TestLockTaskHashChangesWhenMTProfileChanges(t *testing.T) {
+	task := baseLockTask()
+	task.TranslationType = config.TranslationTypeMT
+	task.Provider = "google"
+	task.Model = ""
+	task.ProfileName = "google-default"
+
+	other := task
+	other.ProfileName = "google-eu"
+
+	if lockTaskHash(task) == lockTaskHash(other) {
+		t.Fatal("expected switching MT profile to change the lock task hash")
 	}
 }

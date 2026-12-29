@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/hyperlocalise/hyperlocalise/internal/i18n/locales"
@@ -20,6 +21,9 @@ type smartlingGlossaryDownloadOptions struct {
 	userSecretEnv  string
 	languages      []string
 	outputPath     string
+	format         string
+	official       bool
+	tbxVersion     string
 }
 
 func newSmartlingCmd() *cobra.Command {
@@ -27,10 +31,19 @@ func newSmartlingCmd() *cobra.Command {
 		Use:   "smartling",
 		Short: "Smartling compatibility subcommands",
 	}
+	cmd.AddCommand(newSmartlingStatusCmd())
+	cmd.AddCommand(newSmartlingFilesCmd())
+	cmd.AddCommand(newSmartlingStringsCmd())
+	cmd.AddCommand(newSmartlingLocalesCmd())
+	cmd.AddCommand(newSmartlingProjectsCmd())
 	cmd.AddCommand(newSmartlingDownloadCmd())
 	cmd.AddCommand(newSmartlingGlossaryCmd())
 	cmd.AddCommand(newSmartlingTranslationMemoryCmd())
 	cmd.AddCommand(newSmartlingUploadCmd())
+	cmd.AddCommand(newSmartlingJobsCmd())
+	cmd.AddCommand(newSmartlingIssuesCmd())
+	cmd.AddCommand(newSmartlingScreenshotsCmd())
+	cmd.AddCommand(newSmartlingMTCmd())
 	return cmd
 }
 
@@ -38,10 +51,13 @@ type smartlingDownloadTranslationsOptions struct {
 	projectID      string
 	targetLocales  []string
 	fileURI        string
+	uriMask        string
 	output         string
+	retrievalType  string
 	userIdentifier string
 	userSecret     string
 	userSecretEnv  string
+	all            bool
 	force          bool
 	dryRun         bool
 }
@@ -50,10 +66,12 @@ type smartlingDownloadSourcesOptions struct {
 	projectID      string
 	sourceLocale   string
 	fileURI        string
+	uriMask        string
 	output         string
 	userIdentifier string
 	userSecret     string
 	userSecretEnv  string
+	all            bool
 	force          bool
 	dryRun         bool
 }
@@ -76,12 +94,23 @@ var newSmartlingTranslationDownloader = func(cfg smartling.Config) (smartlingTra
 	return smartling.NewHTTPClient(cfg)
 }
 
+var newSmartlingTranslationImporter = func(cfg smartling.Config) (smartlingTranslationImporter, error) {
+	return smartling.NewHTTPClient(cfg)
+}
+
 type smartlingSourceDownloader interface {
 	DownloadSourceFile(context.Context, smartling.SourceDownloadInput) (smartling.SourceDownloadResult, error)
+	ListFiles(context.Context, smartling.FileListInput) ([]smartling.FileListItem, error)
 }
 
 type smartlingTranslationDownloader interface {
 	DownloadTranslationFile(context.Context, smartling.TranslationDownloadInput) (smartling.TranslationDownloadResult, error)
+	GetFileStatus(context.Context, smartling.FileStatusInput) (smartling.FileStatus, error)
+	ListFiles(context.Context, smartling.FileListInput) ([]smartling.FileListItem, error)
+}
+
+type smartlingTranslationImporter interface {
+	ImportTranslationFile(context.Context, smartling.TranslationImportInput) (smartling.TranslationImportResult, error)
 }
 
 func newSmartlingDownloadSourcesCmd() *cobra.Command {
@@ -96,15 +125,16 @@ func newSmartlingDownloadSourcesCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&o.projectID, "project-id", "", "Smartling project ID")
 	cmd.Flags().StringVar(&o.sourceLocale, "source-locale", "", "deprecated; Smartling source downloads use the project source locale")
-	cmd.Flags().StringVar(&o.fileURI, "file-uri", "", "Smartling file URI")
-	cmd.Flags().StringVarP(&o.output, "output", "o", "", "output file path; omit or use - for stdout")
+	cmd.Flags().StringVar(&o.fileURI, "file-uri", "", "Smartling file URI (exactly one of --file-uri or --all)")
+	cmd.Flags().StringVar(&o.uriMask, "uri-mask", "", "substring filter on file URI; only valid with --all")
+	cmd.Flags().StringVarP(&o.output, "output", "o", "", "output file path for one URI (omit or - for stdout); directory for --all (default .)")
 	cmd.Flags().StringVar(&o.userIdentifier, "user-id", "", "Smartling user identifier")
 	cmd.Flags().StringVar(&o.userSecret, "user-secret", "", "Smartling user secret")
 	cmd.Flags().StringVar(&o.userSecretEnv, "user-secret-env", "", "Environment variable for Smartling user secret")
+	cmd.Flags().BoolVar(&o.all, "all", false, "download every listed file URI")
 	cmd.Flags().BoolVar(&o.force, "force", false, "overwrite an existing output file")
 	cmd.Flags().BoolVar(&o.dryRun, "dry-run", false, "preview command without downloading content")
 	_ = cmd.MarkFlagRequired("project-id")
-	_ = cmd.MarkFlagRequired("file-uri")
 	_ = cmd.Flags().MarkDeprecated("source-locale", "Smartling source downloads use the project source locale; omit this flag")
 	return cmd
 }
@@ -120,26 +150,32 @@ func newSmartlingDownloadTranslationsCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&o.projectID, "project-id", "", "Smartling project ID")
-	cmd.Flags().StringSliceVarP(&o.targetLocales, "target-locale", "l", nil, "target locale ID(s) to download")
-	cmd.Flags().StringVar(&o.fileURI, "file-uri", "", "Smartling file URI")
-	cmd.Flags().StringVarP(&o.output, "output", "o", "", "output file path; omit or use - for stdout when downloading one locale; use %locale% for multiple locales")
+	cmd.Flags().StringSliceVarP(&o.targetLocales, "target-locale", "l", nil, "target locale ID(s) to download; omit to download every locale from file status")
+	cmd.Flags().StringVar(&o.fileURI, "file-uri", "", "Smartling file URI (exactly one of --file-uri or --all)")
+	cmd.Flags().StringVar(&o.uriMask, "uri-mask", "", "substring filter on file URI; only valid with --all")
+	cmd.Flags().StringVarP(&o.output, "output", "o", "", "output file path for one URI (omit or - for stdout when downloading one locale; use %locale% for multiple locales); directory for --all (default .)")
+	cmd.Flags().StringVar(&o.retrievalType, "retrieval-type", "", "which translations to download: pending, published, or pseudo")
 	cmd.Flags().StringVar(&o.userIdentifier, "user-id", "", "Smartling user identifier")
 	cmd.Flags().StringVar(&o.userSecret, "user-secret", "", "Smartling user secret")
 	cmd.Flags().StringVar(&o.userSecretEnv, "user-secret-env", "", "Environment variable for Smartling user secret")
+	cmd.Flags().BoolVar(&o.all, "all", false, "download every listed file URI")
 	cmd.Flags().BoolVar(&o.force, "force", false, "overwrite an existing output file")
 	cmd.Flags().BoolVar(&o.dryRun, "dry-run", false, "preview command without downloading content")
 	_ = cmd.MarkFlagRequired("project-id")
-	_ = cmd.MarkFlagRequired("target-locale")
-	_ = cmd.MarkFlagRequired("file-uri")
 	return cmd
 }
 
 func executeSmartlingDownloadSources(cmd *cobra.Command, o smartlingDownloadSourcesOptions) error {
+	const action = "smartling download sources"
 	if strings.TrimSpace(o.projectID) == "" {
-		return fmt.Errorf("smartling download sources: --project-id is required")
+		return fmt.Errorf("%s: --project-id is required", action)
 	}
-	if strings.TrimSpace(o.fileURI) == "" {
-		return fmt.Errorf("smartling download sources: --file-uri is required")
+	if err := validateSmartlingDownloadSelection(o.all, o.fileURI, o.uriMask, action); err != nil {
+		return err
+	}
+
+	if o.all {
+		return executeSmartlingDownloadSourcesAll(cmd, o)
 	}
 
 	outputPath := strings.TrimSpace(o.output)
@@ -155,38 +191,22 @@ func executeSmartlingDownloadSources(cmd *cobra.Command, o smartlingDownloadSour
 		return err
 	}
 
-	cfg := smartling.Config{
-		ProjectID:      strings.TrimSpace(o.projectID),
-		UserIdentifier: strings.TrimSpace(o.userIdentifier),
-		UserSecret:     strings.TrimSpace(o.userSecret),
-		UserSecretEnv:  strings.TrimSpace(o.userSecretEnv),
+	cfg, err := resolveSmartlingCLICredentials(o.userIdentifier, o.userSecret, o.userSecretEnv, action)
+	if err != nil {
+		return err
 	}
-
-	if cfg.UserSecret == "" {
-		envVar := cfg.UserSecretEnv
-		if envVar == "" {
-			envVar = "SMARTLING_USER_SECRET"
-		}
-		cfg.UserSecret = os.Getenv(envVar)
-	}
-	if cfg.UserIdentifier == "" {
-		cfg.UserIdentifier = os.Getenv("SMARTLING_USER_IDENTIFIER")
-	}
-
-	if cfg.UserIdentifier == "" || cfg.UserSecret == "" {
-		return fmt.Errorf("smartling download sources: credentials are required (via flags or SMARTLING_USER_IDENTIFIER/SMARTLING_USER_SECRET)")
-	}
+	cfg.ProjectID = strings.TrimSpace(o.projectID)
 
 	client, err := newSmartlingSourceDownloader(cfg)
 	if err != nil {
 		return err
 	}
-	result, err := client.DownloadSourceFile(backgroundContext(), smartling.SourceDownloadInput{
+	result, err := client.DownloadSourceFile(cmd.Context(), smartling.SourceDownloadInput{
 		ProjectID: strings.TrimSpace(o.projectID),
 		FileURI:   strings.TrimSpace(o.fileURI),
 	})
 	if err != nil {
-		return fmt.Errorf("smartling download sources: %w", err)
+		return wrapSmartlingCommandError(action, err)
 	}
 
 	if outputPath == "" || outputPath == "-" {
@@ -200,16 +220,122 @@ func executeSmartlingDownloadSources(cmd *cobra.Command, o smartlingDownloadSour
 	return err
 }
 
+func executeSmartlingDownloadSourcesAll(cmd *cobra.Command, o smartlingDownloadSourcesOptions) error {
+	const action = "smartling download sources"
+	dir, err := resolveSmartlingDownloadAllDirectory(o.output, action)
+	if err != nil {
+		return err
+	}
+	cfg, err := resolveSmartlingCLICredentials(o.userIdentifier, o.userSecret, o.userSecretEnv, action)
+	if err != nil {
+		return err
+	}
+	cfg.ProjectID = strings.TrimSpace(o.projectID)
+	client, err := newSmartlingSourceDownloader(cfg)
+	if err != nil {
+		return err
+	}
+	files, err := client.ListFiles(cmd.Context(), smartling.FileListInput{
+		ProjectID: strings.TrimSpace(o.projectID),
+		URIMask:   strings.TrimSpace(o.uriMask),
+	})
+	if err != nil {
+		return wrapSmartlingCommandError(action, err)
+	}
+	if len(files) == 0 {
+		return fmt.Errorf("%s: no files found", action)
+	}
+	if o.dryRun {
+		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "dry-run action=smartling-download-sources-all project_id=%s output_dir=%s\n", strings.TrimSpace(o.projectID), dir); err != nil {
+			return err
+		}
+		for _, file := range files {
+			dest, destErr := smartlingDownloadAllOutputPath(dir, file.FileURI, "")
+			if destErr != nil {
+				return destErr
+			}
+			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "file_uri=%s output=%s\n", file.FileURI, dest); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("%s: mkdir output directory: %w", action, err)
+	}
+	for _, file := range files {
+		dest, destErr := smartlingDownloadAllOutputPath(dir, file.FileURI, "")
+		if destErr != nil {
+			return destErr
+		}
+		if err := validateSmartlingDownloadSourcesOutputPath(dest, o.force); err != nil {
+			return err
+		}
+		result, err := client.DownloadSourceFile(cmd.Context(), smartling.SourceDownloadInput{
+			ProjectID: strings.TrimSpace(o.projectID),
+			FileURI:   file.FileURI,
+		})
+		if err != nil {
+			return wrapSmartlingCommandError(action, err)
+		}
+		if err := writeSmartlingDownloadedSource(dest, result.Content, o.force); err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "downloaded file=%s bytes=%d file_uri=%s\n", dest, len(result.Content), result.FileURI); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func executeSmartlingDownloadTranslations(cmd *cobra.Command, o smartlingDownloadTranslationsOptions) error {
+	const action = "smartling download translations"
 	if strings.TrimSpace(o.projectID) == "" {
-		return fmt.Errorf("smartling download translations: --project-id is required")
+		return fmt.Errorf("%s: --project-id is required", action)
 	}
-	locales := normalizeSmartlingLocales(o.targetLocales)
-	if len(locales) == 0 {
-		return fmt.Errorf("smartling download translations: at least one --target-locale is required")
+	if err := validateSmartlingDownloadSelection(o.all, o.fileURI, o.uriMask, action); err != nil {
+		return err
 	}
-	if strings.TrimSpace(o.fileURI) == "" {
-		return fmt.Errorf("smartling download translations: --file-uri is required")
+	retrievalType, err := smartling.NormalizeRetrievalType(o.retrievalType)
+	if err != nil {
+		return fmt.Errorf("%s: --retrieval-type must be pending, published, or pseudo", action)
+	}
+
+	filterLocales := normalizeSmartlingLocales(o.targetLocales)
+	if !o.all && len(filterLocales) > 1 {
+		if _, err := smartlingTranslationOutputPaths(strings.TrimSpace(o.output), filterLocales); err != nil {
+			return err
+		}
+	}
+	cfg, err := resolveSmartlingCLICredentials(o.userIdentifier, o.userSecret, o.userSecretEnv, action)
+	if err != nil {
+		return err
+	}
+	cfg.ProjectID = strings.TrimSpace(o.projectID)
+	client, err := newSmartlingTranslationDownloader(cfg)
+	if err != nil {
+		return err
+	}
+
+	if o.all {
+		return executeSmartlingDownloadTranslationsAll(cmd, o, filterLocales, retrievalType, client)
+	}
+	return executeSmartlingDownloadTranslationsOne(cmd, o, filterLocales, retrievalType, client)
+}
+
+func executeSmartlingDownloadTranslationsOne(cmd *cobra.Command, o smartlingDownloadTranslationsOptions, filterLocales []string, retrievalType string, client smartlingTranslationDownloader) error {
+	const action = "smartling download translations"
+	fileURI := strings.TrimSpace(o.fileURI)
+	status, err := client.GetFileStatus(cmd.Context(), smartling.FileStatusInput{
+		ProjectID: strings.TrimSpace(o.projectID),
+		FileURI:   fileURI,
+	})
+	if err != nil {
+		return wrapSmartlingCommandError(action, err)
+	}
+	locales, err := resolveSmartlingDownloadLocalesFromStatus(status, filterLocales, action)
+	if err != nil {
+		return err
 	}
 
 	outputPath := strings.TrimSpace(o.output)
@@ -222,7 +348,7 @@ func executeSmartlingDownloadTranslations(cmd *cobra.Command, o smartlingDownloa
 		if destination == "" {
 			destination = "-"
 		}
-		_, err := fmt.Fprintf(cmd.OutOrStdout(), "dry-run action=smartling-download-translations project_id=%s target_locales=%s file_uri=%s output=%s\n", strings.TrimSpace(o.projectID), strings.Join(locales, ","), strings.TrimSpace(o.fileURI), destination)
+		_, err := fmt.Fprintf(cmd.OutOrStdout(), "dry-run action=smartling-download-translations project_id=%s target_locales=%s file_uri=%s retrieval_type=%s output=%s\n", strings.TrimSpace(o.projectID), strings.Join(locales, ","), fileURI, retrievalType, destination)
 		return err
 	}
 	for _, output := range outputs {
@@ -231,43 +357,17 @@ func executeSmartlingDownloadTranslations(cmd *cobra.Command, o smartlingDownloa
 		}
 	}
 
-	cfg := smartling.Config{
-		ProjectID:      strings.TrimSpace(o.projectID),
-		UserIdentifier: strings.TrimSpace(o.userIdentifier),
-		UserSecret:     strings.TrimSpace(o.userSecret),
-		UserSecretEnv:  strings.TrimSpace(o.userSecretEnv),
-	}
-
-	if cfg.UserSecret == "" {
-		envVar := cfg.UserSecretEnv
-		if envVar == "" {
-			envVar = "SMARTLING_USER_SECRET"
-		}
-		cfg.UserSecret = os.Getenv(envVar)
-	}
-	if cfg.UserIdentifier == "" {
-		cfg.UserIdentifier = os.Getenv("SMARTLING_USER_IDENTIFIER")
-	}
-
-	if cfg.UserIdentifier == "" || cfg.UserSecret == "" {
-		return fmt.Errorf("smartling download translations: credentials are required (via flags or SMARTLING_USER_IDENTIFIER/SMARTLING_USER_SECRET)")
-	}
-
-	client, err := newSmartlingTranslationDownloader(cfg)
-	if err != nil {
-		return err
-	}
-
 	writtenOutputs := make([]string, 0, len(outputs))
 	for idx, locale := range locales {
-		result, err := client.DownloadTranslationFile(backgroundContext(), smartling.TranslationDownloadInput{
-			ProjectID: strings.TrimSpace(o.projectID),
-			FileURI:   strings.TrimSpace(o.fileURI),
-			LocaleID:  locale,
+		result, err := client.DownloadTranslationFile(cmd.Context(), smartling.TranslationDownloadInput{
+			ProjectID:     strings.TrimSpace(o.projectID),
+			FileURI:       fileURI,
+			LocaleID:      locale,
+			RetrievalType: retrievalType,
 		})
 		if err != nil {
 			removeSmartlingDownloadedTranslationOutputs(writtenOutputs)
-			return fmt.Errorf("smartling download translations: %w", err)
+			return fmt.Errorf("%s: %w", action, err)
 		}
 
 		output := outputs[idx]
@@ -286,12 +386,320 @@ func executeSmartlingDownloadTranslations(cmd *cobra.Command, o smartlingDownloa
 		if !outputExisted {
 			writtenOutputs = append(writtenOutputs, output)
 		}
-		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "downloaded file=%s bytes=%d locale=%s file_uri=%s\n", output, len(result.Content), result.LocaleID, strings.TrimSpace(o.fileURI)); err != nil {
+		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "downloaded file=%s bytes=%d locale=%s file_uri=%s\n", output, len(result.Content), result.LocaleID, fileURI); err != nil {
 			removeSmartlingDownloadedTranslationOutputs(writtenOutputs)
 			return err
 		}
 	}
 	return nil
+}
+
+func executeSmartlingDownloadTranslationsAll(cmd *cobra.Command, o smartlingDownloadTranslationsOptions, filterLocales []string, retrievalType string, client smartlingTranslationDownloader) error {
+	const action = "smartling download translations"
+	dir, err := resolveSmartlingDownloadAllDirectory(o.output, action)
+	if err != nil {
+		return err
+	}
+	files, err := client.ListFiles(cmd.Context(), smartling.FileListInput{
+		ProjectID: strings.TrimSpace(o.projectID),
+		URIMask:   strings.TrimSpace(o.uriMask),
+	})
+	if err != nil {
+		return wrapSmartlingCommandError(action, err)
+	}
+	if len(files) == 0 {
+		return fmt.Errorf("%s: no files found", action)
+	}
+	if o.dryRun {
+		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "dry-run action=smartling-download-translations-all project_id=%s retrieval_type=%s output_dir=%s\n", strings.TrimSpace(o.projectID), retrievalType, dir); err != nil {
+			return err
+		}
+		for _, file := range files {
+			status, err := client.GetFileStatus(cmd.Context(), smartling.FileStatusInput{
+				ProjectID: strings.TrimSpace(o.projectID),
+				FileURI:   file.FileURI,
+			})
+			if err != nil {
+				return wrapSmartlingCommandError(action, err)
+			}
+			locales, err := resolveSmartlingDownloadLocalesFromStatus(status, filterLocales, action)
+			if err != nil {
+				return err
+			}
+			for _, locale := range locales {
+				dest, destErr := smartlingDownloadAllOutputPath(dir, file.FileURI, locale)
+				if destErr != nil {
+					return destErr
+				}
+				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "file_uri=%s locale=%s output=%s\n", file.FileURI, locale, dest); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("%s: mkdir output directory: %w", action, err)
+	}
+	for _, file := range files {
+		status, err := client.GetFileStatus(cmd.Context(), smartling.FileStatusInput{
+			ProjectID: strings.TrimSpace(o.projectID),
+			FileURI:   file.FileURI,
+		})
+		if err != nil {
+			return wrapSmartlingCommandError(action, err)
+		}
+		locales, err := resolveSmartlingDownloadLocalesFromStatus(status, filterLocales, action)
+		if err != nil {
+			return err
+		}
+		for _, locale := range locales {
+			dest, destErr := smartlingDownloadAllOutputPath(dir, file.FileURI, locale)
+			if destErr != nil {
+				return destErr
+			}
+			if err := validateSmartlingDownloadTranslationsOutputPath(dest, o.force); err != nil {
+				return err
+			}
+			result, err := client.DownloadTranslationFile(cmd.Context(), smartling.TranslationDownloadInput{
+				ProjectID:     strings.TrimSpace(o.projectID),
+				FileURI:       file.FileURI,
+				LocaleID:      locale,
+				RetrievalType: retrievalType,
+			})
+			if err != nil {
+				return wrapSmartlingCommandError(action, err)
+			}
+			if err := writeSmartlingDownloadedTranslation(dest, result.Content, o.force); err != nil {
+				return err
+			}
+			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "downloaded file=%s bytes=%d locale=%s file_uri=%s\n", dest, len(result.Content), result.LocaleID, file.FileURI); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func localeIDsFromFileStatus(status smartling.FileStatus) []string {
+	seen := make(map[string]string)
+	order := make([]string, 0, len(status.Items))
+	for _, item := range status.Items {
+		id := strings.TrimSpace(item.LocaleID)
+		if id == "" {
+			continue
+		}
+		key := strings.ToLower(id)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = id
+		order = append(order, id)
+	}
+	slices.Sort(order)
+	return order
+}
+
+func resolveSmartlingDownloadLocalesFromStatus(status smartling.FileStatus, filterLocales []string, action string) ([]string, error) {
+	fromStatus := localeIDsFromFileStatus(status)
+	if len(fromStatus) == 0 {
+		uri := strings.TrimSpace(status.FileURI)
+		if uri == "" {
+			uri = "file"
+		}
+		return nil, fmt.Errorf("%s: file %q has no target locales in file status", action, uri)
+	}
+	if len(filterLocales) == 0 {
+		return fromStatus, nil
+	}
+
+	statusByLower := make(map[string]string, len(fromStatus))
+	for _, locale := range fromStatus {
+		statusByLower[strings.ToLower(locale)] = locale
+	}
+	intersection := make([]string, 0, len(filterLocales))
+	for _, locale := range filterLocales {
+		if canonical, ok := statusByLower[strings.ToLower(locale)]; ok {
+			intersection = append(intersection, canonical)
+		}
+	}
+	if len(intersection) == 0 {
+		uri := strings.TrimSpace(status.FileURI)
+		if uri == "" {
+			uri = "file"
+		}
+		return nil, fmt.Errorf("%s: none of the requested target locales match file status locales for %q", action, uri)
+	}
+	return intersection, nil
+}
+
+func validateSmartlingDownloadSelection(all bool, fileURI, uriMask, action string) error {
+	hasURI := strings.TrimSpace(fileURI) != ""
+	hasMask := strings.TrimSpace(uriMask) != ""
+	switch {
+	case all && hasURI:
+		return fmt.Errorf("%s: exactly one of --file-uri or --all is required", action)
+	case !all && !hasURI:
+		return fmt.Errorf("%s: --file-uri is required", action)
+	case hasMask && !all:
+		return fmt.Errorf("%s: --uri-mask is only valid with --all", action)
+	default:
+		return nil
+	}
+}
+
+func resolveSmartlingDownloadAllDirectory(output, action string) (string, error) {
+	dir := strings.TrimSpace(output)
+	if dir == "-" || strings.Contains(dir, "%locale%") {
+		return "", fmt.Errorf("%s: --output for --all must be a directory (omit for cwd); do not use - or %%locale%%", action)
+	}
+	if dir == "" {
+		dir = "."
+	}
+	info, err := os.Stat(dir)
+	if err == nil && !info.IsDir() {
+		return "", fmt.Errorf("%s: --output %q exists and is not a directory", action, dir)
+	}
+	if err != nil && !os.IsNotExist(err) {
+		return "", fmt.Errorf("%s: stat output directory %q: %w", action, dir, err)
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf("%s: resolve output directory: %w", action, err)
+	}
+	return abs, nil
+}
+
+func smartlingOfficialPullRelativePath(fileURI, locale string) string {
+	uri := strings.ReplaceAll(strings.TrimSpace(fileURI), "\\", "/")
+	uri = strings.TrimLeft(uri, "/")
+	ext := filepath.Ext(uri)
+	name := strings.TrimSuffix(uri, ext)
+	if strings.TrimSpace(locale) == "" {
+		return name + ext
+	}
+	return name + "_" + strings.TrimSpace(locale) + ext
+}
+
+func smartlingPathUnderDirectory(dir, relative string) (string, error) {
+	rel := strings.ReplaceAll(strings.TrimSpace(relative), "\\", "/")
+	rel = strings.Trim(rel, "/")
+	if rel == "" {
+		return "", fmt.Errorf("smartling download: empty file path")
+	}
+	for part := range strings.SplitSeq(rel, "/") {
+		if part == "" || part == "." || part == ".." {
+			return "", fmt.Errorf("smartling download: file uri %q is not a safe relative path", relative)
+		}
+	}
+	if strings.TrimSpace(dir) == "" {
+		dir = "."
+	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf("smartling download: resolve output directory: %w", err)
+	}
+	joined := filepath.Join(absDir, filepath.FromSlash(rel))
+	relOut, err := filepath.Rel(absDir, joined)
+	if err != nil {
+		return "", fmt.Errorf("smartling download: file uri %q is not a safe relative path", relative)
+	}
+	if relOut == ".." || strings.HasPrefix(relOut, ".."+string(os.PathSeparator)) || filepath.IsAbs(relOut) {
+		return "", fmt.Errorf("smartling download: file uri %q is not a safe relative path", relative)
+	}
+	if err := rejectSmartlingSymlinkInPath(absDir, joined); err != nil {
+		return "", err
+	}
+	return joined, nil
+}
+
+func rejectSmartlingSymlinkInPath(root, dest string) error {
+	rel, err := filepath.Rel(root, dest)
+	if err != nil {
+		return fmt.Errorf("smartling download: file uri is not a safe relative path")
+	}
+	current := root
+	for part := range strings.SplitSeq(rel, string(os.PathSeparator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		current = filepath.Join(current, part)
+		info, err := os.Lstat(current)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return fmt.Errorf("smartling download: stat %q: %w", current, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("smartling download: refusing to write through symlink %q", current)
+		}
+	}
+	return nil
+}
+
+func smartlingDownloadAllOutputPath(dir, fileURI, locale string) (string, error) {
+	return smartlingPathUnderDirectory(dir, smartlingOfficialPullRelativePath(fileURI, locale))
+}
+
+func resolveSmartlingCLICredentials(userIdentifier, userSecret, userSecretEnv, action string) (smartling.Config, error) {
+	cfg := smartling.Config{
+		UserIdentifier: strings.TrimSpace(userIdentifier),
+		UserSecret:     strings.TrimSpace(userSecret),
+		UserSecretEnv:  strings.TrimSpace(userSecretEnv),
+	}
+	if cfg.UserSecret == "" {
+		envVar := cfg.UserSecretEnv
+		if envVar == "" {
+			envVar = "SMARTLING_USER_SECRET"
+		}
+		cfg.UserSecret = os.Getenv(envVar)
+	}
+	if cfg.UserIdentifier == "" {
+		cfg.UserIdentifier = os.Getenv("SMARTLING_USER_IDENTIFIER")
+	}
+	if cfg.UserIdentifier == "" || cfg.UserSecret == "" {
+		return smartling.Config{}, fmt.Errorf("%s: credentials are required (via flags or SMARTLING_USER_IDENTIFIER/SMARTLING_USER_SECRET)", action)
+	}
+	return cfg, nil
+}
+
+func parseSmartlingUploadDirectives(raw []string) (map[string]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]string, len(raw))
+	for _, item := range raw {
+		key, value, ok := strings.Cut(item, "=")
+		if !ok || strings.TrimSpace(key) == "" {
+			return nil, fmt.Errorf("smartling upload sources: --directive must be key=value")
+		}
+		field := smartling.CanonicalDirectiveField(key)
+		if field == "" {
+			return nil, fmt.Errorf("smartling upload sources: --directive must be key=value")
+		}
+		if _, exists := out[field]; exists {
+			return nil, fmt.Errorf("smartling upload sources: duplicate --directive %s", field)
+		}
+		out[field] = value
+	}
+	return out, nil
+}
+
+func formatSmartlingDirectiveSummary(directives map[string]string) string {
+	if len(directives) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(directives))
+	for key := range directives {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	parts := make([]string, 0, len(keys))
+	for _, key := range keys {
+		parts = append(parts, key+"="+directives[key])
+	}
+	return strings.Join(parts, " ")
 }
 
 func normalizeSmartlingLocales(values []string) []string {
@@ -459,8 +867,8 @@ func writeSmartlingDownloadedFileAtomic(action, path string, content []byte, per
 }
 
 func removeSmartlingDownloadedTranslationOutputs(paths []string) {
-	for i := len(paths) - 1; i >= 0; i-- {
-		_ = os.Remove(paths[i])
+	for _, path := range slices.Backward(paths) {
+		_ = os.Remove(path)
 	}
 }
 
@@ -470,89 +878,20 @@ func newSmartlingGlossaryCmd() *cobra.Command {
 		Short: "Smartling glossary commands",
 	}
 	cmd.AddCommand(newSmartlingGlossaryDownloadCmd())
+	cmd.AddCommand(newSmartlingGlossaryListCmd())
+	cmd.AddCommand(newSmartlingGlossaryCreateCmd())
+	cmd.AddCommand(newSmartlingGlossaryImportCmd())
 	return cmd
 }
 
 func newSmartlingGlossaryDownloadCmd() *cobra.Command {
-	o := smartlingGlossaryDownloadOptions{}
+	o := smartlingGlossaryDownloadOptions{format: "csv"}
 	cmd := &cobra.Command{
 		Use:          "download",
-		Short:        "download Smartling glossary terms as CSV",
+		Short:        "download Smartling glossary terms",
 		SilenceUsage: true,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			ctx := context.Background()
-			cfg := smartling.Config{
-				UserIdentifier: strings.TrimSpace(o.userIdentifier),
-				UserSecret:     strings.TrimSpace(o.userSecret),
-				UserSecretEnv:  strings.TrimSpace(o.userSecretEnv),
-			}
-
-			// UserSecret will be resolved from Env in ParseConfig if not explicitly set
-			// but NewHTTPClient doesn't call ParseConfig.
-			// Let's use a temporary way to resolve credentials if needed.
-			if cfg.UserSecret == "" {
-				envVar := cfg.UserSecretEnv
-				if envVar == "" {
-					envVar = "SMARTLING_USER_SECRET"
-				}
-				cfg.UserSecret = os.Getenv(envVar)
-			}
-
-			if cfg.UserIdentifier == "" {
-				cfg.UserIdentifier = os.Getenv("SMARTLING_USER_IDENTIFIER")
-			}
-
-			if cfg.UserIdentifier == "" || cfg.UserSecret == "" {
-				return fmt.Errorf("smartling glossary download: credentials are required (via flags or SMARTLING_USER_IDENTIFIER/SMARTLING_USER_SECRET)")
-			}
-
-			client, err := smartling.NewHTTPClient(cfg)
-			if err != nil {
-				return err
-			}
-
-			outputPath := strings.TrimSpace(o.outputPath)
-			out := cmd.OutOrStdout()
-			var closeOut func() error
-			var tempPath string
-			if outputPath != "" {
-				file, err := os.CreateTemp(filepath.Dir(outputPath), "."+filepath.Base(outputPath)+".*.tmp")
-				if err != nil {
-					return fmt.Errorf("create temporary glossary csv: %w", err)
-				}
-				out = file
-				tempPath = file.Name()
-				closeOut = file.Close
-			}
-
-			result, err := client.WriteGlossaryCSV(ctx, smartling.GlossaryDownloadRequest{
-				AccountUID:  o.accountUID,
-				GlossaryUID: o.glossaryUID,
-				Languages:   o.languages,
-			}, out)
-
-			if closeOut != nil {
-				if closeErr := closeOut(); closeErr != nil && err == nil {
-					err = fmt.Errorf("close glossary csv: %w", closeErr)
-				}
-			}
-
-			if err != nil {
-				if tempPath != "" {
-					_ = os.Remove(tempPath)
-				}
-				return err
-			}
-
-			if outputPath != "" {
-				if err := os.Rename(tempPath, outputPath); err != nil {
-					_ = os.Remove(tempPath)
-					return fmt.Errorf("replace glossary csv: %w", err)
-				}
-				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "wrote %s entries=%d\n", outputPath, result.Entries)
-			}
-
-			return nil
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return executeSmartlingGlossaryDownload(cmd, o)
 		},
 	}
 
@@ -562,7 +901,10 @@ func newSmartlingGlossaryDownloadCmd() *cobra.Command {
 	cmd.Flags().StringVar(&o.userSecret, "user-secret", "", "Smartling user secret")
 	cmd.Flags().StringVar(&o.userSecretEnv, "user-secret-env", "", "Environment variable for Smartling user secret")
 	cmd.Flags().StringSliceVarP(&o.languages, "language", "l", nil, "term language(s) to include")
-	cmd.Flags().StringVarP(&o.outputPath, "output", "o", "", "write CSV to file instead of stdout")
+	cmd.Flags().StringVar(&o.format, "format", "csv", "download format: csv, xlsx, or tbx")
+	cmd.Flags().BoolVar(&o.official, "official", false, "use Smartling's official glossary export (required for xlsx and tbx)")
+	cmd.Flags().StringVar(&o.tbxVersion, "tbx-version", "", "TBX version for official TBX export: v2 or v3 (default v3)")
+	cmd.Flags().StringVarP(&o.outputPath, "output", "o", "", "write output to file instead of stdout")
 
 	_ = cmd.MarkFlagRequired("account-uid")
 	_ = cmd.MarkFlagRequired("glossary-uid")
@@ -588,7 +930,10 @@ func newSmartlingTranslationMemoryCmd() *cobra.Command {
 		Aliases: []string{"translation-memory"},
 		Short:   "Smartling translation memory commands",
 	}
+	cmd.AddCommand(newSmartlingTranslationMemoryListCmd())
+	cmd.AddCommand(newSmartlingTranslationMemoryCreateCmd())
 	cmd.AddCommand(newSmartlingTranslationMemoryDownloadCmd())
+	cmd.AddCommand(newSmartlingTranslationMemoryImportCmd())
 	return cmd
 }
 
@@ -604,25 +949,10 @@ func newSmartlingTranslationMemoryDownloadCmd() *cobra.Command {
 				return fmt.Errorf("smartling tm download: %w", err)
 			}
 
-			ctx := context.Background()
-			cfg := smartling.Config{
-				UserIdentifier: strings.TrimSpace(o.userIdentifier),
-				UserSecret:     strings.TrimSpace(o.userSecret),
-				UserSecretEnv:  strings.TrimSpace(o.userSecretEnv),
-			}
-
-			if cfg.UserSecret == "" {
-				envVar := cfg.UserSecretEnv
-				if envVar == "" {
-					envVar = "SMARTLING_USER_SECRET"
-				}
-				cfg.UserSecret = os.Getenv(envVar)
-			}
-			if cfg.UserIdentifier == "" {
-				cfg.UserIdentifier = os.Getenv("SMARTLING_USER_IDENTIFIER")
-			}
-			if cfg.UserIdentifier == "" || cfg.UserSecret == "" {
-				return fmt.Errorf("smartling tm download: credentials are required (via flags or SMARTLING_USER_IDENTIFIER/SMARTLING_USER_SECRET)")
+			ctx := cmd.Context()
+			cfg, err := resolveSmartlingCLICredentials(o.userIdentifier, o.userSecret, o.userSecretEnv, "smartling tm download")
+			if err != nil {
+				return err
 			}
 
 			client, err := smartling.NewHTTPClient(cfg)
@@ -699,6 +1029,7 @@ type smartlingUploadSourcesOptions struct {
 	filePaths      []string
 	fileType       string
 	authorize      bool
+	directives     []string
 	userIdentifier string
 	userSecret     string
 	userSecretEnv  string
@@ -711,7 +1042,118 @@ func newSmartlingUploadCmd() *cobra.Command {
 		Short: "upload sources or translations to Smartling",
 	}
 	cmd.AddCommand(newSmartlingUploadSourcesCmd())
+	cmd.AddCommand(newSmartlingUploadTranslationsCmd())
 	return cmd
+}
+
+type smartlingUploadTranslationsOptions struct {
+	projectID       string
+	fileURI         string
+	targetLocale    string
+	filePath        string
+	fileType        string
+	published       bool
+	postTranslation bool
+	overwrite       bool
+	userIdentifier  string
+	userSecret      string
+	userSecretEnv   string
+	dryRun          bool
+}
+
+func newSmartlingUploadTranslationsCmd() *cobra.Command {
+	o := smartlingUploadTranslationsOptions{}
+	cmd := &cobra.Command{
+		Use:          "translations",
+		Short:        "import a pre-translated file into Smartling (files import)",
+		SilenceUsage: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return executeSmartlingUploadTranslations(cmd, o)
+		},
+	}
+
+	cmd.Flags().StringVar(&o.projectID, "project-id", "", "Smartling project ID")
+	cmd.Flags().StringVar(&o.fileURI, "file-uri", "", "existing Smartling source file URI")
+	cmd.Flags().StringVarP(&o.targetLocale, "target-locale", "l", "", "target locale ID to import")
+	cmd.Flags().StringVarP(&o.filePath, "file", "f", "", "translated file path to import")
+	cmd.Flags().StringVar(&o.fileType, "file-type", "", "Smartling file type (e.g. json, yaml, ios, android, gettext, html, markdown)")
+	cmd.Flags().BoolVar(&o.published, "published", false, "import translations as PUBLISHED")
+	cmd.Flags().BoolVar(&o.postTranslation, "post-translation", false, "import translations as POST_TRANSLATION")
+	cmd.Flags().BoolVar(&o.overwrite, "overwrite", false, "overwrite existing translations for the file URI")
+	cmd.Flags().StringVar(&o.userIdentifier, "user-id", "", "Smartling user identifier")
+	cmd.Flags().StringVar(&o.userSecret, "user-secret", "", "Smartling user secret")
+	cmd.Flags().StringVar(&o.userSecretEnv, "user-secret-env", "", "Environment variable for Smartling user secret")
+	cmd.Flags().BoolVar(&o.dryRun, "dry-run", false, "preview import without sending the file")
+
+	_ = cmd.MarkFlagRequired("project-id")
+	_ = cmd.MarkFlagRequired("file-uri")
+	_ = cmd.MarkFlagRequired("target-locale")
+	_ = cmd.MarkFlagRequired("file")
+	cmd.MarkFlagsMutuallyExclusive("published", "post-translation")
+	cmd.MarkFlagsOneRequired("published", "post-translation")
+
+	return cmd
+}
+
+func executeSmartlingUploadTranslations(cmd *cobra.Command, o smartlingUploadTranslationsOptions) error {
+	if strings.TrimSpace(o.projectID) == "" {
+		return fmt.Errorf("smartling upload translations: --project-id is required")
+	}
+	if strings.TrimSpace(o.fileURI) == "" {
+		return fmt.Errorf("smartling upload translations: --file-uri is required")
+	}
+	if strings.TrimSpace(o.targetLocale) == "" {
+		return fmt.Errorf("smartling upload translations: --target-locale is required")
+	}
+	if strings.TrimSpace(o.filePath) == "" {
+		return fmt.Errorf("smartling upload translations: --file is required")
+	}
+	if o.published == o.postTranslation {
+		return fmt.Errorf("smartling upload translations: exactly one of --published or --post-translation is required")
+	}
+
+	fileType := strings.TrimSpace(o.fileType)
+	if fileType == "" {
+		fileType = smartling.FileTypeForExtension(filepath.Ext(o.filePath))
+	}
+	if fileType == "" {
+		return fmt.Errorf("smartling upload translations: could not determine file type for %q; use --file-type", o.filePath)
+	}
+
+	state := smartling.TranslationStatePublished
+	if o.postTranslation {
+		state = smartling.TranslationStatePostTranslation
+	}
+
+	if o.dryRun {
+		_, err := fmt.Fprintf(cmd.OutOrStdout(), "dry-run action=smartling-upload-translations file=%s uri=%s locale=%s type=%s translation_state=%s overwrite=%t\n", o.filePath, strings.TrimSpace(o.fileURI), strings.TrimSpace(o.targetLocale), fileType, state, o.overwrite)
+		return err
+	}
+
+	cfg, err := resolveSmartlingCLICredentials(o.userIdentifier, o.userSecret, o.userSecretEnv, "smartling upload translations")
+	if err != nil {
+		return err
+	}
+	cfg.ProjectID = strings.TrimSpace(o.projectID)
+
+	client, err := newSmartlingTranslationImporter(cfg)
+	if err != nil {
+		return err
+	}
+	result, err := client.ImportTranslationFile(cmd.Context(), smartling.TranslationImportInput{
+		ProjectID:        strings.TrimSpace(o.projectID),
+		FileURI:          strings.TrimSpace(o.fileURI),
+		FilePath:         o.filePath,
+		FileType:         fileType,
+		LocaleID:         strings.TrimSpace(o.targetLocale),
+		TranslationState: state,
+		Overwrite:        o.overwrite,
+	})
+	if err != nil {
+		return fmt.Errorf("smartling upload translations: %w", err)
+	}
+	_, err = fmt.Fprintf(cmd.OutOrStdout(), "imported file=%s uri=%s locale=%s strings=%d words=%d\n", o.filePath, strings.TrimSpace(o.fileURI), strings.TrimSpace(o.targetLocale), result.StringCount, result.WordCount)
+	return err
 }
 
 func newSmartlingUploadSourcesCmd() *cobra.Command {
@@ -730,6 +1172,7 @@ func newSmartlingUploadSourcesCmd() *cobra.Command {
 	cmd.Flags().StringArrayVarP(&o.filePaths, "file", "f", nil, "source file path(s) to upload")
 	cmd.Flags().StringVar(&o.fileType, "file-type", "", "Smartling file type (e.g. json, yaml, ios, android, gettext, html, markdown)")
 	cmd.Flags().BoolVar(&o.authorize, "authorize", true, "authorize strings for translation")
+	cmd.Flags().StringArrayVar(&o.directives, "directive", nil, "parser directive as key=value (repeatable); sent as smartling.<key> unless already prefixed")
 	cmd.Flags().StringVar(&o.userIdentifier, "user-id", "", "Smartling user identifier")
 	cmd.Flags().StringVar(&o.userSecret, "user-secret", "", "Smartling user secret")
 	cmd.Flags().StringVar(&o.userSecretEnv, "user-secret-env", "", "Environment variable for Smartling user secret")
@@ -748,31 +1191,20 @@ func executeSmartlingUploadSources(cmd *cobra.Command, o smartlingUploadSourcesO
 		return fmt.Errorf("smartling upload sources: --file-uri cannot be used with multiple --file values")
 	}
 
-	ctx := context.Background()
-	cfg := smartling.Config{
-		ProjectID:      strings.TrimSpace(o.projectID),
-		UserIdentifier: strings.TrimSpace(o.userIdentifier),
-		UserSecret:     strings.TrimSpace(o.userSecret),
-		UserSecretEnv:  strings.TrimSpace(o.userSecretEnv),
+	directives, err := parseSmartlingUploadDirectives(o.directives)
+	if err != nil {
+		return err
 	}
+	directiveSummary := formatSmartlingDirectiveSummary(directives)
 
-	if cfg.UserSecret == "" {
-		envVar := cfg.UserSecretEnv
-		if envVar == "" {
-			envVar = "SMARTLING_USER_SECRET"
-		}
-		cfg.UserSecret = os.Getenv(envVar)
-	}
-	if cfg.UserIdentifier == "" {
-		cfg.UserIdentifier = os.Getenv("SMARTLING_USER_IDENTIFIER")
-	}
-
+	ctx := cmd.Context()
 	var client *smartling.HTTPClient
 	if !o.dryRun {
-		if cfg.UserIdentifier == "" || cfg.UserSecret == "" {
-			return fmt.Errorf("smartling upload sources: credentials are required (via flags or SMARTLING_USER_IDENTIFIER/SMARTLING_USER_SECRET)")
+		cfg, err := resolveSmartlingCLICredentials(o.userIdentifier, o.userSecret, o.userSecretEnv, "smartling upload sources")
+		if err != nil {
+			return err
 		}
-		var err error
+		cfg.ProjectID = strings.TrimSpace(o.projectID)
 		client, err = smartling.NewHTTPClient(cfg)
 		if err != nil {
 			return err
@@ -795,17 +1227,22 @@ func executeSmartlingUploadSources(cmd *cobra.Command, o smartlingUploadSourcesO
 		}
 
 		if o.dryRun {
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "dry-run action=smartling-upload-source file=%s uri=%s type=%s authorize=%t\n", path, fileUri, fileType, o.authorize)
+			if directiveSummary != "" {
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "dry-run action=smartling-upload-source file=%s uri=%s type=%s authorize=%t directives=%s\n", path, fileUri, fileType, o.authorize, directiveSummary)
+			} else {
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "dry-run action=smartling-upload-source file=%s uri=%s type=%s authorize=%t\n", path, fileUri, fileType, o.authorize)
+			}
 			processed++
 			continue
 		}
 
 		result, err := client.UploadSourceFile(ctx, smartling.SourceUploadInput{
-			ProjectID: cfg.ProjectID,
-			FileURI:   fileUri,
-			FilePath:  path,
-			FileType:  fileType,
-			Authorize: o.authorize,
+			ProjectID:  strings.TrimSpace(o.projectID),
+			FileURI:    fileUri,
+			FilePath:   path,
+			FileType:   fileType,
+			Authorize:  o.authorize,
+			Directives: directives,
 		})
 		if err != nil {
 			return fmt.Errorf("smartling upload source %q: %w", path, err)

@@ -64,7 +64,7 @@ vi.mock("@/lib/providers/adapters/crowdin/crowdin-api", () => ({
   CrowdinApiError: class CrowdinApiError extends Error {
     status: number;
 
-    constructor(status: number, message: string) {
+    constructor(message: string, status: number, _responseBody?: unknown) {
       super(message);
       this.name = "CrowdinApiError";
       this.status = status;

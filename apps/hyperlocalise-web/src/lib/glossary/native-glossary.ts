@@ -10,7 +10,8 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { and, count, desc, eq, inArray, isNotNull, sql } from "drizzle-orm";
+import type { ProjectIcon } from "@/packages/projects/choosing-project-icons/project-icon";
+import { and, asc, count, desc, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 
 import { buildAccessibleProjectsWhere } from "@/api/auth/team-access";
@@ -19,6 +20,7 @@ import type { Glossary as GlossaryRecord } from "@/lib/database/types";
 import { queryNativeGlossaryHasTermsAtLocale } from "@/lib/glossary/query-glossary-term-counts";
 import {
   glossaryTermFlagsFromStatus,
+  isBannedGlossaryTerm,
   normalizedGlossaryTermStatusFromStatus,
 } from "@/lib/providers/contracts/glossary-term-status";
 import {
@@ -28,19 +30,27 @@ import {
   type NormalizedGlossaryConceptTerm,
   type NormalizedGlossaryMatch,
 } from "@/lib/providers/contracts/glossary-match";
+import { recordGlossaryConceptChanges } from "@/lib/sync/language-changes";
 import { buildGlossaryTsQuery } from "./glossary";
-import type { GlossaryProviderContext } from "./glossary-provider";
-import { sourceContainsTerm } from "@/lib/glossary/validate-glossary-terms-in-translation";
+import { concordanceSourceContainsTerm, filterByGlossaryLocale } from "./glossary-term-match";
+
+export { concordanceSourceContainsTerm };
+import {
+  appendGlossaryHistoryEvent,
+  diffGlossaryFields,
+  historyActorFromUser,
+} from "./glossary-history";
+import type { GlossaryProviderContext } from "./glossary-provider-context";
 import {
   Glossary,
   normalizeGlossaryGender,
   normalizeGlossaryPartOfSpeech,
   normalizeGlossaryTermStatus,
   normalizeGlossaryTermType,
-  selectGlossaryPrimaryTerm,
   type GlossaryConcordanceContext,
   type GlossaryConcordanceQuery,
 } from "./glossary";
+import { selectGlossaryPrimaryTerm } from "./glossary-primary-term";
 import type {
   GlossaryConceptImportEntry,
   GlossaryConcept,
@@ -50,14 +60,57 @@ import type {
 } from "./glossary";
 
 const concordanceSourceTerms = alias(schema.glossaryTerms, "concordance_native_source_terms");
+const NATIVE_CONCORDANCE_CANDIDATE_PAGE_SIZE = 200;
 
 type GlossaryTermRow = typeof schema.glossaryTerms.$inferSelect;
 type GlossaryConceptRow = typeof schema.glossaryConcepts.$inferSelect;
+
+const CONCEPT_HISTORY_FIELDS = [
+  "primaryTerm",
+  "subject",
+  "definition",
+  "translatable",
+  "note",
+  "url",
+  "figure",
+  "languageDetails",
+  "reviewStatus",
+  "archivedAt",
+] as const;
+
+const TERM_HISTORY_FIELDS = [
+  "locale",
+  "term",
+  "description",
+  "note",
+  "partOfSpeech",
+  "gender",
+  "termType",
+  "url",
+  "lemma",
+  "pronunciation",
+  "status",
+  "caseSensitive",
+  "forbidden",
+  "provenance",
+  "reviewStatus",
+  "archivedAt",
+] as const;
+
+function historyValue(row: Record<string, unknown> | null, fields: readonly string[]) {
+  return Object.fromEntries(
+    fields.map((field) => {
+      const value = row?.[field] ?? null;
+      return [field, value instanceof Date ? value.toISOString() : value];
+    }),
+  );
+}
 
 type NativeConceptSourceHit = {
   conceptId: string;
   glossaryId: string;
   glossaryName: string;
+  glossaryIcon: ProjectIcon | null;
   matchedSourceTermId: string;
   matchedSourceTerm: string;
   caseSensitive: boolean;
@@ -70,35 +123,37 @@ export function pickPreferredTermForLocale(
   terms: NormalizedGlossaryConceptTerm[],
   locale: string,
 ): NormalizedGlossaryConceptTerm | undefined {
-  const localeTerms = terms.filter((term) => term.locale === locale);
+  const localeTerms = filterByGlossaryLocale(terms, locale, (term) => term.locale);
   if (localeTerms.length === 0) {
     return undefined;
   }
 
+  // An imported term can be both admitted and forbidden: it is never the one to use.
+  const usableTerms = localeTerms.filter((term) => !isBannedGlossaryTerm(term));
   const byStatus = (status: string) =>
-    localeTerms.find((term) => term.status?.trim().toLowerCase().replaceAll("_", " ") === status);
+    usableTerms.find((term) => term.status?.trim().toLowerCase().replaceAll("_", " ") === status);
 
-  return (
-    byStatus("preferred") ??
-    byStatus("admitted") ??
-    localeTerms.find((term) => !glossaryTermFlagsFromStatus(term.status).notRecommended) ??
-    localeTerms[0]
-  );
+  return byStatus("preferred") ?? byStatus("admitted") ?? usableTerms[0] ?? localeTerms[0];
 }
 
 function toNativeConcordanceConceptTerm(row: GlossaryTermRow): NormalizedGlossaryConceptTerm {
-  const flags = glossaryTermFlagsFromStatus(row.status);
+  const forbidden = isBannedGlossaryTerm(row);
   return {
     id: row.id,
     locale: row.locale ?? "",
     text: row.term ?? row.sourceTerm,
     status: row.status,
-    preferred: flags.preferred,
-    forbidden: flags.notRecommended,
+    preferred: !forbidden && glossaryTermFlagsFromStatus(row.status).preferred,
+    forbidden,
     termType: row.termType,
     partOfSpeech: row.partOfSpeech,
     gender: row.gender,
+    note: row.note,
   };
+}
+
+function isPreferredConcordanceSourceStatus(status: string | null) {
+  return status?.trim().toLowerCase().replaceAll("_", " ") === "preferred";
 }
 
 export function filterConcordanceTargetTerms<T extends { locale: string }>(
@@ -126,6 +181,8 @@ function buildNormalizedConcept(input: {
     primaryTerm: input.concept.primaryTerm,
     subject: input.concept.subject,
     definition: input.concept.definition,
+    note: input.concept.note,
+    figure: input.concept.figure,
     glossaryUrl: input.glossaryUrl ?? null,
     translatable: input.concept.translatable ?? true,
     sourceTerms: conceptTerms.filter((term) => term.locale === input.sourceLocale),
@@ -200,6 +257,8 @@ function toNativeConceptInput(input: GlossaryConceptInput, sourceLocale: string)
           gender: term.gender ?? undefined,
           url: term.url || undefined,
           lemma: term.lemma ?? undefined,
+          pronunciation: term.pronunciation ?? undefined,
+          forbidden: term.forbidden,
         };
       }
       return { ...term };
@@ -283,17 +342,41 @@ export class NativeGlossary extends Glossary {
     if (Object.keys(updates).length === 0) {
       return this.input.glossary;
     }
-    const [glossary] = await db
-      .update(schema.glossaries)
-      .set(updates)
-      .where(
-        and(
-          eq(schema.glossaries.id, this.input.glossary.id),
-          eq(schema.glossaries.organizationId, this.input.auth.organization.localOrganizationId),
+    const actor = historyActorFromUser(this.input.actorUserId ?? this.input.auth.user.localUserId);
+    return db.transaction(async (tx) => {
+      const [before] = await tx
+        .select()
+        .from(schema.glossaries)
+        .where(
+          and(
+            eq(schema.glossaries.id, this.input.glossary.id),
+            eq(schema.glossaries.organizationId, this.input.auth.organization.localOrganizationId),
+          ),
+        )
+        .limit(1)
+        .for("update");
+      if (!before) return null;
+      const [glossary] = await tx
+        .update(schema.glossaries)
+        .set(updates)
+        .where(eq(schema.glossaries.id, this.input.glossary.id))
+        .returning();
+      if (!glossary) return null;
+      const fields = ["name", "description", "sourceLocale"] as const;
+      await appendGlossaryHistoryEvent(tx, {
+        organizationId: this.input.auth.organization.localOrganizationId,
+        glossaryId: this.input.glossary.id,
+        target: { resourceKind: "glossary" },
+        eventType: "updated",
+        actor,
+        changes: diffGlossaryFields(
+          historyValue(before as unknown as Record<string, unknown>, fields),
+          historyValue(glossary as unknown as Record<string, unknown>, fields),
+          fields,
         ),
-      )
-      .returning();
-    return glossary ?? null;
+      });
+      return glossary;
+    });
   }
 
   async updateWithAttachmentGuard(payload: {
@@ -326,9 +409,7 @@ export class NativeGlossary extends Glossary {
 
     return db.transaction(async (tx) => {
       const [glossaryRow] = await tx
-        .select({
-          sourceLocale: schema.glossaries.sourceLocale,
-        })
+        .select()
         .from(schema.glossaries)
         .where(
           and(
@@ -391,21 +472,85 @@ export class NativeGlossary extends Glossary {
         )
         .returning();
 
+      if (glossary) {
+        const fields = ["name", "description", "sourceLocale"] as const;
+        await appendGlossaryHistoryEvent(tx, {
+          organizationId: this.input.auth.organization.localOrganizationId,
+          glossaryId: this.input.glossary.id,
+          target: { resourceKind: "glossary" },
+          eventType: "updated",
+          actor: historyActorFromUser(this.input.actorUserId ?? this.input.auth.user.localUserId),
+          changes: diffGlossaryFields(
+            historyValue(glossaryRow as unknown as Record<string, unknown>, fields),
+            historyValue(glossary as unknown as Record<string, unknown>, fields),
+            fields,
+          ),
+        });
+      }
+
       return glossary ? { status: "updated", glossary } : { status: "not_found" };
     });
   }
 
   async delete() {
-    const deleted = await db
-      .delete(schema.glossaries)
-      .where(
-        and(
-          eq(schema.glossaries.id, this.input.glossary.id),
-          eq(schema.glossaries.organizationId, this.input.auth.organization.localOrganizationId),
+    const actor = historyActorFromUser(this.input.actorUserId ?? this.input.auth.user.localUserId);
+    return db.transaction(async (tx) => {
+      const [glossary] = await tx
+        .select()
+        .from(schema.glossaries)
+        .where(
+          and(
+            eq(schema.glossaries.id, this.input.glossary.id),
+            eq(schema.glossaries.organizationId, this.input.auth.organization.localOrganizationId),
+          ),
+        )
+        .limit(1)
+        .for("update");
+      if (!glossary) return false;
+      await appendGlossaryHistoryEvent(tx, {
+        organizationId: this.input.auth.organization.localOrganizationId,
+        glossaryId: glossary.id,
+        target: { resourceKind: "glossary" },
+        eventType: "deleted",
+        actor,
+        changes: diffGlossaryFields(
+          historyValue(glossary as unknown as Record<string, unknown>, [
+            "name",
+            "description",
+            "sourceLocale",
+            "source",
+            "controlLevel",
+            "teamId",
+          ]),
+          null,
+          ["name", "description", "sourceLocale", "source", "controlLevel", "teamId"],
         ),
-      )
-      .returning({ id: schema.glossaries.id });
-    return deleted.length > 0;
+        attributes: {
+          glossarySnapshot: {
+            id: glossary.id,
+            name: glossary.name,
+            description: glossary.description,
+            sourceLocale: glossary.sourceLocale,
+            source: glossary.source,
+            controlLevel: glossary.controlLevel,
+            teamId: glossary.teamId,
+          },
+        },
+      });
+      const deleted = await tx
+        .delete(schema.glossaries)
+        .where(eq(schema.glossaries.id, glossary.id))
+        .returning({ id: schema.glossaries.id });
+      return deleted.length > 0;
+    });
+  }
+
+  /** go-svc keys its cached reads of a glossary to this time, so a change to its terms moves it. */
+  private async touchGlossary(tx: DatabaseClient) {
+    await tx
+      .update(schema.glossaries)
+      .set({ updatedAt: sql`now()` })
+      .where(eq(schema.glossaries.id, this.input.glossary.id));
   }
 
   private async lockGlossaryRow(database: DatabaseClient = db) {
@@ -427,7 +572,11 @@ export class NativeGlossary extends Glossary {
     return glossaryRow ?? null;
   }
 
-  private async loadConcept(conceptId: string, database: DatabaseClient = db) {
+  private async loadConcept(
+    conceptId: string,
+    database: DatabaseClient = db,
+    options: { includeTerms?: boolean } = {},
+  ) {
     const [concept] = await database
       .select()
       .from(schema.glossaryConcepts)
@@ -440,10 +589,13 @@ export class NativeGlossary extends Glossary {
       .limit(1);
     if (!concept) return null;
 
-    const terms = await database
-      .select()
-      .from(schema.glossaryTerms)
-      .where(eq(schema.glossaryTerms.conceptId, concept.id));
+    const terms =
+      options.includeTerms === false
+        ? []
+        : await database
+            .select()
+            .from(schema.glossaryTerms)
+            .where(eq(schema.glossaryTerms.conceptId, concept.id));
     return { concept, terms };
   }
 
@@ -492,6 +644,8 @@ export class NativeGlossary extends Glossary {
         note: term.note,
         url: term.url ?? undefined,
         lemma: term.lemma ?? undefined,
+        pronunciation: term.pronunciation ?? undefined,
+        forbidden: term.forbidden,
         createdAt: term.createdAt.toISOString(),
         updatedAt: term.updatedAt.toISOString(),
       })),
@@ -511,6 +665,8 @@ export class NativeGlossary extends Glossary {
       note: term.note,
       url: term.url ?? undefined,
       lemma: term.lemma ?? undefined,
+      pronunciation: term.pronunciation ?? undefined,
+      forbidden: term.forbidden,
       createdAt: term.createdAt.toISOString(),
       updatedAt: term.updatedAt.toISOString(),
     };
@@ -547,8 +703,8 @@ export class NativeGlossary extends Glossary {
     );
   }
 
-  async getConcept(conceptId: string) {
-    const loaded = await this.loadConcept(conceptId);
+  async getConcept(conceptId: string, options: { includeTerms?: boolean } = {}) {
+    const loaded = await this.loadConcept(conceptId, db, options);
     return loaded ? this.toConceptRecord(loaded) : null;
   }
 
@@ -556,9 +712,42 @@ export class NativeGlossary extends Glossary {
     const normalizedInput = normalizeNativeConcept(
       toNativeConceptInput(input, this.input.glossary.sourceLocale),
     );
+    const actor = historyActorFromUser(this.input.actorUserId ?? this.input.auth.user.localUserId);
     const created = await db.transaction(async (tx) => {
       if (!(await this.lockGlossaryRow(tx))) {
         return null;
+      }
+
+      const normalizedTermKeys = normalizedInput.terms.map(
+        (term) => `${term.locale}\0${term.text.toLocaleLowerCase()}`,
+      );
+
+      if (new Set(normalizedTermKeys).size !== normalizedTermKeys.length) {
+        return null;
+      }
+
+      if (normalizedInput.terms.length > 0) {
+        const [duplicateTerm] = await tx
+          .select({ id: schema.glossaryTerms.id })
+          .from(schema.glossaryTerms)
+          .where(
+            and(
+              eq(schema.glossaryTerms.glossaryId, this.input.glossary.id),
+              or(
+                ...normalizedInput.terms.map((term) =>
+                  and(
+                    eq(schema.glossaryTerms.locale, term.locale),
+                    sql`lower(${schema.glossaryTerms.term}) = lower(${term.text})`,
+                  ),
+                ),
+              ),
+            ),
+          )
+          .limit(1);
+
+        if (duplicateTerm) {
+          return null;
+        }
       }
 
       const [concept] = await tx
@@ -573,29 +762,71 @@ export class NativeGlossary extends Glossary {
           url: normalizedInput.url || null,
           figure: normalizedInput.figure || null,
           languageDetails: normalizedInput.languageDetails ?? [],
+          createdByUserId: actor.userId,
+          modifiedByUserId: actor.userId,
         })
         .returning();
+      if (!concept) return null;
+      const createdTerms = [] as GlossaryTermRow[];
       if (normalizedInput.terms.length > 0) {
-        await tx.insert(schema.glossaryTerms).values(
-          normalizedInput.terms.map((term) => ({
-            glossaryId: this.input.glossary.id,
-            conceptId: concept.id,
-            locale: term.locale,
-            term: term.text,
-            sourceTerm: term.text,
-            targetTerm: term.text,
-            description: term.description ?? "",
-            note: term.note ?? "",
-            partOfSpeech: term.partOfSpeech ?? "",
-            gender: term.gender ?? null,
-            termType: term.type ?? null,
-            url: term.url ?? null,
-            lemma: term.lemma ?? null,
-            status: term.status ?? "draft",
-            provenance: "manual" as const,
-          })),
+        createdTerms.push(
+          ...(await tx
+            .insert(schema.glossaryTerms)
+            .values(
+              normalizedInput.terms.map((term) => ({
+                glossaryId: this.input.glossary.id,
+                conceptId: concept.id,
+                locale: term.locale,
+                term: term.text,
+                sourceTerm: term.text,
+                targetTerm: term.text,
+                description: term.description ?? "",
+                note: term.note ?? "",
+                partOfSpeech: term.partOfSpeech ?? "",
+                gender: term.gender ?? null,
+                termType: term.type ?? null,
+                url: term.url ?? null,
+                lemma: term.lemma ?? null,
+                pronunciation: term.pronunciation ?? null,
+                status: term.status ?? "draft",
+                forbidden: term.forbidden ?? false,
+                provenance: "manual" as const,
+                createdByUserId: actor.userId,
+                modifiedByUserId: actor.userId,
+              })),
+            )
+            .returning()),
         );
       }
+      await appendGlossaryHistoryEvent(tx, {
+        organizationId: this.input.auth.organization.localOrganizationId,
+        glossaryId: this.input.glossary.id,
+        target: { resourceKind: "concept", conceptId: concept.id },
+        eventType: "created",
+        actor,
+        version: concept.version,
+        changes: diffGlossaryFields(
+          null,
+          historyValue(concept as unknown as Record<string, unknown>, CONCEPT_HISTORY_FIELDS),
+          CONCEPT_HISTORY_FIELDS,
+        ),
+      });
+      for (const term of createdTerms) {
+        await appendGlossaryHistoryEvent(tx, {
+          organizationId: this.input.auth.organization.localOrganizationId,
+          glossaryId: this.input.glossary.id,
+          target: { resourceKind: "term", conceptId: concept.id, termId: term.id },
+          eventType: "created",
+          actor,
+          version: term.version,
+          changes: diffGlossaryFields(
+            null,
+            historyValue(term as unknown as Record<string, unknown>, TERM_HISTORY_FIELDS),
+            TERM_HISTORY_FIELDS,
+          ),
+        });
+      }
+      await this.touchGlossary(tx);
       return concept;
     });
     if (!created) {
@@ -605,9 +836,12 @@ export class NativeGlossary extends Glossary {
   }
 
   async updateConcept(conceptId: string, input: GlossaryConceptInput) {
+    const preserveOmittedTerms = input.preserveOmittedTerms === true;
+    const deletedTermIds = new Set(input.deletedTermIds ?? []);
     const normalizedInput = normalizeNativeConcept(
       toNativeConceptInput(input, this.input.glossary.sourceLocale),
     );
+    const actor = historyActorFromUser(this.input.actorUserId ?? this.input.auth.user.localUserId);
     const updated = await db.transaction(async (tx) => {
       if (!(await this.lockGlossaryRow(tx))) {
         return false;
@@ -616,19 +850,43 @@ export class NativeGlossary extends Glossary {
       const loaded = await this.loadConcept(conceptId, tx);
       if (!loaded) return false;
 
-      await tx
-        .update(schema.glossaryConcepts)
-        .set({
-          primaryTerm: normalizedInput.primaryTerm,
-          subject: normalizedInput.subject ?? "",
-          definition: normalizedInput.definition ?? "",
-          translatable: normalizedInput.translatable ?? true,
-          note: normalizedInput.note ?? "",
-          url: normalizedInput.url || null,
-          figure: normalizedInput.figure || null,
-          languageDetails: normalizedInput.languageDetails ?? [],
-        })
-        .where(eq(schema.glossaryConcepts.id, conceptId));
+      const nextConceptValues = {
+        primaryTerm: normalizedInput.primaryTerm,
+        subject: normalizedInput.subject ?? "",
+        definition: normalizedInput.definition ?? "",
+        translatable: normalizedInput.translatable ?? true,
+        note: normalizedInput.note ?? "",
+        url: normalizedInput.url || null,
+        figure: normalizedInput.figure || null,
+        languageDetails: normalizedInput.languageDetails ?? [],
+      };
+      const conceptChanges = diffGlossaryFields(
+        historyValue(loaded.concept as unknown as Record<string, unknown>, CONCEPT_HISTORY_FIELDS),
+        historyValue(
+          { ...(loaded.concept as unknown as Record<string, unknown>), ...nextConceptValues },
+          CONCEPT_HISTORY_FIELDS,
+        ),
+        CONCEPT_HISTORY_FIELDS,
+      );
+      if (conceptChanges.length > 0) {
+        await tx
+          .update(schema.glossaryConcepts)
+          .set({
+            ...nextConceptValues,
+            modifiedByUserId: actor.userId,
+            version: loaded.concept.version + 1,
+          })
+          .where(eq(schema.glossaryConcepts.id, conceptId));
+        await appendGlossaryHistoryEvent(tx, {
+          organizationId: this.input.auth.organization.localOrganizationId,
+          glossaryId: this.input.glossary.id,
+          target: { resourceKind: "concept", conceptId },
+          eventType: "updated",
+          actor,
+          version: loaded.concept.version + 1,
+          changes: conceptChanges,
+        });
+      }
       // Match Crowdin concept PATCH reconcile: terms present in the payload are
       // upserted; existing concept terms omitted from the payload are deleted.
       // The glossary UI defers term deletion until Save by omitting those ids.
@@ -650,35 +908,101 @@ export class NativeGlossary extends Glossary {
           termType: term.type ?? null,
           url: term.url ?? null,
           lemma: term.lemma ?? null,
+          pronunciation: term.pronunciation ?? null,
           status: term.status ?? "draft",
+          forbidden: term.forbidden ?? existing?.forbidden ?? false,
         };
         if (existing) {
+          if (deletedTermIds.has(existing.id)) continue;
           retainedIds.add(existing.id);
-          await tx
-            .update(schema.glossaryTerms)
-            .set(values)
-            .where(eq(schema.glossaryTerms.id, existing.id));
+          const termChanges = diffGlossaryFields(
+            historyValue(existing as unknown as Record<string, unknown>, TERM_HISTORY_FIELDS),
+            historyValue(
+              { ...(existing as unknown as Record<string, unknown>), ...values },
+              TERM_HISTORY_FIELDS,
+            ),
+            TERM_HISTORY_FIELDS,
+          );
+          if (termChanges.length > 0) {
+            await tx
+              .update(schema.glossaryTerms)
+              .set({ ...values, modifiedByUserId: actor.userId, version: existing.version + 1 })
+              .where(eq(schema.glossaryTerms.id, existing.id));
+            await appendGlossaryHistoryEvent(tx, {
+              organizationId: this.input.auth.organization.localOrganizationId,
+              glossaryId: this.input.glossary.id,
+              target: { resourceKind: "term", conceptId, termId: existing.id },
+              eventType: "updated",
+              actor,
+              version: existing.version + 1,
+              changes: termChanges,
+            });
+          }
         } else {
-          await tx.insert(schema.glossaryTerms).values({
-            glossaryId: this.input.glossary.id,
-            conceptId,
-            ...values,
-            provenance: "manual" as const,
-          });
+          const [createdTerm] = await tx
+            .insert(schema.glossaryTerms)
+            .values({
+              glossaryId: this.input.glossary.id,
+              conceptId,
+              ...values,
+              provenance: "manual" as const,
+              createdByUserId: actor.userId,
+              modifiedByUserId: actor.userId,
+            })
+            .returning();
+          if (createdTerm) {
+            await appendGlossaryHistoryEvent(tx, {
+              organizationId: this.input.auth.organization.localOrganizationId,
+              glossaryId: this.input.glossary.id,
+              target: { resourceKind: "term", conceptId, termId: createdTerm.id },
+              eventType: "created",
+              actor,
+              version: createdTerm.version,
+              changes: diffGlossaryFields(
+                null,
+                historyValue(
+                  createdTerm as unknown as Record<string, unknown>,
+                  TERM_HISTORY_FIELDS,
+                ),
+                TERM_HISTORY_FIELDS,
+              ),
+            });
+          }
         }
       }
 
-      const orphanIds = loaded.terms
+      const orphanIds = preserveOmittedTerms
+        ? []
+        : loaded.terms.map((term) => term.id).filter((termId) => !retainedIds.has(termId));
+      const explicitDeleteIds = loaded.terms
         .map((term) => term.id)
-        .filter((termId) => !retainedIds.has(termId));
-      if (orphanIds.length > 0) {
+        .filter((termId) => deletedTermIds.has(termId));
+      const deleteIds = [...new Set([...orphanIds, ...explicitDeleteIds])];
+      if (deleteIds.length > 0) {
+        for (const orphanId of deleteIds) {
+          const orphan = loaded.terms.find((term) => term.id === orphanId);
+          if (!orphan) continue;
+          await appendGlossaryHistoryEvent(tx, {
+            organizationId: this.input.auth.organization.localOrganizationId,
+            glossaryId: this.input.glossary.id,
+            target: { resourceKind: "term", conceptId, termId: orphan.id },
+            eventType: "deleted",
+            actor,
+            version: orphan.version,
+            changes: diffGlossaryFields(
+              historyValue(orphan as unknown as Record<string, unknown>, TERM_HISTORY_FIELDS),
+              null,
+              TERM_HISTORY_FIELDS,
+            ),
+          });
+        }
         await tx
           .delete(schema.glossaryTerms)
           .where(
             and(
               eq(schema.glossaryTerms.glossaryId, this.input.glossary.id),
               eq(schema.glossaryTerms.conceptId, conceptId),
-              inArray(schema.glossaryTerms.id, orphanIds),
+              inArray(schema.glossaryTerms.id, deleteIds),
             ),
           );
       }
@@ -689,16 +1013,48 @@ export class NativeGlossary extends Glossary {
   }
 
   async deleteConcept(conceptId: string) {
-    const deleted = await db
-      .delete(schema.glossaryConcepts)
-      .where(
-        and(
-          eq(schema.glossaryConcepts.id, conceptId),
-          eq(schema.glossaryConcepts.glossaryId, this.input.glossary.id),
+    const actor = historyActorFromUser(this.input.actorUserId ?? this.input.auth.user.localUserId);
+    return db.transaction(async (tx) => {
+      if (!(await this.lockGlossaryRow(tx))) return false;
+      const loaded = await this.loadConcept(conceptId, tx);
+      if (!loaded) return false;
+      for (const term of loaded.terms) {
+        await appendGlossaryHistoryEvent(tx, {
+          organizationId: this.input.auth.organization.localOrganizationId,
+          glossaryId: this.input.glossary.id,
+          target: { resourceKind: "term", conceptId, termId: term.id },
+          eventType: "deleted",
+          actor,
+          version: term.version,
+          changes: diffGlossaryFields(
+            historyValue(term as unknown as Record<string, unknown>, TERM_HISTORY_FIELDS),
+            null,
+            TERM_HISTORY_FIELDS,
+          ),
+        });
+      }
+      await appendGlossaryHistoryEvent(tx, {
+        organizationId: this.input.auth.organization.localOrganizationId,
+        glossaryId: this.input.glossary.id,
+        target: { resourceKind: "concept", conceptId },
+        eventType: "deleted",
+        actor,
+        version: loaded.concept.version,
+        changes: diffGlossaryFields(
+          historyValue(
+            loaded.concept as unknown as Record<string, unknown>,
+            CONCEPT_HISTORY_FIELDS,
+          ),
+          null,
+          CONCEPT_HISTORY_FIELDS,
         ),
-      )
-      .returning({ id: schema.glossaryConcepts.id });
-    return deleted.length > 0;
+      });
+      const deleted = await tx
+        .delete(schema.glossaryConcepts)
+        .where(eq(schema.glossaryConcepts.id, conceptId))
+        .returning({ id: schema.glossaryConcepts.id });
+      return deleted.length > 0;
+    });
   }
 
   async importConcepts(entries: GlossaryConceptImportEntry[]) {
@@ -708,6 +1064,7 @@ export class NativeGlossary extends Glossary {
       }
 
       const importedIds: string[] = [];
+      const changedIds = new Set<string>();
       let skipped = 0;
       const grouped = new Map<string, GlossaryConceptImportEntry[]>();
       for (const entry of entries) {
@@ -746,7 +1103,10 @@ export class NativeGlossary extends Glossary {
               .returning()
           )[0];
         if (!concept) continue;
-        if (!existing) importedIds.push(concept.id);
+        if (!existing) {
+          importedIds.push(concept.id);
+          changedIds.add(concept.id);
+        }
 
         for (const entry of group) {
           const [duplicate] = await tx
@@ -782,7 +1142,17 @@ export class NativeGlossary extends Glossary {
             caseSensitive: false,
             forbidden: false,
           });
+          changedIds.add(concept.id);
         }
+      }
+      if (changedIds.size > 0) {
+        await recordGlossaryConceptChanges(tx, {
+          organizationId: this.input.auth.organization.localOrganizationId,
+          glossaryId: this.input.glossary.id,
+          conceptIds: [...changedIds],
+          actorUserId: this.input.actorUserId ?? this.input.auth.user.localUserId,
+        });
+        await this.touchGlossary(tx);
       }
       return { importedIds, skipped };
     });
@@ -870,6 +1240,16 @@ export class NativeGlossary extends Glossary {
         return { status: "team_native_project_required" };
       }
 
+      const [existingAttachment] = await tx
+        .select()
+        .from(schema.projectGlossaries)
+        .where(
+          and(
+            eq(schema.projectGlossaries.projectId, projectId),
+            eq(schema.projectGlossaries.glossaryId, this.input.glossary.id),
+          ),
+        )
+        .limit(1);
       await tx
         .insert(schema.projectGlossaries)
         .values({
@@ -882,6 +1262,20 @@ export class NativeGlossary extends Glossary {
           target: [schema.projectGlossaries.projectId, schema.projectGlossaries.glossaryId],
           set: { priority },
         });
+
+      await appendGlossaryHistoryEvent(tx, {
+        organizationId,
+        glossaryId: this.input.glossary.id,
+        target: { resourceKind: "project" },
+        eventType: "project_attached",
+        actor: historyActorFromUser(this.input.actorUserId ?? this.input.auth.user.localUserId),
+        changes: diffGlossaryFields(
+          existingAttachment ? { priority: existingAttachment.priority } : null,
+          { priority },
+          ["priority"],
+        ),
+        attributes: { projectId },
+      });
 
       return { status: "attached" };
     });
@@ -926,6 +1320,7 @@ export class NativeGlossary extends Glossary {
         .select({
           projectId: schema.projects.id,
           source: schema.projects.source,
+          priority: schema.projectGlossaries.priority,
         })
         .from(schema.projectGlossaries)
         .innerJoin(schema.projects, eq(schema.projectGlossaries.projectId, schema.projects.id))
@@ -966,12 +1361,23 @@ export class NativeGlossary extends Glossary {
           ),
         );
 
+      await appendGlossaryHistoryEvent(tx, {
+        organizationId: this.input.auth.organization.localOrganizationId,
+        glossaryId: this.input.glossary.id,
+        target: { resourceKind: "project" },
+        eventType: "project_detached",
+        actor: historyActorFromUser(this.input.actorUserId ?? this.input.auth.user.localUserId),
+        changes: diffGlossaryFields({ priority: target.priority }, null, ["priority"]),
+        attributes: { projectId },
+      });
+
       return "detached";
     });
   }
 
   async createTerm(conceptId: string, input: NativeGlossaryTermInput) {
     const normalizedInput = normalizeNativeTerm(input);
+    const actor = historyActorFromUser(this.input.actorUserId ?? this.input.auth.user.localUserId);
     const term = await db.transaction(async (tx) => {
       if (!(await this.lockGlossaryRow(tx))) {
         return null;
@@ -996,10 +1402,29 @@ export class NativeGlossary extends Glossary {
           termType: normalizedInput.type ?? null,
           url: normalizedInput.url ?? null,
           lemma: normalizedInput.lemma ?? null,
+          pronunciation: normalizedInput.pronunciation ?? null,
           status: normalizedInput.status ?? "draft",
+          forbidden: normalizedInput.forbidden ?? false,
           provenance: "manual" as const,
+          createdByUserId: actor.userId,
+          modifiedByUserId: actor.userId,
         })
         .returning();
+      if (created) {
+        await appendGlossaryHistoryEvent(tx, {
+          organizationId: this.input.auth.organization.localOrganizationId,
+          glossaryId: this.input.glossary.id,
+          target: { resourceKind: "term", conceptId, termId: created.id },
+          eventType: "created",
+          actor,
+          version: created.version,
+          changes: diffGlossaryFields(
+            null,
+            historyValue(created as unknown as Record<string, unknown>, TERM_HISTORY_FIELDS),
+            TERM_HISTORY_FIELDS,
+          ),
+        });
+      }
       return created ?? null;
     });
     return term ? this.toTermRecord(term) : null;
@@ -1007,9 +1432,23 @@ export class NativeGlossary extends Glossary {
 
   async updateTerm(conceptId: string, termId: string, input: NativeGlossaryTermInput) {
     const normalizedInput = normalizeNativeTerm(input);
-    const [term] = await db
-      .update(schema.glossaryTerms)
-      .set({
+    const actor = historyActorFromUser(this.input.actorUserId ?? this.input.auth.user.localUserId);
+    const term = await db.transaction(async (tx) => {
+      if (!(await this.lockGlossaryRow(tx))) return null;
+      const [existing] = await tx
+        .select()
+        .from(schema.glossaryTerms)
+        .where(
+          and(
+            eq(schema.glossaryTerms.id, termId),
+            eq(schema.glossaryTerms.conceptId, conceptId),
+            eq(schema.glossaryTerms.glossaryId, this.input.glossary.id),
+          ),
+        )
+        .limit(1)
+        .for("update");
+      if (!existing) return null;
+      const values = {
         locale: normalizedInput.locale,
         term: normalizedInput.text,
         sourceTerm: normalizedInput.text,
@@ -1021,31 +1460,78 @@ export class NativeGlossary extends Glossary {
         termType: normalizedInput.type ?? null,
         url: normalizedInput.url ?? null,
         lemma: normalizedInput.lemma ?? null,
+        pronunciation: normalizedInput.pronunciation ?? null,
         status: normalizedInput.status ?? "draft",
-      })
-      .where(
-        and(
-          eq(schema.glossaryTerms.id, termId),
-          eq(schema.glossaryTerms.conceptId, conceptId),
-          eq(schema.glossaryTerms.glossaryId, this.input.glossary.id),
+        ...(normalizedInput.forbidden === undefined
+          ? {}
+          : { forbidden: normalizedInput.forbidden }),
+      };
+      const changes = diffGlossaryFields(
+        historyValue(existing as unknown as Record<string, unknown>, TERM_HISTORY_FIELDS),
+        historyValue(
+          { ...(existing as unknown as Record<string, unknown>), ...values },
+          TERM_HISTORY_FIELDS,
         ),
-      )
-      .returning();
+        TERM_HISTORY_FIELDS,
+      );
+      if (changes.length === 0) return existing;
+      const [updated] = await tx
+        .update(schema.glossaryTerms)
+        .set({ ...values, modifiedByUserId: actor.userId, version: existing.version + 1 })
+        .where(eq(schema.glossaryTerms.id, termId))
+        .returning();
+      if (updated) {
+        await appendGlossaryHistoryEvent(tx, {
+          organizationId: this.input.auth.organization.localOrganizationId,
+          glossaryId: this.input.glossary.id,
+          target: { resourceKind: "term", conceptId, termId },
+          eventType: "updated",
+          actor,
+          version: updated.version,
+          changes,
+        });
+      }
+      return updated ?? null;
+    });
     return term ? this.toTermRecord(term) : null;
   }
 
   async deleteTerm(conceptId: string, termId: string) {
-    const deleted = await db
-      .delete(schema.glossaryTerms)
-      .where(
-        and(
-          eq(schema.glossaryTerms.id, termId),
-          eq(schema.glossaryTerms.conceptId, conceptId),
-          eq(schema.glossaryTerms.glossaryId, this.input.glossary.id),
+    const actor = historyActorFromUser(this.input.actorUserId ?? this.input.auth.user.localUserId);
+    return db.transaction(async (tx) => {
+      if (!(await this.lockGlossaryRow(tx))) return false;
+      const [term] = await tx
+        .select()
+        .from(schema.glossaryTerms)
+        .where(
+          and(
+            eq(schema.glossaryTerms.id, termId),
+            eq(schema.glossaryTerms.conceptId, conceptId),
+            eq(schema.glossaryTerms.glossaryId, this.input.glossary.id),
+          ),
+        )
+        .limit(1)
+        .for("update");
+      if (!term) return false;
+      await appendGlossaryHistoryEvent(tx, {
+        organizationId: this.input.auth.organization.localOrganizationId,
+        glossaryId: this.input.glossary.id,
+        target: { resourceKind: "term", conceptId, termId },
+        eventType: "deleted",
+        actor,
+        version: term.version,
+        changes: diffGlossaryFields(
+          historyValue(term as unknown as Record<string, unknown>, TERM_HISTORY_FIELDS),
+          null,
+          TERM_HISTORY_FIELDS,
         ),
-      )
-      .returning({ id: schema.glossaryTerms.id });
-    return deleted.length > 0;
+      });
+      const deleted = await tx
+        .delete(schema.glossaryTerms)
+        .where(eq(schema.glossaryTerms.id, termId))
+        .returning({ id: schema.glossaryTerms.id });
+      return deleted.length > 0;
+    });
   }
 
   async searchConcordance(
@@ -1057,76 +1543,99 @@ export class NativeGlossary extends Glossary {
       return [];
     }
 
-    const limit = query.limit ?? 20;
+    const limit = Math.max(query.limit ?? 20, 0);
+    if (limit === 0) {
+      return [];
+    }
     const glossaryId = this.input.glossary.id;
     const sourceLocale = query.sourceLocale;
 
-    const sourceHits = await db
-      .select({
-        conceptId: concordanceSourceTerms.conceptId,
-        glossaryId: concordanceSourceTerms.glossaryId,
-        glossaryName: schema.glossaries.name,
-        matchedSourceTermId: concordanceSourceTerms.id,
-        matchedSourceTerm: sql<string>`${concordanceSourceTerms.term}`,
-        caseSensitive: concordanceSourceTerms.caseSensitive,
-        sourceStatus: concordanceSourceTerms.status,
-        rank: sql<number>`ts_rank(${concordanceSourceTerms.searchVector}, to_tsquery('simple', ${tsQuery}))`.as(
-          "rank",
-        ),
-        externalGlossaryUrl: schema.glossaries.externalUrl,
-      })
-      .from(concordanceSourceTerms)
-      .innerJoin(schema.glossaries, eq(concordanceSourceTerms.glossaryId, schema.glossaries.id))
-      .where(
-        and(
-          eq(concordanceSourceTerms.glossaryId, glossaryId),
-          eq(schema.glossaries.source, "native"),
-          eq(schema.glossaries.sourceLocale, sourceLocale),
-          eq(schema.glossaries.status, "active"),
-          eq(concordanceSourceTerms.locale, sourceLocale),
-          // Concordance is concept-backed only. Leftover term-based rows (conceptId = null)
-          // are intentionally excluded.
-          isNotNull(concordanceSourceTerms.conceptId),
-          isNotNull(concordanceSourceTerms.term),
-          eq(concordanceSourceTerms.reviewStatus, "approved"),
-          sql`${concordanceSourceTerms.searchVector} @@ to_tsquery('simple', ${tsQuery})`,
-          sql`case
-            when coalesce(${concordanceSourceTerms.caseSensitive}, false)
-              then position(${concordanceSourceTerms.term} in ${query.sourceText}) > 0
-            else position(lower(${concordanceSourceTerms.term}) in lower(${query.sourceText})) > 0
-          end`,
-        ),
-      )
-      .orderBy(desc(sql`rank`))
-      .limit(limit);
-
-    const filteredHits: NativeConceptSourceHit[] = sourceHits.flatMap((row) =>
-      row.conceptId &&
-      sourceContainsTerm(query.sourceText, {
-        sourceTerm: row.matchedSourceTerm,
-        caseSensitive: row.caseSensitive ?? false,
-      })
-        ? [
-            {
-              conceptId: row.conceptId,
-              glossaryId: row.glossaryId,
-              glossaryName: row.glossaryName,
-              matchedSourceTermId: row.matchedSourceTermId,
-              matchedSourceTerm: row.matchedSourceTerm,
-              caseSensitive: row.caseSensitive,
-              sourceStatus: row.sourceStatus,
-              rank: Number(row.rank) || 0,
-              externalGlossaryUrl: row.externalGlossaryUrl,
-            },
-          ]
-        : [],
-    );
-
     const bestHitByConcept = new Map<string, NativeConceptSourceHit>();
-    for (const hit of filteredHits) {
-      const existing = bestHitByConcept.get(hit.conceptId);
-      if (!existing || hit.rank > existing.rank) {
-        bestHitByConcept.set(hit.conceptId, hit);
+    let candidateOffset = 0;
+    while (bestHitByConcept.size < limit) {
+      const sourceHits = await db
+        .select({
+          conceptId: concordanceSourceTerms.conceptId,
+          glossaryId: concordanceSourceTerms.glossaryId,
+          glossaryName: schema.glossaries.name,
+          glossaryIcon: schema.glossaries.icon,
+          matchedSourceTermId: concordanceSourceTerms.id,
+          matchedSourceTerm: sql<string>`${concordanceSourceTerms.term}`,
+          caseSensitive: concordanceSourceTerms.caseSensitive,
+          includeWordForms: concordanceSourceTerms.includeWordForms,
+          sourceStatus: concordanceSourceTerms.status,
+          rank: sql<number>`ts_rank(${concordanceSourceTerms.searchVector}, to_tsquery('simple', ${tsQuery}))`.as(
+            "rank",
+          ),
+          externalGlossaryUrl: schema.glossaries.externalUrl,
+        })
+        .from(concordanceSourceTerms)
+        .innerJoin(schema.glossaries, eq(concordanceSourceTerms.glossaryId, schema.glossaries.id))
+        .where(
+          and(
+            eq(concordanceSourceTerms.glossaryId, glossaryId),
+            eq(schema.glossaries.source, "native"),
+            eq(schema.glossaries.sourceLocale, sourceLocale),
+            eq(schema.glossaries.status, "active"),
+            eq(concordanceSourceTerms.locale, sourceLocale),
+            // Concordance is concept-backed only. Leftover term-based rows (conceptId = null)
+            // are intentionally excluded.
+            isNotNull(concordanceSourceTerms.conceptId),
+            isNotNull(concordanceSourceTerms.term),
+            eq(concordanceSourceTerms.reviewStatus, "approved"),
+            sql`${concordanceSourceTerms.searchVector} @@ to_tsquery('simple', ${tsQuery})`,
+          ),
+        )
+        // The SQL predicate is intentionally broad because PostgreSQL tokenizes hyphenated
+        // terms such as "e-ticket" into separate full-text tokens. Fetch bounded pages and
+        // apply the exact source-text matcher below before accepting a concept.
+        .orderBy(desc(sql`rank`), asc(concordanceSourceTerms.id))
+        .limit(NATIVE_CONCORDANCE_CANDIDATE_PAGE_SIZE)
+        .offset(candidateOffset);
+
+      if (sourceHits.length === 0) {
+        break;
+      }
+
+      candidateOffset += sourceHits.length;
+      for (const row of sourceHits) {
+        if (
+          !row.conceptId ||
+          !concordanceSourceContainsTerm(query.sourceText, {
+            sourceTerm: row.matchedSourceTerm,
+            caseSensitive: row.caseSensitive ?? false,
+            exactFormOnly: row.includeWordForms === false,
+          })
+        ) {
+          continue;
+        }
+
+        const hit: NativeConceptSourceHit = {
+          conceptId: row.conceptId,
+          glossaryId: row.glossaryId,
+          glossaryName: row.glossaryName,
+          glossaryIcon: row.glossaryIcon,
+          matchedSourceTermId: row.matchedSourceTermId,
+          matchedSourceTerm: row.matchedSourceTerm,
+          caseSensitive: row.caseSensitive,
+          sourceStatus: row.sourceStatus,
+          rank: Number(row.rank) || 0,
+          externalGlossaryUrl: row.externalGlossaryUrl,
+        };
+        const existing = bestHitByConcept.get(hit.conceptId);
+        if (
+          !existing ||
+          hit.rank > existing.rank ||
+          (hit.rank === existing.rank &&
+            isPreferredConcordanceSourceStatus(hit.sourceStatus) &&
+            !isPreferredConcordanceSourceStatus(existing.sourceStatus))
+        ) {
+          bestHitByConcept.set(hit.conceptId, hit);
+        }
+      }
+
+      if (sourceHits.length < NATIVE_CONCORDANCE_CANDIDATE_PAGE_SIZE) {
+        break;
       }
     }
 
@@ -1196,6 +1705,7 @@ export class NativeGlossary extends Glossary {
               id: `${hit.matchedSourceTermId}:${targetLocale}`,
               glossaryId: hit.glossaryId,
               glossaryName: hit.glossaryName,
+              glossaryIcon: hit.glossaryIcon,
               sourceTerm: hit.matchedSourceTerm,
               targetTerm: hit.matchedSourceTerm,
               sourceLocale,
@@ -1215,20 +1725,19 @@ export class NativeGlossary extends Glossary {
         }
 
         if (preferredTarget) {
-          const targetStatus = normalizedGlossaryTermStatusFromStatus(preferredTarget.status);
-
           matches.push(
             normalizeSyncedDatabaseGlossaryMatch({
               id: `${hit.matchedSourceTermId}:${targetLocale}`,
               glossaryId: hit.glossaryId,
               glossaryName: hit.glossaryName,
+              glossaryIcon: hit.glossaryIcon,
               sourceTerm: hit.matchedSourceTerm,
               targetTerm: preferredTarget.text,
               sourceLocale,
               targetLocale,
               description: concept.definition || null,
-              forbidden: sourceStatus.forbidden || targetStatus.forbidden,
-              preferred: targetStatus.preferred,
+              forbidden: sourceStatus.forbidden || preferredTarget.forbidden === true,
+              preferred: preferredTarget.preferred === true,
               caseSensitive: hit.caseSensitive ?? false,
               rank: hit.rank || 1,
               providerKind: null,
@@ -1245,6 +1754,7 @@ export class NativeGlossary extends Glossary {
             id: `${hit.matchedSourceTermId}:${targetLocale}`,
             glossaryId: hit.glossaryId,
             glossaryName: hit.glossaryName,
+            glossaryIcon: hit.glossaryIcon,
             sourceTerm: hit.matchedSourceTerm,
             targetTerm: "",
             sourceLocale,

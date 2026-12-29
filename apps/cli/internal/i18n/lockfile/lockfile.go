@@ -7,6 +7,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/hyperlocalise/hyperlocalise/apps/cli/internal/atomicfile"
 )
 
 const DefaultPath = ".hyperlocalise.lock.json"
@@ -139,13 +141,23 @@ func Save(path string, f File) error {
 		f.RunCheckpoint = map[string]RunCheckpoint{}
 	}
 
-	content, err := json.MarshalIndent(encodeDiskFile(f), "", "  ")
+	// An active run saves checkpoints many times a second, so it writes compact JSON. The last
+	// save of a run clears ActiveRunID and leaves the indented file that projects commit.
+	var content []byte
+	var err error
+	if f.ActiveRunID != "" {
+		content, err = json.Marshal(encodeDiskFile(f))
+	} else {
+		content, err = json.MarshalIndent(encodeDiskFile(f), "", "  ")
+	}
 	if err != nil {
 		return fmt.Errorf("marshal lockfile: %w", err)
 	}
 	content = append(content, '\n')
 
-	if err := os.WriteFile(path, content, 0o644); err != nil {
+	// The lockfile is the record of what is translated: sync it, so a power loss cannot leave
+	// an empty file in place of a committed one.
+	if err := atomicfile.WriteFile(path, content, atomicfile.Options{Sync: true}); err != nil {
 		return fmt.Errorf("write lockfile: %w", err)
 	}
 	return nil

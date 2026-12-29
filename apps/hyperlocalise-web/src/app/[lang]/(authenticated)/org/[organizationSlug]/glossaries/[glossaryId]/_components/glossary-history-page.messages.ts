@@ -1,0 +1,94 @@
+"use client";
+
+/*
+ * Copyright (c) 2026 Hyperlocalise Pty Ltd
+ *
+ * Use of this software is governed by the Business Source License 1.1
+ * included in this application's LICENSE file.
+ *
+ * Change Date: Four years after publication of the applicable version.
+ *
+ * On the Change Date, in accordance with the Business Source License, use
+ * of this software will be governed by the GNU General Public License
+ * Version 2.0 or later.
+ */
+import { defineMessages } from "react-intl";
+
+export const glossaryHistoryPageMessages = defineMessages({
+  title: {
+    defaultMessage: "Glossary history",
+    id: "UvANsyZrbI",
+    description: "Glossary history page heading",
+  },
+  description: {
+    defaultMessage: "Review imports and changes across this glossary.",
+    id: "owWio6fQLv",
+    description: "Glossary history page description",
+  },
+  eventTypeLabel: {
+    defaultMessage: "Event type",
+    id: "9JeJOKsemV",
+    description: "Glossary history event type filter label",
+  },
+  allEvents: {
+    defaultMessage: "All events",
+    id: "7SltjgHpss",
+    description: "Option to show all glossary history event types",
+  },
+  imported: {
+    defaultMessage: "Imported",
+    id: "KREOm0BNYe",
+    description: "Glossary history imported event filter",
+  },
+  created: {
+    defaultMessage: "Created",
+    id: "dAoVLkrJwN",
+    description: "Glossary history created event filter",
+  },
+  updated: {
+    defaultMessage: "Updated",
+    id: "sEJSf7iVqH",
+    description: "Glossary history updated event filter",
+  },
+  deleted: {
+    defaultMessage: "Deleted",
+    id: "ZV4jhuXvh3",
+    description: "Glossary history deleted event filter",
+  },
+  loading: {
+    defaultMessage: "Loading glossary history",
+    id: "ed/4UsnyQZ",
+    description: "Accessible label for the glossary history loading state",
+  },
+  changedFields: {
+    defaultMessage: "Changed fields: {fields}",
+    id: "MMqdjTKoog",
+    description: "Glossary history changed fields summary",
+  },
+  eventMeta: {
+    defaultMessage: "{actor} · {date}",
+    id: "s3w5x5ZggY",
+    description: "Glossary history event actor and timestamp",
+  },
+  importMeta: {
+    defaultMessage: "{format} · {mode}",
+    id: "94NuGR6Dav",
+    description: "Glossary import history format and mode",
+  },
+  importCounts: {
+    defaultMessage:
+      "{created} created · {updated} updated · {merged} merged · {skipped} skipped · {failed} failed",
+    id: "RWAFusSGVX",
+    description: "Glossary import history result counts",
+  },
+  concept: {
+    defaultMessage: "Concept {id}",
+    id: "KQeC+CsXLT",
+    description: "Glossary history concept link label",
+  },
+  fieldChange: {
+    defaultMessage: "{before} → {after}",
+    id: "mE7391J8Q3",
+    description: "Glossary history before and after field values",
+  },
+});

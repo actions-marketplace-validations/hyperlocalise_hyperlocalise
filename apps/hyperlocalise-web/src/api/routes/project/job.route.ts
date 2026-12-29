@@ -10,21 +10,40 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
+import { PROJECT_ARCHIVED_ERROR, projectIsArchived } from "@/lib/projects/archived-project";
+import {
+  isFileAwaitingSourceReview,
+  SOURCE_REVIEW_PENDING_CODE,
+  SOURCE_REVIEW_PENDING_FILE_MESSAGE,
+} from "@/lib/projects/source-review/source-review";
+import { pinJobModels } from "@/lib/translation/pin-job-models";
+import { withoutCallerTranslationModel } from "@/lib/translation/translation-model-choice";
+import {
+  differentReviewerColumns,
+  earlierOwnerUserIds,
+} from "@/lib/projects/jobs/different-reviewer";
 import { randomUUID } from "node:crypto";
 
-import { and, eq, notExists, or } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { validator } from "hono/validator";
 
 import {
-  isAiActionAllowed,
   isJobCreateAllowed,
   isJobMutationAllowed,
-  isJobProviderActionAllowed,
-  isReviewApproveAllowed,
+  isPretranslationApprovalOverrideAllowed,
 } from "@/api/auth/capability-guards";
-import { buildAccessibleJobsWhere } from "@/api/auth/team-access";
-import { workosAuthMiddleware, type ApiAuthContext, type AuthVariables } from "@/api/auth/workos";
+import {
+  isJobManagementRefused,
+  jobManagementWhere,
+} from "@/lib/projects/jobs/job-management-access";
+import { buildAccessibleJobsWhere, canAccessStoredFile } from "@/api/auth/team-access";
+import { rejectIfAiFeaturesUnavailable } from "@/api/billing/ai-features-response";
+import { workosAuthMiddleware, type AuthVariables } from "@/api/auth/workos";
+import {
+  isUnavailableEngine,
+  machineTranslationUnavailableResponse,
+} from "@/api/routes/provider-credential/provider-credential.shared";
 import { validationErrorResponse } from "@/api/errors";
 import {
   badRequestResponse,
@@ -34,6 +53,8 @@ import {
   serviceUnavailableResponse,
 } from "@/api/response.schema";
 import { db, schema } from "@/lib/database/client";
+import { insertJobs, updateJobs } from "@/lib/job-change-events/job-writes";
+import { startTaskAnalysis } from "@/lib/reporting/task-analysis-start";
 import {
   ensureRepositorySourceFileVersionForStoredFile,
   getStoredFileForJobScope,
@@ -44,88 +65,73 @@ import {
   reserveUsageEvent,
   usageFeatureIds,
 } from "@/lib/billing/usage-control";
+import {
+  keyJobKeyCountSql,
+  insertKeyJobKeys,
+  KeyJobSelectionFailure,
+  keyJobInputPayload,
+  keyJobSelectionMessages,
+} from "@/lib/projects/jobs/key-job";
 import { isErr } from "@/lib/primitives/result/results";
+import {
+  enqueueJobCreatedActivity,
+  enqueueJobFailedActivity,
+} from "@/lib/activity-log/job-automation-events";
+import {
+  enqueueJobUpdatedActivity,
+  taskAssignmentSummary,
+  jobUpdatedFields,
+} from "@/lib/activity-log/job-automation-events";
 import {
   assertOrganizationCanEnqueueTranslationJobInTransaction,
   OrganizationJobBudgetExceededError,
 } from "@/lib/security/organization-operation-budget";
+import { getOrganizationJobById } from "@/lib/projects/jobs/organization-job-query-service";
+import { taskStepOfJob } from "@/lib/projects/jobs/person-task";
 import {
-  getOrganizationJobById,
-  listOrganizationJobs,
-  listOrganizationProjectJobs,
-} from "@/lib/projects/jobs/organization-job-query-service";
-import { mergeNativeFileTranslationJobMetadata } from "@/lib/projects/jobs/enqueue-file-translation-job";
-import type {
-  JobQueue,
-  ProviderAgentCommentQueue,
-  ProviderAgentQaQueue,
-  ProviderAgentTranslationQueue,
-  ProviderAgentWritebackQueue,
-  TranslationJobEventData,
-} from "@/lib/workflow/types";
+  checkExcelTargetColumns,
+  mergeNativeFileTranslationJobMetadata,
+} from "@/lib/projects/jobs/enqueue-file-translation-job";
+import { enrichJobWithSourceFileDisplay } from "@/lib/projects/jobs/enrich-jobs-with-source-file-names";
+import type { JobQueue, TranslationJobEventData } from "@/lib/workflow/types";
 
 import { validateJobLocalesAgainstProject } from "@/lib/i18n/project-job-locales";
+import { overrideApprovesExactMatches } from "@/lib/projects/pretranslation-policy";
 
 import {
   projectForbiddenResponse,
-  getOwnedProject,
+  pretranslationApprovalForbiddenResponse,
   getOwnedProjectRecord,
   projectNotFoundResponse,
-  providerProjectUnavailableResponse,
-  resolveProjectResourceTarget,
   scheduleProjectNotFoundDiagnostics,
 } from "./project.shared";
-import {
-  applyAgentRunProposalReviewUpdates,
-  applyBulkAgentRunProposalReview,
-  parseAgentRunProposalItems,
-} from "@/lib/providers/agent-runs/agent-run-proposals";
-import {
-  createAgentRun,
-  failAgentRun,
-  getAgentRun,
-  listAgentRuns,
-  updateAgentRunChangedItems,
-} from "@/lib/providers/agent-runs/agent-runs";
-import {
-  getJobProviderActionAvailability,
-  getJobProviderActionDefinition,
-  isJobProviderActionAvailable,
-} from "@/lib/providers/jobs/job-provider-actions";
 import { resolveProviderSourceFilesForJob } from "@/lib/providers/jobs/job-provider-source-files";
-import { mapProviderQaErrorToHttpStatus } from "@/lib/providers/shared/map-provider-qa-http-error";
-import { runProviderJobQaForJob } from "@/lib/providers/agent-runs/provider-agent-qa";
-import { maybeEnqueueAutoWriteBackAfterProposalReview } from "@/lib/providers/agent-runs/tms-agent-automation-runner";
 
 import {
-  createJobAgentRunBodySchema,
-  updateAgentRunProposalReviewBodySchema,
-  workspaceAgentRunParamsSchema,
-} from "./agent-run.schema";
-import { providerQaReportResponseSchema } from "./job-qa.schema";
-import {
   createJobBodySchema,
-  jobListQuerySchema,
-  jobParamsSchema,
   jobProjectParamsSchema,
+  targetLocaleLimitMessage,
   updateJobBodySchema,
   workspaceJobParamsSchema,
 } from "./job.schema";
 import { updateNativeJob } from "@/lib/projects/jobs/update-native-job";
+import { autoAssignTask } from "@/lib/projects/jobs/auto-assign-task";
+import { refuseVendorOwnerUnlessFileTask } from "@/lib/projects/jobs/job-owner";
+import {
+  replaceTaskAudience,
+  validateTaskAudience,
+  type TaskAudienceEntryInput,
+} from "@/lib/projects/jobs/task-audience";
+import {
+  refuseTaskSharingStrings,
+  skipStringsInOpenTasks,
+  StringsInActiveTaskFailure,
+} from "@/lib/projects/jobs/task-overlap";
+import { statusForTaskAfter } from "@/lib/projects/jobs/waiting-task";
 
 type CreateJobRoutesOptions = {
   jobQueue: JobQueue<TranslationJobEventData>;
 };
-
-type CreateWorkspaceJobRoutesOptions = {
-  jobQueue: JobQueue<TranslationJobEventData>;
-  providerAgentTranslationQueue: ProviderAgentTranslationQueue;
-  providerAgentQaQueue: ProviderAgentQaQueue;
-  providerAgentCommentQueue: ProviderAgentCommentQueue;
-  providerAgentWritebackQueue: ProviderAgentWritebackQueue;
-};
-
-const providerQaAgentActions = new Set(["review_with_agent", "run_qa_checks"]);
 
 const jobSelect = {
   id: schema.jobs.id,
@@ -133,6 +139,11 @@ const jobSelect = {
   projectId: schema.jobs.projectId,
   createdByUserId: schema.jobs.createdByUserId,
   ownerUserId: schema.jobs.ownerUserId,
+  // The vendor team the task was given to: the first vendor team in its audience.
+  ownerTeamId: sql<string | null>`(select vte.team_id from ${schema.jobAudienceEntries} vte
+    join ${schema.teams} vt on vt.id = vte.team_id
+    where vte.job_id = ${schema.jobs.id} and vt.is_vendor
+    order by vte.position, vte.created_at limit 1)`,
   assigneeType: schema.jobs.assigneeType,
   kind: schema.jobs.kind,
   type: schema.translationJobDetails.type,
@@ -159,15 +170,18 @@ const jobSelect = {
   externalStatus: schema.externalJobDetails.externalStatus,
   externalTitle: schema.externalJobDetails.title,
   externalDueDate: schema.externalJobDetails.dueDate,
+  dueAt: schema.jobs.dueAt,
   externalTargetLocales: schema.externalJobDetails.targetLocales,
   externalAssignedUsers: schema.externalJobDetails.assignedUsers,
   externalUrl: schema.externalJobDetails.externalUrl,
   externalSyncState: schema.externalJobDetails.syncState,
   externalProviderPayload: schema.externalJobDetails.providerPayload,
   linkedJobId: schema.externalJobDetails.linkedJobId,
+  afterJobId: schema.jobs.afterJobId,
   createdAt: schema.jobs.createdAt,
   updatedAt: schema.jobs.updatedAt,
   completedAt: schema.jobs.completedAt,
+  keyCount: keyJobKeyCountSql,
 };
 
 const jobWithProjectSelect = {
@@ -190,40 +204,7 @@ async function getOwnedJob(projectId: string, jobId: string) {
     .where(and(eq(schema.jobs.projectId, projectId), eq(schema.jobs.id, jobId)))
     .limit(1);
 
-  return job ?? null;
-}
-
-async function retryableJobWhere(auth: ApiAuthContext, jobId: string) {
-  return and(
-    eq(schema.jobs.id, jobId),
-    await buildAccessibleJobsWhere(auth),
-    eq(schema.jobs.kind, "translation"),
-    or(eq(schema.jobs.status, "queued"), eq(schema.jobs.status, "failed")),
-  );
-}
-
-async function activeJobWhere(auth: ApiAuthContext, jobId: string) {
-  return and(
-    eq(schema.jobs.id, jobId),
-    await buildAccessibleJobsWhere(auth),
-    // Include waiting_for_review so native proofread jobs (and review-gated
-    // translation jobs) can be cancelled or marked failed — they count toward
-    // the open-job budget and otherwise have no completion path.
-    or(
-      eq(schema.jobs.status, "queued"),
-      eq(schema.jobs.status, "running"),
-      eq(schema.jobs.status, "waiting_for_review"),
-    ),
-    // Provider mirrors stay in sync with the remote TMS. Local cancel /
-    // mark-failed would leave the remote task active until the next sync
-    // overwrites the local status.
-    notExists(
-      db
-        .select({ jobId: schema.externalJobDetails.jobId })
-        .from(schema.externalJobDetails)
-        .where(eq(schema.externalJobDetails.jobId, schema.jobs.id)),
-    ),
-  );
+  return job ? enrichJobWithSourceFileDisplay(job) : null;
 }
 
 const validateProjectParams = validator("param", (value, c) => {
@@ -231,16 +212,6 @@ const validateProjectParams = validator("param", (value, c) => {
 
   if (!parsed.success) {
     return projectNotFoundResponse(c);
-  }
-
-  return parsed.data;
-});
-
-const validateJobParams = validator("param", (value, c) => {
-  const parsed = jobParamsSchema.safeParse(value);
-
-  if (!parsed.success) {
-    return notFoundResponse(c, "job_not_found", "Job not found");
   }
 
   return parsed.data;
@@ -269,56 +240,6 @@ const validateWorkspaceJobParams = validator("param", (value, c) => {
   return parsed.data;
 });
 
-const validateCreateJobAgentRunBody = validator("json", (value, c) => {
-  const parsed = createJobAgentRunBodySchema.safeParse(value);
-
-  if (!parsed.success) {
-    return validationErrorResponse(
-      c,
-      "invalid_agent_run_payload",
-      "Invalid agent run payload",
-      parsed.error.issues,
-    );
-  }
-
-  return parsed.data;
-});
-
-const validateWorkspaceAgentRunParams = validator("param", (value, c) => {
-  const parsed = workspaceAgentRunParamsSchema.safeParse(value);
-
-  if (!parsed.success) {
-    return notFoundResponse(c, "agent_run_not_found", "Agent run not found");
-  }
-
-  return parsed.data;
-});
-
-const validateUpdateAgentRunProposalReviewBody = validator("json", (value, c) => {
-  const parsed = updateAgentRunProposalReviewBodySchema.safeParse(value);
-
-  if (!parsed.success) {
-    return validationErrorResponse(
-      c,
-      "invalid_agent_run_review_payload",
-      "Invalid agent run review payload",
-      parsed.error.issues,
-    );
-  }
-
-  return parsed.data;
-});
-
-function serializeAgentRun(run: typeof schema.agentRuns.$inferSelect): Record<string, unknown> {
-  return {
-    ...run,
-    startedAt: run.startedAt?.toISOString() ?? null,
-    completedAt: run.completedAt?.toISOString() ?? null,
-    createdAt: run.createdAt.toISOString(),
-    updatedAt: run.updatedAt.toISOString(),
-  };
-}
-
 async function enrichProviderBackedJob(
   job: Record<string, unknown>,
   options?: { actorUserId?: string | null },
@@ -334,24 +255,20 @@ async function enrichProviderBackedJob(
   const providerKind =
     job.externalProviderKind as (typeof schema.externalTmsProviderKindEnum.enumValues)[number];
 
-  const [providerSourceFiles, providerActions] = await Promise.all([
-    resolveProviderSourceFilesForJob({
-      organizationId: job.organizationId as string,
-      projectId: job.projectId as string,
-      providerKind,
-      providerPayload: (job.externalProviderPayload as Record<string, unknown> | null) ?? null,
-      jobId: job.id as string,
-      externalJobId: (job.externalJobId as string | null) ?? null,
-      externalTaskId: (job.externalTaskId as string | null) ?? null,
-      actorUserId: options?.actorUserId,
-    }),
-    Promise.resolve(getJobProviderActionAvailability(providerKind)),
-  ]);
+  const providerSourceFiles = await resolveProviderSourceFilesForJob({
+    organizationId: job.organizationId as string,
+    projectId: job.projectId as string,
+    providerKind,
+    providerPayload: (job.externalProviderPayload as Record<string, unknown> | null) ?? null,
+    jobId: job.id as string,
+    externalJobId: (job.externalJobId as string | null) ?? null,
+    externalTaskId: (job.externalTaskId as string | null) ?? null,
+    actorUserId: options?.actorUserId,
+  });
 
   return {
     ...job,
     providerSourceFiles,
-    providerActions,
   };
 }
 
@@ -362,7 +279,7 @@ const validateCreateJobBody = validator("json", (value, c) => {
     return validationErrorResponse(
       c,
       "invalid_job_payload",
-      "Invalid job payload",
+      targetLocaleLimitMessage(parsed.error) ?? "Invalid job payload",
       parsed.error.issues,
     );
   }
@@ -370,54 +287,33 @@ const validateCreateJobBody = validator("json", (value, c) => {
   return parsed.data;
 });
 
-const validateJobListQuery = validator("query", (value, c) => {
-  const parsed = jobListQuerySchema.safeParse(value);
-
-  if (!parsed.success) {
-    return validationErrorResponse(
-      c,
-      "invalid_job_query",
-      "Invalid job query parameters",
-      parsed.error.issues,
-    );
-  }
-
-  return parsed.data;
-});
+/** Thrown inside the create transaction when `afterJobId` names no job of the project. */
+class AfterJobNotFoundError extends Error {}
 
 export function createJobRoutes(options: CreateJobRoutesOptions) {
-  return new Hono<{ Variables: AuthVariables }>()
-    .get("/", validateProjectParams, validateJobListQuery, async (c) => {
-      const params = c.req.valid("param");
-      const query = c.req.valid("query");
-      const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
-      if (target.kind === "provider_unavailable") {
-        return providerProjectUnavailableResponse(c, target);
-      }
-
-      if (target.kind === "native") {
-        const project = await getOwnedProject(c.var.auth, params.projectId);
-
-        if (!project) {
-          scheduleProjectNotFoundDiagnostics({
-            auth: c.var.auth,
-            projectId: params.projectId,
-            route: "project.jobs.list",
-          });
-          return projectNotFoundResponse(c);
-        }
-      }
-
-      const jobs = await listOrganizationProjectJobs(c.var.auth, params.projectId, query);
-      return c.json({ jobs }, 200);
-    })
-    .post("/", validateProjectParams, validateCreateJobBody, async (c) => {
+  return new Hono<{ Variables: AuthVariables }>().post(
+    "/",
+    validateProjectParams,
+    validateCreateJobBody,
+    async (c) => {
       if (!isJobCreateAllowed(c.var.auth.membership.role)) {
         return projectForbiddenResponse(c);
       }
 
       const params = c.req.valid("param");
       const payload = c.req.valid("json");
+      const pretranslation =
+        payload.type === "file"
+          ? payload.fileInput.pretranslation
+          : payload.type === "keys"
+            ? payload.keysInput.pretranslation
+            : undefined;
+      if (
+        overrideApprovesExactMatches(pretranslation) &&
+        !isPretranslationApprovalOverrideAllowed(c.var.auth.membership.role)
+      ) {
+        return pretranslationApprovalForbiddenResponse(c);
+      }
       const project = await getOwnedProjectRecord(c.var.auth, params.projectId);
 
       if (!project) {
@@ -429,18 +325,85 @@ export function createJobRoutes(options: CreateJobRoutesOptions) {
         return projectNotFoundResponse(c);
       }
 
-      const inputPayload = payload.type === "string" ? payload.stringInput : payload.fileInput;
+      if (await projectIsArchived(project.id)) {
+        return conflictResponse(c, PROJECT_ARCHIVED_ERROR.code, PROJECT_ARCHIVED_ERROR.message);
+      }
+
+      // A model is pinned only from `payload.model` or the workspace preference, below.
+      const inputPayload = withoutCallerTranslationModel(
+        payload.type === "string"
+          ? payload.stringInput
+          : payload.type === "file"
+            ? payload.fileInput
+            : keyJobInputPayload(payload.keysInput, {
+                taskStep:
+                  payload.kind === "translation" && payload.assignToAgent !== true
+                    ? "translate"
+                    : undefined,
+              }),
+      );
       const title = payload.title?.trim();
       const description = payload.description?.trim();
-      const jobKind = payload.kind === "proofread" ? "proofread" : "translation";
+      // A key job is a task for people unless AI translation is asked for.
+      const jobKind =
+        payload.kind === "proofread" || (payload.type === "keys" && payload.kind !== "translation")
+          ? "proofread"
+          : "translation";
+
+      // A translation is the agent's only when it is given to the agent; otherwise people do it,
+      // as a translate task (`create-workflow-task-job.ts`), for its owner or for nobody yet.
+      if (payload.assignToAgent === true && jobKind !== "translation") {
+        return badRequestResponse(
+          c,
+          "invalid_job_assignees",
+          "A proofread job is for people, not the agent",
+        );
+      }
+      const forAgent = jobKind === "translation" && payload.assignToAgent === true;
+      const isTranslateTask = jobKind === "translation" && !forAgent;
+      if (forAgent && (payload.ownerWorkosUserId || payload.assignees)) {
+        return badRequestResponse(
+          c,
+          "invalid_job_assignees",
+          "Give the translation to the agent or to people, not both",
+        );
+      }
+      if (isTranslateTask && payload.type === "string") {
+        return badRequestResponse(
+          c,
+          "invalid_job_payload",
+          "A translate job for people is on a file or on chosen strings",
+        );
+      }
+      if (isTranslateTask && pretranslation && Object.keys(pretranslation).length > 0) {
+        return badRequestResponse(
+          c,
+          "invalid_pretranslation",
+          "A job for people has no pre-translation",
+        );
+      }
+
+      // Only a task for people can wait: Retry would start the AI on a queued translation job.
+      if (payload.afterJobId && jobKind !== "proofread") {
+        return badRequestResponse(
+          c,
+          "translate_task_cannot_wait",
+          "Only a proofread job can come after another job",
+        );
+      }
+
       let enrichedInputPayload = inputPayload;
-      if (title || description) {
+      if (title || description || (isTranslateTask && payload.type === "file")) {
         enrichedInputPayload = {
           ...inputPayload,
           metadata: {
             ...inputPayload.metadata,
             ...(title ? { title } : {}),
             ...(description ? { description } : {}),
+            // A key job's step is set by keyJobInputPayload.
+            ...(isTranslateTask && payload.type === "file"
+              ? { workflowTaskStep: "translate" }
+              : {}),
           },
         };
       }
@@ -451,6 +414,71 @@ export function createJobRoutes(options: CreateJobRoutesOptions) {
       });
       if (isErr(localeValidation)) {
         return badRequestResponse(c, localeValidation.error.code, localeValidation.error.message);
+      }
+
+      if (payload.model && !forAgent)
+        return badRequestResponse(
+          c,
+          "invalid_job_model",
+          "Only agent translations can select a model.",
+        );
+      if (payload.model && (await isUnavailableEngine(payload.model, c.var.auth)))
+        return machineTranslationUnavailableResponse(c);
+      if (forAgent) {
+        const pinned = await pinJobModels({
+          organizationId: c.var.auth.organization.localOrganizationId,
+          model: payload.model,
+          targetLocales: enrichedInputPayload.targetLocales,
+        });
+        if (isErr(pinned)) {
+          return badRequestResponse(c, pinned.error.code, pinned.error.message);
+        }
+        enrichedInputPayload = {
+          ...enrichedInputPayload,
+          metadata: { ...enrichedInputPayload.metadata, ...pinned.value.metadata },
+        };
+        const aiFeaturesDenied = await rejectIfAiFeaturesUnavailable(
+          c,
+          c.var.auth.organization.localOrganizationId,
+          project.id,
+          pinned.value.source,
+        );
+        if (aiFeaturesDenied) {
+          return aiFeaturesDenied;
+        }
+      }
+
+      if ((payload.assignment || payload.claimWithinHours) && !payload.assignees) {
+        return badRequestResponse(
+          c,
+          "invalid_job_assignees",
+          "Name the assignees to give the job to",
+        );
+      }
+      if (payload.assignees && payload.ownerWorkosUserId) {
+        return badRequestResponse(
+          c,
+          "invalid_job_assignees",
+          "Give the job an owner or assignees, not both",
+        );
+      }
+      let audience: TaskAudienceEntryInput[] | null = null;
+      if (payload.assignees) {
+        if (!(jobKind === "proofread" && payload.type === "file")) {
+          return badRequestResponse(
+            c,
+            "invalid_job_assignees",
+            "Only a post-edit or proofread job on a file can be given to several people",
+          );
+        }
+        const validated = await validateTaskAudience({
+          organizationId: c.var.auth.organization.localOrganizationId,
+          entries: payload.assignees,
+        });
+        if (isErr(validated)) {
+          return badRequestResponse(c, validated.error.code, validated.error.message);
+        }
+        audience = validated.value;
       }
 
       let ownerUserId: string | null = null;
@@ -480,7 +508,31 @@ export function createJobRoutes(options: CreateJobRoutesOptions) {
             "Assigned owner must be an organization member",
           );
         }
+        const vendorAllowed = await refuseVendorOwnerUnlessFileTask({
+          organizationId: c.var.auth.organization.localOrganizationId,
+          ownerUserId: owner.id,
+          fileTask: (jobKind === "proofread" || isTranslateTask) && payload.type === "file",
+        });
+        if (isErr(vendorAllowed)) {
+          return badRequestResponse(c, vendorAllowed.error.code, vendorAllowed.error.message);
+        }
         ownerUserId = owner.id;
+      }
+
+      // A named owner who did an earlier step would review their own work.
+      if (ownerUserId && payload.afterJobId) {
+        const earlierOwners = await earlierOwnerUserIds(db, {
+          organizationId: c.var.auth.organization.localOrganizationId,
+          afterJobId: payload.afterJobId,
+          differentReviewer: payload.differentReviewer,
+        });
+        if (earlierOwners.includes(ownerUserId)) {
+          return badRequestResponse(
+            c,
+            "assignee_same_as_previous_review",
+            "The assignee owns an earlier job this one comes after. Choose someone else.",
+          );
+        }
       }
 
       if (payload.type === "file") {
@@ -490,7 +542,7 @@ export function createJobRoutes(options: CreateJobRoutesOptions) {
           fileId: payload.fileInput.sourceFileId,
         });
 
-        if (!sourceFile) {
+        if (!sourceFile || !(await canAccessStoredFile(c.var.auth, sourceFile))) {
           return notFoundResponse(c, "source_file_not_found", "Source file not found");
         }
 
@@ -514,28 +566,79 @@ export function createJobRoutes(options: CreateJobRoutesOptions) {
           );
         }
 
+        const sourcePathFromFile =
+          sourceFile.metadata &&
+          typeof sourceFile.metadata === "object" &&
+          !Array.isArray(sourceFile.metadata) &&
+          typeof sourceFile.metadata.sourcePath === "string"
+            ? sourceFile.metadata.sourcePath
+            : undefined;
+
+        if (jobKind === "translation") {
+          if (
+            !isTranslateTask &&
+            (await isFileAwaitingSourceReview({
+              projectId: params.projectId,
+              storedFileId: payload.fileInput.sourceFileId,
+              branchName: payload.fileInput.branch,
+            }))
+          ) {
+            return conflictResponse(
+              c,
+              SOURCE_REVIEW_PENDING_CODE,
+              SOURCE_REVIEW_PENDING_FILE_MESSAGE,
+            );
+          }
+          const excelTargetCheck = await checkExcelTargetColumns({
+            organizationId: c.var.auth.organization.localOrganizationId,
+            projectId: params.projectId,
+            sourcePath: sourcePathFromFile ?? sourceFile.filename,
+            branchName: payload.fileInput.branch,
+            sourceLocale: payload.fileInput.sourceLocale,
+            targetLocales: payload.fileInput.targetLocales,
+          });
+          if (!excelTargetCheck.ok) {
+            return badRequestResponse(c, excelTargetCheck.code, excelTargetCheck.message);
+          }
+        }
+
         enrichedInputPayload = {
           ...enrichedInputPayload,
-          metadata: mergeNativeFileTranslationJobMetadata(
-            sourceFile.filename,
-            enrichedInputPayload.metadata,
-          ),
+          metadata: mergeNativeFileTranslationJobMetadata(sourceFile.filename, {
+            ...(sourcePathFromFile ? { sourcePath: sourcePathFromFile } : {}),
+            ...enrichedInputPayload.metadata,
+          }),
         };
       }
 
       const jobId = `job_${randomUUID()}`;
       const isProofreadJob = jobKind === "proofread";
+      // A task for people runs no agent: a proofread task, or a translation people do.
+      const isPersonTask = isProofreadJob || isTranslateTask;
       let job;
+      let skippedStringCount = 0;
       try {
         [job] = await db.transaction(async (tx) => {
-          // Proofread jobs skip AI enqueue/usage but still occupy open slots
-          // (waiting_for_review). Always enforce the org open-job / rate budget.
+          // A proofread job is a task for people: it runs no AI, so open jobs don't hold it
+          // back. The hourly rate still applies.
           const jobBudget = await assertOrganizationCanEnqueueTranslationJobInTransaction(
             tx,
             c.var.auth.organization.localOrganizationId,
+            { isPersonTask },
           );
           if (isErr(jobBudget)) {
             throw new OrganizationJobBudgetExceededError(jobBudget.error);
+          }
+
+          const afterStatus = payload.afterJobId
+            ? await statusForTaskAfter(tx, {
+                organizationId: c.var.auth.organization.localOrganizationId,
+                projectId: params.projectId,
+                afterJobId: payload.afterJobId,
+              })
+            : null;
+          if (payload.afterJobId && !afterStatus) {
+            throw new AfterJobNotFoundError();
           }
 
           const sourceFileVersion =
@@ -545,23 +648,45 @@ export function createJobRoutes(options: CreateJobRoutesOptions) {
                   organizationId: c.var.auth.organization.localOrganizationId,
                   projectId: params.projectId,
                   fileId: payload.fileInput.sourceFileId,
+                  branchName: payload.fileInput.branch,
                 })
               : null;
 
-          const [createdJob] = await tx
-            .insert(schema.jobs)
-            .values({
+          const [createdJob] = await insertJobs(tx, {
+            values: {
               id: jobId,
               organizationId: c.var.auth.organization.localOrganizationId,
               projectId: params.projectId,
               createdByUserId: c.var.auth.user.localUserId,
               ownerUserId,
-              assigneeType: ownerUserId ? "user" : null,
+              assigneeType: ownerUserId ? "user" : forAgent ? "agent" : null,
               kind: jobKind,
-              status: isProofreadJob ? "waiting_for_review" : "queued",
+              status: afterStatus ?? (isPersonTask ? "waiting_for_review" : "queued"),
               inputPayload: enrichedInputPayload,
-            })
-            .returning();
+              dueAt: payload.dueAt ? new Date(payload.dueAt) : null,
+              estimatedAiCostUsd: forAgent ? payload.estimatedAiCostUsd?.toFixed(9) : undefined,
+              afterJobId: payload.afterJobId ?? null,
+              ...(audience
+                ? {
+                    assignmentMode: payload.assignment?.mode ?? "claim",
+                    autoStrategy:
+                      payload.assignment?.mode === "auto"
+                        ? (payload.assignment.strategy ?? "least_busy")
+                        : null,
+                    claimWithinHours: payload.claimWithinHours ?? null,
+                  }
+                : {}),
+              ...differentReviewerColumns(payload.differentReviewer, payload.afterJobId),
+            },
+            returning: "all",
+          });
+          if (audience) {
+            await replaceTaskAudience(tx, {
+              organizationId: c.var.auth.organization.localOrganizationId,
+              jobId,
+              entries: audience,
+            });
+          }
 
           const [details] = await tx
             .insert(schema.translationJobDetails)
@@ -572,7 +697,38 @@ export function createJobRoutes(options: CreateJobRoutesOptions) {
             })
             .returning();
 
-          if (!isProofreadJob) {
+          if (payload.type === "keys") {
+            const linked = await insertKeyJobKeys(tx, {
+              organizationId: c.var.auth.organization.localOrganizationId,
+              projectId: params.projectId,
+              jobId,
+              selection: payload.keysInput,
+              translatesByAi: !isPersonTask,
+            });
+            if (isErr(linked)) {
+              throw new KeyJobSelectionFailure(linked.error);
+            }
+          }
+
+          // One unfinished task per string, step and language (`task-overlap.ts`).
+          if (isPersonTask) {
+            if (payload.type === "keys" && payload.keysInput.needing) {
+              skippedStringCount = await skipStringsInOpenTasks(tx, {
+                organizationId: c.var.auth.organization.localOrganizationId,
+                projectId: params.projectId,
+                jobId,
+                targetLocales: payload.keysInput.targetLocales,
+                needing: payload.keysInput.needing,
+              });
+            }
+            await refuseTaskSharingStrings(tx, {
+              organizationId: c.var.auth.organization.localOrganizationId,
+              projectId: params.projectId,
+              jobId,
+            });
+          }
+
+          if (!isPersonTask) {
             const usageEventResult = await reserveUsageEvent({
               db: tx,
               organizationId: c.var.auth.organization.localOrganizationId,
@@ -587,32 +743,100 @@ export function createJobRoutes(options: CreateJobRoutesOptions) {
             }
           }
 
-          return [{ ...createdJob, type: details.type }];
+          return [
+            {
+              ...createdJob,
+              type: details.type,
+              repositorySourceFileId: sourceFileVersion?.repositorySourceFileId ?? null,
+            },
+          ];
         });
       } catch (error) {
         if (error instanceof OrganizationJobBudgetExceededError) {
           return c.json({ error: error.budgetError.code, message: error.budgetError.message }, 429);
         }
+        if (error instanceof KeyJobSelectionFailure) {
+          const { code } = error.selectionError;
+          return badRequestResponse(c, code, keyJobSelectionMessages[code]);
+        }
+        if (error instanceof AfterJobNotFoundError) {
+          return notFoundResponse(
+            c,
+            "after_job_not_found",
+            "The earlier job is not in this project",
+          );
+        }
+        if (error instanceof StringsInActiveTaskFailure) {
+          const failure = error.toError();
+          return conflictResponse(c, failure.code, failure.message, failure.details);
+        }
         throw error;
       }
 
-      if (!isProofreadJob) {
+      await enqueueJobCreatedActivity({
+        actorCredentialId: null,
+        actorKind: "user",
+        actorUserId: c.var.auth.user.localUserId,
+        jobId: job.id,
+        kind: job.kind,
+        organizationId: job.organizationId,
+        projectId: job.projectId,
+        status: job.status,
+        taskStep: taskStepOfJob(job),
+        assignment: audience
+          ? taskAssignmentSummary({ mode: payload.assignment?.mode ?? "claim", entries: audience })
+          : null,
+      });
+
+      // An `auto` task made open is given out now; a waiting one when it opens.
+      if (audience && payload.assignment?.mode === "auto" && job.status === "waiting_for_review") {
+        await autoAssignTask({ organizationId: job.organizationId, jobId: job.id });
+      }
+
+      // A task for people runs no agent, so Reports records its strings now, in the background:
+      // a file's strings, or the strings a task made of chosen strings was given.
+      if (isPersonTask && (job.repositorySourceFileId || job.type === "keys")) {
+        await startTaskAnalysis({
+          organizationId: job.organizationId,
+          projectId: params.projectId,
+          jobId: job.id,
+          // Translate tasks are translation work; proofread tasks are review work.
+          step: isTranslateTask ? "translation" : "review",
+          sourceLocale: enrichedInputPayload.sourceLocale,
+          targetLocales: enrichedInputPayload.targetLocales,
+          repositorySourceFileId: job.repositorySourceFileId,
+        });
+      }
+
+      if (!isPersonTask) {
         try {
           await options.jobQueue.enqueue({
             kind: "translation",
             jobId: job.id,
             projectId: job.projectId ?? params.projectId,
-            type: job.type,
+            type: payload.type,
           });
         } catch (error) {
-          await db
-            .update(schema.jobs)
-            .set({
+          await updateJobs(db, {
+            set: {
               status: "failed",
               lastError:
                 error instanceof Error ? error.message : "translation job queue unavailable",
-            })
-            .where(and(eq(schema.jobs.projectId, params.projectId), eq(schema.jobs.id, job.id)));
+            },
+            where: and(eq(schema.jobs.projectId, params.projectId), eq(schema.jobs.id, job.id)),
+          });
+
+          await enqueueJobFailedActivity({
+            actorCredentialId: null,
+            actorKind: "user",
+            actorUserId: c.var.auth.user.localUserId,
+            errorCode: "queue_unavailable",
+            jobId: job.id,
+            kind: job.kind,
+            organizationId: job.organizationId,
+            projectId: job.projectId,
+            status: "failed",
+          });
 
           return serviceUnavailableResponse(c, "job_queue_unavailable", "Job queue is unavailable");
         }
@@ -623,83 +847,23 @@ export function createJobRoutes(options: CreateJobRoutesOptions) {
         throw new Error(`created translation job ${job.id} was not found after insert`);
       }
 
-      return c.json({ job: createdJob }, 201);
-    })
-    .get("/:jobId", validateJobParams, async (c) => {
-      const params = c.req.valid("param");
-      const project = await getOwnedProject(c.var.auth, params.projectId);
-
-      if (!project) {
-        scheduleProjectNotFoundDiagnostics({
-          auth: c.var.auth,
-          projectId: params.projectId,
-          route: "project.jobs.detail",
-        });
-        return projectNotFoundResponse(c);
-      }
-
-      const job = await getOwnedJob(params.projectId, params.jobId);
-
-      if (!job) {
-        return notFoundResponse(c, "job_not_found", "Job not found");
-      }
-
-      return c.json({ job }, 200);
-    })
-    .get("/:jobId/status", validateJobParams, async (c) => {
-      const params = c.req.valid("param");
-      const project = await getOwnedProject(c.var.auth, params.projectId);
-
-      if (!project) {
-        scheduleProjectNotFoundDiagnostics({
-          auth: c.var.auth,
-          projectId: params.projectId,
-          route: "project.jobs.status",
-        });
-        return projectNotFoundResponse(c);
-      }
-
-      const [job] = await db
-        .select({
-          id: schema.jobs.id,
-          projectId: schema.jobs.projectId,
-          kind: schema.jobs.kind,
-          type: schema.translationJobDetails.type,
-          status: schema.jobs.status,
-          createdAt: schema.jobs.createdAt,
-          updatedAt: schema.jobs.updatedAt,
-          completedAt: schema.jobs.completedAt,
-          lastError: schema.jobs.lastError,
-        })
-        .from(schema.jobs)
-        .leftJoin(
-          schema.translationJobDetails,
-          eq(schema.translationJobDetails.jobId, schema.jobs.id),
-        )
-        .where(and(eq(schema.jobs.projectId, params.projectId), eq(schema.jobs.id, params.jobId)))
-        .limit(1);
-
-      if (!job) {
-        return notFoundResponse(c, "job_not_found", "Job not found");
-      }
-
-      return c.json({ job }, 200);
-    });
+      return c.json({ job: createdJob, skippedStringCount }, 201);
+    },
+  );
 }
 
-export function createWorkspaceJobRoutes(options: CreateWorkspaceJobRoutesOptions) {
+export function createWorkspaceJobRoutes() {
   return new Hono<{ Variables: AuthVariables }>()
     .use("*", workosAuthMiddleware)
-    .get("/", validateJobListQuery, async (c) => {
-      const query = c.req.valid("query");
-      const jobs = await listOrganizationJobs(c.var.auth, query);
-      return c.json({ jobs }, 200);
-    })
     .get("/:jobId", validateWorkspaceJobParams, async (c) => {
       const params = c.req.valid("param");
       const job = await getOrganizationJobById(c.var.auth, params.jobId);
 
       if (!job) {
+        return notFoundResponse(c, "job_not_found", "Job not found");
+      }
+
+      if (!job.externalProviderKind) {
         return notFoundResponse(c, "job_not_found", "Job not found");
       }
 
@@ -712,783 +876,6 @@ export function createWorkspaceJobRoutes(options: CreateWorkspaceJobRoutesOption
         200,
       );
     })
-    .get("/:jobId/agent-runs", validateWorkspaceJobParams, async (c) => {
-      const params = c.req.valid("param");
-      const organizationId = c.var.auth.organization.localOrganizationId;
-
-      const [job] = await db
-        .select({
-          externalProviderKind: schema.externalJobDetails.providerKind,
-          externalJobId: schema.externalJobDetails.externalJobId,
-          externalTaskId: schema.externalJobDetails.externalTaskId,
-        })
-        .from(schema.jobs)
-        .leftJoin(schema.externalJobDetails, eq(schema.externalJobDetails.jobId, schema.jobs.id))
-        .where(and(eq(schema.jobs.id, params.jobId), await buildAccessibleJobsWhere(c.var.auth)))
-        .limit(1);
-
-      if (!job) {
-        return notFoundResponse(c, "job_not_found", "Job not found");
-      }
-
-      if (!job.externalProviderKind || !job.externalJobId) {
-        return c.json({ agentRuns: [] }, 200);
-      }
-
-      const agentRuns = await listAgentRuns({
-        organizationId,
-        providerKind: job.externalProviderKind,
-        externalJobId: job.externalJobId,
-        externalTaskId: job.externalTaskId ?? undefined,
-      });
-
-      return c.json({ agentRuns: agentRuns.map(serializeAgentRun) }, 200);
-    })
-    .patch(
-      "/:jobId/agent-runs/:agentRunId/review",
-      validateWorkspaceAgentRunParams,
-      validateUpdateAgentRunProposalReviewBody,
-      async (c) => {
-        if (!isReviewApproveAllowed(c.var.auth.membership.role)) {
-          return projectForbiddenResponse(c);
-        }
-
-        const params = c.req.valid("param");
-        const payload = c.req.valid("json");
-        const organizationId = c.var.auth.organization.localOrganizationId;
-
-        const [job] = await db
-          .select({
-            id: schema.jobs.id,
-            projectId: schema.jobs.projectId,
-            externalProviderKind: schema.externalJobDetails.providerKind,
-            externalJobId: schema.externalJobDetails.externalJobId,
-            externalTaskId: schema.externalJobDetails.externalTaskId,
-          })
-          .from(schema.jobs)
-          .leftJoin(schema.externalJobDetails, eq(schema.externalJobDetails.jobId, schema.jobs.id))
-          .where(and(eq(schema.jobs.id, params.jobId), await buildAccessibleJobsWhere(c.var.auth)))
-          .limit(1);
-
-        if (!job) {
-          return notFoundResponse(c, "job_not_found", "Job not found");
-        }
-
-        if (!job.externalProviderKind || !job.externalJobId) {
-          return conflictResponse(
-            c,
-            "provider_job_required",
-            "Agent run review is only available for provider-backed jobs",
-          );
-        }
-
-        const agentRun = await getAgentRun({
-          runId: params.agentRunId,
-          organizationId,
-        });
-
-        if (!agentRun || agentRun.hyperlocaliseJobId !== job.id) {
-          return notFoundResponse(c, "agent_run_not_found", "Agent run not found");
-        }
-
-        if (agentRun.status !== "succeeded") {
-          return conflictResponse(
-            c,
-            "agent_run_not_reviewable",
-            "Only completed agent runs can be reviewed",
-          );
-        }
-
-        if (agentRun.kind !== "translate" && agentRun.kind !== "qa_fix") {
-          return conflictResponse(
-            c,
-            "agent_run_not_reviewable",
-            "This agent run does not contain reviewable proposals",
-          );
-        }
-
-        if (parseAgentRunProposalItems(agentRun.changedItems).length === 0) {
-          return conflictResponse(
-            c,
-            "agent_run_not_reviewable",
-            "This agent run does not contain proposals to review",
-          );
-        }
-
-        const updatedRun = await updateAgentRunChangedItems({
-          runId: agentRun.id,
-          organizationId,
-          changedItems: (currentRun) => {
-            if (payload.updates && payload.updates.length > 0) {
-              return applyAgentRunProposalReviewUpdates({
-                changedItems: currentRun.changedItems,
-                updates: payload.updates,
-              });
-            }
-
-            if (payload.bulk) {
-              const scope = payload.bulk.scope ?? "pending";
-              const itemIds =
-                scope === "filtered"
-                  ? (payload.bulk.itemIdsFilter ?? [])
-                  : scope === "all"
-                    ? undefined
-                    : payload.bulk.itemIds;
-
-              return applyBulkAgentRunProposalReview({
-                changedItems: currentRun.changedItems,
-                reviewState: payload.bulk.reviewState,
-                itemIds,
-                filter: scope === "all" ? "all" : "pending",
-              });
-            }
-
-            return currentRun.changedItems;
-          },
-        });
-
-        const hasAcceptedProposals = parseAgentRunProposalItems(updatedRun.changedItems).some(
-          (proposal) => proposal.reviewState === "accepted",
-        );
-
-        if (
-          hasAcceptedProposals &&
-          job.projectId &&
-          job.externalProviderKind &&
-          job.externalJobId
-        ) {
-          const [project] = await db
-            .select({
-              externalProviderCredentialId: schema.projects.externalProviderCredentialId,
-            })
-            .from(schema.projects)
-            .where(
-              and(
-                eq(schema.projects.id, job.projectId),
-                eq(schema.projects.organizationId, organizationId),
-              ),
-            )
-            .limit(1);
-
-          try {
-            await maybeEnqueueAutoWriteBackAfterProposalReview({
-              organizationId,
-              projectId: job.projectId,
-              providerCredentialId: project?.externalProviderCredentialId ?? null,
-              hyperlocaliseJobId: job.id,
-              externalProviderKind: job.externalProviderKind,
-              externalJobId: job.externalJobId,
-              externalTaskId: job.externalTaskId,
-              queues: {
-                providerAgentWritebackQueue: options.providerAgentWritebackQueue,
-              },
-            });
-          } catch (error) {
-            // Auto write-back failures are non-fatal; proposal review is already persisted.
-            console.error("auto write-back enqueue failed after proposal review", {
-              organizationId,
-              jobId: job.id,
-              agentRunId: updatedRun.id,
-              error: error instanceof Error ? error.message : String(error),
-            });
-          }
-        }
-
-        return c.json({ agentRun: serializeAgentRun(updatedRun) }, 200);
-      },
-    )
-    .get("/:jobId/provider-actions", validateWorkspaceJobParams, async (c) => {
-      const params = c.req.valid("param");
-
-      const [job] = await db
-        .select({
-          externalProviderKind: schema.externalJobDetails.providerKind,
-        })
-        .from(schema.jobs)
-        .leftJoin(schema.externalJobDetails, eq(schema.externalJobDetails.jobId, schema.jobs.id))
-        .where(and(eq(schema.jobs.id, params.jobId), await buildAccessibleJobsWhere(c.var.auth)))
-        .limit(1);
-
-      if (!job) {
-        return notFoundResponse(c, "job_not_found", "Job not found");
-      }
-
-      if (!job.externalProviderKind) {
-        return c.json({ actions: [] }, 200);
-      }
-
-      return c.json({ actions: getJobProviderActionAvailability(job.externalProviderKind) }, 200);
-    })
-    .post(
-      "/:jobId/agent-runs",
-      validateWorkspaceJobParams,
-      validateCreateJobAgentRunBody,
-      async (c) => {
-        const params = c.req.valid("param");
-        const payload = c.req.valid("json");
-
-        if (!isJobProviderActionAllowed(c.var.auth.membership.role, payload.action)) {
-          return projectForbiddenResponse(c);
-        }
-
-        const organizationId = c.var.auth.organization.localOrganizationId;
-
-        const [job] = await db
-          .select({
-            id: schema.jobs.id,
-            projectId: schema.jobs.projectId,
-            externalProviderKind: schema.externalJobDetails.providerKind,
-            externalJobId: schema.externalJobDetails.externalJobId,
-            externalTaskId: schema.externalJobDetails.externalTaskId,
-          })
-          .from(schema.jobs)
-          .leftJoin(schema.externalJobDetails, eq(schema.externalJobDetails.jobId, schema.jobs.id))
-          .where(and(eq(schema.jobs.id, params.jobId), await buildAccessibleJobsWhere(c.var.auth)))
-          .limit(1);
-
-        if (!job) {
-          return notFoundResponse(c, "job_not_found", "Job not found");
-        }
-
-        if (!job.externalProviderKind || !job.externalJobId) {
-          return conflictResponse(
-            c,
-            "provider_job_required",
-            "Agent runs are only available for provider-backed jobs",
-          );
-        }
-
-        if (!isJobProviderActionAvailable(job.externalProviderKind, payload.action)) {
-          return conflictResponse(
-            c,
-            "provider_action_unavailable",
-            "This provider action is not available for the connected TMS",
-          );
-        }
-
-        const actionDefinition = getJobProviderActionDefinition(payload.action);
-        if (!actionDefinition) {
-          return badRequestResponse(c, "invalid_provider_action", "Unknown provider action");
-        }
-
-        const agentRun = await createAgentRun({
-          organizationId,
-          providerKind: job.externalProviderKind,
-          externalJobId: job.externalJobId,
-          externalTaskId: job.externalTaskId,
-          kind: actionDefinition.agentRunKind,
-          actorUserId: c.var.auth.user.localUserId,
-          inputSnapshot: {
-            ...actionDefinition.inputSnapshot,
-            action: payload.action,
-            hyperlocaliseJobId: job.id,
-            projectId: job.projectId,
-            ...(payload.selectedFindings && payload.selectedFindings.length > 0
-              ? { selectedFindings: payload.selectedFindings }
-              : {}),
-          },
-          hyperlocaliseJobId: job.id,
-        });
-
-        if (payload.action === "translate_with_agent") {
-          try {
-            await options.providerAgentTranslationQueue.enqueue({
-              agentRunId: agentRun.id,
-              organizationId,
-            });
-          } catch (error) {
-            await failAgentRun({
-              runId: agentRun.id,
-              organizationId,
-              outputSummary: { code: "agent_run_queue_unavailable" },
-              warnings: [
-                error instanceof Error ? error.message : "agent translation queue unavailable",
-              ],
-            });
-
-            return serviceUnavailableResponse(
-              c,
-              "agent_run_queue_unavailable",
-              "Agent translation queue is unavailable",
-            );
-          }
-        }
-
-        if (providerQaAgentActions.has(payload.action)) {
-          try {
-            await options.providerAgentQaQueue.enqueue({
-              agentRunId: agentRun.id,
-              organizationId,
-            });
-          } catch (error) {
-            await failAgentRun({
-              runId: agentRun.id,
-              organizationId,
-              outputSummary: { code: "agent_run_queue_unavailable" },
-              warnings: [error instanceof Error ? error.message : "agent QA queue unavailable"],
-            });
-
-            return serviceUnavailableResponse(
-              c,
-              "agent_run_queue_unavailable",
-              "Agent QA queue is unavailable",
-            );
-          }
-        }
-
-        if (payload.action === "leave_provider_comment") {
-          try {
-            await options.providerAgentCommentQueue.enqueue({
-              agentRunId: agentRun.id,
-              organizationId,
-            });
-          } catch (error) {
-            await failAgentRun({
-              runId: agentRun.id,
-              organizationId,
-              outputSummary: { code: "agent_run_queue_unavailable" },
-              warnings: [
-                error instanceof Error ? error.message : "agent comment queue unavailable",
-              ],
-            });
-
-            return serviceUnavailableResponse(
-              c,
-              "agent_run_queue_unavailable",
-              "Agent comment queue is unavailable",
-            );
-          }
-        }
-
-        if (payload.action === "push_approved_changes") {
-          try {
-            await options.providerAgentWritebackQueue.enqueue({
-              agentRunId: agentRun.id,
-              organizationId,
-            });
-          } catch (error) {
-            await failAgentRun({
-              runId: agentRun.id,
-              organizationId,
-              outputSummary: { code: "agent_run_queue_unavailable" },
-              warnings: [
-                error instanceof Error ? error.message : "agent write-back queue unavailable",
-              ],
-            });
-
-            return serviceUnavailableResponse(
-              c,
-              "agent_run_queue_unavailable",
-              "Agent write-back queue is unavailable",
-            );
-          }
-        }
-
-        return c.json({ agentRun: serializeAgentRun(agentRun) }, 201);
-      },
-    )
-    .post("/:jobId/qa", validateWorkspaceJobParams, async (c) => {
-      if (!isAiActionAllowed(c.var.auth.membership.role)) {
-        return projectForbiddenResponse(c);
-      }
-
-      const params = c.req.valid("param");
-      const organizationId = c.var.auth.organization.localOrganizationId;
-
-      const [job] = await db
-        .select({
-          projectId: schema.jobs.projectId,
-          externalProviderKind: schema.externalJobDetails.providerKind,
-          externalJobId: schema.externalJobDetails.externalJobId,
-        })
-        .from(schema.jobs)
-        .leftJoin(schema.externalJobDetails, eq(schema.externalJobDetails.jobId, schema.jobs.id))
-        .where(and(eq(schema.jobs.id, params.jobId), await buildAccessibleJobsWhere(c.var.auth)))
-        .limit(1);
-
-      if (!job) {
-        return notFoundResponse(c, "job_not_found", "Job not found");
-      }
-
-      if (!job.externalProviderKind || !job.externalJobId) {
-        return conflictResponse(
-          c,
-          "provider_job_required",
-          "QA checks are only available for provider-backed jobs",
-        );
-      }
-
-      if (!isJobProviderActionAvailable(job.externalProviderKind, "run_qa_checks")) {
-        return conflictResponse(
-          c,
-          "provider_action_unavailable",
-          "QA checks are not available for the connected TMS",
-        );
-      }
-
-      if (!job.projectId) {
-        return badRequestResponse(c, "invalid_job_project", "Job is missing project context");
-      }
-
-      try {
-        const result = await runProviderJobQaForJob({
-          organizationId,
-          projectId: job.projectId,
-          providerKind: job.externalProviderKind,
-          externalJobId: job.externalJobId,
-          actorUserId: c.var.auth.user.localUserId,
-        });
-
-        const qaReport = {
-          pullRunId: result.pullRunId,
-          findings: result.report.findings,
-          summary: result.report.summary,
-        };
-        const parsed = providerQaReportResponseSchema.safeParse({ qaReport });
-
-        if (!parsed.success) {
-          return internalErrorResponse(c, "invalid_qa_report", "QA report failed validation");
-        }
-
-        return c.json(parsed.data, 200);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : "Provider QA failed";
-        const status = mapProviderQaErrorToHttpStatus(error);
-
-        if (status === 503) {
-          return serviceUnavailableResponse(c, "provider_qa_unavailable", message);
-        }
-
-        if (status === 500) {
-          return internalErrorResponse(c, "provider_qa_failed", message);
-        }
-
-        return badRequestResponse(c, "provider_qa_failed", message);
-      }
-    })
-    .post("/:jobId/run-agent", validateWorkspaceJobParams, async (c) => {
-      if (!isAiActionAllowed(c.var.auth.membership.role)) {
-        return projectForbiddenResponse(c);
-      }
-
-      const params = c.req.valid("param");
-      const [job] = await db
-        .select({
-          id: schema.jobs.id,
-          projectId: schema.jobs.projectId,
-          kind: schema.jobs.kind,
-          type: schema.translationJobDetails.type,
-          status: schema.jobs.status,
-          externalProviderKind: schema.externalJobDetails.providerKind,
-        })
-        .from(schema.jobs)
-        .leftJoin(
-          schema.translationJobDetails,
-          eq(schema.translationJobDetails.jobId, schema.jobs.id),
-        )
-        .leftJoin(schema.externalJobDetails, eq(schema.externalJobDetails.jobId, schema.jobs.id))
-        .where(and(eq(schema.jobs.id, params.jobId), await buildAccessibleJobsWhere(c.var.auth)))
-        .limit(1);
-
-      if (!job) {
-        return notFoundResponse(c, "job_not_found", "Job not found");
-      }
-
-      if (job.externalProviderKind) {
-        return conflictResponse(
-          c,
-          "native_job_required",
-          "Use agent runs for provider-backed jobs",
-        );
-      }
-
-      if (job.kind !== "translation" || job.type !== "file" || !job.projectId) {
-        return conflictResponse(
-          c,
-          "file_translation_job_required",
-          "Agent runs are only available for native file translation jobs",
-        );
-      }
-
-      if (job.status === "running" || job.status === "queued") {
-        return conflictResponse(c, "job_already_running", "Job is already queued or running");
-      }
-
-      const projectId = job.projectId;
-      const type = job.type;
-
-      const restartedJob = await db.transaction(async (tx) => {
-        const [updatedJob] = await tx
-          .update(schema.jobs)
-          .set({
-            status: "queued",
-            workflowRunId: null,
-            lastError: null,
-            completedAt: null,
-          })
-          .where(
-            and(
-              eq(schema.jobs.id, params.jobId),
-              await buildAccessibleJobsWhere(c.var.auth),
-              or(eq(schema.jobs.status, "failed"), eq(schema.jobs.status, "succeeded")),
-            ),
-          )
-          .returning({ id: schema.jobs.id, projectId: schema.jobs.projectId });
-
-        if (!updatedJob) {
-          return null;
-        }
-
-        await tx
-          .update(schema.translationJobDetails)
-          .set({ outcomeKind: null })
-          .where(eq(schema.translationJobDetails.jobId, params.jobId));
-
-        return { id: updatedJob.id, projectId, type };
-      });
-
-      if (!restartedJob) {
-        return conflictResponse(c, "job_action_unavailable", "Job action is not available");
-      }
-
-      try {
-        const result = await options.jobQueue.enqueue({
-          kind: "translation",
-          jobId: restartedJob.id,
-          projectId: restartedJob.projectId,
-          type: restartedJob.type,
-        });
-
-        await db
-          .update(schema.jobs)
-          .set({ workflowRunId: result.ids[0] ?? null })
-          .where(eq(schema.jobs.id, restartedJob.id));
-      } catch (error) {
-        await db
-          .update(schema.jobs)
-          .set({
-            status: "failed",
-            lastError: error instanceof Error ? error.message : "translation job queue unavailable",
-            completedAt: new Date(),
-          })
-          .where(eq(schema.jobs.id, restartedJob.id));
-
-        return serviceUnavailableResponse(c, "job_queue_unavailable", "Job queue is unavailable");
-      }
-
-      const [updatedJob] = await db
-        .select(jobWithProjectSelect)
-        .from(schema.jobs)
-        .leftJoin(
-          schema.translationJobDetails,
-          eq(schema.translationJobDetails.jobId, schema.jobs.id),
-        )
-        .leftJoin(schema.reviewJobDetails, eq(schema.reviewJobDetails.jobId, schema.jobs.id))
-        .leftJoin(schema.syncJobDetails, eq(schema.syncJobDetails.jobId, schema.jobs.id))
-        .leftJoin(
-          schema.assetManagementJobDetails,
-          eq(schema.assetManagementJobDetails.jobId, schema.jobs.id),
-        )
-        .leftJoin(schema.externalJobDetails, eq(schema.externalJobDetails.jobId, schema.jobs.id))
-        .where(eq(schema.jobs.id, restartedJob.id))
-        .limit(1);
-
-      return c.json({ job: updatedJob ?? restartedJob }, 200);
-    })
-    .post("/:jobId/retry", validateWorkspaceJobParams, async (c) => {
-      if (!isJobMutationAllowed(c.var.auth.membership.role)) {
-        return projectForbiddenResponse(c);
-      }
-
-      const params = c.req.valid("param");
-      const [job] = await db
-        .select({
-          id: schema.jobs.id,
-          projectId: schema.jobs.projectId,
-          type: schema.translationJobDetails.type,
-        })
-        .from(schema.jobs)
-        .innerJoin(
-          schema.translationJobDetails,
-          eq(schema.translationJobDetails.jobId, schema.jobs.id),
-        )
-        .where(await retryableJobWhere(c.var.auth, params.jobId))
-        .limit(1);
-
-      if (!job) {
-        const [existingJob] = await db
-          .select({ id: schema.jobs.id })
-          .from(schema.jobs)
-          .where(and(eq(schema.jobs.id, params.jobId), await buildAccessibleJobsWhere(c.var.auth)))
-          .limit(1);
-
-        return existingJob
-          ? conflictResponse(c, "job_action_unavailable", "Job action is not available")
-          : notFoundResponse(c, "job_not_found", "Job not found");
-      }
-
-      if (!job.projectId || !job.type) {
-        return conflictResponse(c, "job_action_unavailable", "Job action is not available");
-      }
-
-      const projectId = job.projectId;
-      const type = job.type;
-
-      const retriedJob = await db.transaction(async (tx) => {
-        const [updatedJob] = await tx
-          .update(schema.jobs)
-          .set({
-            status: "queued",
-            workflowRunId: null,
-            lastError: null,
-            outcomePayload: null,
-            completedAt: null,
-          })
-          .where(await retryableJobWhere(c.var.auth, params.jobId))
-          .returning({ id: schema.jobs.id, projectId: schema.jobs.projectId });
-
-        if (!updatedJob) {
-          return null;
-        }
-
-        await tx
-          .update(schema.translationJobDetails)
-          .set({ outcomeKind: null })
-          .where(eq(schema.translationJobDetails.jobId, params.jobId));
-
-        return { id: updatedJob.id, projectId, type };
-      });
-
-      if (!retriedJob) {
-        return conflictResponse(c, "job_action_unavailable", "Job action is not available");
-      }
-
-      try {
-        await options.jobQueue.enqueue({
-          kind: "translation",
-          jobId: retriedJob.id,
-          projectId: retriedJob.projectId,
-          type: retriedJob.type,
-        });
-      } catch (error) {
-        await db.transaction(async (tx) => {
-          await tx
-            .update(schema.jobs)
-            .set({
-              status: "failed",
-              lastError:
-                error instanceof Error ? error.message : "translation job queue unavailable",
-              completedAt: new Date(),
-            })
-            .where(
-              and(eq(schema.jobs.id, params.jobId), await buildAccessibleJobsWhere(c.var.auth)),
-            );
-
-          await tx
-            .update(schema.translationJobDetails)
-            .set({ outcomeKind: "error" })
-            .where(eq(schema.translationJobDetails.jobId, params.jobId));
-        });
-
-        return serviceUnavailableResponse(c, "job_queue_unavailable", "Job queue is unavailable");
-      }
-
-      const [updatedJob] = await db
-        .select(jobWithProjectSelect)
-        .from(schema.jobs)
-        .leftJoin(
-          schema.translationJobDetails,
-          eq(schema.translationJobDetails.jobId, schema.jobs.id),
-        )
-        .leftJoin(schema.reviewJobDetails, eq(schema.reviewJobDetails.jobId, schema.jobs.id))
-        .leftJoin(schema.syncJobDetails, eq(schema.syncJobDetails.jobId, schema.jobs.id))
-        .leftJoin(
-          schema.assetManagementJobDetails,
-          eq(schema.assetManagementJobDetails.jobId, schema.jobs.id),
-        )
-        .leftJoin(schema.externalJobDetails, eq(schema.externalJobDetails.jobId, schema.jobs.id))
-        .leftJoin(
-          schema.projects,
-          and(
-            eq(schema.projects.id, schema.jobs.projectId),
-            eq(schema.projects.organizationId, schema.jobs.organizationId),
-          ),
-        )
-        .where(and(eq(schema.jobs.id, params.jobId), await buildAccessibleJobsWhere(c.var.auth)))
-        .limit(1);
-
-      return c.json({ job: updatedJob }, 200);
-    })
-    .post("/:jobId/mark-failed", validateWorkspaceJobParams, async (c) => {
-      if (!isJobMutationAllowed(c.var.auth.membership.role)) {
-        return projectForbiddenResponse(c);
-      }
-
-      const params = c.req.valid("param");
-      const updatedJob = await db.transaction(async (tx) => {
-        const [job] = await tx
-          .update(schema.jobs)
-          .set({
-            status: "failed",
-            workflowRunId: null,
-            lastError: "Marked failed by user",
-            outcomePayload: {
-              code: "manual_failure",
-              message: "Marked failed by user",
-            },
-            completedAt: new Date(),
-          })
-          .where(await activeJobWhere(c.var.auth, params.jobId))
-          .returning({ id: schema.jobs.id, kind: schema.jobs.kind });
-
-        if (job?.kind === "translation") {
-          await tx
-            .update(schema.translationJobDetails)
-            .set({ outcomeKind: "error" })
-            .where(eq(schema.translationJobDetails.jobId, params.jobId));
-        }
-
-        return job;
-      });
-
-      if (!updatedJob) {
-        const [existingJob] = await db
-          .select({ id: schema.jobs.id })
-          .from(schema.jobs)
-          .where(and(eq(schema.jobs.id, params.jobId), await buildAccessibleJobsWhere(c.var.auth)))
-          .limit(1);
-
-        return existingJob
-          ? conflictResponse(c, "job_action_unavailable", "Job action is not available")
-          : notFoundResponse(c, "job_not_found", "Job not found");
-      }
-
-      const [job] = await db
-        .select(jobWithProjectSelect)
-        .from(schema.jobs)
-        .leftJoin(
-          schema.translationJobDetails,
-          eq(schema.translationJobDetails.jobId, schema.jobs.id),
-        )
-        .leftJoin(schema.reviewJobDetails, eq(schema.reviewJobDetails.jobId, schema.jobs.id))
-        .leftJoin(schema.syncJobDetails, eq(schema.syncJobDetails.jobId, schema.jobs.id))
-        .leftJoin(
-          schema.assetManagementJobDetails,
-          eq(schema.assetManagementJobDetails.jobId, schema.jobs.id),
-        )
-        .leftJoin(schema.externalJobDetails, eq(schema.externalJobDetails.jobId, schema.jobs.id))
-        .leftJoin(
-          schema.projects,
-          and(
-            eq(schema.projects.id, schema.jobs.projectId),
-            eq(schema.projects.organizationId, schema.jobs.organizationId),
-          ),
-        )
-        .where(and(eq(schema.jobs.id, params.jobId), await buildAccessibleJobsWhere(c.var.auth)))
-        .limit(1);
-
-      return c.json({ job }, 200);
-    })
     .patch("/:jobId", validateWorkspaceJobParams, validateUpdateJobBody, async (c) => {
       if (!isJobMutationAllowed(c.var.auth.membership.role)) {
         return projectForbiddenResponse(c);
@@ -1496,21 +883,39 @@ export function createWorkspaceJobRoutes(options: CreateWorkspaceJobRoutesOption
 
       const params = c.req.valid("param");
       const body = c.req.valid("json");
+      const accessWhere = await buildAccessibleJobsWhere(c.var.auth);
       const result = await updateNativeJob({
         organizationId: c.var.auth.organization.localOrganizationId,
         jobId: params.jobId,
         body,
-        accessWhere: await buildAccessibleJobsWhere(c.var.auth),
+        accessWhere: and(
+          accessWhere,
+          jobManagementWhere({
+            role: c.var.auth.membership.role,
+            userId: c.var.auth.user.localUserId,
+          }),
+        )!,
+        actorUserId: c.var.auth.user.localUserId,
       });
 
       if (isErr(result)) {
         switch (result.error.code) {
           case "job_not_found":
-            return notFoundResponse(c, "job_not_found", "Job not found");
+            return (await isJobManagementRefused({
+              role: c.var.auth.membership.role,
+              jobId: params.jobId,
+              accessWhere,
+            }))
+              ? projectForbiddenResponse(c)
+              : notFoundResponse(c, "job_not_found", "Job not found");
           case "provider_job_not_updatable":
             return conflictResponse(c, result.error.code, result.error.message);
           case "owner_not_found":
           case "assignee_not_assignable":
+          case "vendor_owner_not_allowed":
+          case "team_not_assignable":
+          case "assignee_not_in_task_audience":
+          case "assignee_same_as_previous_review":
           case "project_required":
             return badRequestResponse(c, result.error.code, result.error.message);
           default:
@@ -1546,68 +951,16 @@ export function createWorkspaceJobRoutes(options: CreateWorkspaceJobRoutesOption
         return notFoundResponse(c, "job_not_found", "Job not found");
       }
 
-      return c.json({ job }, 200);
-    })
-    .post("/:jobId/cancel", validateWorkspaceJobParams, async (c) => {
-      if (!isJobMutationAllowed(c.var.auth.membership.role)) {
-        return projectForbiddenResponse(c);
-      }
-
-      const params = c.req.valid("param");
-      const updatedJob = await db.transaction(async (tx) => {
-        const [job] = await tx
-          .update(schema.jobs)
-          .set({
-            status: "cancelled",
-            workflowRunId: null,
-            lastError: null,
-            outcomePayload: {
-              code: "cancelled_by_user",
-              message: "Cancelled by user",
-            },
-            completedAt: new Date(),
-          })
-          .where(await activeJobWhere(c.var.auth, params.jobId))
-          .returning({ id: schema.jobs.id, kind: schema.jobs.kind });
-
-        return job;
+      await enqueueJobUpdatedActivity({
+        actorCredentialId: null,
+        actorKind: "user",
+        actorUserId: c.var.auth.user.localUserId,
+        changedFields: jobUpdatedFields(body),
+        jobId: job.id,
+        kind: job.kind,
+        organizationId: c.var.auth.organization.localOrganizationId,
+        projectId: job.projectId,
       });
-
-      if (!updatedJob) {
-        const [existingJob] = await db
-          .select({ id: schema.jobs.id })
-          .from(schema.jobs)
-          .where(and(eq(schema.jobs.id, params.jobId), await buildAccessibleJobsWhere(c.var.auth)))
-          .limit(1);
-
-        return existingJob
-          ? conflictResponse(c, "job_action_unavailable", "Job action is not available")
-          : notFoundResponse(c, "job_not_found", "Job not found");
-      }
-
-      const [job] = await db
-        .select(jobWithProjectSelect)
-        .from(schema.jobs)
-        .leftJoin(
-          schema.translationJobDetails,
-          eq(schema.translationJobDetails.jobId, schema.jobs.id),
-        )
-        .leftJoin(schema.reviewJobDetails, eq(schema.reviewJobDetails.jobId, schema.jobs.id))
-        .leftJoin(schema.syncJobDetails, eq(schema.syncJobDetails.jobId, schema.jobs.id))
-        .leftJoin(
-          schema.assetManagementJobDetails,
-          eq(schema.assetManagementJobDetails.jobId, schema.jobs.id),
-        )
-        .leftJoin(schema.externalJobDetails, eq(schema.externalJobDetails.jobId, schema.jobs.id))
-        .leftJoin(
-          schema.projects,
-          and(
-            eq(schema.projects.id, schema.jobs.projectId),
-            eq(schema.projects.organizationId, schema.jobs.organizationId),
-          ),
-        )
-        .where(and(eq(schema.jobs.id, params.jobId), await buildAccessibleJobsWhere(c.var.auth)))
-        .limit(1);
 
       return c.json({ job }, 200);
     });

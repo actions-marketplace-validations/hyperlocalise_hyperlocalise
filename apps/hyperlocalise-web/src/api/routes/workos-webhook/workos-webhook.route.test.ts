@@ -14,17 +14,21 @@ import "dotenv/config";
 
 import { createHmac } from "node:crypto";
 
+import { NotFoundException } from "@workos-inc/node";
 import { testClient } from "hono/testing";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { app } from "@/api/app";
+import type { AppType } from "@/api/typed-app";
 import {
   promoteInvitedPlaceholderUser,
   removePendingOrganizationMembershipForInvite,
   revokeOrganizationMembershipAccess,
+  syncWorkosIdentity,
   syncWorkosUser,
 } from "@/api/auth/workos-sync";
 import { env } from "@/lib/env";
+import { sendOnboardingWelcomeEmail } from "@/lib/onboarding/onboarding-welcome-email-service";
 
 const secret = env.WORKOS_WEBHOOK_SECRET ?? "test-workos-webhook-secret";
 
@@ -35,13 +39,33 @@ function sign(body: string, timestamp?: number) {
   return `t=${ts},v1=${digest}`;
 }
 
+const mocks = vi.hoisted(() => ({ getMembership: vi.fn() }));
+
+vi.mock("@/lib/workos/server-client", () => ({
+  getWorkosServerClient: () => ({
+    userManagement: { getOrganizationMembership: mocks.getMembership },
+  }),
+}));
+
 vi.mock("@/api/auth/workos-sync", () => ({
   promoteInvitedPlaceholderUser: vi.fn().mockResolvedValue(false),
-  syncWorkosUser: vi.fn().mockResolvedValue(undefined),
+  syncWorkosUser: vi.fn().mockResolvedValue({
+    id: "local-user-123",
+    workosUserId: "user_123",
+    email: "dev@example.com",
+  }),
   syncWorkosOrganization: vi.fn().mockResolvedValue(undefined),
   syncWorkosIdentity: vi.fn().mockResolvedValue(undefined),
   removePendingOrganizationMembershipForInvite: vi.fn().mockResolvedValue(1),
   revokeOrganizationMembershipAccess: vi.fn().mockResolvedValue(undefined),
+}));
+
+vi.mock("@/lib/onboarding/onboarding-welcome-email-service", () => ({
+  sendOnboardingWelcomeEmail: vi.fn().mockResolvedValue({
+    ok: true,
+    skipped: false,
+    resendId: "email_1",
+  }),
 }));
 
 vi.mock("@/lib/database/client", async (importOriginal) => {
@@ -49,7 +73,12 @@ vi.mock("@/lib/database/client", async (importOriginal) => {
 
   return {
     ...actual,
-    db: {},
+    db: {
+      transaction: (run: (tx: unknown) => unknown) => run({}),
+      select: () => ({
+        from: () => ({ where: () => ({ limit: async () => [{ email: "dev@example.com" }] }) }),
+      }),
+    },
   };
 });
 
@@ -58,14 +87,8 @@ describe("workosWebhookRoutes", () => {
     vi.clearAllMocks();
   });
 
-  afterEach(() => {
-    vi.resetModules();
-    vi.doUnmock("@/api/auth/workos-sync");
-    vi.doUnmock("@/lib/database/client");
-  });
-
   it("returns 401 for invalid signature", async () => {
-    const client = testClient(app);
+    const client = testClient<AppType>(app);
 
     const response = await client.api.webhooks.workos.$post(
       {
@@ -88,7 +111,7 @@ describe("workosWebhookRoutes", () => {
   });
 
   it("handles user.created event", async () => {
-    const client = testClient(app);
+    const client = testClient<AppType>(app);
 
     const payload = JSON.stringify({
       event: "user.created",
@@ -116,10 +139,44 @@ describe("workosWebhookRoutes", () => {
       workosUserId: "user_123",
     });
     expect(syncWorkosUser).toHaveBeenCalled();
+    expect(sendOnboardingWelcomeEmail).toHaveBeenCalledWith({
+      userId: "local-user-123",
+      email: "dev@example.com",
+      firstName: "Dev",
+      database: expect.anything(),
+    });
+  });
+
+  it("does not send a welcome email on user.updated", async () => {
+    const client = testClient<AppType>(app);
+
+    const payload = JSON.stringify({
+      event: "user.updated",
+      data: {
+        id: "user_123",
+        email: "dev@example.com",
+        first_name: "Dev",
+      },
+    });
+
+    const response = await client.api.webhooks.workos.$post(
+      {
+        json: JSON.parse(payload) as unknown as never,
+      },
+      {
+        headers: {
+          "workos-signature": sign(payload),
+        },
+      },
+    );
+
+    expect(response.status).toBe(200);
+    expect(syncWorkosUser).toHaveBeenCalled();
+    expect(sendOnboardingWelcomeEmail).not.toHaveBeenCalled();
   });
 
   it("removes pending local membership when an invitation is revoked", async () => {
-    const client = testClient(app);
+    const client = testClient<AppType>(app);
 
     const payload = JSON.stringify({
       event: "invitation.revoked",
@@ -144,11 +201,12 @@ describe("workosWebhookRoutes", () => {
     expect(removePendingOrganizationMembershipForInvite).toHaveBeenCalledWith(expect.anything(), {
       workosOrganizationId: "org_123",
       email: "revoked@example.com",
+      recordActivity: true,
     });
   });
 
   it("revokes local access for organization_membership.deleted", async () => {
-    const client = testClient(app);
+    const client = testClient<AppType>(app);
 
     const payload = JSON.stringify({
       event: "organization_membership.deleted",
@@ -176,6 +234,76 @@ describe("workosWebhookRoutes", () => {
       workosOrganizationId: "org_123",
       workosUserId: "user_123",
       actor: { type: "system", id: "workos_webhook" },
+      activityLogEvents: expect.any(Array),
+    });
+  });
+
+  describe("organization_membership.updated", () => {
+    const sendUpdate = (status: string) => {
+      const payload = JSON.stringify({
+        event: "organization_membership.updated",
+        data: {
+          id: "membership_123",
+          organization_id: "org_123",
+          user_id: "user_123",
+          role: { slug: "member" },
+          status,
+        },
+      });
+      return testClient<AppType>(app).api.webhooks.workos.$post(
+        { json: JSON.parse(payload) as unknown as never },
+        { headers: { "workos-signature": sign(payload) } },
+      );
+    };
+    const missing = new NotFoundException({
+      path: "/user_management/organization_memberships/membership_123",
+      requestID: "req_1",
+      message: "missing",
+    });
+
+    it("revokes local access when the company's directory deactivated the person", async () => {
+      mocks.getMembership.mockResolvedValue({ status: "inactive" });
+
+      expect((await sendUpdate("inactive")).status).toBe(200);
+      expect(revokeOrganizationMembershipAccess).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          workosMembershipId: "membership_123",
+          workosOrganizationId: "org_123",
+          workosUserId: "user_123",
+        }),
+      );
+      expect(syncWorkosIdentity).not.toHaveBeenCalled();
+    });
+
+    it("goes by the status now, not by a late event", async () => {
+      mocks.getMembership.mockResolvedValue({ status: "active" });
+      await sendUpdate("inactive");
+      expect(revokeOrganizationMembershipAccess).not.toHaveBeenCalled();
+      expect(syncWorkosIdentity).toHaveBeenCalledTimes(1);
+
+      mocks.getMembership.mockResolvedValue({ status: "inactive" });
+      await sendUpdate("active");
+      expect(revokeOrganizationMembershipAccess).toHaveBeenCalledTimes(1);
+    });
+
+    it("revokes when the deactivated membership is gone", async () => {
+      mocks.getMembership.mockRejectedValue(missing);
+      await sendUpdate("inactive");
+      expect(revokeOrganizationMembershipAccess).toHaveBeenCalledTimes(1);
+    });
+
+    it("fails, so that WorkOS sends it again, when a deactivation can't be checked", async () => {
+      mocks.getMembership.mockRejectedValue(new Error("timeout"));
+      expect((await sendUpdate("inactive")).status).toBe(500);
+      expect(revokeOrganizationMembershipAccess).not.toHaveBeenCalled();
+    });
+
+    it("changes nothing for a pending membership", async () => {
+      mocks.getMembership.mockResolvedValue({ status: "pending" });
+      expect((await sendUpdate("pending")).status).toBe(200);
+      expect(revokeOrganizationMembershipAccess).not.toHaveBeenCalled();
+      expect(syncWorkosIdentity).not.toHaveBeenCalled();
     });
   });
 });

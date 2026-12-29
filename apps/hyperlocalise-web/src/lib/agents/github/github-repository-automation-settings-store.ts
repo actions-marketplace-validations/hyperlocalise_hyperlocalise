@@ -45,6 +45,8 @@ function parseStoredSettings(
     merged.workflows.pushSource.projectId !== defaults.workflows.pushSource.projectId ||
     merged.workflows.pullTranslations.enabled !== defaults.workflows.pullTranslations.enabled ||
     merged.workflows.pullTranslations.projectId !== defaults.workflows.pullTranslations.projectId ||
+    merged.workflows.pullTranslations.commitMessage !==
+      defaults.workflows.pullTranslations.commitMessage ||
     merged.workflows.validation.enabled !== defaults.workflows.validation.enabled
   ) {
     stored.workflows = merged.workflows;
@@ -225,8 +227,13 @@ export async function listDueGithubRepositoryAutomationSettings(input: {
         schema.githubInstallationRepositories.id,
       ),
     )
+    .innerJoin(
+      schema.organizations,
+      eq(schema.githubRepositoryAutomationSettings.organizationId, schema.organizations.id),
+    )
     .where(
       and(
+        eq(schema.organizations.lifecycleStatus, "active"),
         isNotNull(schema.githubRepositoryAutomationSettings.nextRunAt),
         lte(schema.githubRepositoryAutomationSettings.nextRunAt, now),
         eq(schema.githubInstallationRepositories.enabled, true),

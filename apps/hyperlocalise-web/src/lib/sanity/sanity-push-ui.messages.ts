@@ -1,0 +1,86 @@
+"use client";
+
+/*
+ * Copyright (c) 2026 Hyperlocalise Pty Ltd
+ *
+ * Use of this software is governed by the Business Source License 1.1
+ * included in this application's LICENSE file.
+ *
+ * Change Date: Four years after publication of the applicable version.
+ *
+ * On the Change Date, in accordance with the Business Source License, use
+ * of this software will be governed by the GNU General Public License
+ * Version 2.0 or later.
+ */
+import { defineMessages } from "react-intl";
+
+export const sanityPushUiMessages = defineMessages({
+  pushButton: {
+    id: "FIhOKfaVlC",
+    defaultMessage: "Push to Sanity",
+    description: "Button that opens the dialog to write approved translations to Sanity",
+  },
+  pushQueued: {
+    id: "TOOyOuwji9",
+    defaultMessage: "Sanity drafts queued",
+    description: "Toast after an Sanity draft push automation run is queued",
+  },
+  pushFailed: {
+    id: "B7R5FGN+6S",
+    defaultMessage: "Couldn't start the Sanity push",
+    description: "Toast when queuing an Sanity push automation run fails",
+  },
+  selectDocumentsTitle: {
+    id: "Hbeo2X1h7u",
+    defaultMessage: "Push to Sanity",
+    description: "Title of the Content editor dialog for choosing Sanity documents to push",
+  },
+  selectDocumentsDescription: {
+    id: "3jHsl1C8Cv",
+    defaultMessage:
+      "Choose which mapped documents to write as Sanity drafts. This does not publish.",
+    description: "Description of the Sanity document picker dialog",
+  },
+  pushPolicyOverwrite: {
+    id: "L+YqXrfYaG",
+    defaultMessage: "Overwrite Sanity drafts when the remote target is newer.",
+    description: "Explains the selected automation overwrites newer Sanity drafts on push",
+  },
+  pushPolicyKeepRemote: {
+    id: "/EdH+b7Dze",
+    defaultMessage:
+      "Keep Sanity drafts that people edited after the last push. Unchanged approved text is skipped.",
+    description:
+      "Explains the selected automation keeps newer Sanity drafts and skips unchanged locales",
+  },
+  searchDocumentsLabel: {
+    defaultMessage: "Search documents",
+    id: "3Fwkb+iT9m",
+    description: "Accessible label for the Sanity document search field",
+  },
+  loadingDocuments: {
+    id: "L9/oqyP9pk",
+    defaultMessage: "Loading documents",
+    description: "Shown while mapped Sanity documents load",
+  },
+  loadDocumentsError: {
+    id: "tvTKGD2UsQ",
+    defaultMessage: "Couldn't load documents",
+    description: "Error when mapped Sanity documents fail to load",
+  },
+  noDocuments: {
+    id: "pcA83SydbQ",
+    defaultMessage: "No mapped documents",
+    description: "Empty state when an Sanity automation has no mapped documents",
+  },
+  noMatchingDocuments: {
+    id: "uxSSj1bXpa",
+    defaultMessage: "No matching documents",
+    description: "Empty state when document search matches nothing",
+  },
+  pushSelectedDocuments: {
+    id: "MsvsV+2oWf",
+    defaultMessage: "Push {count, plural, one {# document} other {# documents}}",
+    description: "Confirm pushing the selected Sanity documents as drafts",
+  },
+});

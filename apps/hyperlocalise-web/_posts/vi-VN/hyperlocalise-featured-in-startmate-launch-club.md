@@ -1,7 +1,7 @@
 ---
-title: "Hyperlocalise xuất hiện trên Startmate: Nói ngôn ngữ của mọi người"
+title: "Hyperlocalise được giới thiệu trên Startmate: Nói ngôn ngữ của mọi người"
 date: 2026-07-17T00:00:00.000Z
-excerpt: Startmate sat down with Hyperlocalise founder Minh Cung for a conversation on cultural nuance, AI localisation, and why word-for-word translation is never enough.
+excerpt: Startmate đã trò chuyện với Minh Cung, nhà sáng lập Hyperlocalise, về sắc thái văn hóa, bản địa hóa bằng AI và lý do dịch từng từ một chưa bao giờ là đủ.
 category: Công ty
 coverImage: /images/blog/startmate-speaking-everyones-language-minh-cung.png
 tags:
@@ -18,32 +18,32 @@ tags:
   - product localisation
 ---
 
-We are excited to share that Hyperlocalise has been featured by [Startmate](https://startmate.com/) in _[Speaking everyone's language: In Conversation with Minh Cung, Hyperlocalise](https://startmate.com/writing/speaking-everyones-language-in-conversation-with-minh-cung-hyperlocalise)_ — an interview with our founder, [Minh Cung](https://www.linkedin.com/in/minhcung/).
+Chúng tôi rất vui mừng chia sẻ rằng Hyperlocalise đã được [Startmate](https://startmate.com/) giới thiệu trong bài viết _[Nói ngôn ngữ của mọi người: Trò chuyện với Minh Cung, Hyperlocalise](https://startmate.com/writing/speaking-everyones-language-in-conversation-with-minh-cung-hyperlocalise)_ — cuộc phỏng vấn với nhà sáng lập của chúng tôi, [Minh Cung](https://www.linkedin.com/in/minhcung/).
 
-Bài viết do Taylor Jackson chấp bút nêu bật vấn đề mà chúng ta chứng kiến hằng ngày: các công ty mở rộng sang những thị trường mới, và thông điệp của họ không còn chạm đến đối tượng mục tiêu. Một cụm từ hiệu quả ở Australia có thể hoàn toàn không phù hợp ở châu Á. Bản dịch phớt lờ yếu tố văn hóa không chỉ nghe gượng gạo — mà còn có thể làm thay đổi ý nghĩa theo những cách mà các nhóm chưa bao giờ lường trước.
+Bài viết của Taylor Jackson nêu bật vấn đề mà chúng ta chứng kiến mỗi ngày: các công ty mở rộng sang thị trường mới, và thông điệp của họ không còn chạm đến người nghe. Một cụm từ hiệu quả ở Úc có thể hoàn toàn không phù hợp ở châu Á. Bản dịch bỏ qua yếu tố văn hóa không chỉ nghe thiếu tự nhiên — mà còn có thể làm thay đổi ý nghĩa theo những cách mà các nhóm chưa bao giờ chủ đích.
 
-## Khoảng trống mà Startmate nêu bật
+## Khoảng cách mà Startmate đã nêu bật
 
-Cuộc phỏng vấn của Startmate tập trung vào một vấn đề mà các đội ngũ bản địa hoá đều hiểu rõ. Tuyển dụng nhân sự tại địa phương ở mọi thị trường vừa tốn kém vừa chậm chạp. Giao công việc cho những đội ngũ vốn đã quá tải, vùi đầu trong các bảng tính, cũng chẳng khá hơn là bao.
+Buổi phỏng vấn của Startmate tập trung vào một vấn đề mà các nhóm bản địa hóa đều rất quen thuộc. Tuyển dụng nhân sự tại địa phương ở từng thị trường vừa tốn kém vừa mất thời gian. Giao công việc này cho các nhóm vốn đã quá tải và đang ngập trong bảng tính cũng chẳng khá hơn là bao.
 
-As Minh put it in the conversation: localisation teams often do not have the capacity to grow. They are living in Excel. Hyperlocalise exists to free that capacity — so people can spend less time on mechanical work and more time on creative, cultural judgment.
+Như Minh đã nói trong cuộc trò chuyện: các nhóm bản địa hóa thường không có đủ nguồn lực để phát triển. Họ đang làm việc trên Excel. Hyperlocalise ra đời để giải phóng nguồn lực đó — giúp mọi người dành ít thời gian hơn cho công việc máy móc và nhiều thời gian hơn cho việc đưa ra những đánh giá sáng tạo, phù hợp với văn hóa.
 
-Đó là cốt lõi của những gì chúng tôi đang xây dựng. Các tác nhân AI của chúng tôi tiếp nhận nội dung tiếp thị, sản phẩm và kinh doanh bằng một ngôn ngữ, rồi chuyển thể sang ngôn ngữ khác mà vẫn bảo toàn sắc thái văn hóa, tính nhất quán của thương hiệu và các ràng buộc của những công cụ mà các nhóm đã sử dụng — bao gồm Canva, PDF và Photoshop.
+Đó chính là cốt lõi của những gì chúng tôi đang xây dựng. Các tác nhân AI của chúng tôi chuyển thể nội dung tiếp thị, sản phẩm và kinh doanh từ ngôn ngữ này sang ngôn ngữ khác, đồng thời giữ nguyên sắc thái văn hóa, tính nhất quán của thương hiệu và các giới hạn của những công cụ mà các nhóm hiện đang sử dụng — bao gồm Canva, PDF và Photoshop.
 
-## Vì sao câu chuyện lại gây đồng cảm
+## Vì sao câu chuyện gây được tiếng vang
 
-Cuộc phỏng vấn cũng đề cập đến một khía cạnh cá nhân. Chính trải nghiệm của Minh trong việc thích nghi với ngôn ngữ và văn hóa ở Úc đã định hình cách anh nhìn nhận vấn đề này. Ý nghĩa không được truyền tải trọn vẹn qua biên giới. Những công cụ giúp các nhóm giữ nguyên ý nghĩa đó vẫn chưa thực sự hoàn thiện.
+Cuộc phỏng vấn cũng đề cập đến một khía cạnh cá nhân. Chính trải nghiệm của Minh khi thích nghi với ngôn ngữ và văn hóa ở Australia đã định hình cách anh nhìn nhận vấn đề. Ý nghĩa không thể được truyền tải trọn vẹn qua biên giới. Những công cụ giúp các nhóm giữ nguyên ý nghĩa ấy vẫn chưa thật sự hoàn thiện.
 
-Minh joined [Startmate's Launch Club](https://startmate.com/) program, which gave early structure, pacing, and investor readiness while that idea took shape. The article also notes where we are now: running pilots, building waitlist interest across the US, Israel, and Europe, and working toward a longer-term vision of globalisation business intelligence — helping companies understand language alongside legal, cultural, and market context for every new market they enter.
+Minh đã tham gia chương trình [Launch Club của Startmate](https://startmate.com/), chương trình này giúp định hình cấu trúc, nhịp độ ban đầu và sự sẵn sàng tiếp cận nhà đầu tư trong khi ý tưởng đó thành hình. Bài viết cũng đề cập đến tình hình hiện tại của chúng tôi: đang triển khai các chương trình thí điểm, thu hút sự quan tâm đăng ký vào danh sách chờ tại Mỹ, Israel và châu Âu, đồng thời hướng tới tầm nhìn dài hạn hơn về thông tin kinh doanh toàn cầu hóa — giúp các công ty hiểu ngôn ngữ cùng bối cảnh pháp lý, văn hóa và thị trường tại mỗi thị trường mới mà họ thâm nhập.
 
-One example from the interview has stayed with us: students translating homework so their migrant parents can help them learn. Breaking language and cultural barriers is not only an enterprise problem. It is about equal opportunity.
+Một ví dụ trong buổi phỏng vấn vẫn luôn đọng lại trong chúng tôi: học sinh dịch bài tập về nhà để cha mẹ nhập cư có thể giúp các em học. Phá bỏ rào cản ngôn ngữ và văn hóa không chỉ là vấn đề của doanh nghiệp. Đó còn là vấn đề về cơ hội bình đẳng.
 
 ## Đọc toàn bộ cuộc trò chuyện
 
-Bạn có thể đọc toàn bộ cuộc phỏng vấn Startmate tại đây:
+Bạn có thể đọc toàn bộ bài phỏng vấn của Startmate tại đây:
 
-[Speaking everyone's language: In Conversation with Minh Cung, Hyperlocalise](https://startmate.com/writing/speaking-everyones-language-in-conversation-with-minh-cung-hyperlocalise)
+[Nói ngôn ngữ của mọi người: Trò chuyện với Minh Cung, Hyperlocalise](https://startmate.com/writing/speaking-everyones-language-in-conversation-with-minh-cung-hyperlocalise)
 
-Thank you to [Startmate](https://startmate.com/) and Taylor Jackson for the conversation, and to everyone supporting Hyperlocalise as we build localisation that understands culture, not just words.
+Xin cảm ơn [Startmate](https://startmate.com/) và Taylor Jackson vì cuộc trò chuyện, cũng như tất cả mọi người đã ủng hộ Hyperlocalise khi chúng tôi xây dựng giải pháp bản địa hóa thấu hiểu văn hóa, chứ không chỉ là từ ngữ.
 
-If you are exploring how to adapt product and brand content for global markets without losing meaning, [join the waitlist](/) or [read more about translation intelligence](/blog/what-is-translation-intelligence).
+Nếu bạn đang tìm hiểu cách điều chỉnh nội dung sản phẩm và thương hiệu cho các thị trường toàn cầu mà không làm mất đi ý nghĩa, [hãy đăng ký vào danh sách chờ](/) hoặc [đọc thêm về công nghệ dịch thuật thông minh](/blog/what-is-translation-intelligence).

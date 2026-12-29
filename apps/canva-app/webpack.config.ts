@@ -19,6 +19,8 @@ import chalk from "chalk";
 import { config } from "dotenv";
 import { Configuration as DevServerConfiguration } from "webpack-dev-server";
 
+import { backendHostForBuild } from "./scripts/backend-host.ts";
+
 config();
 
 type DevConfig = {
@@ -44,17 +46,24 @@ export function buildConfig({
   inHarness?: boolean;
 } = {}): Configuration & DevServerConfiguration {
   const mode = devConfig ? "development" : "production";
+  // cssnano 9 + caniuse-api 4 crash under tsx/Node 24 (`isSupported` is undefined).
+  // Skip minification in the Canva preview server; still minify production bundles.
+  const minify = mode === "production";
 
-  if (!backendHost) {
-    console.warn(
-      chalk.yellow.bold("BACKEND_HOST is undefined."),
-      `If your app requires a backend, refer to "Customizing the backend host" in the README.md for more information.`,
-    );
-  } else if (backendHost.includes("localhost") && mode === "production") {
-    console.error(
-      chalk.redBright.bold("BACKEND_HOST should not be set to localhost for production builds!"),
-      `Refer to "Customizing the backend host" in the README.md for more information.`,
-    );
+  const resolvedBackendHost = backendHostForBuild({
+    mode,
+    devBackendHost: backendHost,
+    bundleBackendHost: process.env.CANVA_BUNDLE_BACKEND_HOST,
+  });
+
+  if (mode === "production") {
+    console.log(chalk.cyan.bold("BACKEND_HOST"), resolvedBackendHost);
+    if (resolvedBackendHost.includes("localhost")) {
+      console.error(
+        chalk.redBright.bold("BACKEND_HOST should not be set to localhost for production builds!"),
+        "Unset CANVA_BUNDLE_BACKEND_HOST to embed the hosted app.",
+      );
+    }
   }
 
   return {
@@ -105,23 +114,7 @@ export function buildConfig({
         {
           test: /\.css$/,
           exclude: /node_modules/,
-          use: [
-            "style-loader",
-            {
-              loader: "css-loader",
-              options: {
-                modules: true,
-              },
-            },
-            {
-              loader: "postcss-loader",
-              options: {
-                postcssOptions: {
-                  plugins: [require("cssnano")({ preset: "default" })],
-                },
-              },
-            },
-          ],
+          use: cssLoaders({ modules: true, minify }),
         },
         {
           test: /\.(png|jpg|jpeg)$/i,
@@ -152,18 +145,7 @@ export function buildConfig({
         {
           test: /\.css$/,
           include: /node_modules/,
-          use: [
-            "style-loader",
-            "css-loader",
-            {
-              loader: "postcss-loader",
-              options: {
-                postcssOptions: {
-                  plugins: [require("cssnano")({ preset: "default" })],
-                },
-              },
-            },
-          ],
+          use: cssLoaders({ minify }),
         },
       ],
     },
@@ -187,13 +169,39 @@ export function buildConfig({
     },
     plugins: [
       new DefinePlugin({
-        BACKEND_HOST: JSON.stringify(backendHost),
+        BACKEND_HOST: JSON.stringify(resolvedBackendHost),
       }),
       // Apps can only submit a single JS file via the Developer Portal
       new optimize.LimitChunkCountPlugin({ maxChunks: 1 }),
     ].filter(Boolean),
     ...buildDevConfig(devConfig),
   };
+}
+
+function cssLoaders(options: { modules?: boolean; minify: boolean }) {
+  return [
+    "style-loader",
+    options.modules
+      ? {
+          loader: "css-loader",
+          options: {
+            modules: true,
+          },
+        }
+      : "css-loader",
+    ...(options.minify
+      ? [
+          {
+            loader: "postcss-loader",
+            options: {
+              postcssOptions: {
+                plugins: [require("cssnano")({ preset: "default" })],
+              },
+            },
+          },
+        ]
+      : []),
+  ];
 }
 
 function buildDevConfig(options?: DevConfig): {

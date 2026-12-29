@@ -16,6 +16,14 @@ import { eq } from "drizzle-orm";
 import { testClient } from "hono/testing";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 
+// Activity events go to SQS; keep route tests off the network.
+vi.mock("@/lib/activity-log/integration-events", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/activity-log/integration-events")>()),
+  enqueueIntegrationConnectedActivity: vi.fn(async () => undefined),
+  enqueueIntegrationCredentialRotatedActivity: vi.fn(async () => undefined),
+  enqueueIntegrationDisconnectedActivity: vi.fn(async () => undefined),
+}));
+
 const mocks = vi.hoisted(() => ({
   resolveApiAuthContextFromSessionMock: vi.fn(
     (options) =>
@@ -34,12 +42,13 @@ vi.mock("@/api/auth/workos-session", async (importOriginal) => {
 });
 
 import { createApp } from "@/api/app";
+import type { AppType } from "@/api/typed-app";
 import { createAuthTestFixture } from "@/api/test-auth.fixture";
 import { createWorkspaceAutomation } from "@/lib/agents/workspace-automations";
 import { db, schema } from "@/lib/database/client";
 import { isOk } from "@/lib/primitives/result/results";
 
-const client = testClient(createApp());
+const client = testClient<AppType>(createApp());
 const fixture = createAuthTestFixture();
 
 describe("semrushConnectionRoutes", () => {

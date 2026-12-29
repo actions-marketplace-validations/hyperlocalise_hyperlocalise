@@ -16,7 +16,7 @@ inputs:
     description: Optional working directory for the check.
     default: .
   hyperlocalise-version:
-    description: Hyperlocalise release version to install.
+    description: Hyperlocalise release version to install. Use `config` to read `version` from the i18n config file (for example hyperlocalise@1.2.3). Defaults to `latest`.
     default: latest
   fail-on-drift:
     description: Fail the action when drift is detected.
@@ -39,6 +39,15 @@ inputs:
   prefix-id:
     description: "For check mode, pass --prefix-id so source keys stripped by extract/pack --prefix-id are compared against packed target ids."
     default: "false"
+  ai-check:
+    description: "For check mode, pass --ai to also run decision-model checks per key (mistranslation, omission, wrong_term, untranslated, tone_mismatch, quality). Set GEMINI_API_KEY or AI_GATEWAY_API_KEY in the job env. Combine with github-diff to check changed keys only."
+    default: "false"
+  ai-provider:
+    description: "With ai-check, the decision provider: 'auto', 'gemini' or 'gateway'. Empty uses qa.ai.provider from the i18n config, then auto."
+    default: ""
+  ai-model:
+    description: "With ai-check, the decision model, for example 'google/gemini-decision-2' or 'typesafe-ai/jev'. Empty uses qa.ai.model from the i18n config, then google/gemini-decision-2."
+    default: ""
   summary-format:
     description: "Control the GitHub job summary verbosity. Supported values: 'compact' and 'detailed'."
     default: compact
@@ -81,6 +90,9 @@ runs:
         CHECK: ${{ inputs.check }}
         GITHUB_DIFF: ${{ inputs.github-diff }}
         PREFIX_ID: ${{ inputs.prefix-id }}
+        AI_CHECK: ${{ inputs.ai-check }}
+        AI_PROVIDER: ${{ inputs.ai-provider }}
+        AI_MODEL: ${{ inputs.ai-model }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
         SEVERITY_THRESHOLD: ${{ inputs.severity-threshold }}
       run: |
@@ -117,6 +129,24 @@ runs:
           echo "prefix-id is only supported when check is 'check'." >&2
           exit 1
         fi
+        if [[ "${AI_CHECK}" != "true" && "${AI_CHECK}" != "false" ]]; then
+          echo "Unsupported ai-check value: ${AI_CHECK}" >&2
+          echo "Supported values are 'true' and 'false'." >&2
+          exit 1
+        fi
+        if [[ "${AI_CHECK}" == "true" && "${CHECK}" != "check" ]]; then
+          echo "ai-check is only supported when check is 'check'." >&2
+          exit 1
+        fi
+        if [[ "${AI_CHECK}" != "true" && ( -n "${AI_PROVIDER}" || -n "${AI_MODEL}" ) ]]; then
+          echo "ai-provider and ai-model require ai-check: true." >&2
+          exit 1
+        fi
+        if [[ -n "${AI_PROVIDER}" && "${AI_PROVIDER}" != "auto" && "${AI_PROVIDER}" != "gemini" && "${AI_PROVIDER}" != "gateway" ]]; then
+          echo "Unsupported ai-provider: ${AI_PROVIDER}" >&2
+          echo "Supported values are 'auto', 'gemini' and 'gateway'." >&2
+          exit 1
+        fi
 
     - name: Prepare artifact paths
       id: prepare
@@ -133,16 +163,26 @@ runs:
         echo "summary-path=${artifact_dir}/${CHECK}-summary.txt" >>"${GITHUB_OUTPUT}"
         echo "github-diff-path=${artifact_dir}/github-pr.diff" >>"${GITHUB_OUTPUT}"
 
+    - name: Setup Go for config version resolution
+      if: ${{ inputs.hyperlocalise-version == 'config' }}
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+      with:
+        go-version-file: ${{ github.action_path }}/go.mod
+        cache: true
+
     - name: Install Hyperlocalise
       shell: bash
       env:
         VERSION: ${{ inputs.hyperlocalise-version }}
+        CONFIG_PATH: ${{ inputs.config-path }}
+        WORKING_DIRECTORY: ${{ inputs.working-directory }}
         GITHUB_TOKEN: ${{ github.token }}
       run: |
         set -euo pipefail
         install_dir="${RUNNER_TEMP}/hyperlocalise-bin"
         mkdir -p "${install_dir}"
-        bash "${GITHUB_ACTION_PATH}/tools/github-action/hyperlocalise-ci/scripts/install-hyperlocalise.sh" "${VERSION}" "${install_dir}"
+        resolved_version="$(bash "${GITHUB_ACTION_PATH}/tools/github-action/hyperlocalise-ci/scripts/resolve-hyperlocalise-version.sh" "${VERSION}" "${CONFIG_PATH}" "${WORKING_DIRECTORY}")"
+        bash "${GITHUB_ACTION_PATH}/tools/github-action/hyperlocalise-ci/scripts/install-hyperlocalise.sh" "${resolved_version}" "${install_dir}"
         echo "${install_dir}" >>"${GITHUB_PATH}"
 
     - name: Fetch GitHub pull request diff
@@ -177,6 +217,9 @@ runs:
         GITHUB_DIFF: ${{ inputs.github-diff }}
         GITHUB_DIFF_PATH: ${{ steps.prepare.outputs.github-diff-path }}
         PREFIX_ID: ${{ inputs.prefix-id }}
+        AI_CHECK: ${{ inputs.ai-check }}
+        AI_PROVIDER: ${{ inputs.ai-provider }}
+        AI_MODEL: ${{ inputs.ai-model }}
         WORKING_DIRECTORY: ${{ inputs.working-directory }}
         REPORT_PATH: ${{ steps.prepare.outputs.report-path }}
       run: |
@@ -185,6 +228,11 @@ runs:
 
         if [[ "${CHECK}" == "drift" ]]; then
           args=(run --dry-run --output "${REPORT_PATH}")
+          # The default report has only counts. The summary also names the files, locales and keys. Older
+          # releases have no such flag, and always write the full report.
+          if hyperlocalise run --help | grep -q -- "--output-detail"; then
+            args+=(--output-detail full)
+          fi
         else
           args=(check --no-fail --json-report "${REPORT_PATH}")
           if [[ "${GITHUB_DIFF}" == "true" ]]; then
@@ -192,6 +240,15 @@ runs:
           fi
           if [[ "${PREFIX_ID}" == "true" ]]; then
             args+=(--prefix-id)
+          fi
+          if [[ "${AI_CHECK}" == "true" ]]; then
+            args+=(--ai)
+            if [[ -n "${AI_PROVIDER}" ]]; then
+              args+=(--ai-provider "${AI_PROVIDER}")
+            fi
+            if [[ -n "${AI_MODEL}" ]]; then
+              args+=(--ai-model "${AI_MODEL}")
+            fi
           fi
         fi
         if [[ -n "${CONFIG_PATH}" ]]; then
@@ -235,7 +292,7 @@ runs:
 
     - name: Upload artifacts
       if: ${{ inputs.upload-artifact == 'true' }}
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
         name: ${{ steps.prepare.outputs.artifact-name }}
         if-no-files-found: error

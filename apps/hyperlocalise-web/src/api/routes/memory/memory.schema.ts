@@ -13,11 +13,11 @@
 import { z } from "zod";
 
 import * as schema from "@/lib/database/schema";
-import {
-  TMX_DEFAULT_MAX_UNITS,
-  TMX_MAX_IMPORT_CONTENT_CHARS,
-} from "@/lib/memory/tmx/tmx-constants";
 import { projectIdSchema } from "@/lib/projects/identity/project-id";
+import {
+  MEMORY_CAPABILITY_ACTIONS,
+  MEMORY_CAPABILITY_REASONS,
+} from "@/lib/memory/memory-capabilities";
 
 export const memoryIdParamsSchema = z.object({
   memoryId: z.string().trim().min(1).max(128),
@@ -36,6 +36,7 @@ export const listMemoryQuerySchema = z
     limit: z.coerce.number().int().min(1).max(100).default(50),
     offset: z.coerce.number().int().min(0).default(0),
     projectId: projectIdSchema.optional(),
+    source: z.enum(["native", "external_tms"]).optional(),
   })
   .optional();
 
@@ -63,7 +64,14 @@ const isoDateTimeQuerySchema = z
   });
 
 export const memoryEntryReviewStatusSchema = z.enum(["approved", "pending", "rejected"]);
-export const memoryEntryListSortSchema = z.enum(["created_at", "updated_at"]);
+export const memoryEntryListSortSchema = z.enum([
+  "created_at",
+  "updated_at",
+  "source_text",
+  "target_text",
+  "review_status",
+  "suggested_count",
+]);
 export const memoryEntryListSortDirSchema = z.enum(["asc", "desc"]);
 
 export const listMemoryEntriesQuerySchema = z
@@ -75,6 +83,7 @@ export const listMemoryEntriesQuerySchema = z
     sourceLocale: z.string().trim().max(50).optional(),
     targetLocale: z.string().trim().max(50).optional(),
     reviewStatus: memoryEntryReviewStatusSchema.optional(),
+    sameAsSource: z.enum(["true"]).optional(),
     origin: z.string().trim().min(1).max(100).optional(),
     provider: z.string().trim().min(1).max(100).optional(),
     createdByUserId: z.string().uuid().optional(),
@@ -137,22 +146,37 @@ export const promoteMemoryFromProjectBodySchema = z.object({
   sourcePath: z.string().trim().min(1).max(2048).optional(),
 });
 
-export const importMemoryEntriesBodySchema = z.object({
-  format: z.enum(["csv", "tmx"]),
-  content: z.string().min(1).max(TMX_MAX_IMPORT_CONTENT_CHARS),
-  dryRun: z.boolean().optional(),
-  maxUnits: z.number().int().min(1).max(TMX_DEFAULT_MAX_UNITS).optional(),
+export const memoryEntryReviewSummarySchema = z.object({
+  pending: z.number().int().nonnegative(),
+  rejected: z.number().int().nonnegative(),
+  sameAsSource: z.number().int().nonnegative(),
 });
 
-export const exportMemoryEntriesQuerySchema = z.object({
-  format: z.enum(["tmx"]).optional().default("tmx"),
-  sourceLocale: z.string().trim().min(1).max(50).optional(),
-  targetLocale: z.string().trim().min(1).max(50).optional(),
+export const memoryEntryReviewSummaryResponseSchema = z.object({
+  reviewSummary: memoryEntryReviewSummarySchema,
+});
+
+export const memoryEntryBulkReviewResponseSchema = z.object({
+  bulkReview: z.object({
+    updated: z.number().int().nonnegative(),
+  }),
+});
+
+export const memoryEntryBulkDeleteResponseSchema = z.object({
+  bulkDelete: z.object({
+    deleted: z.number().int().nonnegative(),
+  }),
+});
+
+export const listMemoryImportAttemptsQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(100).default(25),
+  cursor: z.string().trim().min(1).max(2048).optional(),
 });
 
 export const attachMemoryProjectBodySchema = z.object({
   projectId: projectIdSchema,
   priority: z.number().int().min(0).max(10_000).optional().default(0),
+  writable: z.boolean().optional(),
 });
 
 export const memoryRecordSchema = z.object({
@@ -167,6 +191,10 @@ export const memoryRecordSchema = z.object({
   externalProjectId: z.string().nullable(),
   externalMemoryId: z.string().nullable(),
   localeCoverage: z.array(z.string()),
+  sourceLocales: z.array(z.string()).optional(),
+  /** The source language chosen for it, or the one most entries have; null when not known. */
+  sourceLocale: z.string().nullable().optional(),
+  targetLocales: z.array(z.string()).optional(),
   segmentCount: z.number().int().nullable(),
   syncState: z.string().nullable(),
   capabilityMode: z.enum(["live_search", "synced_import", "reference_only"]).nullable(),
@@ -175,8 +203,19 @@ export const memoryRecordSchema = z.object({
   lastSyncedAt: z.string().datetime().nullable(),
   lastSyncErrorAt: z.string().datetime().nullable(),
   lastSyncErrorMessage: z.string().nullable(),
+  projectCount: z.number().int().nonnegative().optional(),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),
+  resourceKind: z.enum(["native", "synced", "live_provider", "reference_only"]).optional(),
+  capabilities: z
+    .record(
+      z.enum(MEMORY_CAPABILITY_ACTIONS),
+      z.object({
+        allowed: z.boolean(),
+        reason: z.enum(MEMORY_CAPABILITY_REASONS).nullable(),
+      }),
+    )
+    .optional(),
 });
 
 export const memoryResponseSchema = z.object({
@@ -203,6 +242,23 @@ export const memoryEntryRecordSchema = z.object({
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),
   reviewedAt: z.string().datetime().nullable(),
+  /** How often the entry was suggested since counting began. Left out by an older go-svc. */
+  suggestedCount: z.number().int().optional(),
+  lastSuggestedAt: z.string().datetime().optional(),
+});
+
+/** Since when suggestions are counted. Null until the first one. */
+export const memoryEntryUsageInfoSchema = z.object({
+  countedSince: z.string().datetime().nullable(),
+  /** When entries with no suggestion in six months can first be told. */
+  unusedKnownFrom: z.string().datetime().nullable(),
+});
+
+export const memoryEntryTextsSchema = z.object({
+  sourceLocale: z.string(),
+  targetLocale: z.string(),
+  sourceText: z.string(),
+  targetText: z.string(),
 });
 
 export const memoryEntryActorSchema = z.object({
@@ -244,6 +300,11 @@ export const memoryEntryAuditEventRecordSchema = z.object({
   changedFields: z.array(z.string()),
   attributes: z.record(z.string(), z.unknown()),
   occurredAt: z.string().datetime(),
+  /** The entry's texts around a change of them, where they are known. */
+  before: memoryEntryTextsSchema.nullish(),
+  after: memoryEntryTextsSchema.nullish(),
+  /** The entry can get the texts of this version back. */
+  restorable: z.boolean().optional(),
 });
 
 export const memoryEntryCapabilitiesSchema = z.object({
@@ -261,14 +322,26 @@ export const memoryEntryDetailResponseSchema = z.object({
   variants: z.array(memoryEntryVariantRecordSchema),
   auditEvents: z.array(memoryEntryAuditEventRecordSchema),
   capabilities: memoryEntryCapabilitiesSchema,
+  usage: memoryEntryUsageInfoSchema.optional(),
 });
 
 export const memoryProjectRecordSchema = z.object({
   projectId: z.string(),
   projectName: z.string(),
   priority: z.number().int(),
+  /** Whether the project writes its approved translations and job drafts into the memory. */
+  writable: z.boolean(),
+  role: z.enum(["working", "master", "reference"]),
+  /** A Master TM promotes approved translations when a task chain finishes. */
+  autoPromote: z.boolean(),
+  /** Points taken off the memory's match scores in this project. */
+  matchPenalty: z.number().int(),
   sourceLocale: z.string().nullable(),
   targetLocales: z.array(z.string()),
+  /** Every memory the project uses, first the one that wins. */
+  memories: z
+    .array(z.object({ memoryId: z.string(), name: z.string(), priority: z.number().int() }))
+    .optional(),
 });
 
 export const memoriesResponseSchema = z.object({
@@ -287,6 +360,7 @@ export const memoryEntriesResponseSchema = z.object({
   nextCursor: z.string().nullable(),
   total: z.number().int().nonnegative(),
   pagination: memoryEntryPaginationSchema,
+  usage: memoryEntryUsageInfoSchema.optional(),
 });
 
 export const memoryProjectsResponseSchema = z.object({
@@ -314,24 +388,69 @@ export const memoryImportReportSchema = z.object({
   truncatedIssues: z.boolean(),
 });
 
-export const memoryImportPreviewEntrySchema = z.object({
-  sourceLocale: z.string(),
-  targetLocale: z.string(),
-  sourceText: z.string(),
-  targetText: z.string(),
-  externalKey: z.string().nullable(),
-  tuid: z.string().optional(),
-  action: z.enum(["create", "update", "variant", "skip"]),
+export const memoryImportAttemptStatusSchema = z.enum([
+  "upload_pending",
+  "queued",
+  "running",
+  "preview_completed",
+  "completed",
+  "partially_successful",
+  "failed",
+]);
+
+export const memoryImportAttemptCountsSchema = memoryImportReportSchema.omit({
+  issues: true,
+  headerSrclang: true,
+  truncatedIssues: true,
 });
 
-export const memoryImportResponseSchema = z.object({
-  memoryEntries: z.array(memoryEntryRecordSchema),
-  imported: z.number().int().nonnegative(),
-  skipped: z.number().int().nonnegative(),
-  importBatchId: z.string().uuid().nullable(),
-  dryRun: z.boolean(),
-  preview: z.array(memoryImportPreviewEntrySchema),
-  report: memoryImportReportSchema,
+export const memoryExportAttemptCountsSchema = z.object({
+  entries: z.number().int().nonnegative(),
+});
+
+export const memoryInterchangeAttemptCountsSchema = z.union([
+  memoryImportAttemptCountsSchema,
+  memoryExportAttemptCountsSchema,
+]);
+
+export const memoryImportAttemptRecordSchema = z.object({
+  id: z.string().uuid(),
+  organizationId: z.string().uuid(),
+  memoryId: z.string().uuid(),
+  createdByUserId: z.string().uuid().nullable(),
+  actorDisplayName: z.string().nullable(),
+  operation: z.enum(["import", "export"]),
+  status: memoryImportAttemptStatusSchema,
+  importBatchId: z.string().uuid(),
+  format: z.enum(["csv", "tmx", "xliff", "xlsx"]),
+  options: z.record(z.string(), z.unknown()),
+  sourceFilename: z.string().nullable(),
+  sourceByteSize: z.number().int().nonnegative().nullable(),
+  sourceSha256: z.string().length(64).nullable(),
+  counts: memoryInterchangeAttemptCountsSchema.nullable(),
+  resultFilename: z.string().nullable(),
+  resultReady: z.boolean(),
+  headerSrclang: z.string().nullable(),
+  diagnosticsTruncated: z.boolean(),
+  diagnosticsAvailability: z.enum(["available", "expired"]),
+  diagnosticsExpiresAt: z.string().datetime().nullable(),
+  retentionPolicy: z.literal("indefinite"),
+  failureCode: z.string().nullable(),
+  failureMessage: z.string().nullable(),
+  createdAt: z.string().datetime(),
+  completedAt: z.string().datetime().nullable(),
+});
+
+export const memoryImportAttemptsResponseSchema = z.object({
+  memoryImportAttempts: z.array(memoryImportAttemptRecordSchema),
+  nextCursor: z.string().nullable(),
+  total: z.number().int().nonnegative(),
+  pagination: memoryEntryPaginationSchema,
+});
+
+export const memoryImportAttemptResponseSchema = z.object({
+  memoryImportAttempt: memoryImportAttemptRecordSchema,
+  diagnostics: z.array(memoryImportIssueSchema),
 });
 
 export type MemoryIdParams = z.infer<typeof memoryIdParamsSchema>;
@@ -344,14 +463,22 @@ export type UpdateMemoryBody = z.infer<typeof updateMemoryBodySchema>;
 export type CreateMemoryEntryBody = z.infer<typeof createMemoryEntryBodySchema>;
 export type UpdateMemoryEntryBody = z.infer<typeof updateMemoryEntryBodySchema>;
 export type PromoteMemoryFromProjectBody = z.infer<typeof promoteMemoryFromProjectBodySchema>;
-export type ImportMemoryEntriesBody = z.infer<typeof importMemoryEntriesBodySchema>;
-export type ExportMemoryEntriesQuery = z.infer<typeof exportMemoryEntriesQuerySchema>;
+export type MemoryEntryReviewSummary = z.infer<typeof memoryEntryReviewSummarySchema>;
+export type MemoryEntryReviewSummaryResponse = z.infer<
+  typeof memoryEntryReviewSummaryResponseSchema
+>;
+export type MemoryEntryBulkReviewResponse = z.infer<typeof memoryEntryBulkReviewResponseSchema>;
+export type MemoryEntryBulkDeleteResponse = z.infer<typeof memoryEntryBulkDeleteResponseSchema>;
+export type ListMemoryImportAttemptsQuery = z.infer<typeof listMemoryImportAttemptsQuerySchema>;
 export type MemoryImportReport = z.infer<typeof memoryImportReportSchema>;
-export type MemoryImportResponse = z.infer<typeof memoryImportResponseSchema>;
+export type MemoryImportAttemptRecord = z.infer<typeof memoryImportAttemptRecordSchema>;
+export type MemoryImportAttemptsResponse = z.infer<typeof memoryImportAttemptsResponseSchema>;
+export type MemoryImportAttemptResponse = z.infer<typeof memoryImportAttemptResponseSchema>;
 export type AttachMemoryProjectBody = z.infer<typeof attachMemoryProjectBodySchema>;
 export type MemoryRecord = z.infer<typeof memoryRecordSchema>;
 export type MemoryResponse = z.infer<typeof memoryResponseSchema>;
 export type MemoryEntryRecord = z.infer<typeof memoryEntryRecordSchema>;
+export type MemoryEntryUsageInfo = z.infer<typeof memoryEntryUsageInfoSchema>;
 export type MemoryEntryActor = z.infer<typeof memoryEntryActorSchema>;
 export type MemoryEntryResponse = z.infer<typeof memoryEntryResponseSchema>;
 export type MemoryEntryDetailResponse = z.infer<typeof memoryEntryDetailResponseSchema>;

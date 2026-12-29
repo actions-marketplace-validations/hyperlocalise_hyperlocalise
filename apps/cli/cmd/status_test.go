@@ -205,6 +205,32 @@ func TestStatusBucketFiles(t *testing.T) {
 	})
 }
 
+func TestWriteStatusCSVKeepsLastDuplicateEntry(t *testing.T) {
+	entries := []storage.Entry{
+		{Key: "welcome", Namespace: "a.json", Locale: "fr", Value: ""},
+		{Key: "welcome", Namespace: "b.json", Locale: "fr", Value: "salut"},
+		{Key: "welcome", Namespace: "a.json", Locale: "fr", Value: "bonjour"},
+	}
+
+	var out bytes.Buffer
+	if err := writeStatusCSV(&out, entries, "en"); err != nil {
+		t.Fatalf("writeStatusCSV() error = %v", err)
+	}
+
+	rows, err := csv.NewReader(bytes.NewReader(out.Bytes())).ReadAll()
+	if err != nil {
+		t.Fatalf("parse csv: %v", err)
+	}
+	want := [][]string{
+		{"key", "namespace", "locale", "status", "origin", "state"},
+		{"welcome", "a.json", "fr", "translated", "", ""},
+		{"welcome", "b.json", "fr", "translated", "", ""},
+	}
+	if !reflect.DeepEqual(rows, want) {
+		t.Fatalf("csv rows mismatch\n got: %v\nwant: %v", rows, want)
+	}
+}
+
 func TestWriteStatusCSVSortsLocalesPerKey(t *testing.T) {
 	entries := []storage.Entry{
 		{Key: "welcome", Locale: "fr", Value: "bonjour"},
@@ -586,6 +612,165 @@ func TestStatusCommandAndroidXMLResources(t *testing.T) {
 	}
 }
 
+func TestStatusCommandRecognizesINIFiles(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "i18n.jsonc")
+	sourcePath := filepath.Join(dir, "locales", "en-US", "messages.ini")
+	targetPath := filepath.Join(dir, "locales", "fr-FR", "messages.ini")
+
+	for _, path := range []string{sourcePath, targetPath} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", path, err)
+		}
+	}
+	if err := os.WriteFile(sourcePath, []byte("[Home]\nwelcome.message=Hello {0}\n"), 0o600); err != nil {
+		t.Fatalf("write source ini: %v", err)
+	}
+	if err := os.WriteFile(targetPath, []byte("[Home]\nwelcome.message=Bonjour {0}\n"), 0o600); err != nil {
+		t.Fatalf("write target ini: %v", err)
+	}
+
+	content := `{
+  "locales": {"source":"en-US","targets":["fr-FR"]},
+  "buckets": {"ui":{"files":[{"from":"` + filepath.ToSlash(sourcePath) + `","to":"` + filepath.ToSlash(targetPath) + `"}]}},
+  "groups": {"default":{"targets":["fr-FR"],"buckets":["ui"]}},
+  "llm": {"profiles":{"default":{"provider":"openai","model":"gpt-4.1-mini","prompt":"Translate"}}}
+}`
+	if err := os.WriteFile(configPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cmd := newRootCmd("")
+	out := bytes.NewBuffer(nil)
+	cmd.SetOut(out)
+	cmd.SetErr(out)
+	cmd.SetArgs([]string{"status", "--config", configPath, "--bucket", "ui"})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("execute status command: %v", err)
+	}
+	got := out.String()
+	if !strings.Contains(got, "welcome.message") || !strings.Contains(got, ",fr-FR,translated,unknown,") {
+		t.Fatalf("expected translated .ini row, got: %s", got)
+	}
+}
+
+func TestStatusCommandRecognizesRESWFiles(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "i18n.jsonc")
+	sourcePath := filepath.Join(dir, "Strings", "en-US", "Resources.resw")
+	targetPath := filepath.Join(dir, "Strings", "fr-FR", "Resources.resw")
+
+	for _, path := range []string{sourcePath, targetPath} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", path, err)
+		}
+	}
+	if err := os.WriteFile(sourcePath, []byte(`<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <data name="welcome.message" xml:space="preserve">
+    <value>Hello {0}</value>
+  </data>
+</root>`), 0o600); err != nil {
+		t.Fatalf("write source resw: %v", err)
+	}
+	if err := os.WriteFile(targetPath, []byte(`<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <data name="welcome.message" xml:space="preserve">
+    <value>Bonjour {0}</value>
+  </data>
+</root>`), 0o600); err != nil {
+		t.Fatalf("write target resw: %v", err)
+	}
+
+	content := `{
+  "locales": {"source":"en-US","targets":["fr-FR"]},
+  "buckets": {"ui":{"files":[{"from":"` + filepath.ToSlash(sourcePath) + `","to":"` + filepath.ToSlash(targetPath) + `"}]}},
+  "groups": {"default":{"targets":["fr-FR"],"buckets":["ui"]}},
+  "llm": {"profiles":{"default":{"provider":"openai","model":"gpt-4.1-mini","prompt":"Translate"}}}
+}`
+	if err := os.WriteFile(configPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cmd := newRootCmd("")
+	out := bytes.NewBuffer(nil)
+	cmd.SetOut(out)
+	cmd.SetErr(out)
+	cmd.SetArgs([]string{"status", "--config", configPath, "--bucket", "ui"})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("execute status command: %v", err)
+	}
+	got := out.String()
+	if !strings.Contains(got, "welcome.message") || !strings.Contains(got, ",fr-FR,translated,unknown,") {
+		t.Fatalf("expected translated .resw row, got: %s", got)
+	}
+}
+
+func TestStatusCommandRecognizesQtLinguistFiles(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "i18n.jsonc")
+	sourcePath := filepath.Join(dir, "translations", "app_en.ts")
+	targetPath := filepath.Join(dir, "translations", "app_fr.ts")
+
+	for _, path := range []string{sourcePath, targetPath} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", path, err)
+		}
+	}
+	if err := os.WriteFile(sourcePath, []byte(`<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE TS>
+<TS version="2.1" language="en_US">
+<context>
+    <name>MainWindow</name>
+    <message>
+        <source>Welcome back</source>
+        <translation>Welcome back</translation>
+    </message>
+</context>
+</TS>`), 0o600); err != nil {
+		t.Fatalf("write source qt ts: %v", err)
+	}
+	if err := os.WriteFile(targetPath, []byte(`<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE TS>
+<TS version="2.1" language="fr_FR">
+<context>
+    <name>MainWindow</name>
+    <message>
+        <source>Welcome back</source>
+        <translation>Bonjour</translation>
+    </message>
+</context>
+</TS>`), 0o600); err != nil {
+		t.Fatalf("write target qt ts: %v", err)
+	}
+
+	content := `{
+  "locales": {"source":"en-US","targets":["fr-FR"]},
+  "buckets": {"ui":{"files":[{"from":"` + filepath.ToSlash(sourcePath) + `","to":"` + filepath.ToSlash(targetPath) + `"}]}},
+  "groups": {"default":{"targets":["fr-FR"],"buckets":["ui"]}},
+  "llm": {"profiles":{"default":{"provider":"openai","model":"gpt-4.1-mini","prompt":"Translate"}}}
+}`
+	if err := os.WriteFile(configPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cmd := newRootCmd("")
+	out := bytes.NewBuffer(nil)
+	cmd.SetOut(out)
+	cmd.SetErr(out)
+	cmd.SetArgs([]string{"status", "--config", configPath, "--bucket", "ui"})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("execute status command: %v", err)
+	}
+	got := out.String()
+	if !strings.Contains(got, "MainWindow|Welcome back") || !strings.Contains(got, ",fr-FR,translated,unknown,") {
+		t.Fatalf("expected translated Qt Linguist row, got: %s", got)
+	}
+}
+
 func TestStatusCommandPropertiesFileRecognized(t *testing.T) {
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "i18n.jsonc")
@@ -918,5 +1103,33 @@ func testStatusConfig() *config.I18NConfig {
 				Buckets: []string{"ui"},
 			},
 		},
+	}
+}
+
+func TestStatusCommandResolvesPathsRelativeToConfigDirectory(t *testing.T) {
+	configPath, _, _ := setupNestedConfigLocaleProject(t)
+
+	otherCWD := t.TempDir()
+	t.Chdir(otherCWD)
+
+	cmd := newRootCmd("")
+	out := bytes.NewBuffer(nil)
+	cmd.SetOut(out)
+	cmd.SetErr(out)
+	cmd.SetArgs([]string{"status", "--config", configPath, "--output", "csv"})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("status command from foreign cwd with nested config: %v", err)
+	}
+
+	rows, err := csv.NewReader(bytes.NewReader(out.Bytes())).ReadAll()
+	if err != nil {
+		t.Fatalf("parse csv: %v\n%s", err, out.String())
+	}
+	if len(rows) != 2 {
+		t.Fatalf("expected header plus one row, got %d: %v", len(rows), rows)
+	}
+	if rows[1][0] != "hello" || rows[1][2] != "fr" || rows[1][3] != "translated" {
+		t.Fatalf("expected translated hello row for fr, got %v", rows[1])
 	}
 }

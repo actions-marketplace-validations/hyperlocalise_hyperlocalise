@@ -13,15 +13,20 @@
 // @vitest-environment happy-dom
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { IntlProvider } from "react-intl";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
+import { GoSvcClient } from "@/lib/go-svc/go-svc-client";
+
 import { ProjectIssueTemplatesPanel } from "./project-issue-templates-panel";
 
-vi.mock("sonner", () => ({
-  toast: { success: vi.fn(), error: vi.fn() },
+vi.mock("@/lib/go-svc/use-go-svc-client", () => ({
+  useGoSvcClient: () => ({
+    client: new GoSvcClient({ getAccessToken: () => "access-token" }),
+    loading: false,
+  }),
 }));
 
 const organizationSlug = "acme";
@@ -97,8 +102,37 @@ describe("ProjectIssueTemplatesPanel", () => {
   });
 
   afterEach(() => {
+    // Test files in a worker share one document (isolate: false), and the
+    // shared setup's cleanup can reference a different Testing Library module
+    // instance that does not track this file's containers. Unmount with this
+    // file's own instance and clear the body so queries never match renders
+    // leaked from earlier tests.
+    cleanup();
+    document.body.replaceChildren();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it("keeps the section and offers to try again when its settings fail to load", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({}), { status: 500 })),
+    );
+    render(
+      <QueryClientProvider
+        client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+      >
+        <IntlProvider locale="en" messages={{}}>
+          <ProjectIssueTemplatesPanel organizationSlug={organizationSlug} projectId={projectId} />
+        </IntlProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByText("Couldn't load the query template settings.", {}, { timeout: 5000 }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Query templates")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument();
   });
 
   it("shows no default template when the config is empty", async () => {
@@ -142,7 +176,7 @@ describe("ProjectIssueTemplatesPanel", () => {
     expect(screen.queryByText("No longer has access")).not.toBeInTheDocument();
   });
 
-  it("sends the full config object on save, not just the changed field", async () => {
+  it("sends the full config object when one setting is chosen, not just the changed field", async () => {
     const user = userEvent.setup();
     const { putCalls } = renderPanel(
       templateConfigResponse({
@@ -156,7 +190,8 @@ describe("ProjectIssueTemplatesPanel", () => {
       expect(screen.getByLabelText("Default template")).toBeInTheDocument();
     });
 
-    await user.click(screen.getByRole("button", { name: "Save template settings" }));
+    await user.click(screen.getByLabelText("Default template"));
+    await user.click(await screen.findByRole("option", { name: "QA failure" }));
 
     await waitFor(() => expect(putCalls).toHaveLength(1));
     const body = JSON.parse(putCalls[0]?.body as string) as {
@@ -166,14 +201,14 @@ describe("ProjectIssueTemplatesPanel", () => {
     // The assignee binding must survive a save that never touched it — PUT is a full-object
     // replace, so re-sending only the field the admin actually changed would silently wipe it.
     expect(body).toEqual({
-      defaultTemplateKey: null,
+      defaultTemplateKey: "tpl_qa_failure",
       assigneeByTemplate: { tpl_qa_failure: "user_mina" },
     });
   });
 
   it("drops a still-stale binding from the save payload instead of re-sending the rejected user", async () => {
     // The picker displays a stale binding as unassigned but the draft keeps the userId around so
-    // isStale can detect it (see the panel's mutationFn comment). A save that never touched this
+    // isStale can detect it (see the panel's onSave). A save that never touched this
     // field must match what's displayed, or the server rejects the same departed user again and
     // blocks an otherwise-unrelated edit.
     const user = userEvent.setup();
@@ -189,7 +224,38 @@ describe("ProjectIssueTemplatesPanel", () => {
       expect(screen.getByText("No longer has access")).toBeInTheDocument();
     });
 
-    await user.click(screen.getByRole("button", { name: "Save template settings" }));
+    await user.click(screen.getByLabelText("Default template"));
+    await user.click(await screen.findByRole("option", { name: "QA failure" }));
+
+    await waitFor(() => expect(putCalls).toHaveLength(1));
+    const body = JSON.parse(putCalls[0]?.body as string) as {
+      defaultTemplateKey: string | null;
+      assigneeByTemplate: Record<string, string>;
+    };
+    expect(body).toEqual({
+      defaultTemplateKey: "tpl_qa_failure",
+      assigneeByTemplate: {},
+    });
+  });
+
+  it("lets an admin persist clearing a no-longer-assignable assignee without another edit", async () => {
+    const user = userEvent.setup();
+    const { putCalls } = renderPanel(
+      templateConfigResponse({
+        assigneeByTemplate: [
+          { templateKey: "tpl_qa_failure", userId: "user_departed", assignable: false },
+        ],
+      }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("No longer has access")).toBeInTheDocument();
+    });
+
+    const staleRow = screen.getByText("No longer has access").closest("div")?.parentElement;
+    expect(staleRow).not.toBeNull();
+    await user.click(within(staleRow!).getByRole("button", { name: /Select assignee/ }));
+    await user.click(await screen.findByRole("option", { name: "Unassigned" }));
 
     await waitFor(() => expect(putCalls).toHaveLength(1));
     const body = JSON.parse(putCalls[0]?.body as string) as {

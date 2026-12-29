@@ -72,6 +72,11 @@ erDiagram
         text source_locale
         text target_locale
         text status "enum: draft, active, archived"
+        boolean default_include_word_forms
+        boolean default_case_sensitive
+        jsonb required_locales
+        boolean allow_proposals
+        uuid updated_by_user_id FK
         timestamptz created_at
         timestamptz updated_at
     }
@@ -84,8 +89,11 @@ erDiagram
         text description
         text part_of_speech
         boolean case_sensitive
+        boolean include_word_forms
         boolean forbidden
         text review_status
+        text proposal_source "enum: contributor, content_editor, qa_check"
+        text proposal_reason
         jsonb metadata
         tsvector search_vector
         timestamptz created_at
@@ -136,6 +144,40 @@ erDiagram
         uuid organization_id FK
         text project_id FK
         uuid memory_id
+        integer priority
+        timestamptz created_at
+        timestamptz updated_at
+    }
+
+    SPELLCHECK_DICTIONARIES {
+        uuid id PK
+        uuid organization_id FK
+        uuid created_by_user_id FK
+        text name
+        text description
+        text status "enum: draft, active, archived"
+        integer words_version
+        text[] shared_locales "words also apply to regional variants"
+        timestamptz created_at
+        timestamptz updated_at
+    }
+
+    SPELLCHECK_DICTIONARY_WORDS {
+        uuid id PK
+        uuid dictionary_id FK
+        text locale
+        text word
+        text word_normalized
+        boolean match_case "accepted only as written"
+        uuid created_by_user_id FK
+        timestamptz created_at
+    }
+
+    PROJECT_SPELLCHECK_DICTIONARIES {
+        uuid id PK
+        uuid organization_id FK
+        text project_id FK
+        uuid dictionary_id FK
         integer priority
         timestamptz created_at
         timestamptz updated_at
@@ -324,6 +366,13 @@ erDiagram
 
     PROJECTS ||--o{ PROJECT_MEMORIES : uses
     MEMORIES ||--o{ PROJECT_MEMORIES : attached_to
+
+    ORGANIZATIONS ||--o{ SPELLCHECK_DICTIONARIES : owns
+    USERS ||--o{ SPELLCHECK_DICTIONARIES : created_by
+    SPELLCHECK_DICTIONARIES ||--o{ SPELLCHECK_DICTIONARY_WORDS : contains
+
+    PROJECTS ||--o{ PROJECT_SPELLCHECK_DICTIONARIES : uses
+    SPELLCHECK_DICTIONARIES ||--o{ PROJECT_SPELLCHECK_DICTIONARIES : attached_to
 
     ORGANIZATIONS ||--o{ ORGANIZATION_LLM_PROVIDER_CREDENTIALS : configures
     USERS ||--o{ ORGANIZATION_LLM_PROVIDER_CREDENTIALS : created_by

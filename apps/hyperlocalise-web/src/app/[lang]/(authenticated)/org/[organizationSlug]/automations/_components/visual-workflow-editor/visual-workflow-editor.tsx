@@ -12,273 +12,124 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import {
-  applyNodeChanges,
-  applyEdgeChanges,
-  type Connection,
-  type EdgeChange,
-  type NodeChange,
-  type OnSelectionChangeParams,
-} from "@xyflow/react";
-import { useCallback, useMemo, useRef, useState } from "react";
-import { useIntl } from "react-intl";
+import { useMemo, type ComponentProps } from "react";
 
-import { runFakeWorkflow } from "@/lib/visual-workflows/mock/fake-run";
 import {
-  createDefaultConfig,
-  getVisualNodeDimensions,
-  isTriggerType,
-} from "@/lib/visual-workflows/mock/node-catalog";
-import { visualWorkflowDemoDraft } from "@/lib/visual-workflows/mock/demo-draft";
-import { toCanonicalDraft } from "@/lib/visual-workflows/mock/to-canonical-draft";
-import type {
-  MockNodeRunStatus,
-  VisualCatalogType,
-  VisualNodeConfig,
-  VisualWorkflowRfEdge,
-  VisualWorkflowRfNode,
-} from "@/lib/visual-workflows/mock/types";
-import { validateMockWorkflow } from "@/lib/visual-workflows/mock/validate-mock-workflow";
+  WorkflowEditor,
+  type WorkflowTestRuns,
+} from "@/packages/workflows/editing-workflows/workflow-editor";
 
-import { applyVisualWorkflowConnection, VisualWorkflowCanvas } from "./visual-workflow-canvas";
+import type { AutomationAssistantApi } from "../automation-assistant-api";
 import {
-  VisualWorkflowCanvasActionsProvider,
-  type VisualWorkflowAddFrom,
-} from "./visual-workflow-canvas-actions";
-import { VisualWorkflowChrome } from "./visual-workflow-chrome";
+  AutomationAssistantOpenButton,
+  AutomationAssistantSidePanel,
+} from "../automation-assistant-panel";
+import { AutomationAssistantVisualWorkflowProvider } from "../automation-assistant-visual-workflow-provider";
+import type { VisualWorkflowsApi } from "../visual-workflows-api";
 import { VisualWorkflowConfigPanel } from "./visual-workflow-config-panel";
-import { visualWorkflowEditorMessages as messages } from "./visual-workflow-editor.messages";
-import { VisualWorkflowNodePicker } from "./visual-workflow-node-picker";
+import { VisualWorkflowExecutionsPanel } from "./visual-workflow-executions-panel";
 
-const NODE_GAP_X = 260;
-const NODE_GAP_Y = 36;
+/** Below this much room the canvas would be too narrow beside the assistant, so it is a sheet. */
+const ASSISTANT_SIDE_BY_SIDE_MIN_WIDTH_PX = 1200;
 
+/** Connects the workflow editor to the workspace, the server's test runs and the assistant. */
 export function VisualWorkflowEditor({
-  initialNodes = [],
-  initialEdges = [],
-  initialName,
-}: {
-  initialNodes?: VisualWorkflowRfNode[];
-  initialEdges?: VisualWorkflowRfEdge[];
-  initialName?: string;
+  organizationSlug,
+  visualWorkflowId,
+  visualWorkflowsApi,
+  assistantEnabled = false,
+  assistantApi,
+  projectName = null,
+  ...editor
+}: Omit<
+  ComponentProps<typeof WorkflowEditor>,
+  "testRuns" | "offersTestSettings" | "renderStepSettings" | "renderRuns" | "assistant"
+> & {
+  organizationSlug?: string;
+  visualWorkflowId?: string;
+  visualWorkflowsApi?: VisualWorkflowsApi;
+  /** Offers the automation assistant on a saved workflow, beside the canvas. */
+  assistantEnabled?: boolean;
+  /** The assistant's calls, in place of the server's, for stories. Must not change. */
+  assistantApi?: AutomationAssistantApi;
+  /** Display name of the project the workflow is in, for the assistant. */
+  projectName?: string | null;
 }) {
-  const intl = useIntl();
-  const [name, setName] = useState(initialName ?? intl.formatMessage(messages.untitledName));
-  const [nodes, setNodes] = useState<VisualWorkflowRfNode[]>(initialNodes);
-  const [edges, setEdges] = useState<VisualWorkflowRfEdge[]>(initialEdges);
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
-  const [panelMode, setPanelMode] = useState<"picker" | "config">("picker");
-  const [addFrom, setAddFrom] = useState<VisualWorkflowAddFrom | null>(null);
-  const [copied, setCopied] = useState(false);
-  const [isRunning, setIsRunning] = useState(false);
-  const runAbortRef = useRef<AbortController | null>(null);
-
-  const selectedNode = nodes.find((node) => node.id === selectedNodeId) ?? null;
-  const issues = useMemo(() => validateMockWorkflow(nodes, edges), [nodes, edges]);
-  const hasTrigger = nodes.some((node) => isTriggerType(node.data.catalogType));
-  const showConfig = panelMode === "config" && selectedNode !== null;
-
-  const onNodesChange = useCallback((changes: NodeChange<VisualWorkflowRfNode>[]) => {
-    setNodes((current) => applyNodeChanges(changes, current));
-  }, []);
-
-  const onEdgesChange = useCallback((changes: EdgeChange<VisualWorkflowRfEdge>[]) => {
-    setEdges((current) => applyEdgeChanges(changes, current));
-  }, []);
-
-  const onConnect = useCallback((connection: Connection) => {
-    setEdges((current) => applyVisualWorkflowConnection(current, connection));
-  }, []);
-
-  const onSelectionChange = useCallback((params: OnSelectionChangeParams) => {
-    const nextId = params.nodes[0]?.id ?? null;
-    setSelectedNodeId(nextId);
-    if (nextId) {
-      setPanelMode("config");
-      setAddFrom(null);
-    }
-  }, []);
-
-  const openPicker = useCallback((from: VisualWorkflowAddFrom | null = null) => {
-    setAddFrom(from);
-    setPanelMode("picker");
-    if (from) {
-      setSelectedNodeId(null);
-    }
-  }, []);
-
-  const addNode = useCallback(
-    (type: VisualCatalogType) => {
-      const id =
-        typeof crypto !== "undefined" && "randomUUID" in crypto
-          ? `vw_${crypto.randomUUID().slice(0, 8)}`
-          : `vw_${Date.now()}`;
-      const source = addFrom ? nodes.find((node) => node.id === addFrom.nodeId) : undefined;
-      const position = source
+  const saved = useMemo(
+    () => (organizationSlug && visualWorkflowId ? { organizationSlug, visualWorkflowId } : null),
+    [organizationSlug, visualWorkflowId],
+  );
+  const testRuns = useMemo<WorkflowTestRuns | undefined>(
+    () =>
+      saved && visualWorkflowsApi
         ? {
-            x: source.position.x + NODE_GAP_X,
-            y: source.position.y + (addFrom?.handleId === "false" ? NODE_GAP_Y + 80 : 0),
+            start: async ({ triggerInput, ...input }) => {
+              const { run } = await visualWorkflowsApi.createVisualWorkflowRun(
+                saved.organizationSlug,
+                saved.visualWorkflowId,
+                {
+                  ...input,
+                  inputSnapshot: triggerInput,
+                  idempotencyKey: `manual-${saved.visualWorkflowId}-${Date.now()}`,
+                },
+              );
+              return run;
+            },
+            load: (runId) =>
+              visualWorkflowsApi.getVisualWorkflowRun(
+                saved.organizationSlug,
+                saved.visualWorkflowId,
+                runId,
+              ),
           }
-        : { x: 120 + nodes.length * 24, y: 160 + nodes.length * 16 };
-
-      const nextNode: VisualWorkflowRfNode = {
-        id,
-        type,
-        position,
-        ...getVisualNodeDimensions(type),
-        data: {
-          catalogType: type,
-          config: createDefaultConfig(type),
-          runStatus: "idle",
-        },
-      };
-
-      setNodes((current) => [...current, nextNode]);
-      if (source && !isTriggerType(type)) {
-        const branchHandle =
-          addFrom?.handleId === "true" || addFrom?.handleId === "false" ? addFrom.handleId : null;
-        setEdges((current) =>
-          applyVisualWorkflowConnection(current, {
-            source: source.id,
-            target: id,
-            sourceHandle: branchHandle,
-            targetHandle: null,
-          }),
-        );
-      }
-      setAddFrom(null);
-      setSelectedNodeId(id);
-      setPanelMode("config");
-    },
-    [addFrom, nodes],
+        : undefined,
+    [saved, visualWorkflowsApi],
   );
-
-  const onChangeConfig = useCallback(
-    (config: VisualNodeConfig) => {
-      if (!selectedNodeId) {
-        return;
-      }
-      setNodes((current) =>
-        current.map((node) =>
-          node.id === selectedNodeId ? { ...node, data: { ...node.data, config } } : node,
-        ),
-      );
-    },
-    [selectedNodeId],
-  );
-
-  const setRunStatus = useCallback((nodeId: string, status: MockNodeRunStatus) => {
-    setNodes((current) =>
-      current.map((node) =>
-        node.id === nodeId ? { ...node, data: { ...node.data, runStatus: status } } : node,
-      ),
-    );
-  }, []);
-
-  const onTestWorkflow = useCallback(async () => {
-    runAbortRef.current?.abort();
-    const controller = new AbortController();
-    runAbortRef.current = controller;
-    setIsRunning(true);
-    setNodes((current) =>
-      current.map((node) => ({ ...node, data: { ...node.data, runStatus: "idle" } })),
-    );
-    await runFakeWorkflow({
-      nodes,
-      edges,
-      signal: controller.signal,
-      onStatus: setRunStatus,
-    });
-    setIsRunning(false);
-  }, [edges, nodes, setRunStatus]);
-
-  const draftJson = useCallback(() => {
-    return `${JSON.stringify(toCanonicalDraft({ name, nodes, edges }), null, 2)}\n`;
-  }, [edges, name, nodes]);
-
-  const onExport = useCallback(() => {
-    const blob = new Blob([draftJson()], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = "visual-workflow.json";
-    link.click();
-    URL.revokeObjectURL(url);
-  }, [draftJson]);
-
-  const onCopy = useCallback(async () => {
-    await navigator.clipboard.writeText(draftJson());
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1500);
-  }, [draftJson]);
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background">
-      <VisualWorkflowChrome
-        name={name}
-        onNameChange={setName}
-        copied={copied}
-        onExport={onExport}
-        onCopy={onCopy}
-      />
-      <div className="flex min-h-0 flex-1">
-        <VisualWorkflowCanvasActionsProvider onAddFromNode={openPicker}>
-          <VisualWorkflowCanvas
-            nodes={nodes}
-            edges={edges}
-            isRunning={isRunning}
-            onNodesChange={onNodesChange}
-            onEdgesChange={onEdgesChange}
-            onConnect={onConnect}
-            onSelectionChange={onSelectionChange}
-            onAddFirstStep={() => openPicker(null)}
-            onLoadSample={() => {
-              setName(visualWorkflowDemoDraft.name);
-              setNodes(visualWorkflowDemoDraft.nodes);
-              setEdges(visualWorkflowDemoDraft.edges);
-              setSelectedNodeId(null);
-              setPanelMode("picker");
-              setAddFrom(null);
-            }}
-            onTestWorkflow={onTestWorkflow}
-          />
-        </VisualWorkflowCanvasActionsProvider>
-        <aside className="flex w-[360px] shrink-0 flex-col border-l border-border bg-background">
-          {showConfig && selectedNode ? (
-            <VisualWorkflowConfigPanel
-              node={selectedNode}
-              issues={issues}
-              onBack={() => {
-                setPanelMode("picker");
-                setSelectedNodeId(null);
-              }}
-              onChangeConfig={onChangeConfig}
-            />
-          ) : (
-            <>
-              <VisualWorkflowNodePicker
-                disableTriggers={hasTrigger || addFrom !== null}
-                onPick={addNode}
+    <WorkflowEditor
+      {...editor}
+      testRuns={testRuns}
+      offersTestSettings={Boolean(organizationSlug)}
+      renderStepSettings={(settings) => (
+        <VisualWorkflowConfigPanel
+          organizationSlug={organizationSlug}
+          visualWorkflowId={visualWorkflowId}
+          {...settings}
+        />
+      )}
+      renderRuns={
+        saved && visualWorkflowsApi
+          ? (runs) => (
+              <VisualWorkflowExecutionsPanel
+                {...saved}
+                visualWorkflowsApi={visualWorkflowsApi}
+                {...runs}
               />
-              {issues.length > 0 ? (
-                <div className="border-t border-border px-4 py-3 text-sm text-destructive">
-                  {issues.map((issue) => (
-                    <p key={`${issue.code}-${issue.nodeId ?? "all"}`}>
-                      {intl.formatMessage(
-                        issue.code === "missing_trigger"
-                          ? messages.missingTrigger
-                          : issue.code === "multiple_triggers"
-                            ? messages.multipleTriggers
-                            : messages.orphanNode,
-                      )}
-                    </p>
-                  ))}
-                </div>
-              ) : null}
-            </>
-          )}
-        </aside>
-      </div>
-    </div>
+            )
+          : undefined
+      }
+      // The assistant needs a saved workflow to keep its session for.
+      assistant={
+        assistantEnabled && saved
+          ? {
+              button: <AutomationAssistantOpenButton />,
+              panel: (
+                <AutomationAssistantSidePanel minRowWidth={ASSISTANT_SIDE_BY_SIDE_MIN_WIDTH_PX} />
+              ),
+              provide: (page, state) => (
+                <AutomationAssistantVisualWorkflowProvider
+                  api={assistantApi}
+                  {...saved}
+                  projectName={projectName}
+                  {...state}
+                >
+                  {page}
+                </AutomationAssistantVisualWorkflowProvider>
+              ),
+            }
+          : undefined
+      }
+    />
   );
 }

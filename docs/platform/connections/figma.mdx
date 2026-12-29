@@ -1,0 +1,175 @@
+---
+title: "Localize Figma"
+description: "Connect Hyperlocalise, pick a native project in the Figma plugin, upload page text, translate, and apply one locale at a time."
+---
+
+Figma does not translate. Hyperlocalise jobs do. Create one workspace Figma connection, then use the Hyperlocalise Figma plugin to pick a [native project](/platform/projects/create-project), upload text from pages, run translation jobs, and apply completed locales back onto the file.
+
+Jobs use the project's source locale and target locales. `en` is not `en-US`. `zh-CN` is not `zh-TW`.
+
+## Prerequisites
+
+| Requirement | Description |
+| --- | --- |
+| Native project | A [native project](/platform/projects/create-project) with a source locale and the target locales you will apply. |
+| Workspace admin | The first person to connect Figma must be able to manage integrations in the workspace. |
+| Hyperlocalise Figma plugin | The plugin installed in the Figma editor for your team. |
+| Editable text | Each text layer you upload becomes one segment keyed with `figma.k.*` in plugin data. |
+
+## Connect Figma
+
+1. Run the Hyperlocalise plugin in the Figma editor and choose **Connect**.
+2. Sign in to Hyperlocalise and pick the workspace.
+3. Choose **Allow access**. If the workspace has not connected Figma yet, Hyperlocalise sets it up. You do not need to create a token or open Integrations first.
+
+Everyone signs in for themselves. The plugin shows the projects you can open in Hyperlocalise, and stops when you leave the workspace. Turn the connection off or remove it in workspace **Integrations** > **Figma**.
+
+App developers enable OAuth in the Figma Developer settings and on the Hyperlocalise deployment. See [Figma plugin OAuth](/contributing/figma-plugin-oauth) for authorization server URL, token exchange URL, and environment variables.
+
+A **connection token** is a local-development fallback only. On `localhost`, Integrations shows **Copy token** after save and **Regenerate token** on each connection. Production builds should use OAuth (`X-Hyperlocalise-Access-Token`) instead of a pasted token.
+
+Connect Figma before you upload text. Changing the project in the plugin changes the next upload and apply.
+
+## Step 1: Match project locales
+
+Create or choose the [native project](/platform/projects/create-project) you will select in the Figma plugin.
+
+1. Set the project **source locale** to the language of the copy on the pages you will upload.
+2. Add a project target locale for each language you will apply.
+3. Use exact BCP-47 tags. There is no language fallback across regions (`zh-CN` does not apply as `zh-TW`).
+
+Change languages in [project settings](/platform/projects/languages), then pick the project again in the plugin so it reloads the list.
+
+## Step 2: Connect from the plugin
+
+1. Open the Figma file in the editor and run the Hyperlocalise plugin.
+2. Connect with OAuth in production, or paste a connection token when developing against `localhost`.
+3. Select the native project. The plugin binds that project to the connection.
+
+## Step 3: Upload source text
+
+**Upload** sends the text on the selected pages to the project. Translators then work on it in Hyperlocalise.
+
+1. Select the pages under **Pages**.
+2. Choose **Upload**. The preview shows the number of pages, texts and words, and how many texts are new or changed since the last upload.
+3. If layers are selected on the canvas, only those layers are uploaded, and the preview says so. Clear the selection to upload whole pages.
+4. Choose **Upload pages** to confirm.
+
+Each page is stored at `figma/files/<file-name>-<file-id>/<page-name>-<page-id>.json`, for example `figma/files/checkout-flow-e0ezstb7/home-0-1.json`. Renaming the Figma file or a page stores the next upload under the new name. Review those files like other [JSON sources](/platform/projects/files).
+
+You need a role that can change source files: admin, localization manager or developer. Other roles can still apply translations.
+
+A page that shows a translation cannot be uploaded, also when a colleague applied it. Choose the original language and **Apply** first. Line breaks and unusual spaces inside a text layer are stored as normal spaces so a later Apply can match the same string.
+
+### Upload options
+
+Open **Upload options** on the upload preview to choose what is sent. The preview updates after each change and says what was skipped or merged. Options are saved for the next upload.
+
+| Option | What it does |
+| --- | --- |
+| **Skip hidden layers** | Leaves out hidden layers and layers inside hidden frames. On by default. |
+| **Skip locked layers** | Leaves out locked layers. Locked text stays in screenshots. |
+| **Skip numbers, symbols and layers named "#…"** | Leaves out text with no letters, such as prices, and any layer whose name starts with `#`. On by default. |
+| **Upload identical texts once** | Sends each distinct text once, so translators see "Submit" one time. Apply fills every layer with that text. On a page uploaded before, the other copies' strings are removed with their translations. |
+| **Add page, frame and layer as context** | Sets each string's context to where it sits, such as "Checkout › Payment › Pay button". On by default. |
+| **Keep approved translations when text changes** | Keeps approved translations approved when the source changes. Otherwise the project's setting for changed source applies. |
+| **Character limit** | Sets a limit as a percentage of the original length. For example, 130 on a 20-character text allows 26 characters. |
+| **Labels** | Adds labels to every uploaded string, such as `checkout` or `release-12`. Labels use letters, digits, `_` and `-`. Removing a label here does not remove it from strings already uploaded. |
+| **Keys for new layers** | **Random id** (default) or **From names**, which builds keys from a pattern such as `[%page].[%frame].[%element]` in snake_case or camelCase, for example `figma.k.checkout.payment.pay_button`. Layers uploaded before keep their keys. |
+
+When you duplicate a layer in Figma, the copy keeps the original's key. If you then change the copy's text, the next upload gives it a key of its own.
+
+### Plural forms
+
+A layer such as "3 items" needs different forms in each language. In **Layout tools**, select one text layer and choose **Set plural forms for the selected layer…**. Enter the number name (for example `count`), the **One** and **Other amounts** forms, and optionally **Zero**. Use `#` where the number goes, as in `# item` and `# items`.
+
+The layer then uploads as one ICU plural string, such as `{count, plural, one {# item} other {# items}}`, and translators give every form their language needs. The character limit is measured on the **Other amounts** form.
+
+### Sample values
+
+ICU placeholders such as `{name}` and plurals render with **Sample values** (in **Layout tools**, for example `count=3, name=Alex`) on page copies and pseudo-localized pages. Original pages keep the raw placeholders, so the next upload sends them unchanged. Plural layers show the sample everywhere because their forms are saved on the layer.
+
+## Step 4: Check where each language stands
+
+The **Languages** list shows every project language for the selected pages:
+
+- **Original:** Uploaded, Not uploaded, or uploaded on only some pages.
+- **Other languages:** Not started, Translating, Partly translated, Ready, Ready · not reviewed, or Failed. "Ready" means every string is approved. "Ready · not reviewed" means every string has a translation, and some still need approval. "Partly translated" means some strings have no translation yet. It makes no difference whether AI or a person wrote the text.
+
+Choose **Review translations in Hyperlocalise** to open the project and review or finish translations in the [Content Editor](/platform/cat).
+
+## Step 5: Apply translations
+
+**Apply** brings translations from Hyperlocalise into the file. Under **Put translations on**, choose where they go:
+
+- **Page copies** (default): each language gets its own page next to the original, such as "Home — German". Choose one or more languages in the list, then **Apply**. Each copy is rebuilt from the original on every Apply, so it always matches the current design. The original page is never changed. Copies are not offered as pages to upload.
+- **Original pages:** the chosen language replaces the text on the original pages. Choose the original language and Apply to switch back. The list marks which language is on the canvas.
+
+For each text layer, Apply writes the translation for that layer's text. If a translation is missing, the layer shows the original text, so an earlier language never stays behind.
+
+After Apply, the plugin lists layers whose new text no longer fits its box or a clipping frame, per language. Choose **Select layers** to jump to them.
+
+## Test layouts with pseudo-localization
+
+Check a design for text that clips or overflows before any translation exists. In **Layout tools**, choose **Pseudo-localize**. The plugin writes accented, longer text in brackets, such as `[Šáávéé çĥááñĝéš]`, to a "Pseudo" copy of each selected page, then lists the layers that no longer fit. Choose **Select layers** to jump to them.
+
+- **Extra length** adds characters as a percentage of the letters. 30 to 40 covers most languages.
+- **Accented letters** shows text a font cannot render.
+- **Brackets at both ends** show text cut off at the start or the end.
+
+Placeholders, HTML tags and printf tokens such as `%s` are kept as they are. Nothing is sent to Hyperlocalise, and the original page does not change.
+
+## Translate Figma variables
+
+String variables in local collections can be translated into one mode per language. Layers bound to those variables then switch language when you switch the mode.
+
+1. Open the **Variables** tab. It lists local collections that hold string variables, with their number of strings and existing modes.
+2. Select one or more collections and choose **Send to Hyperlocalise**. Each collection's default mode is sent as its own file. Keys come from the collection, group and variable names, such as `figma.k.copy.button_primary.label`. Context, character limits and labels follow **Upload options**.
+3. When translations are ready, choose **Sync into modes**. For each project language with translations, the plugin adds or updates a mode named by the language code, such as `de` or `fr-CA`.
+
+The default mode holds the source and is never changed. Library variables, extended collections, aliases, and color, number and boolean variables are skipped. Figma plans limit how many modes a collection can have. Languages over the limit are skipped, and the plugin names them.
+
+## Strings from code
+
+Use **Strings from code** when your strings already exist in the project (for example JSON files synced from a repository) and the design shows them. Translators then see each string in place on its frame, and designers can check length before release. This tab does not upload text.
+
+1. **Link to strings.** The plugin reads the selected layers, or the whole page when nothing is selected, and links each text layer to a project string:
+   - A layer named after a string key, such as `checkout.title`, links to that string.
+   - Otherwise a layer links when exactly one string has the same text (case and spacing are ignored).
+   - Layers that match several strings, or none, stay unlinked. Select one and choose **Link the selected layer to a string…** to search and pick it.
+
+   Linking again never replaces a link someone already set. Strings from the plugin's own `figma/files/` uploads are not offered.
+2. **Send screenshots.** Each top-level frame that holds linked layers is exported and shown to translators, with a highlight on every linked string. The first time, the plugin asks for the file link (**Share → Copy link**) and saves it with the file. Sending a frame again replaces its earlier screenshot. Linked layers that sit directly on the page, outside a frame, are skipped.
+3. **Send HTML previews.** Each top-level frame that holds linked layers is sent to the project as an [HTML preview](/platform/developers/html-preview-bundles) in the project's source language. Reviewers then see their draft inside the frame's layout as they type, instead of on a picture. Sending a frame again updates its preview, including one you first uploaded by hand. You need permission to edit the project. Previews go to the default branch, so they are refused while it is protected. The plugin lists each frame with its fidelity:
+   - **High fidelity**: frames, auto layout, text styles, fills, strokes, corner radius, shadows and blurs are converted. Vectors, images and gradients without linked text are included as pictures.
+   - **Approximate**: linked text sits where the design has it, but something looks different. The list names it, for example missing fonts, linked text with mixed styles, or effects, gradients and images behind linked text.
+   - **Reference image**: linked text is rotated or flipped, so the layout cannot be rebuilt. The preview shows the frame's image with each linked string drawn over it.
+
+   The list also shows what happened to each frame:
+   - **Strings that are not connected.** The project has no string with that key, or has several. Choose **Connect in Screenshots** to pick the string in Hyperlocalise. Your choice is kept when you send the frame again.
+   - **Sent with changes.** Hyperlocalise removed something a preview may not contain.
+   - **Not sent.** The problems to fix are listed. The frame's last working preview stays.
+
+   A preview larger than 25 MB cannot be sent. The plugin saves it to your computer as a `.hlpreview.zip` file instead. Split the frame into smaller ones to send it.
+
+   Fonts are not included. Reviewers see your fonts when they have them installed; otherwise the browser uses a similar font. Every preview includes the frame's image for reference.
+4. **Preview.** Pick a **Preview language** and choose **Preview**. Linked layers show the current translation. The plugin flags layers whose text overflows and layers longer than the string's character limit. Choose **Select layers** to jump to them, then **Restore source** to put the original text back.
+
+Upload and Apply always use the original text, not a preview. Apply on a previewed layer replaces the preview.
+
+In the editor, a screenshot shows **Open in Figma**, which opens the file at that frame.
+
+## Segment keys
+
+Each text node gets a stable `figma.k.<ulid>` key stored in plugin data (`hyperlocalise:segment:v1`). Keys stay on the node across locale applies. Editing source copy in Figma after upload means that node needs a fresh upload before apply can match the new text.
+
+## If upload or apply does not run
+
+- Confirm Figma is connected and a project is selected. That project needs a source locale and at least one target locale.
+- Confirm the personal access token still has `files:read`, `files:write`, `jobs:read`, and `jobs:write`, and that you can access the project.
+- Confirm you selected at least one page with editable text.
+- If you apply to original pages, confirm they show the original language before Upload. Choose the original language and Apply to switch back.
+- Confirm the language you apply is on the project. `en` is not `en-US`.
+- Open the job in Hyperlocalise for a failed locale.
+
+See [Connection troubleshooting](/platform/help/connections).

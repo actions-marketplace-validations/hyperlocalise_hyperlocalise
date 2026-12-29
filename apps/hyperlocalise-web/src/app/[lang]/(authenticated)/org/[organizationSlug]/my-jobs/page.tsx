@@ -10,20 +10,19 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { Suspense } from "react";
+import { generateAuthenticatedPageMetadata } from "@/lib/seo/authenticated-page-metadata";
 
 import { JobsPageContent } from "../jobs/_components/jobs-page-content";
 
-export default async function MyJobsPage({
-  params,
-}: {
-  params: Promise<{ organizationSlug: string }>;
-}) {
-  const { organizationSlug } = await params;
+export async function generateMetadata({ params }: { params: Promise<{ lang: string }> }) {
+  return generateAuthenticatedPageMetadata(params, "myJobs");
+}
 
-  return (
-    <Suspense fallback={null}>
-      <JobsPageContent organizationSlug={organizationSlug} scope="personal" />
-    </Suspense>
-  );
+export default function MyJobsPage({ params }: { params: Promise<{ organizationSlug: string }> }) {
+  return <MyJobsPageLoader params={params} />;
+}
+
+async function MyJobsPageLoader({ params }: { params: Promise<{ organizationSlug: string }> }) {
+  const { organizationSlug } = await params;
+  return <JobsPageContent organizationSlug={organizationSlug} scope="personal" />;
 }

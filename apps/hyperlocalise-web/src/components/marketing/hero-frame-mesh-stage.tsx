@@ -24,9 +24,9 @@ export function HeroFrameLoadingShell() {
   return (
     <div
       aria-hidden
-      className="overflow-hidden rounded-2xl border border-border bg-background shadow-2xl"
+      className="overflow-hidden rounded-2xl border border-border bg-background shadow-floating"
     >
-      <div className="flex h-[min(42rem,78svh)] min-h-136 flex-col bg-muted/20" />
+      <div className="flex h-[min(42rem,78svh)] min-h-136 flex-col bg-muted-faint" />
     </div>
   );
 }
@@ -42,6 +42,34 @@ const ClientOnlyHeroFrame = dynamic(
 export const SEAFOAM_MESH_GRADIENT_SRC = "/images/mesh/mesh-gradient-1784864145512.jpg";
 export const LAVENDER_MESH_GRADIENT_SRC = "/images/mesh/mesh-gradient-1784864042890.jpg";
 export const SAGE_MESH_GRADIENT_SRC = "/images/mesh/mesh-gradient-1784864073608.jpg";
+export const DUSK_MESH_GRADIENT_SRC = "/images/mesh/mesh-gradient-1784863799475.jpg";
+export const BLUSH_MESH_GRADIENT_SRC = "/images/mesh/mesh-gradient-1788785752729.jpg";
+export const ROSE_MESH_GRADIENT_SRC = "/images/mesh/mesh-gradient-1788785848827.jpg";
+export const MIST_MESH_GRADIENT_SRC = "/images/mesh/mesh-gradient-1788785908604.jpg";
+
+/** Full-bleed section mesh. Uses the source JPG (no optimizer) so soft gradients stay smooth. */
+export function SectionMeshBackground({
+  src,
+  priority = false,
+  className,
+}: {
+  src: string;
+  priority?: boolean;
+  className?: string;
+}) {
+  return (
+    <Image
+      src={src}
+      alt=""
+      aria-hidden
+      fill
+      priority={priority}
+      unoptimized
+      sizes="100vw"
+      className={cn("-z-20 object-cover object-center", className)}
+    />
+  );
+}
 
 type MeshStageProps = {
   children: ReactNode;
@@ -52,6 +80,10 @@ type MeshStageProps = {
   layout?: "breakout" | "contained";
   /** Mesh image source. Defaults to the seafoam gradient used by the CAT stage. */
   meshSrc?: string;
+  /** Second mesh blended over `meshSrc` (grain + color mix). */
+  mixSrc?: string;
+  /** Scroll-into-view entrance. Use `none` when children animate themselves (e.g. tab crossfades). */
+  entranceAnimation?: "default" | "fade" | "none";
 };
 
 export function MeshStage({
@@ -61,8 +93,27 @@ export function MeshStage({
   priority = false,
   layout = "contained",
   meshSrc = SEAFOAM_MESH_GRADIENT_SRC,
+  mixSrc,
+  entranceAnimation = "default",
 }: MeshStageProps) {
   const shouldReduceMotion = useReducedMotion();
+
+  const content =
+    entranceAnimation === "none" || shouldReduceMotion ? (
+      children
+    ) : (
+      <motion.div
+        initial={entranceAnimation === "fade" ? { opacity: 0 } : { opacity: 0, y: 24, scale: 0.98 }}
+        whileInView={{ opacity: 1, ...(entranceAnimation === "fade" ? {} : { y: 0, scale: 1 }) }}
+        viewport={{ once: true, amount: 0.25 }}
+        transition={{
+          duration: entranceAnimation === "fade" ? 0.35 : 0.72,
+          ease: [0.19, 1, 0.22, 1],
+        }}
+      >
+        {children}
+      </motion.div>
+    );
 
   return (
     <div
@@ -73,29 +124,29 @@ export function MeshStage({
         className,
       )}
     >
-      <div className="relative overflow-hidden rounded-[1.5rem] shadow-[0_20px_48px_rgba(0,0,0,0.18)] sm:rounded-[2rem] sm:shadow-[0_32px_80px_rgba(0,0,0,0.22)]">
-        <Image
-          src={meshSrc}
-          alt=""
-          aria-hidden
-          fill
-          priority={priority}
-          sizes="(min-width: 1280px) 92rem, 100vw"
-          className="object-cover object-center"
-        />
-        <div className={cn("relative p-3 sm:p-5 lg:p-8 xl:p-10", contentClassName)}>
-          <motion.div
-            initial={shouldReduceMotion ? false : { opacity: 0, y: 24, scale: 0.98 }}
-            whileInView={{ opacity: 1, y: 0, scale: 1 }}
-            viewport={{ once: true, amount: 0.25 }}
-            transition={{
-              duration: shouldReduceMotion ? 0 : 0.72,
-              ease: [0.19, 1, 0.22, 1],
-            }}
-          >
-            {children}
-          </motion.div>
+      <div className="relative overflow-hidden rounded-[1.5rem] shadow-floating sm:rounded-[2rem] sm:shadow-floating">
+        <div aria-hidden className="absolute inset-0 isolate">
+          <Image
+            src={meshSrc}
+            alt=""
+            fill
+            priority={priority}
+            unoptimized
+            sizes="(min-width: 1280px) 92rem, 100vw"
+            className="pointer-events-none object-cover object-center"
+          />
+          {mixSrc ? (
+            <Image
+              src={mixSrc}
+              alt=""
+              fill
+              unoptimized
+              sizes="(min-width: 1280px) 92rem, 100vw"
+              className="pointer-events-none object-cover object-[center_30%] mix-blend-multiply opacity-80"
+            />
+          ) : null}
         </div>
+        <div className={cn("relative p-3 sm:p-5 lg:p-8 xl:p-10", contentClassName)}>{content}</div>
       </div>
     </div>
   );
@@ -109,7 +160,7 @@ type HeroFrameMeshStageProps = {
 export function HeroFrameMeshStage({ className, priority = false }: HeroFrameMeshStageProps) {
   return (
     <MeshStage layout="breakout" className={className} priority={priority}>
-      <ClientOnlyHeroFrame layout="contained" className="shadow-[0_24px_64px_rgba(0,0,0,0.28)]" />
+      <ClientOnlyHeroFrame layout="contained" className="shadow-floating" />
     </MeshStage>
   );
 }

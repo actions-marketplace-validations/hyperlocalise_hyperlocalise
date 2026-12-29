@@ -11,22 +11,37 @@
  * Version 2.0 or later.
  */
 import { hasCapability } from "@/api/auth/policy";
+import { getWorkspaceFeatureFlagEnabled, workspaceEvalsFlag } from "@/lib/flags/workspace-flags";
 import { requireAppAuthContext } from "@/lib/workos/app-auth";
+import { generateAuthenticatedPageMetadata } from "@/lib/seo/authenticated-page-metadata";
 
 import { AiEnginePageContent } from "./_components/ai-engine-page-content";
 
-export default async function AiEnginePage({
+export async function generateMetadata({ params }: { params: Promise<{ lang: string }> }) {
+  return generateAuthenticatedPageMetadata(params, "aiEngine");
+}
+
+export default function AiEnginePage({
   params,
 }: {
   params: Promise<{ organizationSlug: string }>;
 }) {
+  return <AiEnginePageLoader params={params} />;
+}
+
+async function AiEnginePageLoader({ params }: { params: Promise<{ organizationSlug: string }> }) {
   const { organizationSlug } = await params;
   const auth = await requireAppAuthContext({ organizationSlug });
+
+  const canRunEvals =
+    hasCapability(auth.membership.role, "provider_credentials:write") &&
+    (await getWorkspaceFeatureFlagEnabled(workspaceEvalsFlag, auth));
 
   return (
     <AiEnginePageContent
       organizationSlug={organizationSlug}
       canManageAiEngine={hasCapability(auth.membership.role, "integrations:read")}
+      canRunEvals={canRunEvals}
     />
   );
 }

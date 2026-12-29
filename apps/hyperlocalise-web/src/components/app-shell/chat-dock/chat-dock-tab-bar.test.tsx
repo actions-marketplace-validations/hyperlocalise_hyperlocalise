@@ -19,7 +19,11 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { IntlProvider } from "react-intl";
 
 import { ChatDockTabBar } from "./chat-dock-tab-bar";
-import type { ChatDockTab } from "./chat-dock-store";
+import type { ChatDockTab } from "./store/chat-dock-store";
+
+vi.mock("@/lib/billing/use-ai-features-access", () => ({
+  useAiFeaturesAccess: () => ({ status: "allowed" }),
+}));
 
 const tabs: ChatDockTab[] = [
   {
@@ -54,6 +58,7 @@ describe("ChatDockTabBar", () => {
         <ChatDockTabBar
           tabs={tabs}
           activeTabId="conv_1"
+          organizationSlug="acme"
           onSelectTab={onSelectTab}
           onCloseTab={onCloseTab}
           onNewTab={onNewTab}
@@ -61,10 +66,10 @@ describe("ChatDockTabBar", () => {
       </IntlProvider>,
     );
 
-    expect(screen.getByRole("tab", { name: /Checkout copy/i })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Checkout copy/i })).toBeTruthy();
     expect(screen.getByLabelText("Generating response")).toBeTruthy();
 
-    await user.click(screen.getByRole("tab", { name: /Help docs/i }));
+    await user.click(screen.getByRole("button", { name: /Help docs/i }));
     expect(onSelectTab).toHaveBeenCalledWith("conv_2");
 
     await user.click(screen.getAllByLabelText("Close chat")[0]!);

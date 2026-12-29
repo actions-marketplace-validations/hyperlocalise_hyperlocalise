@@ -1,0 +1,78 @@
+import { isRecord, readString } from "./json";
+
+const PRODUCTION_APP_URL = "https://www.hyperlocalise.com";
+
+function studioAppUrl(): string | undefined {
+  try {
+    const env = import.meta.env as { SANITY_STUDIO_HYPERLOCALISE_APP_URL?: string };
+    const value = env.SANITY_STUDIO_HYPERLOCALISE_APP_URL?.trim();
+    return value && value.length > 0 ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export type PluginSettings = {
+  appUrl: string;
+  apiKey?: string;
+  projectId?: string;
+  selectedLocale?: string;
+  selectedDocumentIds?: string[];
+  lastJobId?: string | null;
+};
+
+// Studios point at a local or self-hosted Hyperlocalise with SANITY_STUDIO_HYPERLOCALISE_APP_URL.
+export const DEFAULT_APP_URL = studioAppUrl() ?? PRODUCTION_APP_URL;
+
+const SETTINGS_KEY = "hyperlocalise:sanity-plugin:settings:v1";
+
+export function settingsStorageKey(sanityProjectId: string, dataset: string) {
+  return `${SETTINGS_KEY}:${sanityProjectId}:${dataset}`;
+}
+
+export function normalizeAppUrl(value: string): string {
+  return value.trim().replace(/\/+$/, "") || DEFAULT_APP_URL;
+}
+
+export function loadSettings(sanityProjectId: string, dataset: string): PluginSettings {
+  if (typeof localStorage === "undefined") {
+    return { appUrl: DEFAULT_APP_URL };
+  }
+  try {
+    const raw = localStorage.getItem(settingsStorageKey(sanityProjectId, dataset));
+    if (!raw) {
+      return { appUrl: DEFAULT_APP_URL };
+    }
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed)) {
+      return { appUrl: DEFAULT_APP_URL };
+    }
+    return {
+      appUrl: normalizeAppUrl(readString(parsed.appUrl) ?? DEFAULT_APP_URL),
+      apiKey: readString(parsed.apiKey),
+      projectId: readString(parsed.projectId),
+      selectedLocale: readString(parsed.selectedLocale),
+      selectedDocumentIds: Array.isArray(parsed.selectedDocumentIds)
+        ? parsed.selectedDocumentIds.filter((id): id is string => typeof id === "string")
+        : [],
+      lastJobId: parsed.lastJobId === null ? null : readString(parsed.lastJobId),
+    };
+  } catch {
+    return { appUrl: DEFAULT_APP_URL };
+  }
+}
+
+export function saveSettings(
+  sanityProjectId: string,
+  dataset: string,
+  settings: PluginSettings,
+): PluginSettings {
+  const next: PluginSettings = {
+    ...settings,
+    appUrl: normalizeAppUrl(settings.appUrl),
+  };
+  if (typeof localStorage !== "undefined") {
+    localStorage.setItem(settingsStorageKey(sanityProjectId, dataset), JSON.stringify(next));
+  }
+  return next;
+}

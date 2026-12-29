@@ -15,25 +15,29 @@ import { alias } from "drizzle-orm/pg-core";
 
 import * as schema from "@/lib/database/schema";
 
-import {
-  type IssueListSortDirection,
-  type IssueListSortField,
-  type IssueListView,
-  type IssuePriority,
-} from "./issue-list-constants";
+import { queriesInLanguages } from "./query-languages";
+import { QA_FINDING_ISSUE_METADATA_KEY } from "@/lib/qa/qa-finding-issue-bridge";
+import type { TranslationQaCheckType } from "@/packages/qa/setting-checks/qa-check";
+
+import type {
+  IssueListSortDirection,
+  IssueListSortField,
+  IssueListView,
+  IssuePriority,
+} from "@/packages/queries/tracking-queries/issue-list-state";
 
 export type {
   IssueListSortDirection,
   IssueListSortField,
   IssueListView,
   IssuePriority,
-} from "./issue-list-constants";
+} from "@/packages/queries/tracking-queries/issue-list-state";
 export {
   ISSUE_LIST_SORT_DIRECTIONS,
   ISSUE_LIST_SORT_FIELDS,
   ISSUE_LIST_VIEWS,
   ISSUE_PRIORITIES,
-} from "./issue-list-constants";
+} from "@/packages/queries/tracking-queries/issue-list-state";
 
 export type IssueListFilterQuery = {
   view?: IssueListView;
@@ -51,6 +55,7 @@ export type IssueListFilterQuery = {
   assignee?: string;
   projectId?: string;
   translationKeyId?: string;
+  qaCheckType?: TranslationQaCheckType;
   search?: string;
   sort?: IssueListSortField;
   sortDir?: IssueListSortDirection;
@@ -140,7 +145,7 @@ export function buildIssueListFilterConditions(input: {
     conditions.push(sql`${priorityValues.value} #>> '{}' = ${query.priority}`);
   }
   if (query.locale) {
-    conditions.push(eq(schema.issueSheetIssues.targetLocale, query.locale));
+    conditions.push(queriesInLanguages([query.locale]));
   }
   if (query.assignee === "me") {
     conditions.push(eq(schema.issueSheetIssues.assigneeUserId, input.actorUserId));
@@ -154,6 +159,11 @@ export function buildIssueListFilterConditions(input: {
   }
   if (query.translationKeyId) {
     conditions.push(eq(schema.issueSheetIssues.translationKeyId, query.translationKeyId));
+  }
+  if (query.qaCheckType) {
+    conditions.push(
+      sql`${schema.issueSheetIssues.metadata} #>> ${`{${QA_FINDING_ISSUE_METADATA_KEY},checkType}`} = ${query.qaCheckType}`,
+    );
   }
   if (query.search) {
     const search = `%${query.search}%`;

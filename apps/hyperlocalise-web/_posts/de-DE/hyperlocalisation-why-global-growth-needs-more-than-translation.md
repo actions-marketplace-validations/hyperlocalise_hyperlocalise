@@ -1,7 +1,7 @@
 ---
-title: "Hyperlokalisierung: Warum globales Wachstum mehr als nur Übersetzung braucht"
+title: "Hyperlokalisierung: Warum globales Wachstum mehr als Übersetzung braucht"
 date: 2026-06-20T00:00:00.000Z
-excerpt: Globales Wachstum hat die traditionelle Lokalisierung überholt. Hyperlokalisierung passt die Kommunikation so an, dass sie in jedem Markt natürlich, relevant und vertrauenswürdig wirkt — mit Kontext, nicht nur mit Übersetzung.
+excerpt: Das globale Wachstum hat die traditionelle Lokalisierung überholt. Hyperlokalisierung passt die Kommunikation so an, dass sie sich in jedem Markt natürlich, relevant und vertrauenswürdig anfühlt – mit Kontext, nicht nur mit Übersetzung.
 category: Produkt
 tags:
   - hyperlocalisation
@@ -21,142 +21,142 @@ tags:
   - self-evolving localisation
 ---
 
-Seit Jahren wird Lokalisierung als der letzte Schritt behandelt, bevor ein Produkt, eine Kampagne oder ein Inhalt einen neuen Markt erreicht. Der Quellinhalt wird erstellt, übersetzt, geprüft und veröffentlicht. In vielen Organisationen hat dieser Prozess ausgereicht, um die internationale Expansion zu unterstützen.
+Seit Jahren gilt Lokalisierung als letzter Schritt, bevor ein Produkt, eine Kampagne oder ein Inhalt einen neuen Markt erreicht. Die Ausgangsinhalte werden erstellt, übersetzt, geprüft und veröffentlicht. In vielen Unternehmen hat dieser Prozess ausgereicht, um die internationale Expansion zu unterstützen.
 
-Aber das globale Wachstum hat sich verändert.
+Doch das globale Wachstum hat sich verändert.
 
-Unternehmen bringen Produkte heute kontinuierlich auf den Markt. Marketingteams starten Kampagnen gleichzeitig in mehreren Regionen. Support-Teams aktualisieren jede Woche Hilfseinhalte. Produkttexte sind über Repositories, CMS-Plattformen, Design-Tools, Ticketing-Systeme, Landingpages und kundenorientierte Anwendungen verteilt. Das Volumen mehrsprachiger Inhalte ist gestiegen, aber die eigentliche Herausforderung besteht nicht einfach darin, mehr Übersetzungen schneller zu erstellen.
+Unternehmen liefern heute kontinuierlich Produkte aus. Marketingteams starten gleichzeitig Kampagnen in mehreren Regionen. Supportteams aktualisieren wöchentlich ihre Hilfeinhalte. Produkttexte finden sich in Repositories, CMS-Plattformen, Designtools, Ticketsystemen, Landingpages und kundenorientierten Anwendungen. Das Volumen mehrsprachiger Inhalte ist gestiegen, doch die eigentliche Herausforderung besteht nicht einfach darin, mehr Übersetzungen schneller zu erstellen.
 
 Die eigentliche Herausforderung ist der Kontext.
 
-Ein Satz kann korrekt übersetzt sein und dennoch auf dem Markt scheitern. Ein Produktstring kann sprachlich korrekt, aber innerhalb der Benutzeroberfläche verwirrend sein. Eine Kampagnenbotschaft kann die ursprüngliche Bedeutung bewahren und dabei dennoch die Emotion, kulturelle Relevanz oder kommerzielle Absicht verlieren, die sie überhaupt erst wirksam gemacht haben.
+Ein Satz kann korrekt übersetzt sein und dennoch auf dem Markt scheitern. Ein Produkttext kann sprachlich korrekt, innerhalb der Benutzeroberfläche jedoch verwirrend sein. Eine Kampagnenbotschaft kann die ursprüngliche Bedeutung bewahren und trotzdem die Emotion, kulturelle Relevanz oder kommerzielle Absicht verlieren, die sie ursprünglich wirksam gemacht hat.
 
 Hier wird Hyperlokalisierung unverzichtbar.
 
-Hyperlokalisierung ist nicht nur der Akt, Inhalte in eine andere Sprache zu übersetzen. Es ist die Praxis, Kommunikation so anzupassen, dass sie sich in jedem Markt natürlich, relevant und vertrauenswürdig anfühlt. Dabei werden Sprache, Kultur, Produkterlebnis, Markenstimme, Kundenerwartungen, regulatorische Nuancen und der spezifische Kontext berücksichtigt, in dem der Inhalt erscheint.
+Hyperlokalisierung ist nicht einfach nur die Übersetzung von Inhalten in eine andere Sprache. Sie bedeutet, Kommunikation so anzupassen, dass sie sich in jedem Markt natürlich, relevant und vertrauenswürdig anfühlt. Dabei werden Sprache, Kultur, Produkterlebnis, Markenstimme, Kundenerwartungen, regulatorische Feinheiten und der spezifische Kontext berücksichtigt, in dem die Inhalte erscheinen.
 
-Mit anderen Worten fragt die Übersetzung: „Was sagt das in einer anderen Sprache?“
+Mit anderen Worten: Bei einer Übersetzung wird gefragt: „Was sagt das in einer anderen Sprache?“
 
-Hyperlokalisierung fragt: „Wie sollte diese Nachricht für dieses Publikum, in diesem Markt, innerhalb dieses Erlebnisses funktionieren?“
+Hyperlokalisierung fragt: „Wie sollte diese Nachricht für diese Zielgruppe, in diesem Markt und innerhalb dieses Nutzungserlebnisses funktionieren?“
 
 Diese Unterscheidung wird für jedes Unternehmen mit globalen Ambitionen zunehmend wichtiger.
 
 ## Die Grenzen der traditionellen Lokalisierung
 
-Traditionelle Lokalisierungs-Workflows wurden für ein besser vorhersehbares Betriebsmodell entwickelt. Inhalte durchliefen definierte Phasen: Erstellung, Übersetzung, Prüfung, Freigabe und Veröffentlichung. Translation Memories, Glossare, Terminologiedatenbanken und Review-Workflows halfen Teams dabei, die Konsistenz zu verbessern und Qualität in großem Umfang zu steuern.
+Traditionelle Lokalisierungsabläufe wurden für ein vorhersehbareres Betriebsmodell entwickelt. Inhalte durchliefen festgelegte Phasen: Erstellung, Übersetzung, Prüfung, Freigabe und Veröffentlichung. Übersetzungsspeicher, Glossare, Terminologiedatenbanken und Prüfabläufe halfen Teams, die Konsistenz zu verbessern und die Qualität in großem Maßstab zu verwalten.
 
-Diese Systeme sind zwar weiterhin nützlich, wurden jedoch nicht für die Art und Weise entwickelt, wie moderne Unternehmen heute arbeiten und kommunizieren.
+Diese Systeme sind weiterhin nützlich, wurden aber nicht dafür entwickelt, wie moderne Unternehmen heute Dinge aufbauen und kommunizieren.
 
-Heute ist Lokalisierung nicht mehr nur eine einfache Übergabe zwischen Content-Teams und Übersetzern. Sie ist eine fortlaufende Zusammenarbeit zwischen Produkt, Engineering, Marketing, Support, Recht, Marken-, Regional- und externen Sprachexperten. Eine einzelne Übersetzungsentscheidung kann von der Produktoberfläche, Designvorgaben, früherem Feedback von Prüfern, marktspezifischer Terminologie, Markenpositionierung, rechtlichen Anforderungen und dem Kundenverhalten abhängen.
+Heute ist Lokalisierung keine einfache Übergabe zwischen Content-Teams und Übersetzern mehr. Sie ist eine fortlaufende Zusammenarbeit zwischen Produkt-, Engineering-, Marketing-, Support-, Rechts-, Marken- und Regionalteams sowie externen Sprachexperten. Eine einzelne Übersetzungsentscheidung kann von der Produktoberfläche, Designvorgaben, früherem Feedback von Prüfern, marktspezifischer Terminologie, der Markenpositionierung, rechtlichen Anforderungen und dem Kundenverhalten abhängen.
 
-Dennoch liegt ein Großteil dieses Kontexts weiterhin außerhalb des Übersetzungsworkflows.
+Doch ein Großteil dieses Kontexts befindet sich weiterhin außerhalb des Übersetzungsworkflows.
 
-Es kann in Slack-Konversationen, Jira-Tickets, Figma-Dateien, GitHub-Repositorys, Produktbriefings, Markenrichtlinien, Screenshots, Tabellenkalkulationen oder im Gedächtnis eines Reviewers liegen, der zuvor an ähnlichen Inhalten gearbeitet hat. Daher verbringen Lokalisierungsteams oft ebenso viel Zeit mit der Suche nach Kontext wie mit der eigentlichen Verwaltung der Übersetzung.
+Es kann in Slack-Unterhaltungen, Jira-Tickets, Figma-Dateien, GitHub-Repositories, Produktbriefings, Markenrichtlinien, Screenshots, Tabellen oder im Gedächtnis eines Reviewers zu finden sein, der schon einmal an ähnlichen Inhalten gearbeitet hat. Daher verbringen Lokalisierungsteams oft genauso viel Zeit mit der Suche nach Kontext wie mit der Verwaltung der Übersetzung selbst.
 
-Dies erzeugt ein strukturelles Problem.
+Dies schafft ein strukturelles Problem.
 
-Wenn Übersetzer und Prüfer mit unvollständigem Kontext arbeiten, wird die Qualität inkonsistent. Wenn Lokalisierungsmanager Informationen manuell aus mehreren Tools zusammenstellen müssen, verlangsamen sich Projekte. Wenn Entscheidungen außerhalb des Workflows getroffen werden, geht wertvolles Wissen verloren. Mit der Zeit stellt die Organisation dieselben Fragen erneut, nimmt dieselben Korrekturen vor und erstellt denselben Kontext von Grund auf neu.
+Wenn Übersetzer und Reviewer mit unvollständigem Kontext arbeiten, wird die Qualität uneinheitlich. Wenn Lokalisierungsmanager Informationen manuell aus mehreren Tools zusammentragen müssen, kommen Projekte langsamer voran. Wenn Entscheidungen außerhalb des Workflows getroffen werden, geht wertvolles Wissen verloren. Mit der Zeit stellt die Organisation immer wieder dieselben Fragen, nimmt dieselben Korrekturen vor und erarbeitet denselben Kontext von Grund auf neu.
 
-Das Problem ist nicht, dass Lokalisierungsteams nicht über das nötige Fachwissen verfügen.
+Das Problem ist nicht, dass es Lokalisierungsteams an Fachwissen fehlt.
 
-Das Problem ist, dass der Workflow ihnen in dem Moment, in dem Entscheidungen getroffen werden, nicht die nötigen Informationen liefert.
+Das Problem ist, dass der Workflow ihnen nicht die nötigen Erkenntnisse liefert, wenn Entscheidungen getroffen werden.
 
-## KI-Übersetzung ist nur ein Teil der Antwort
+## KI-Übersetzung ist nur ein Teil der Antwort.
 
-KI hat die Lokalisierung bereits verändert. Sie kann schnell Übersetzungen erstellen, den manuellen Aufwand reduzieren, Terminologieprüfungen unterstützen und Teams dabei helfen, mehrsprachige Inhalte effizienter zu skalieren. Für viele Unternehmen ist KI-Übersetzung inzwischen ein wichtiger Bestandteil des Lokalisierungs-Stacks.
+KI hat die Lokalisierung bereits verändert. Sie kann Übersetzungen schnell erstellen, den manuellen Aufwand verringern, Terminologieprüfungen unterstützen und Teams dabei helfen, mehrsprachige Inhalte effizienter zu skalieren. Für viele Unternehmen ist KI-Übersetzung mittlerweile ein wichtiger Bestandteil des Lokalisierungs-Stacks.
 
-Aber Geschwindigkeit ist nicht dasselbe wie Qualität.
+Doch Geschwindigkeit ist nicht dasselbe wie Qualität.
 
-Ein Modell kann flüssige Ausgaben erzeugen, ohne zu verstehen, wo der Text erscheint. Es kann einem Glossar folgen, ohne zu wissen, wann ein Begriff für eine bestimmte Zielgruppe angepasst werden sollte. Es kann eine Produktbotschaft übersetzen, ohne die User Journey, die Designvorgabe, die Markenstrategie oder die frühere Präferenz des Prüfers zu verstehen.
+Ein Modell kann flüssige Texte erzeugen, ohne zu verstehen, wo sie erscheinen. Es kann einem Glossar folgen, ohne zu wissen, wann ein Begriff für eine bestimmte Zielgruppe angepasst werden sollte. Es kann eine Produktbotschaft übersetzen, ohne die Nutzerreise, die Designvorgabe, die Markenstrategie oder die früheren Präferenzen des Reviewers zu verstehen.
 
-Deshalb reicht [KI-Übersetzung allein nicht aus](/blog/ai-translation-is-not-enough-context-aware-localisation).
+Deshalb reicht eine reine [KI-Übersetzung nicht aus](/blog/ai-translation-is-not-enough-context-aware-localisation).
 
 Die nächste Phase der Lokalisierung wird nicht davon bestimmt, wer am schnellsten übersetzen kann. Sie wird davon bestimmt, wer mit dem richtigen Kontext die besten Entscheidungen treffen kann.
 
 Das erfordert eine neue Ebene der Übersetzungsintelligenz.
 
-[Übersetzungsintelligenz](/blog/what-is-translation-intelligence) vereint die Informationen, die erforderlich sind, um hochwertige Lokalisierungsentscheidungen zu treffen: Produktkontext, Screenshots, Quellhistorie, Glossarregeln, Markenstimme, UI-Einschränkungen, Kundenerwartungen, Marktbesonderheiten, Freigabeprozesse und vorheriges Feedback von Prüfern.
+[Übersetzungsintelligenz](/blog/what-is-translation-intelligence) vereint die Informationen, die für hochwertige Lokalisierungsentscheidungen erforderlich sind: Produktkontext, Screenshots, Quelltextverlauf, Glossarregeln, Markenstimme, UI-Einschränkungen, Kundenerwartungen, Marktbesonderheiten, Freigabeprozesse und früheres Feedback von Reviewern.
 
-Anstatt von Übersetzern zu verlangen, Kontext manuell zusammenzusuchen, sollte das System den Kontext automatisch in den Workflow einbringen.
+Anstatt Übersetzer:innen dazu aufzufordern, den Kontext manuell zusammenzutragen, sollte das System den Kontext automatisch in den Workflow integrieren.
 
-Anstatt jedes Projekt als neuen Ausgangspunkt zu behandeln, sollte das System aus früheren Entscheidungen lernen.
+Anstatt jedes Projekt als Neuanfang zu behandeln, sollte das System aus früheren Entscheidungen lernen.
 
-Statt KI als generische Übersetzungsmaschine zu verwenden, sollten Teams KI als kontextbewussten Assistenten nutzen können, der bessere Urteile, schnellere Prüfungen und konsistentere Ergebnisse unterstützt.
+Anstatt KI als allgemeine Übersetzungsmaschine zu verwenden, sollten Teams KI als kontextsensiblen Assistenten nutzen können, der fundiertere Entscheidungen, schnellere Überprüfungen und konsistentere Ergebnisse unterstützt.
 
 ## Hyperlokalisierung als Betriebsmodell
 
-Hyperlokalisierung wird oft missverstanden als etwas, bei dem jeder Markt völlig anders gemacht wird. Das ist nicht das Ziel.
+Hyperlokalisierung wird oft so missverstanden, als müsste jeder Markt völlig anders gestaltet werden. Das ist nicht das Ziel.
 
-Das Ziel ist es zu verstehen, was weltweit konsistent bleiben sollte und was lokal angepasst werden sollte.
+Ziel ist zu verstehen, was global einheitlich bleiben und was lokal angepasst werden sollte.
 
-Eine starke globale Marke braucht sowohl Disziplin als auch Flexibilität. Produktnamen, rechtliche Aussagen, die Kernpositionierung und Markenprinzipien müssen oft über Märkte hinweg konsistent bleiben. Gleichzeitig können Tonfall, Beispiele, Handlungsaufforderungen, Formalitätsgrade, kulturelle Bezüge, Zahlungssprache und Support-Erwartungen je nach Region variieren.
+Eine starke globale Marke braucht sowohl Disziplin als auch Flexibilität. Produktnamen, rechtliche Aussagen, die zentrale Positionierung und Markenprinzipien müssen oft marktübergreifend einheitlich sein. Gleichzeitig müssen Tonalität, Beispiele, Handlungsaufforderungen, Formalitätsgrad, kulturelle Bezüge, Formulierungen rund ums Bezahlen und Erwartungen an den Support je nach Region variieren.
 
-Die besten Lokalisierungssysteme helfen Teams, dieses Gleichgewicht zu managen.
+Die besten Lokalisierungssysteme helfen Teams dabei, diese Balance zu wahren.
 
-Sie verschieben Wörter nicht einfach von einer Sprache in eine andere. Sie helfen Teams zu entscheiden, wie sich eine Botschaft im Kontext verhalten sollte. Sie bewahren die Absicht des Quellinhalts und passen ihn gleichzeitig an die Erwartungen des lokalen Kunden an.
+Sie übertragen nicht einfach Wörter von einer Sprache in eine andere. Sie helfen Teams dabei, zu entscheiden, wie eine Nachricht im jeweiligen Kontext wirken soll. Sie bewahren die Absicht des Ausgangsinhalts und passen ihn gleichzeitig an die Erwartungen der lokalen Kundschaft an.
 
-Deshalb sollte Hyperlokalisierung als Betriebsmodell und nicht nur als Übersetzungstechnik angesehen werden.
+Das ist der Grund, warum Hyperlokalisierung als Betriebsmodell und nicht nur als Übersetzungstechnik betrachtet werden sollte.
 
-Es verbindet Inhalte, Produkt, Design, Engineering, Marketing und regionales Wissen in einem gemeinsamen Workflow. Es gibt Teams einen klareren Überblick darüber, warum eine Übersetzungsentscheidung getroffen wurde, wer sie genehmigt hat, welcher Kontext sie beeinflusst hat und wie diese Entscheidung zukünftige Arbeit beeinflussen sollte.
+Es verbindet Content, Produkt, Design, Engineering, Marketing und regionales Wissen in einem gemeinsamen Workflow. Es verschafft Teams einen klareren Überblick darüber, warum eine Übersetzungsentscheidung getroffen wurde, wer sie genehmigt hat, welcher Kontext dabei berücksichtigt wurde und wie diese Entscheidung die zukünftige Arbeit beeinflussen sollte.
 
-Wenn sie gut umgesetzt wird, verbessert Hyperlokalisierung mehr als nur die Übersetzungsqualität. Sie verbessert das Produkterlebnis, das Markenvertrauen, die Conversion, den Kundensupport und die Geschwindigkeit, mit der Unternehmen in neue Märkte eintreten und dort wachsen können.
+Wenn sie gut umgesetzt wird, verbessert Hyperlokalisierung mehr als nur die Übersetzungsqualität. Sie verbessert das Produkterlebnis, das Vertrauen in die Marke, die Konversionsrate, den Kundensupport und die Geschwindigkeit, mit der Unternehmen in neue Märkte eintreten und dort wachsen können.
 
 ## Die Mission von Hyperlocalise
 
-Hyperlocalise existiert, um Unternehmen dabei zu helfen, mit globalen Kunden so zu kommunizieren, als würden sie sie wirklich verstehen.
+Hyperlocalise hilft Unternehmen dabei, mit Kunden weltweit zu kommunizieren, als würden sie sie wirklich verstehen.
 
-Unsere Mission ist es, Lokalisierung intelligenter, kontextbezogener und stärker mit der Arbeitsweise moderner Teams zu verbinden.
+Unsere Mission ist es, Lokalisierung intelligenter, kontextbezogener und stärker auf die Arbeitsweise moderner Teams abgestimmt zu gestalten.
 
-Wir sind überzeugt, dass die Zukunft der Lokalisierung keine Entscheidung zwischen menschlicher Expertise und KI-Automatisierung ist. Die besten Ergebnisse werden daraus entstehen, beides zu kombinieren. KI sollte repetitive Arbeit reduzieren, relevanten Kontext hervorheben, bessere Optionen vorschlagen und Teams helfen, schneller zu arbeiten. Menschliche Expertinnen und Experten sollten sich weiterhin auf Urteilsvermögen, Nuancen, Qualität und Marktrelevanz konzentrieren.
+Wir sind überzeugt, dass die Zukunft der Lokalisierung keine Entscheidung zwischen menschlicher Expertise und KI-Automatisierung erfordert. Die besten Ergebnisse entstehen, wenn beides kombiniert wird. KI sollte repetitive Arbeit reduzieren, relevanten Kontext bereitstellen, bessere Optionen vorschlagen und Teams dabei helfen, schneller zu arbeiten. Menschliche Fachkräfte sollten sich weiterhin auf Urteilsvermögen, Nuancen, Qualität und Marktrelevanz konzentrieren.
 
 Dies ist besonders wichtig für Teams, die komplexe mehrsprachige Produkte verwalten.
 
-Lokalisierungsmanager sollten nicht gezwungen sein, Produktkontext über voneinander getrennte Tools hinweg zusammenzusuchen. Übersetzer sollten nicht mit isolierten Strings arbeiten müssen. Prüfer sollten nicht in jedem Projekt dasselbe Feedback wiederholen müssen. Produkt- und Marketingteams sollten beim globalen Launch nicht zwischen Geschwindigkeit und Qualität Kompromisse eingehen müssen.
+Lokalisierungsmanager sollten sich den Produktkontext nicht mühsam aus verschiedenen, voneinander getrennten Tools zusammensuchen müssen. Übersetzer sollten nicht mit isolierten Textbausteinen arbeiten müssen. Reviewer sollten nicht in jedem Projekt dasselbe Feedback wiederholen müssen. Produkt- und Marketingteams sollten beim weltweiten Launch keine Kompromisse zwischen Geschwindigkeit und Qualität eingehen müssen.
 
-Hyperlocalise entwickelt sich für eine Zukunft, in der Lokalisierungs-Workflows standardmäßig kontextbewusst sind.
+Hyperlocalise gestaltet eine Zukunft, in der Lokalisierungsabläufe standardmäßig kontextbezogen sind.
 
 Das bedeutet, dass das Übersetzungserlebnis das Produkt verstehen sollte. Es sollte die Marke verstehen. Es sollte den Markt verstehen. Es sollte frühere Entscheidungen verstehen. Und es sollte sich verbessern, während das Team weiterarbeitet.
 
-Unser [CAT-Tool der nächsten Generation](/product/next-gen-cat-tool) bringt Produktkontext, Glossarregeln, Screenshots und Reviewer-Feedback direkt in das Translation-Erlebnis selbst — so dass Hyperlokalisierungsentscheidungen dort getroffen werden, wo die Arbeit tatsächlich erledigt wird.
+Unser [CAT-Tool der nächsten Generation](/product/next-gen-cat-tool) bringt Produktkontext, Glossarregeln, Screenshots und Feedback von Prüfern direkt in den Übersetzungsprozess – sodass Entscheidungen zur Hyperlokalisierung dort getroffen werden, wo die Arbeit tatsächlich stattfindet.
 
-## Unsere Vision: selbstentwickelnde Lokalisierungsintelligenz
+## Unsere Vision: sich selbst weiterentwickelnde Lokalisierungsintelligenz
 
-Die langfristige Vision von Hyperlocalise ist es, eine lebendige Intelligenzschicht für die globale Kommunikation zu schaffen.
+Die langfristige Vision von Hyperlocalise ist es, eine lebendige Intelligenzebene für die globale Kommunikation zu schaffen.
 
-Jede genehmigte Übersetzung, jede Prüferbearbeitung, jedes Produktupdate, jede Glossarregel, jeder Screenshot, jede Support-Erkenntnis und jede Markenentscheidung enthält wertvolles Wissen. Heute geht ein großer Teil dieses Wissens verloren, nachdem ein Projekt abgeschlossen ist. Es bleibt in Kommentaren, Tickets, Tabellen oder im Gedächtnis einzelner Personen gefangen.
+Jede freigegebene Übersetzung, jede Überarbeitung durch Reviewer, jedes Produktupdate, jede Glossarregel, jeder Screenshot, jede Erkenntnis aus dem Support und jede Markenentscheidung enthält wertvolles Wissen. Heute geht ein Großteil dieses Wissens verloren, sobald ein Projekt abgeschlossen ist. Es bleibt in Kommentaren, Tickets, Tabellen oder im Gedächtnis einzelner Personen gefangen.
 
-Wir sind der Überzeugung, dass Wissen wiederverwendbar werden sollte.
+Wir glauben, dass Wissen wiederverwendbar werden sollte.
 
-Ein Lokalisierungssystem sollte aus der Art und Weise lernen, wie ein Unternehmen kommuniziert. Es sollte sich merken, wie Begriffe produktübergreifend verwendet werden. Es sollte verstehen, wie Prüfer Entscheidungen treffen. Es sollte Muster im Marktfeedback erkennen. Es sollte Teams dabei helfen, die richtigen Regeln und den richtigen Kontext anzuwenden, ohne jedes Mal denselben manuellen Aufwand zu erfordern.
+Ein Lokalisierungssystem sollte lernen, wie ein Unternehmen kommuniziert. Es sollte sich merken, wie Begriffe produktübergreifend verwendet werden. Es sollte verstehen, wie Reviewer Entscheidungen treffen. Es sollte Muster im Feedback aus den Märkten erkennen. Es sollte Teams dabei helfen, die richtigen Regeln und den passenden Kontext anzuwenden, ohne jedes Mal dieselbe manuelle Einrichtung zu erfordern.
 
-Das ist gemeint mit [selbstentwickelnder Lokalisierungsintelligenz](/product/self-evolving-knowledge).
+Das meinen wir mit [sich selbst weiterentwickelnder Lokalisierungsintelligenz](/product/guidelines).
 
-Das System sollte mit jedem Projekt nützlicher werden. Es sollte wiederholte Fragen reduzieren, die Konsistenz verbessern und Teams im Laufe der Zeit dabei helfen, bessere Entscheidungen zu treffen. Je mehr ein Unternehmen lokalisiert, desto stärker sollte seine Lokalisierungsintelligenz werden.
+Mit jedem Projekt sollte das System nützlicher werden. Es sollte wiederholte Fragen reduzieren, die Konsistenz verbessern und Teams dabei helfen, im Laufe der Zeit bessere Entscheidungen zu treffen. Je mehr ein Unternehmen lokalisiert, desto ausgeprägter sollte seine Lokalisierungskompetenz werden.
 
-[Agenten und Automatisierung](/product/agents-automation) helfen Teams dabei, Kontext zu sammeln, Arbeit zuzuweisen und erlernte Entscheidungen über Repositories, CMS-Plattformen und Design-Tools hinweg anzuwenden — damit Hyperlokalisierung mit dem Tempo moderner Produktentwicklung mitwächst.
+[Agenten und Automatisierung](/product/agents-automation) helfen Teams, Kontext zu sammeln, Arbeit weiterzuleiten und erlernte Entscheidungen über Repositories, CMS-Plattformen und Designtools hinweg anzuwenden – damit Hyperlokalisierung mit dem Tempo der modernen Produktentwicklung skalieren kann.
 
 ## Warum das wichtig ist
 
-Kunden können erkennen, wenn ein Unternehmen Inhalte einfach nur übersetzt hat.
+Kunden merken, wenn ein Unternehmen Inhalte einfach nur übersetzt hat.
 
-Sie können auch erkennen, wenn sich ein Unternehmen die Mühe gemacht hat, sie zu verstehen.
+Sie merken auch, wenn sich ein Unternehmen die Mühe gemacht hat, sie zu verstehen.
 
-Dieser Unterschied zählt. Er beeinflusst, ob sich ein Produkt intuitiv anfühlt. Er beeinflusst, ob sich eine Kampagne relevant anfühlt. Er beeinflusst, ob sich Support-Inhalte hilfreich anfühlen. Er beeinflusst, ob Kund:innen der Marke genug vertrauen, um sie zu nutzen, zu kaufen und ihr treu zu bleiben.
+Dieser Unterschied ist wichtig. Er beeinflusst, ob sich ein Produkt intuitiv anfühlt. Er beeinflusst, ob eine Kampagne relevant wirkt. Er beeinflusst, ob Support-Inhalte hilfreich sind. Er beeinflusst, ob Kundinnen und Kunden der Marke genug vertrauen, um das Produkt zu nutzen, zu kaufen und der Marke treu zu bleiben.
 
-Für globale Unternehmen ist Lokalisierung keine reine Back-Office-Funktion mehr. Sie ist Teil des Kundenerlebnisses.
+Für globale Unternehmen ist Lokalisierung keine Backoffice-Funktion mehr. Sie ist Teil des Kundenerlebnisses.
 
-Die Unternehmen, die international erfolgreich sein werden, sind nicht diejenigen, die die meisten Wörter zu den niedrigsten Kosten übersetzen. Es werden diejenigen sein, die in jedem Markt, den sie bedienen, mit Klarheit, Relevanz und Respekt kommunizieren.
+Die Unternehmen, die international erfolgreich sind, werden nicht diejenigen sein, die die meisten Wörter zu den niedrigsten Kosten übersetzen. Es werden diejenigen sein, die in jedem Markt, in dem sie tätig sind, klar, relevant und respektvoll kommunizieren.
 
 Das ist das Versprechen der Hyperlokalisierung.
 
-Nicht als nachträglicher Gedanke.
+Übersetzung nicht als nachträglicher Gedanke.
 
-Nicht KI als Abkürzung.
+KI nicht als Abkürzung.
 
-Nicht als lokalisierung als ein losgelöster Workflow.
+Keine Lokalisierung als isolierter Arbeitsablauf.
 
-Aber eine intelligentere Art für globale Teams, mehrsprachige Erlebnisse mit dem nötigen Kontext von Anfang an zu erstellen, anzupassen, zu überprüfen und zu verbessern.
+Aber eine intelligentere Möglichkeit für globale Teams, mehrsprachige Erlebnisse zu erstellen, anzupassen, zu überprüfen und zu verbessern – mit dem Kontext, den sie von Anfang an benötigen.
 
-Das ist die Zukunft, die Hyperlocalise aufbaut.
+Das ist die Zukunft, die Hyperlocalise gestaltet.
 
-[Explore translation intelligence](/blog/what-is-translation-intelligence), sehen Sie, wie [kontextbewusste Lokalisierung](/blog/ai-translation-is-not-enough-context-aware-localisation) in der Praxis funktioniert, oder [entdecken Sie unser CAT-Tool der nächsten Generation](/product/next-gen-cat-tool), um Hyperlokalisierung in Ihren Workflow zu bringen.
+[Entdecken Sie Übersetzungsintelligenz](/blog/what-is-translation-intelligence), erfahren Sie, wie [kontextbewusste Lokalisierung](/blog/ai-translation-is-not-enough-context-aware-localisation) in der Praxis funktioniert, oder [entdecken Sie unser CAT-Tool der nächsten Generation](/product/next-gen-cat-tool), um Hyperlokalisierung in Ihren Workflow zu integrieren.

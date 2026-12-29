@@ -22,7 +22,6 @@ import {
   type IssueSheetTemplateConfigBody,
   type IssueSheetUpdateIssueBody,
 } from "@/api/routes/project/issue-sheet.schema";
-import type { IssueSheetImportBody } from "@/api/routes/project/issue-sheet.schema";
 import { PRODUCT_USAGE_ANALYTICS_EVENTS } from "@/lib/analytics/events";
 import { serverAnalytics } from "@/lib/analytics/server";
 import { db, schema, type DatabaseClient } from "@/lib/database/client";
@@ -32,6 +31,7 @@ import { allocateNextIssueIdentifier } from "@/lib/projects/issue-identifier/all
 import { isLegacyIssueUuid } from "@/lib/projects/issue-identifier/project-issue-identifier";
 
 import { isErr } from "@/lib/primitives/result/results";
+import { recordQueryChanges, recordQueryReset } from "@/lib/sync/query-changes";
 
 function issueIdOrIdentifierMatch(issueId: string) {
   return isLegacyIssueUuid(issueId)
@@ -50,10 +50,6 @@ import {
   mapIssueSheetCommentRow,
   type IssueSheetComment,
 } from "./issue-sheet-comment-service";
-import {
-  runIssueSheetCsvImport,
-  type IssueSheetImportResult,
-} from "./issue-sheet-csv-import-runner";
 import {
   buildIssueListFilterConditions,
   buildIssueListOrderBy,
@@ -78,8 +74,8 @@ export {
   ISSUE_SHEET_PROTECTED_COLUMN_KEYS,
 };
 
-export const ISSUE_SHEET_ACTIVITY_ASSIGNEE_CHANGED = "assignee_changed" as const;
-export const ISSUE_SHEET_ACTIVITY_ISSUE_CREATED = "issue_created" as const;
+const ISSUE_SHEET_ACTIVITY_ASSIGNEE_CHANGED = "assignee_changed" as const;
+const ISSUE_SHEET_ACTIVITY_ISSUE_CREATED = "issue_created" as const;
 export const ISSUE_SHEET_ACTIVITY_STATUS_CHANGED = "status_changed" as const;
 export const ISSUE_SHEET_ACTIVITY_ISSUE_TYPE_CHANGED = "issue_type_changed" as const;
 export const ISSUE_SHEET_ACTIVITY_PRIORITY_CHANGED = "priority_changed" as const;
@@ -163,12 +159,12 @@ const FEED_CURSOR_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 
 function parseFeedCursor(
   cursor: string,
-): { createdAt: string; sortRank: number; id: string } | null {
+): { createdAt: string; sortRank: number; id: string; issueId?: string } | null {
   const parts = cursor.split("|");
-  if (parts.length !== 3) {
+  if (parts.length !== 3 && parts.length !== 4) {
     return null;
   }
-  const [createdAt, sortRankRaw, id] = parts;
+  const [createdAt, sortRankRaw, id, issueId] = parts;
   if (!createdAt || Number.isNaN(Date.parse(createdAt))) {
     return null;
   }
@@ -178,11 +174,20 @@ function parseFeedCursor(
   if (!id || !FEED_CURSOR_UUID_PATTERN.test(id)) {
     return null;
   }
-  return { createdAt, sortRank: Number(sortRankRaw), id };
+  if (issueId !== undefined && !FEED_CURSOR_UUID_PATTERN.test(issueId)) {
+    return null;
+  }
+  return { createdAt, sortRank: Number(sortRankRaw), id, issueId };
 }
 
-function encodeFeedCursor(input: { createdAt: string; sortRank: number; id: string }) {
-  return `${input.createdAt}|${input.sortRank}|${input.id}`;
+function encodeFeedCursor(input: {
+  createdAt: string;
+  sortRank: number;
+  id: string;
+  issueId?: string;
+}) {
+  const cursor = `${input.createdAt}|${input.sortRank}|${input.id}`;
+  return input.issueId ? `${cursor}|${input.issueId}` : cursor;
 }
 
 type ActivityRow = {
@@ -674,9 +679,15 @@ export class IssueSheetService {
       throw new Error("issue_sheet_column_not_deletable");
     }
 
-    await this.database
-      .delete(schema.issueSheetColumns)
-      .where(eq(schema.issueSheetColumns.id, existing.id));
+    await this.database.transaction(async (tx) => {
+      await tx.delete(schema.issueSheetColumns).where(eq(schema.issueSheetColumns.id, existing.id));
+      // Every query loses its value in the column.
+      await recordQueryReset(tx, {
+        organizationId: input.organizationId,
+        projectId: input.projectId,
+        actor: { actorKind: "system" },
+      });
+    });
 
     return { deleted: true };
   }
@@ -697,7 +708,7 @@ export class IssueSheetService {
         query: input.query,
       }),
       this.countIssueRows(conditions, input.query),
-      this.loadSummary(input),
+      this.loadSummary(conditions, input.query),
     ]);
     const issueIds = rows.map((row) => row.id);
     const valuesByIssueId = await this.loadValuesByIssueId({
@@ -825,6 +836,7 @@ export class IssueSheetService {
     role: OrganizationMembershipRole;
     limit?: number;
     cursor?: string;
+    mode?: "all" | "comments";
   }): Promise<IssueSheetFeedResult> {
     const [issue] = await this.database
       .select({ id: schema.issueSheetIssues.id })
@@ -848,66 +860,93 @@ export class IssueSheetService {
       throw new Error("invalid_issue_sheet_feed_cursor");
     }
 
+    const commentsOnly = input.mode === "comments";
+
+    if (parsedCursor?.issueId && parsedCursor.issueId !== issue.id) {
+      throw new Error("invalid_issue_sheet_feed_cursor");
+    }
+
+    if (
+      parsedCursor &&
+      commentsOnly &&
+      (parsedCursor.sortRank !== 1 || parsedCursor.issueId === undefined)
+    ) {
+      throw new Error("invalid_issue_sheet_feed_cursor");
+    }
+
+    const kindFilter = commentsOnly ? sql`and feed.kind = 'comment_thread'` : sql``;
+
     const cursorFilter = parsedCursor
       ? sql`and (feed.created_at, feed.sort_rank, feed.id) > (${parsedCursor.createdAt}::timestamptz, ${parsedCursor.sortRank}, ${parsedCursor.id}::uuid)`
       : sql``;
 
+    const activityCount = commentsOnly
+      ? sql`0`
+      : sql`
+      (
+        select count(*)::int
+        from ${schema.issueSheetActivities}
+        where ${schema.issueSheetActivities.organizationId} = ${input.organizationId}
+          and ${schema.issueSheetActivities.projectId} = ${input.projectId}
+          and ${schema.issueSheetActivities.issueId} = ${issue.id}
+      )
+    `;
+
+    const totalQuery = sql`
+  select (
+    ${activityCount}
+    +
+    (
+      select count(*)::int
+      from ${schema.issueSheetComments}
+      where ${schema.issueSheetComments.organizationId} = ${input.organizationId}
+        and ${schema.issueSheetComments.projectId} = ${input.projectId}
+        and ${schema.issueSheetComments.issueId} = ${issue.id}
+        and ${schema.issueSheetComments.depth} = 0
+    )
+  ) as total
+`;
+
     const [totalRow, feedResult] = await Promise.all([
+      this.database.execute(totalQuery),
       this.database.execute(sql`
-        select (
-          (
-            select count(*)::int
-            from ${schema.issueSheetActivities}
-            where ${schema.issueSheetActivities.organizationId} = ${input.organizationId}
-              and ${schema.issueSheetActivities.projectId} = ${input.projectId}
-              and ${schema.issueSheetActivities.issueId} = ${issue.id}
-          )
-          +
-          (
-            select count(*)::int
-            from ${schema.issueSheetComments}
-            where ${schema.issueSheetComments.organizationId} = ${input.organizationId}
-              and ${schema.issueSheetComments.projectId} = ${input.projectId}
-              and ${schema.issueSheetComments.issueId} = ${issue.id}
-              and ${schema.issueSheetComments.depth} = 0
-          )
-        ) as total
-      `),
-      this.database.execute(sql`
-        select feed.id, feed.kind, feed.created_at, feed.created_at_cursor, feed.sort_rank
-        from (
-          select
-            ${schema.issueSheetActivities.id} as id,
-            'activity'::text as kind,
-            ${schema.issueSheetActivities.createdAt} as created_at,
-            ${schema.issueSheetActivities.createdAt}::text as created_at_cursor,
-            case
-              when ${schema.issueSheetActivities.type} = ${ISSUE_SHEET_ACTIVITY_ISSUE_CREATED}
-              then 0
-              else 1
-            end as sort_rank
-          from ${schema.issueSheetActivities}
-          where ${schema.issueSheetActivities.organizationId} = ${input.organizationId}
-            and ${schema.issueSheetActivities.projectId} = ${input.projectId}
-            and ${schema.issueSheetActivities.issueId} = ${issue.id}
-          union all
-          select
-            ${schema.issueSheetComments.id} as id,
-            'comment_thread'::text as kind,
-            ${schema.issueSheetComments.createdAt} as created_at,
-            ${schema.issueSheetComments.createdAt}::text as created_at_cursor,
-            1 as sort_rank
-          from ${schema.issueSheetComments}
-          where ${schema.issueSheetComments.organizationId} = ${input.organizationId}
-            and ${schema.issueSheetComments.projectId} = ${input.projectId}
-            and ${schema.issueSheetComments.issueId} = ${issue.id}
-            and ${schema.issueSheetComments.depth} = 0
-        ) as feed
-        where true
-        ${cursorFilter}
-        order by feed.created_at asc, feed.sort_rank asc, feed.id asc
-        limit ${limit + 1}
-      `),
+    select feed.id, feed.kind, feed.created_at, feed.created_at_cursor, feed.sort_rank
+    from (
+      select
+        ${schema.issueSheetActivities.id} as id,
+        'activity'::text as kind,
+        ${schema.issueSheetActivities.createdAt} as created_at,
+        ${schema.issueSheetActivities.createdAt}::text as created_at_cursor,
+        case
+          when ${schema.issueSheetActivities.type} = ${ISSUE_SHEET_ACTIVITY_ISSUE_CREATED}
+          then 0
+          else 1
+        end as sort_rank
+      from ${schema.issueSheetActivities}
+      where ${schema.issueSheetActivities.organizationId} = ${input.organizationId}
+        and ${schema.issueSheetActivities.projectId} = ${input.projectId}
+        and ${schema.issueSheetActivities.issueId} = ${issue.id}
+
+      union all
+
+      select
+        ${schema.issueSheetComments.id} as id,
+        'comment_thread'::text as kind,
+        ${schema.issueSheetComments.createdAt} as created_at,
+        ${schema.issueSheetComments.createdAt}::text as created_at_cursor,
+        1 as sort_rank
+      from ${schema.issueSheetComments}
+      where ${schema.issueSheetComments.organizationId} = ${input.organizationId}
+        and ${schema.issueSheetComments.projectId} = ${input.projectId}
+        and ${schema.issueSheetComments.issueId} = ${issue.id}
+        and ${schema.issueSheetComments.depth} = 0
+    ) as feed
+    where true
+    ${kindFilter}
+    ${cursorFilter}
+    order by feed.created_at asc, feed.sort_rank asc, feed.id asc
+    limit ${limit + 1}
+  `),
     ]);
 
     const total = Number(rowsFromExecute<{ total?: number }>(totalRow)[0]?.total ?? 0);
@@ -1017,6 +1056,7 @@ export class IssueSheetService {
         createdAt: String(last.created_at_cursor),
         sortRank: Number(last.sort_rank),
         id: String(last.id),
+        ...(commentsOnly ? { issueId: issue.id } : {}),
       });
     }
 
@@ -1396,6 +1436,14 @@ export class IssueSheetService {
         }
       }
 
+      await recordQueryChanges(tx, {
+        organizationId: input.organizationId,
+        projectId: input.projectId,
+        actor: { actorKind: "user", actorUserId: input.actorUserId },
+        kind: "query",
+        ids: [issue.id],
+      });
+
       return issue;
     });
 
@@ -1441,7 +1489,13 @@ export class IssueSheetService {
     issueId: string;
     actorUserId: string;
     body: IssueSheetUpdateIssueBody;
+    priority?: "P0" | "P1" | "P2";
     returnOutcome?: boolean;
+    /**
+     * Whether the caller may change issues in a language. It is checked against the locked row and
+     * the language the issue moves to, and a refusal throws `issue_locale_forbidden`.
+     */
+    allowsLocale?: (locale: string | null) => boolean;
   }): Promise<IssueSheetIssue | IssueSheetUpdateIssueOutcome | null> {
     const nextStatus = input.body.status;
     const resolvedAt =
@@ -1475,12 +1529,29 @@ export class IssueSheetService {
       });
     }
 
+    if (input.priority !== undefined) {
+      await this.ensureStarterColumns({
+        organizationId: input.organizationId,
+        projectId: input.projectId,
+        actorUserId: input.actorUserId,
+      });
+    }
+
     const found = await this.database.transaction(async (tx) => {
       const [current] = await tx
         .select({
           id: schema.issueSheetIssues.id,
+          title: schema.issueSheetIssues.title,
+          description: schema.issueSheetIssues.description,
           status: schema.issueSheetIssues.status,
           issueType: schema.issueSheetIssues.issueType,
+          targetLocale: schema.issueSheetIssues.targetLocale,
+          sourcePath: schema.issueSheetIssues.sourcePath,
+          segmentId: schema.issueSheetIssues.segmentId,
+          translationKeyId: schema.issueSheetIssues.translationKeyId,
+          linkKind: schema.issueSheetIssues.linkKind,
+          linkLabel: schema.issueSheetIssues.linkLabel,
+          linkUrl: schema.issueSheetIssues.linkUrl,
           assigneeUserId: schema.issueSheetIssues.assigneeUserId,
         })
         .from(schema.issueSheetIssues)
@@ -1496,6 +1567,15 @@ export class IssueSheetService {
 
       if (!current) {
         return null;
+      }
+
+      if (
+        input.allowsLocale &&
+        (!input.allowsLocale(current.targetLocale) ||
+          (Object.hasOwn(input.body, "targetLocale") &&
+            !input.allowsLocale(input.body.targetLocale ?? null)))
+      ) {
+        throw new Error("issue_locale_forbidden");
       }
 
       const nextAssigneeUserId = assigneeChanging
@@ -1514,32 +1594,56 @@ export class IssueSheetService {
       const assigneeActuallyChanged =
         assigneeChanging && current.assigneeUserId !== nextAssigneeUserId;
 
-      await tx
-        .update(schema.issueSheetIssues)
-        .set({
-          title: input.body.title,
-          description: input.body.description,
-          issueType: input.body.issueType,
-          status: input.body.status,
-          targetLocale: input.body.targetLocale,
-          sourcePath: input.body.sourcePath,
-          segmentId: input.body.segmentId,
-          ...(translationKeyChanging
-            ? { translationKeyId: input.body.translationKeyId ?? null }
-            : {}),
-          linkKind: input.body.linkKind,
-          linkLabel: input.body.linkLabel,
-          linkUrl: input.body.linkUrl,
-          ...(assigneeChanging ? { assigneeUserId: nextAssigneeUserId } : {}),
-          ...(resolvedAt !== undefined ? { resolvedAt } : {}),
-        })
-        .where(
-          and(
-            eq(schema.issueSheetIssues.organizationId, input.organizationId),
-            eq(schema.issueSheetIssues.projectId, input.projectId),
-            issueIdOrIdentifierMatch(input.issueId),
-          ),
-        );
+      const coreActuallyChanged =
+        (Object.hasOwn(input.body, "title") && input.body.title !== current.title) ||
+        (Object.hasOwn(input.body, "description") &&
+          input.body.description !== current.description) ||
+        statusChanging ||
+        issueTypeChanging ||
+        (Object.hasOwn(input.body, "targetLocale") &&
+          (input.body.targetLocale ?? null) !== current.targetLocale) ||
+        (Object.hasOwn(input.body, "sourcePath") &&
+          (input.body.sourcePath ?? null) !== current.sourcePath) ||
+        (Object.hasOwn(input.body, "segmentId") &&
+          (input.body.segmentId ?? null) !== current.segmentId) ||
+        (translationKeyChanging &&
+          (input.body.translationKeyId ?? null) !== current.translationKeyId) ||
+        (Object.hasOwn(input.body, "linkKind") &&
+          (input.body.linkKind ?? null) !== current.linkKind) ||
+        (Object.hasOwn(input.body, "linkLabel") &&
+          (input.body.linkLabel ?? null) !== current.linkLabel) ||
+        (Object.hasOwn(input.body, "linkUrl") &&
+          (input.body.linkUrl ?? null) !== current.linkUrl) ||
+        assigneeActuallyChanged;
+
+      if (coreActuallyChanged) {
+        await tx
+          .update(schema.issueSheetIssues)
+          .set({
+            title: input.body.title,
+            description: input.body.description,
+            issueType: input.body.issueType,
+            status: input.body.status,
+            targetLocale: input.body.targetLocale,
+            sourcePath: input.body.sourcePath,
+            segmentId: input.body.segmentId,
+            ...(translationKeyChanging
+              ? { translationKeyId: input.body.translationKeyId ?? null }
+              : {}),
+            linkKind: input.body.linkKind,
+            linkLabel: input.body.linkLabel,
+            linkUrl: input.body.linkUrl,
+            ...(assigneeChanging ? { assigneeUserId: nextAssigneeUserId } : {}),
+            ...(statusChanging && resolvedAt !== undefined ? { resolvedAt } : {}),
+          })
+          .where(
+            and(
+              eq(schema.issueSheetIssues.organizationId, input.organizationId),
+              eq(schema.issueSheetIssues.projectId, input.projectId),
+              issueIdOrIdentifierMatch(input.issueId),
+            ),
+          );
+      }
 
       if (statusChanging) {
         await this.insertStatusChangedActivity({
@@ -1577,8 +1681,92 @@ export class IssueSheetService {
         });
       }
 
+      let priorityActuallyChanged = false;
+      if (input.priority !== undefined) {
+        const [column] = await tx
+          .select({
+            id: schema.issueSheetColumns.id,
+            key: schema.issueSheetColumns.key,
+            type: schema.issueSheetColumns.type,
+            config: schema.issueSheetColumns.config,
+          })
+          .from(schema.issueSheetColumns)
+          .where(
+            and(
+              eq(schema.issueSheetColumns.organizationId, input.organizationId),
+              eq(schema.issueSheetColumns.projectId, input.projectId),
+              eq(schema.issueSheetColumns.key, "priority"),
+            ),
+          )
+          .limit(1);
+
+        if (!column) {
+          throw new Error("issue_sheet_column_not_found");
+        }
+
+        const [existingValue] = await tx
+          .select({ value: schema.issueSheetRowValues.value })
+          .from(schema.issueSheetRowValues)
+          .where(
+            and(
+              eq(schema.issueSheetRowValues.issueId, current.id),
+              eq(schema.issueSheetRowValues.columnId, column.id),
+            ),
+          )
+          .limit(1);
+
+        const previousPriority =
+          existingValue?.value != null && typeof existingValue.value === "string"
+            ? existingValue.value
+            : null;
+
+        if (previousPriority !== input.priority) {
+          const value = this.normalizeValue(column, input.priority);
+          await tx
+            .insert(schema.issueSheetRowValues)
+            .values({
+              organizationId: input.organizationId,
+              projectId: input.projectId,
+              issueId: current.id,
+              columnId: column.id,
+              value,
+              computedAt: null,
+            })
+            .onConflictDoUpdate({
+              target: [schema.issueSheetRowValues.issueId, schema.issueSheetRowValues.columnId],
+              set: {
+                value,
+                updatedAt: new Date(),
+              },
+            });
+
+          await this.insertPriorityChangedActivity({
+            database: tx,
+            organizationId: input.organizationId,
+            projectId: input.projectId,
+            issueId: current.id,
+            actorUserId: input.actorUserId,
+            previousPriority,
+            nextPriority: input.priority,
+          });
+          priorityActuallyChanged = true;
+        }
+      }
+
+      if (coreActuallyChanged || priorityActuallyChanged) {
+        await recordQueryChanges(tx, {
+          organizationId: input.organizationId,
+          projectId: input.projectId,
+          actor: { actorKind: "user", actorUserId: input.actorUserId },
+          kind: "query",
+          ids: [current.id],
+        });
+      }
+
       return {
         issueId: current.id,
+        coreActuallyChanged,
+        priorityActuallyChanged,
         statusChanging,
         issueTypeChanging,
         previousStatus: current.status,
@@ -1634,24 +1822,14 @@ export class IssueSheetService {
     }
 
     if (input.returnOutcome) {
-      const changed =
-        found.assigneeActuallyChanged || found.statusChanging || found.issueTypeChanging;
       return {
-        outcome: changed ? "updated" : "unchanged",
+        outcome:
+          found.coreActuallyChanged || found.priorityActuallyChanged ? "updated" : "unchanged",
         issue,
       };
     }
 
     return issue;
-  }
-
-  async importFromCsv(input: {
-    organizationId: string;
-    projectId: string;
-    actorUserId: string;
-    body: IssueSheetImportBody;
-  }): Promise<IssueSheetImportResult> {
-    return runIssueSheetCsvImport(this, input);
   }
 
   async getIssueForActor(input: {
@@ -1970,6 +2148,13 @@ export class IssueSheetService {
         actorUserId: input.actorUserId,
         previousPriority,
         nextPriority: input.priority,
+      });
+      await recordQueryChanges(tx, {
+        organizationId: input.organizationId,
+        projectId: input.projectId,
+        actor: { actorKind: "user", actorUserId: input.actorUserId },
+        kind: "query",
+        ids: [current.id],
       });
 
       return { outcome: "updated" as const };
@@ -2341,19 +2526,23 @@ export class IssueSheetService {
     return valuesByIssueId;
   }
 
-  private async loadSummary(input: { organizationId: string; projectId: string }) {
-    const rows = await this.database
+  private async loadSummary(conditions: SQL[], query: IssueSheetQuery) {
+    let summaryQuery = this.database
       .select({
         status: schema.issueSheetIssues.status,
         count: sql<number>`count(*)`.mapWith(Number),
       })
       .from(schema.issueSheetIssues)
-      .where(
-        and(
-          eq(schema.issueSheetIssues.organizationId, input.organizationId),
-          eq(schema.issueSheetIssues.projectId, input.projectId),
-        ),
-      )
+      .$dynamic();
+
+    if (issueListNeedsCountPriorityJoin(query)) {
+      summaryQuery = summaryQuery
+        .leftJoin(priorityColumns, priorityColumnJoin)
+        .leftJoin(priorityValues, priorityValueJoin);
+    }
+
+    const rows = await summaryQuery
+      .where(and(...conditions))
       .groupBy(schema.issueSheetIssues.status);
 
     const counts = new Map(rows.map((row) => [row.status, row.count]));
@@ -2401,6 +2590,29 @@ export class IssueSheetService {
     }
 
     return value;
+  }
+
+  async listLinkedIssueIdentifiers(input: {
+    organizationId: string;
+    projectId: string;
+    translationKeyId: string;
+    targetLocale: string;
+  }) {
+    return this.database
+      .select({
+        id: schema.issueSheetIssues.id,
+        identifier: schema.issueSheetIssues.identifier,
+      })
+      .from(schema.issueSheetIssues)
+      .where(
+        and(
+          eq(schema.issueSheetIssues.organizationId, input.organizationId),
+          eq(schema.issueSheetIssues.projectId, input.projectId),
+          eq(schema.issueSheetIssues.translationKeyId, input.translationKeyId),
+          eq(schema.issueSheetIssues.targetLocale, input.targetLocale),
+        ),
+      )
+      .orderBy(schema.issueSheetIssues.createdAt, schema.issueSheetIssues.id);
   }
 }
 

@@ -12,11 +12,11 @@
  */
 import { describe, expect, it } from "vite-plus/test";
 
-import type { ApiJob } from "../../../jobs/_components/jobs-page-view";
+import type { ApiJob } from "../../../jobs/_components/job-row";
 import {
-  buildProjectOverviewTriageItems,
-  formatProjectLocaleRoute,
+  buildProjectOverviewJobItems,
   projectOverviewMeshTone,
+  stripTrailingJobTimestamp,
 } from "./project-overview-view-model";
 
 function job(partial: Partial<ApiJob> & Pick<ApiJob, "id" | "status">): ApiJob {
@@ -51,25 +51,53 @@ function job(partial: Partial<ApiJob> & Pick<ApiJob, "id" | "status">): ApiJob {
   };
 }
 
-describe("buildProjectOverviewTriageItems", () => {
-  it("orders review, failed, missing guidance, then other jobs", () => {
-    const items = buildProjectOverviewTriageItems({
+describe("buildProjectOverviewJobItems", () => {
+  it("orders jobs by most recently updated", () => {
+    const items = buildProjectOverviewJobItems({
       jobs: [
-        job({ id: "running", status: "running" }),
-        job({ id: "failed", status: "failed" }),
-        job({ id: "review", status: "waiting_for_review" }),
+        job({
+          id: "running",
+          status: "running",
+          updatedAt: "2026-07-02T00:00:08.000Z",
+        }),
+        job({
+          id: "failed",
+          status: "failed",
+          updatedAt: "2026-07-02T00:00:10.000Z",
+        }),
+        job({
+          id: "review",
+          status: "waiting_for_review",
+          updatedAt: "2026-07-02T00:00:09.000Z",
+        }),
+        job({
+          id: "succeeded",
+          status: "succeeded",
+          updatedAt: "2026-07-02T00:00:11.000Z",
+        }),
       ],
       isNative: true,
-      hasTranslationGuidance: false,
+      hasTranslationGuidance: true,
       limit: 10,
     });
 
-    expect(items.map((item) => item.kind)).toEqual(["review", "failed", "guidance", "job"]);
+    expect(items.map((item) => item.job?.id)).toEqual(["succeeded", "failed", "review", "running"]);
+  });
+
+  it("appends missing guidance when there is room under the cap", () => {
+    const items = buildProjectOverviewJobItems({
+      jobs: [job({ id: "failed", status: "failed" })],
+      isNative: true,
+      hasTranslationGuidance: false,
+      limit: 5,
+    });
+
+    expect(items.map((item) => item.kind)).toEqual(["failed", "guidance"]);
   });
 
   it("omits guidance when set or when the project is not native", () => {
     expect(
-      buildProjectOverviewTriageItems({
+      buildProjectOverviewJobItems({
         jobs: [],
         isNative: true,
         hasTranslationGuidance: true,
@@ -77,7 +105,7 @@ describe("buildProjectOverviewTriageItems", () => {
     ).toEqual([]);
 
     expect(
-      buildProjectOverviewTriageItems({
+      buildProjectOverviewJobItems({
         jobs: [],
         isNative: false,
         hasTranslationGuidance: false,
@@ -85,80 +113,44 @@ describe("buildProjectOverviewTriageItems", () => {
     ).toEqual([]);
   });
 
-  it("does not include file-based triage items", () => {
-    const items = buildProjectOverviewTriageItems({
-      jobs: [job({ id: "review", status: "waiting_for_review" })],
-      isNative: true,
-      hasTranslationGuidance: true,
-    });
-
-    expect(items.every((item) => item.kind !== ("file" as string))).toBe(true);
-  });
-
-  it("keeps older review jobs ahead of newer in-progress work when capping", () => {
-    const items = buildProjectOverviewTriageItems({
+  it("caps the number of recent jobs shown", () => {
+    const items = buildProjectOverviewJobItems({
       jobs: [
-        job({
-          id: "running-new",
-          status: "running",
-          updatedAt: "2026-07-02T00:00:10.000Z",
-        }),
-        job({
-          id: "queued-new",
-          status: "queued",
-          updatedAt: "2026-07-02T00:00:09.000Z",
-        }),
-        job({
-          id: "running-2",
-          status: "running",
-          updatedAt: "2026-07-02T00:00:08.000Z",
-        }),
-        job({
-          id: "queued-2",
-          status: "queued",
-          updatedAt: "2026-07-02T00:00:07.000Z",
-        }),
-        job({
-          id: "running-3",
-          status: "running",
-          updatedAt: "2026-07-02T00:00:06.000Z",
-        }),
-        job({
-          id: "review-old",
-          status: "waiting_for_review",
-          updatedAt: "2026-07-01T00:00:00.000Z",
-        }),
-        job({
-          id: "failed-old",
-          status: "failed",
-          updatedAt: "2026-07-01T00:00:01.000Z",
-        }),
+        job({ id: "job-1", status: "running", updatedAt: "2026-07-02T00:00:10.000Z" }),
+        job({ id: "job-2", status: "queued", updatedAt: "2026-07-02T00:00:09.000Z" }),
+        job({ id: "job-3", status: "failed", updatedAt: "2026-07-02T00:00:08.000Z" }),
       ],
       isNative: true,
       hasTranslationGuidance: true,
-      limit: 5,
+      limit: 2,
     });
 
-    expect(items.map((item) => item.job?.id)).toEqual([
-      "review-old",
-      "failed-old",
-      "running-new",
-      "queued-new",
-      "running-2",
-    ]);
-  });
-});
-
-describe("formatProjectLocaleRoute", () => {
-  it("formats source and target preview", () => {
-    expect(formatProjectLocaleRoute("en-US", ["fr-FR", "de-DE"])).toBe("en-US → fr-FR, de-DE");
-    expect(formatProjectLocaleRoute(null, [])).toBe("—");
+    expect(items.map((item) => item.job?.id)).toEqual(["job-1", "job-2"]);
   });
 });
 
 describe("projectOverviewMeshTone", () => {
-  it("uses action tone when triage items exist", () => {
+  it("uses action tone when recent jobs exist", () => {
     expect(projectOverviewMeshTone(2)).toBe("action");
     expect(projectOverviewMeshTone(0)).toBe("calm");
+  });
+});
+
+describe("stripTrailingJobTimestamp", () => {
+  it("drops a trailing date and time stamp", () => {
+    expect(stripTrailingJobTimestamp("en-US.json · 2026-11-26 10:41")).toBe("en-US.json");
+  });
+
+  it("drops a trailing date-only stamp", () => {
+    expect(stripTrailingJobTimestamp("guide.md · 2026-11-24")).toBe("guide.md");
+  });
+
+  it("keeps titles without a stamp", () => {
+    expect(stripTrailingJobTimestamp("Translation: en-US.json")).toBe("Translation: en-US.json");
+    expect(stripTrailingJobTimestamp("Review · fr-FR")).toBe("Review · fr-FR");
+  });
+
+  it("keeps the title when it is only a stamp", () => {
+    expect(stripTrailingJobTimestamp("2026-11-24 12:17")).toBe("2026-11-24 12:17");
   });
 });

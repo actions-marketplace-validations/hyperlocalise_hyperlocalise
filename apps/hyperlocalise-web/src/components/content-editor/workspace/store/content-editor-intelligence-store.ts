@@ -10,12 +10,13 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { makeAutoObservable } from "mobx";
+import { compareStructural, makeAutoObservable, observableRef, observableShallow } from "mobx";
 
 import type {
   ContentEditorFormatCheck,
   ContentEditorSegmentIntelligence,
-} from "@/components/content-editor/shared/types";
+} from "@/packages/strings/describing-strings/string-types";
+import { ContentEditorAddToGlossaryStore } from "@/packages/content-editor/using-glossaries/add-to-glossary-store";
 
 export class ContentEditorIntelligenceStore {
   formatChecks: ContentEditorFormatCheck[] = [];
@@ -32,8 +33,24 @@ export class ContentEditorIntelligenceStore {
   isValidating = false;
   formatCheckLoadingSegmentIds = new Set<string>();
 
+  /** What is typed in the form that adds a concept to a glossary. */
+  readonly addToGlossary = new ContentEditorAddToGlossaryStore();
+
   constructor() {
-    makeAutoObservable(this, {}, { autoBind: true });
+    // Server snapshots and check results are replaced whole, never changed in place, so
+    // only the records' keys are observable. That also lets `reconcileRecord` keep an
+    // unchanged entry: a deep record would hold a converted copy, never the same object.
+    makeAutoObservable(
+      this,
+      {
+        formatChecks: observableRef,
+        segmentFormatChecks: observableShallow,
+        fileIntelligence: observableRef,
+        bySegment: observableShallow,
+        addToGlossary: false,
+      },
+      { autoBind: true },
+    );
   }
 
   setFormatCheckLoading(segmentId: string, loading: boolean) {
@@ -41,7 +58,7 @@ export class ContentEditorIntelligenceStore {
       if (this.formatCheckLoadingSegmentIds.has(segmentId)) {
         return;
       }
-      this.formatCheckLoadingSegmentIds = new Set(this.formatCheckLoadingSegmentIds).add(segmentId);
+      this.formatCheckLoadingSegmentIds.add(segmentId);
       return;
     }
 
@@ -49,9 +66,7 @@ export class ContentEditorIntelligenceStore {
       return;
     }
 
-    const next = new Set(this.formatCheckLoadingSegmentIds);
-    next.delete(segmentId);
-    this.formatCheckLoadingSegmentIds = next;
+    this.formatCheckLoadingSegmentIds.delete(segmentId);
   }
 
   clearFormatCheckLoading() {
@@ -61,15 +76,93 @@ export class ContentEditorIntelligenceStore {
     this.formatCheckLoadingSegmentIds = new Set();
   }
 
+  /** Drops everything that belonged to the previous file or locale. */
+  resetForFileScope() {
+    this.formatChecks = [];
+    this.segmentFormatChecks = {};
+    this.bySegment = {};
+    this.isValidating = false;
+    this.isGeneratingAiRecommendation = false;
+    this.isRunningFormatChecks = false;
+    this.isLoadingVisualContext = false;
+  }
+
+  setFileIntelligence(intelligence: ContentEditorSegmentIntelligence) {
+    // Every queue page carries the same file intelligence. Keep the current object
+    // while it is equal, so its readers do not re-render on each page.
+    if (compareStructural(this.fileIntelligence, intelligence)) {
+      return;
+    }
+    this.fileIntelligence = intelligence;
+  }
+
+  replaceSegments(bySegment: Record<string, ContentEditorSegmentIntelligence>) {
+    this.bySegment = bySegment;
+  }
+
+  /**
+   * Makes `bySegment` hold exactly `next`, writing only the entries whose value
+   * changed. Readers of an unchanged row's intelligence do not re-render.
+   */
+  reconcileSegments(next: Record<string, ContentEditorSegmentIntelligence>) {
+    reconcileRecord(this.bySegment, next);
+  }
+
+  /** Checks shown for the selected segment. */
+  setSelectedChecks(checks: ContentEditorFormatCheck[]) {
+    this.formatChecks = checks;
+  }
+
+  replaceSegmentChecks(segmentFormatChecks: Record<string, ContentEditorFormatCheck[]>) {
+    this.segmentFormatChecks = segmentFormatChecks;
+  }
+
+  /** Makes `segmentFormatChecks` hold exactly `next`, writing only what changed. */
+  reconcileSegmentChecks(next: Record<string, ContentEditorFormatCheck[]>) {
+    reconcileRecord(this.segmentFormatChecks, next);
+  }
+
+  revealAgentContexts(segmentIds: Iterable<string>) {
+    for (const segmentId of segmentIds) {
+      this.revealedAgentContextSegmentIds.add(segmentId);
+    }
+  }
+
+  setValidating(validating: boolean) {
+    this.isValidating = validating;
+  }
+
+  setGeneratingAiRecommendation(generating: boolean) {
+    this.isGeneratingAiRecommendation = generating;
+  }
+
+  setRunningFormatChecks(running: boolean) {
+    this.isRunningFormatChecks = running;
+  }
+
+  setLoadingVisualContext(loading: boolean) {
+    this.isLoadingVisualContext = loading;
+  }
+
+  beginConcordanceLoad(segmentId: string) {
+    this.concordanceLoadingSegmentId = segmentId;
+  }
+
+  endConcordanceLoad(segmentId: string) {
+    if (this.concordanceLoadingSegmentId === segmentId) {
+      this.concordanceLoadingSegmentId = null;
+    }
+  }
+
   setChecks(segmentId: string, checks: ContentEditorFormatCheck[], isSelected: boolean) {
-    this.segmentFormatChecks = { ...this.segmentFormatChecks, [segmentId]: checks };
+    this.segmentFormatChecks[segmentId] = checks;
     if (isSelected) {
       this.formatChecks = checks;
     }
   }
 
   setSegment(segmentId: string, intelligence: ContentEditorSegmentIntelligence) {
-    this.bySegment = { ...this.bySegment, [segmentId]: intelligence };
+    this.bySegment[segmentId] = intelligence;
   }
 
   mergeSegment(segmentId: string, patch: Partial<ContentEditorSegmentIntelligence>) {
@@ -107,5 +200,19 @@ export class ContentEditorIntelligenceStore {
 
   endContextLookup(segmentId: string) {
     this.contextLoadingSegmentIds.delete(segmentId);
+  }
+}
+
+/** Deletes keys missing from `next` and assigns keys whose value is not the same object. */
+function reconcileRecord<T>(target: Record<string, T>, next: Record<string, T>) {
+  for (const key of Object.keys(target)) {
+    if (!Object.hasOwn(next, key)) {
+      delete target[key];
+    }
+  }
+  for (const [key, value] of Object.entries(next)) {
+    if (target[key] !== value) {
+      target[key] = value;
+    }
   }
 }

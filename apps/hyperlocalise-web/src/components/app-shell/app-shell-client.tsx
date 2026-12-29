@@ -12,44 +12,60 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import type { CSSProperties, ReactNode } from "react";
-import Image from "next/image";
+import { useMemo, type ReactNode } from "react";
 import { usePathname } from "next/navigation";
-import { FormattedMessage, useIntl } from "react-intl";
+import { useIntl } from "react-intl";
 
+import { Box } from "@/components/ui/layout/box";
+import { PageActionsArea } from "@/components/ui/page-actions";
+import { SidebarInset, SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
 import {
-  Sidebar,
-  SidebarContent,
-  SidebarHeader,
-  SidebarInset,
-  SidebarProvider,
-  SidebarRail,
-  SidebarTrigger,
-} from "@/components/ui/sidebar";
-import LocaleToggle from "@/components/locale-toggle/locale-toggle";
-import ThemeToggle from "@/components/theme-toggle/theme-toggle";
+  COMMAND_MENU_SHORTCUT,
+  CommandMenuTrigger,
+} from "@/components/ui/command-menu/command-menu";
+import { CommandMenuProvider } from "@/components/ui/command-menu/command-menu-context";
+import { cn } from "@/lib/primitives/cn";
+import { annotateNavigationByWorkspaceFlags } from "@/lib/flags/workspace-flag-navigation";
 import { AppShellBreadcrumb } from "./app-shell-breadcrumb";
-import { AppShellNavigation } from "./app-shell-navigation";
+import { AppShellCommandMenu } from "./app-shell-command-menu";
+import { AppShellRail } from "./app-shell-rail";
+import { AppShellScopedPanel } from "./app-shell-scoped-panel";
+import { AppShellShortcuts } from "./app-shell-shortcuts";
 import { TmsUserConnectButton } from "./tms-user-connect-button";
 import { TmsUserOAuthErrorToast } from "./tms-user-oauth-error-toast";
-import type { NavigationGroup } from "./navigation-config";
+import {
+  buildGlobalNavigationGroups,
+  isOrganizationSettingsPath,
+  parseProjectRoute,
+  parseContentEditorRoute,
+  type NavigationGroup,
+} from "./navigation-config";
+import { AppConnectionSign, ConnectionGate } from "./connection/connection-provider";
+import { AppUploadsSign } from "./uploads/followed-uploads";
 import { AppShellHeaderActions } from "./store/app-shell-header-actions";
+import { AppShellRoleProvider } from "./store/app-shell-role-context";
+import { AppShellSessionProvider } from "./store/app-shell-session-context";
 import { AppShellStoreProvider } from "./store/app-shell-store-context";
+import { PageTrail } from "./page-trail";
+import { PageTransition, useIsJustOpened } from "./page-transition";
 import { SidebarStoreBridge } from "./store/sidebar-store-bridge";
+import type { OrganizationCapability } from "@/api/auth/policy";
+import type { OrganizationMembershipRole } from "@/lib/database/types";
 import type { WorkspaceFeatureFlagState } from "@/lib/flags/workos-flag-entities";
 import type { TmsUserConnectCta } from "@/lib/providers/credentials/tms-user-connection-shared";
 import { useTmsUserConnectCta } from "@/app/[lang]/(authenticated)/org/[organizationSlug]/_hooks/use-tms-user-connect-cta";
+import { InboxBell } from "./inbox-bell/inbox-bell";
 import { NavUser } from "./nav-user";
+import { OrganizationSwitcher } from "./organization-switcher";
 import { Separator } from "@/components/ui/separator";
-import { TypographyP } from "@/components/ui/typography";
 import { AppShellFooter } from "./app-shell-footer";
 
-import { appShellClientMessages } from "./app-shell-client.messages";
+const NO_CAPABILITIES: readonly OrganizationCapability[] = [];
 
 type AppShellClientProps = {
   autumnConfigured?: boolean;
   children: ReactNode;
-  navigationGroups: readonly NavigationGroup[];
+  navigationGroups?: readonly NavigationGroup[];
   workspaceFeatureFlags: WorkspaceFeatureFlagState;
   activeOrganization: {
     name: string;
@@ -63,7 +79,20 @@ type AppShellClientProps = {
   showApiKeysLink?: boolean;
   showBillingLink?: boolean;
   showMembersLink?: boolean;
+  canInviteMembers?: boolean;
+  canWriteProjects?: boolean;
+  /** Admins and localization managers; the Guideline pages are closed to everyone else. */
+  canManageGuidelines?: boolean;
+  canAskAgentInQueries?: boolean;
+  canDeleteQueries?: boolean;
+  /** Admins and localization managers act on many jobs at once from the jobs list. */
+  canManageJobs?: boolean;
+  /** Decides which settings pages and create commands the command menu has. */
+  capabilities?: readonly OrganizationCapability[];
+  /** Lets a page show in its own loading state before the server has answered. */
+  role?: OrganizationMembershipRole;
   user: {
+    id: string;
     name: string;
     email: string;
     avatarUrl?: string;
@@ -81,123 +110,196 @@ export function AppShellClient({
   showApiKeysLink = false,
   showBillingLink = false,
   showMembersLink = false,
+  canInviteMembers = false,
+  canWriteProjects = false,
+  canManageGuidelines = false,
+  canAskAgentInQueries = false,
+  canDeleteQueries = false,
+  canManageJobs = false,
+  capabilities = NO_CAPABILITIES,
+  role,
   user,
 }: AppShellClientProps) {
   const intl = useIntl();
   const pathname = usePathname();
+  const isJustOpened = useIsJustOpened();
   const organizationSlug = activeOrganization.slug ?? "";
-  const isContentEditorWorkspaceRoute =
-    pathname.includes("/strings") || pathname.includes("/files/content-editor");
+  const resolvedNavigationGroups = useMemo(
+    () =>
+      navigationGroups ??
+      annotateNavigationByWorkspaceFlags(
+        buildGlobalNavigationGroups(organizationSlug, intl, {
+          showGuideline: canManageGuidelines,
+        }),
+        workspaceFeatureFlags,
+      ),
+    [canManageGuidelines, intl, navigationGroups, organizationSlug, workspaceFeatureFlags],
+  );
+  const projectRoute = parseProjectRoute(pathname);
+  const isContentEditorWorkspaceRoute = Boolean(parseContentEditorRoute(pathname));
+  // The editor uses the same keys to find context, so there the menu opens from its button.
+  const commandMenuShortcut = isContentEditorWorkspaceRoute ? null : COMMAND_MENU_SHORTCUT;
+  // Settings pages bring their own menu, padding and scrolling.
+  const isSettingsRoute =
+    isOrganizationSettingsPath(pathname) || projectRoute?.section === "settings";
   const tmsUserConnectQuery = useTmsUserConnectCta(organizationSlug, {
     enabled: Boolean(organizationSlug),
     initialData: tmsUserConnectCta,
   });
   const resolvedTmsUserConnectCta = tmsUserConnectQuery.data ?? tmsUserConnectCta;
+  const currentUser = useMemo(
+    () => ({
+      id: user.id,
+      avatarUrl: user.avatarUrl ?? null,
+      email: user.email,
+      name: user.name,
+    }),
+    [user.avatarUrl, user.email, user.id, user.name],
+  );
 
   return (
-    <AppShellStoreProvider
-      defaultNavigationGroups={navigationGroups}
-      workspaceFeatureFlags={workspaceFeatureFlags}
+    <AppShellSessionProvider
+      workspaceName={activeOrganization.name}
+      canAskAgentInQueries={canAskAgentInQueries}
+      canDeleteQueries={canDeleteQueries}
+      canManageGuidelines={canManageGuidelines}
+      canManageJobs={canManageJobs}
+      canWriteProjects={canWriteProjects}
+      currentUser={currentUser}
     >
-      <TmsUserOAuthErrorToast />
-      <SidebarProvider
-        defaultOpen
-        style={
-          {
-            "--app-shell-content-height":
-              "calc(100svh - var(--app-shell-header-height) - var(--app-shell-footer-height))",
-            "--app-shell-plan-footer-height": "calc(2.5rem + env(safe-area-inset-bottom))",
-            "--app-shell-footer-height":
-              "calc(var(--app-shell-plan-footer-height) + var(--app-shell-dock-height, 0px))",
-            "--sidebar-width": "15rem",
-          } as CSSProperties
-        }
-        className="min-h-svh bg-background text-foreground"
+      <AppShellStoreProvider
+        defaultNavigationGroups={resolvedNavigationGroups}
+        workspaceFeatureFlags={workspaceFeatureFlags}
       >
-        <SidebarStoreBridge />
-        <Sidebar variant="sidebar" collapsible="icon">
-          <SidebarHeader className="gap-3 border-b border-sidebar-border px-3 py-3 group-data-[collapsible=icon]:items-center group-data-[collapsible=icon]:px-0">
-            <div className="flex items-center gap-2.5 rounded-xl px-1 py-1 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0">
-              <Image
-                src="/images/logo.png"
-                width={28}
-                height={28}
-                sizes="28px"
-                alt={intl.formatMessage(appShellClientMessages.logoAlt)}
-                className="size-7 shrink-0 rounded-lg"
-              />
-              <div className="min-w-0 group-data-[collapsible=icon]:hidden">
-                <TypographyP className="truncate text-sm font-medium text-sidebar-foreground">
-                  <FormattedMessage {...appShellClientMessages.brandName} />
-                </TypographyP>
-              </div>
-            </div>
-          </SidebarHeader>
-
-          <SidebarContent className="gap-0 px-2 pt-2 pb-[var(--app-shell-footer-height)]">
-            <AppShellNavigation organizationSlug={organizationSlug} />
-          </SidebarContent>
-
-          <SidebarRail />
-        </Sidebar>
-
-        <SidebarInset className="h-svh max-h-svh min-h-0 overflow-hidden bg-background pb-[var(--app-shell-footer-height)]">
-          <div className="sticky top-0 z-20 shrink-0 border-b border-border bg-background/96 backdrop-blur">
-            <div className="flex h-(--app-shell-header-height) items-center justify-between gap-3 px-4 sm:px-6 lg:px-8">
-              <div className="flex min-w-0 items-center gap-3">
-                <SidebarTrigger className="-ms-1" />
-                <Separator
-                  orientation="vertical"
-                  className="me-2 data-vertical:h-4 data-vertical:self-auto"
-                />
-                <AppShellBreadcrumb organizationSlug={organizationSlug} />
-              </div>
-              <div className="flex shrink-0 items-center gap-2">
-                <AppShellHeaderActions />
-                {resolvedTmsUserConnectCta.showConnectCta && organizationSlug ? (
-                  <TmsUserConnectButton
-                    organizationSlug={organizationSlug}
-                    providerKind={resolvedTmsUserConnectCta.providerKind}
-                    providerDisplayName={resolvedTmsUserConnectCta.providerDisplayName}
-                    connectMethod={resolvedTmsUserConnectCta.connectMethod}
-                  />
-                ) : null}
-                <LocaleToggle />
-                <ThemeToggle />
-                <NavUser
-                  organizationName={activeOrganization.name}
-                  organizationSlug={activeOrganization.slug ?? ""}
+        <CommandMenuProvider storageKey={organizationSlug}>
+          <TmsUserOAuthErrorToast />
+          <SidebarProvider
+            defaultOpen={false}
+            layout="window"
+            measures={{
+              "--app-shell-header-height": "2.75rem",
+              "--app-shell-plan-footer-height": "calc(2.25rem + env(safe-area-inset-bottom))",
+              "--app-shell-footer-height":
+                "calc(var(--app-shell-plan-footer-height) + var(--app-shell-dock-height, 0px))",
+              // The raised panel sits 6px below the header and above the footer, with a 1px border.
+              "--app-shell-content-height":
+                "calc(100svh - var(--app-shell-header-height) - var(--app-shell-footer-height) - 0.75rem - 2px)",
+            }}
+          >
+            <SidebarStoreBridge />
+            {/* Before the page, whose lists ask it what they showed. */}
+            <PageTrail userId={user.id} />
+            <header className="flex h-(--app-shell-header-height) shrink-0 items-center pe-4">
+              <div className="flex h-full w-16 shrink-0 items-center justify-center">
+                <OrganizationSwitcher
+                  activeOrganization={activeOrganization}
                   organizations={organizations}
+                  showMembersLink={showMembersLink}
+                  canInviteMembers={canInviteMembers}
+                  variant="header"
+                />
+              </div>
+              <Box
+                display="flex"
+                height="full"
+                minWidth="0"
+                flexSize="grow"
+                alignY="center"
+                spacing="1.5u"
+                paddingX="1.5u"
+              >
+                <SidebarTrigger />
+                <Separator orientation="vertical" length="short" />
+                <AppShellBreadcrumb organizationSlug={organizationSlug} />
+              </Box>
+              <Box display="flex" flexSize="fixed" alignY="center" spacing="1u">
+                <AppConnectionSign />
+                <AppUploadsSign />
+                <AppShellHeaderActions />
+                <CommandMenuTrigger shortcut={commandMenuShortcut} />
+                {resolvedTmsUserConnectCta.showConnectCta && organizationSlug ? (
+                  <Box hideBelow="small">
+                    <TmsUserConnectButton
+                      organizationSlug={organizationSlug}
+                      providerKind={resolvedTmsUserConnectCta.providerKind}
+                      providerDisplayName={resolvedTmsUserConnectCta.providerDisplayName}
+                      connectMethod={resolvedTmsUserConnectCta.connectMethod}
+                    />
+                  </Box>
+                ) : null}
+                {organizationSlug ? (
+                  <InboxBell organizationSlug={organizationSlug} audience="member" />
+                ) : null}
+                <NavUser
+                  organizationSlug={activeOrganization.slug ?? ""}
                   showApiKeysLink={showApiKeysLink}
                   showBillingLink={showBillingLink}
                   showMembersLink={showMembersLink}
-                  user={{ name: user.name, avatar: user.avatarUrl ?? "" }}
+                  user={{
+                    id: user.id,
+                    name: user.name,
+                    email: user.email,
+                    avatar: user.avatarUrl ?? "",
+                  }}
                 />
-              </div>
+              </Box>
+            </header>
+
+            <div className="flex min-h-0 flex-1 pb-(--app-shell-footer-height)">
+              <AppShellRail
+                activeOrganization={activeOrganization}
+                organizations={organizations}
+                organizationSlug={organizationSlug}
+                showMembersLink={showMembersLink}
+                canInviteMembers={canInviteMembers}
+              />
+
+              <SidebarInset tagName="div" layout="panel">
+                <AppShellScopedPanel organizationSlug={organizationSlug} />
+                <ConnectionGate navigationGroups={resolvedNavigationGroups}>
+                  <PageActionsArea>
+                    <PageTransition>
+                      <div
+                        data-just-opened={isJustOpened || undefined}
+                        data-page-scroll={isSettingsRoute ? undefined : ""}
+                        className={cn(
+                          "flex min-h-0 min-w-0 flex-1 flex-col",
+                          isSettingsRoute
+                            ? "overflow-hidden"
+                            : // Room for the bar of selected rows, so focus never lands behind it.
+                              "overflow-y-auto px-4 py-4 has-data-[slot=selection-bar]:scroll-pb-24 sm:px-6 lg:px-8",
+                        )}
+                      >
+                        <AppShellRoleProvider value={role ?? null}>{children}</AppShellRoleProvider>
+                      </div>
+                    </PageTransition>
+                  </PageActionsArea>
+                </ConnectionGate>
+              </SidebarInset>
             </div>
-          </div>
 
-          <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-5 sm:px-6 lg:px-8">
-            {children}
-          </div>
-        </SidebarInset>
-
-        <AppShellFooter
-          organizationSlug={organizationSlug}
-          showPlan={showBillingLink && autumnConfigured}
-          showGlossaryGuidance={isContentEditorWorkspaceRoute}
-          showIssueGuidance={isContentEditorWorkspaceRoute}
-          currentUser={
-            organizationSlug
-              ? {
-                  avatarUrl: user.avatarUrl ?? null,
-                  email: user.email,
-                  name: user.name,
-                }
-              : undefined
-          }
-        />
-      </SidebarProvider>
-    </AppShellStoreProvider>
+            <AppShellFooter
+              organizationSlug={organizationSlug}
+              showPlan={showBillingLink && autumnConfigured}
+              isContentEditor={isContentEditorWorkspaceRoute}
+              currentUser={organizationSlug ? currentUser : undefined}
+            />
+            <AppShellShortcuts
+              navigationGroups={resolvedNavigationGroups}
+              commandMenuShortcut={commandMenuShortcut}
+              isContentEditor={isContentEditorWorkspaceRoute}
+            />
+            <AppShellCommandMenu
+              organizationSlug={organizationSlug}
+              navigationGroups={resolvedNavigationGroups}
+              workspaceFeatureFlags={workspaceFeatureFlags}
+              canManageGuidelines={canManageGuidelines}
+              capabilities={capabilities}
+              shortcut={commandMenuShortcut}
+            />
+          </SidebarProvider>
+        </CommandMenuProvider>
+      </AppShellStoreProvider>
+    </AppShellSessionProvider>
   );
 }

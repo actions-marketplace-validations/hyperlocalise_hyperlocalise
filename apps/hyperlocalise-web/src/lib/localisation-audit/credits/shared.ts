@@ -162,6 +162,47 @@ export function isWellFormedHtmlLang(value: string): boolean {
   }
 }
 
+const LANGUAGE_DISPLAY_NAMES =
+  typeof Intl !== "undefined" && "DisplayNames" in Intl
+    ? new Intl.DisplayNames(["en"], { type: "language", fallback: "none" })
+    : null;
+const REGION_DISPLAY_NAMES =
+  typeof Intl !== "undefined" && "DisplayNames" in Intl
+    ? new Intl.DisplayNames(["en"], { type: "region", fallback: "none" })
+    : null;
+
+function regionSubtag(locale: string): string | null {
+  return (
+    normalizeLocale(locale)
+      .split("-")
+      .slice(1)
+      .find((part) => /^[a-z]{2}$|^\d{3}$/.test(part)) ?? null
+  );
+}
+
+/**
+ * Whether an hreflang value is a known ISO 639-1 language with an optional
+ * ISO 3166-1 / UN M.49 region. Search engines ignore three-letter language
+ * subtags and deprecated region aliases such as `en-UK` (use `en-GB`).
+ */
+export function isValidHreflangCode(value: string): boolean {
+  const normalized = normalizeLocale(value);
+  if (normalized === "x-default") return true;
+  if (!isWellFormedHtmlLang(normalized)) return false;
+  const language = languageOf(normalized);
+  if (!/^[a-z]{2}$/.test(language)) return false;
+  if (LANGUAGE_DISPLAY_NAMES && !LANGUAGE_DISPLAY_NAMES.of(language)) {
+    return false;
+  }
+  const region = regionSubtag(normalized);
+  if (!region) return true;
+  if (REGION_DISPLAY_NAMES && !REGION_DISPLAY_NAMES.of(region.toUpperCase())) {
+    return false;
+  }
+  const canonical = Intl.getCanonicalLocales(normalized)[0];
+  return canonical != null && regionSubtag(canonical) === region;
+}
+
 /** Format a normalized locale as a conventional BCP 47 tag (e.g. en-AU, es-419). */
 export function formatBcp47Locale(locale: string): string {
   const normalized = normalizeLocale(locale);
@@ -288,21 +329,106 @@ export function textHasGregorianCalendarSignals(text: string): boolean {
   return GREGORIAN_ARABIC_MONTH_RE.test(text) || GREGORIAN_LATIN_DATE_RE.test(text);
 }
 
+/**
+ * Languages commonly written in more than one script, such as Serbian in Cyrillic
+ * and Latin. Without an explicit script subtag (`sr-Latn`) their script is unknown.
+ */
+const DUAL_SCRIPT_LANGUAGES = new Set(["sr", "bs", "kk", "mn", "uz", "az", "ku"]);
+
+/**
+ * ISO 15924 script of a locale (`Latn`, `Cyrl`, `Deva`), from an explicit subtag or the
+ * likely script for its language. Null when the runtime cannot tell, or the language
+ * is commonly written in more than one script.
+ */
+export function localeScript(locale: string): string | null {
+  try {
+    const parsed = new Intl.Locale(formatBcp47Locale(locale));
+    if (!parsed.script && DUAL_SCRIPT_LANGUAGES.has(parsed.language)) return null;
+    return parsed.maximize().script ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export function isLatinScriptLanguage(locale: string): boolean {
+  const script = localeScript(locale);
+  if (script) return script === "Latn";
   const language = languageOf(locale);
   return (
     !isRtlLanguage(language) &&
     !isCjkLanguage(language) &&
-    language !== "ru" &&
-    language !== "uk" &&
-    language !== "bg" &&
-    language !== "el" &&
-    language !== "th"
+    !["ru", "uk", "bg", "el", "th"].includes(language)
   );
+}
+
+const SCRIPT_TO_DOMINANT: Record<string, DominantScript> = {
+  Cyrl: "cyrillic",
+  Grek: "greek",
+  Arab: "arabic",
+  Hebr: "hebrew",
+  Thai: "thai",
+  Hans: "cjk",
+  Hant: "cjk",
+  Hani: "cjk",
+  Jpan: "cjk",
+  Kore: "cjk",
+};
+
+/**
+ * The script bucket a non-Latin locale's copy should fall into, as `dominantScript`
+ * reports it. Scripts without their own bucket (Devanagari, Georgian) are `other`.
+ * Null for Latin-script locales and locales whose script is unknown.
+ */
+export function expectedNonLatinScript(locale: string): DominantScript | null {
+  if (isLatinScriptLanguage(locale)) return null;
+  const script = localeScript(locale);
+  if (script) return SCRIPT_TO_DOMINANT[script] ?? "other";
+  if (isCjkLanguage(locale)) return "cjk";
+  if (isRtlLanguage(locale)) return languageOf(locale) === "he" ? "hebrew" : "arabic";
+  if (languageOf(locale) === "th") return "thai";
+  if (languageOf(locale) === "el") return "greek";
+  return "cyrillic";
 }
 
 export function clampScore(value: number): number {
   return Math.max(0, Math.min(100, Math.round(value)));
+}
+
+/**
+ * Lighthouse-style ratio score: the share of inspected pages that pass.
+ * Unlike per-page deductions, this does not drift with crawl sample size.
+ */
+export function passingShareScore(inspected: number, failing: number): number {
+  if (inspected <= 0) return 100;
+  return clampScore(((inspected - Math.min(failing, inspected)) / inspected) * 100);
+}
+
+/** URL identity for comparing hreflang targets: no hash, no trailing slash. */
+export function comparableUrl(url: string, base?: string): string | null {
+  try {
+    const parsed = new URL(url, base);
+    parsed.hash = "";
+    const pathname = parsed.pathname.replace(/\/+$/, "") || "/";
+    return `${parsed.protocol}//${parsed.host.toLowerCase().replace(/^www\./, "")}${pathname}${parsed.search}`;
+  } catch {
+    return null;
+  }
+}
+
+/** Locale carried by the URL itself, from a path prefix or a locale subdomain. */
+export function urlRoutingLocale(url: string): string | null {
+  const pathLocale = pathLocaleFromUrl(url);
+  if (pathLocale) return canonicalPathLocale(pathLocale);
+  try {
+    const hostMatch = new URL(url).hostname.match(LOCALE_SUBDOMAIN);
+    const token = hostMatch?.[1];
+    if (token && (!LANGUAGE_DISPLAY_NAMES || LANGUAGE_DISPLAY_NAMES.of(languageOf(token)))) {
+      return canonicalPathLocale(token);
+    }
+  } catch {
+    // ignore bad URLs
+  }
+  return null;
 }
 
 export function pathLocaleFromUrl(url: string): string | null {
@@ -362,6 +488,51 @@ export function isPlausibleCtaCopy(text: string): boolean {
   return /\p{L}/u.test(trimmed);
 }
 
+/** English display name for a language subtag, e.g. `fr` → `French`. Falls back to the code. */
+export function languageDisplayName(locale: string): string {
+  const language = languageOf(locale);
+  return LANGUAGE_DISPLAY_NAMES?.of(language) ?? language;
+}
+
+let languageNameLabels: ReadonlySet<string> | null = null;
+
+/** Language names in English and in the language itself (endonyms), lowercased. */
+function knownLanguageNameLabels(): ReadonlySet<string> {
+  if (languageNameLabels) return languageNameLabels;
+  const labels = new Set<string>(ENGLISH_LANGUAGE_NAME_TO_CODE.keys());
+  if (typeof Intl !== "undefined" && "DisplayNames" in Intl) {
+    for (const code of new Set(ENGLISH_LANGUAGE_NAME_TO_CODE.values())) {
+      try {
+        const endonym = new Intl.DisplayNames([code], { type: "language", fallback: "none" }).of(
+          code,
+        );
+        if (endonym) labels.add(endonym.trim().toLowerCase());
+      } catch {
+        // skip languages the runtime cannot name
+      }
+    }
+  }
+  languageNameLabels = labels;
+  return labels;
+}
+
+/**
+ * Whether a link or button label is a language name, as language switchers show them:
+ * `Français`, `Deutsch (DE)`, `English - US`, `日本語`. These stay identical on every
+ * locale by design, so they are not untranslated copy.
+ */
+export function isLanguageNameLabel(text: string): boolean {
+  const normalized = text
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/\s*[([].*$/u, "")
+    .replace(/\s+[-–—|/·]\s+.*$/u, "")
+    .trim()
+    .toLowerCase();
+  if (!normalized) return false;
+  return knownLanguageNameLabels().has(normalized);
+}
+
 export function looksPrimarilyEnglish(text: string): boolean {
   const sample = text.slice(0, 800);
   if (sample.length < 40) return false;
@@ -378,8 +549,30 @@ export function looksPrimarilyEnglish(text: string): boolean {
   return latin > 20 && latin > nonAscii * 3;
 }
 
-export type DominantScript = "latin" | "cjk" | "arabic" | "cyrillic" | "thai" | "hebrew" | "other";
+export type DominantScript =
+  | "latin"
+  | "cjk"
+  | "arabic"
+  | "cyrillic"
+  | "greek"
+  | "thai"
+  | "hebrew"
+  | "other";
 
+const SCRIPT_BUCKETS: Array<[DominantScript, RegExp]> = [
+  ["latin", /\p{Script=Latin}/u],
+  ["cjk", /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u],
+  ["arabic", /\p{Script=Arabic}/u],
+  ["cyrillic", /\p{Script=Cyrillic}/u],
+  ["greek", /\p{Script=Greek}/u],
+  ["thai", /\p{Script=Thai}/u],
+  ["hebrew", /\p{Script=Hebrew}/u],
+];
+
+/**
+ * The script with the most letters in the first 800 characters. Letters of scripts
+ * without a bucket (Devanagari, Georgian) count as `other`. Text without letters is `other`.
+ */
 export function dominantScript(text: string): DominantScript {
   const sample = text.slice(0, 800);
   const counts: Record<DominantScript, number> = {
@@ -387,40 +580,29 @@ export function dominantScript(text: string): DominantScript {
     cjk: 0,
     arabic: 0,
     cyrillic: 0,
+    greek: 0,
     thai: 0,
     hebrew: 0,
     other: 0,
   };
   for (const char of sample) {
-    const code = char.codePointAt(0) ?? 0;
-    if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122)) {
-      counts.latin += 1;
-    } else if (code >= 0x4e00 && code <= 0x9fff) {
-      counts.cjk += 1;
-    } else if (code >= 0x3040 && code <= 0x30ff) {
-      counts.cjk += 1;
-    } else if (code >= 0xac00 && code <= 0xd7af) {
-      counts.cjk += 1;
-    } else if (code >= 0x0600 && code <= 0x06ff) {
-      counts.arabic += 1;
-    } else if (code >= 0x0590 && code <= 0x05ff) {
-      counts.hebrew += 1;
-    } else if (code >= 0x0400 && code <= 0x04ff) {
-      counts.cyrillic += 1;
-    } else if (code >= 0x0e00 && code <= 0x0e7f) {
-      counts.thai += 1;
-    }
+    if (!/\p{L}/u.test(char)) continue;
+    const bucket = SCRIPT_BUCKETS.find(([, pattern]) => pattern.test(char))?.[0] ?? "other";
+    counts[bucket] += 1;
   }
-  return (
-    (Object.entries(counts) as Array<[DominantScript, number]>).toSorted(
-      (a, b) => b[1] - a[1],
-    )[0]?.[0] ?? "other"
-  );
+  let best: DominantScript = "other";
+  for (const [script, count] of Object.entries(counts) as Array<[DominantScript, number]>) {
+    if (count > counts[best]) best = script;
+  }
+  return best;
 }
 
+/**
+ * Locales evidenced by crawled pages only. Visitor-supplied focus locales steer
+ * the crawl but never count here, so they cannot change applicability or score.
+ */
 export function detectLocales(
   pages: LocalisationAuditCrawledPage[],
-  focusLocales: string[],
 ): LocalisationAuditLocaleSignal[] {
   const byLocale = new Map<string, LocalisationAuditLocaleSignal>();
   /** Bare language tags that appear as their own URL/subdomain market prefixes. */
@@ -447,13 +629,6 @@ export function detectLocales(
       bareLanguagesFromRouting.add(canonical);
     }
   };
-
-  for (const focus of focusLocales) {
-    const code = resolveFocusLocaleCode(focus);
-    if (code) {
-      add(code, "focus");
-    }
-  }
 
   for (const page of pages) {
     if (page.htmlLang) {

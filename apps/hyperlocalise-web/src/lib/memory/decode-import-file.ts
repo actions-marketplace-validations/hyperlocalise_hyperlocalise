@@ -10,7 +10,7 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { TMX_MAX_IMPORT_CONTENT_CHARS } from "./tmx/tmx-constants";
+import type { MemoryInterchangeFormat } from "./interchange-formats";
 
 function looksLikeUtf16Le(bytes: Uint8Array) {
   return (
@@ -48,13 +48,43 @@ export function decodeMemoryImportBytes(bytes: Uint8Array) {
   return new TextDecoder("utf-8").decode(bytes);
 }
 
-export async function readMemoryImportFile(file: File) {
-  if (file.size > TMX_MAX_IMPORT_CONTENT_CHARS) {
-    return { ok: false as const, code: "oversized" as const };
+export function memoryImportFormatFromFilename(filename: string): MemoryInterchangeFormat | null {
+  const trimmed = filename.trim().toLowerCase();
+  if (trimmed.endsWith(".tmx")) {
+    return "tmx";
   }
-  const bytes = new Uint8Array(await file.arrayBuffer());
-  if (bytes.byteLength > TMX_MAX_IMPORT_CONTENT_CHARS) {
-    return { ok: false as const, code: "oversized" as const };
+  if (trimmed.endsWith(".csv")) {
+    return "csv";
   }
-  return { ok: true as const, content: decodeMemoryImportBytes(bytes) };
+  if (trimmed.endsWith(".xlsx")) {
+    return "xlsx";
+  }
+  if (trimmed.endsWith(".xliff") || trimmed.endsWith(".xlf")) {
+    return "xliff";
+  }
+  return null;
+}
+
+export function suggestedMemoryNameFromFilename(filename: string): string {
+  const base = filename.trim().split(/[/\\]/).pop() ?? "";
+  const withoutExtension = base.replace(/\.(tmx|csv|xlsx|xliff|xlf)$/i, "").trim();
+  return withoutExtension.slice(0, 200);
+}
+
+/**
+ * Normalizes raw import file bytes to UTF-8 for the async upload path. The
+ * memory-interchange Lambda parses stored bytes as UTF-8, so UTF-16 text
+ * files (BOM or heuristic detection, same as `decodeMemoryImportBytes`) are
+ * re-encoded here, preserving the decoding the old inline import flow applied
+ * before sending file text. A leading BOM is stripped so CSV headers and the
+ * XML prolog parse cleanly. XLSX is a binary format, so its bytes stay as they are.
+ */
+export function normalizeMemoryImportUploadBytes(
+  bytes: Uint8Array,
+  format: MemoryInterchangeFormat,
+) {
+  if (format === "xlsx") {
+    return bytes;
+  }
+  return new TextEncoder().encode(decodeMemoryImportBytes(bytes).replace(/^\uFEFF/, ""));
 }

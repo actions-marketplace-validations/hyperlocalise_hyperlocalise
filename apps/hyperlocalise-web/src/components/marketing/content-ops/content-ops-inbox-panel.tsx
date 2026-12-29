@@ -12,285 +12,460 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { Chat01Icon, ClipboardListIcon } from "@hugeicons/core-free-icons";
-import { HugeiconsIcon } from "@hugeicons/react";
-import { AnimatePresence, motion, useReducedMotion } from "motion/react";
+import type { ReactNode } from "react";
+import {
+  ChatCircleDotsIcon,
+  CalendarIcon,
+  TranslateIcon,
+  TagIcon,
+  UserIcon,
+} from "@phosphor-icons/react";
 import { FormattedMessage, useIntl } from "react-intl";
 
+import { IssueStatusIcon } from "@/packages/queries/tracking-queries/issue-status-icon";
+import { conversationPanelMessages } from "@/packages/inbox/following-conversations/conversation-panel.messages";
+import {
+  getConversationListItemVisual,
+  getNotificationListItemVisual,
+  type InboxListItemVisual,
+} from "@/packages/inbox/browsing-inbox/inbox-list-item-visuals";
+import {
+  getSourceLabel,
+  getStatusLabel,
+  CONVERSATION_STATUS_KINDS,
+  type Conversation,
+} from "@/packages/inbox/following-conversations/conversation";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
+import { Badge } from "@/components/ui/badge";
+import { StatusBadge } from "@/components/ui/status-badge";
+import { Box } from "@/components/ui/layout/box";
+import { Column } from "@/components/ui/layout/column";
+import { Columns } from "@/components/ui/layout/columns";
+import { Row } from "@/components/ui/layout/row";
+import { Rows } from "@/components/ui/layout/rows";
+import {
+  Message,
+  MessageAvatar,
+  MessageBubble,
+  MessageContent,
+  MessageFooter,
+} from "@/components/ui/message";
+import {
+  Text,
+  TypographyH4,
+  TypographyMuted,
+  TypographyP,
+  TypographySmall,
+} from "@/components/ui/typography";
 import { cn } from "@/lib/primitives/cn";
+import { RelativeTime } from "@/components/ui/relative-time";
 
 import { CONTENT_OPS_MOCK_INNER_CLASSNAME } from "./content-ops-mock-stage.constants";
 import { contentOpsMockStageMessages } from "./content-ops-mock-stage.messages";
+import { createElement } from "react";
 
-type InboxItemKind = "conversation" | "issue";
+const TWO_HOURS_MS = 2 * 60 * 60 * 1000;
+const FORTY_FIVE_MINUTES_MS = 45 * 60 * 1000;
+const YESTERDAY_MS = 26 * 60 * 60 * 1000;
 
-type InboxItem = {
+type MockConversationItem = {
+  kind: "conversation";
   id: string;
-  kind: InboxItemKind;
   title: string;
   preview: string;
-  meta: string;
   avatarLabel: string;
-  unread?: boolean;
+  source: Conversation["source"];
+  createdAt: string;
+  userMessage: string;
+  assistantMessage: string;
 };
 
-type IssueDetail = {
-  identifier: string;
+type MockIssueItem = {
+  kind: "issue";
+  id: string;
+  title: string;
+  preview: string;
+  avatarLabel: string;
+  createdAt: string;
+  unread: true;
+};
+
+type MockInboxItem = MockConversationItem | MockIssueItem;
+
+function isoAgo(ms: number) {
+  return new Date(Date.now() - ms).toISOString();
+}
+
+function listItemClassName(isSelected: boolean, isUnread = false) {
+  return cn(
+    "grid w-full grid-cols-[auto_minmax(0,1fr)] gap-3 rounded-md px-2 py-2.5 text-start transition-colors",
+    isSelected
+      ? "bg-accent text-foreground"
+      : "text-foreground hover:bg-accent hover:text-foreground",
+    isUnread && !isSelected && "bg-accent",
+  );
+}
+
+function InboxListItemAvatar({
+  visual,
+  children,
+}: {
+  visual: InboxListItemVisual;
+  children: ReactNode;
+}) {
+  return (
+    <Box position="relative" flexSize="fixed">
+      <Avatar>{children}</Avatar>
+      <span
+        role="img"
+        className="absolute -end-0.5 -bottom-0.5 z-10 flex size-[18px] items-center justify-center rounded-full bg-card shadow-resting ring-2 ring-background"
+        aria-label={visual.typeIconLabel}
+      >
+        {createElement(visual.typeIcon, {
+          size: 12,
+          className: cn("shrink-0", visual.badgeClassName),
+        })}
+      </span>
+    </Box>
+  );
+}
+
+function InboxListItemContent({
+  title,
+  subtitle,
+  timestamp,
+  titleWeight = "regular",
+}: {
+  title: ReactNode;
+  subtitle: ReactNode;
+  timestamp: ReactNode;
+  titleWeight?: "regular" | "bold";
+}) {
+  return (
+    <Rows spacing="0.25u" minWidth="0">
+      <Row spacing="1u" alignX="spaceBetween" alignY="start">
+        <TypographySmall lineClamp={1} weight={titleWeight === "bold" ? "bold" : undefined}>
+          {title}
+        </TypographySmall>
+        <span className="shrink-0 whitespace-nowrap text-xs text-muted-foreground">
+          {timestamp}
+        </span>
+      </Row>
+      <TypographyMuted lineClamp={1}>{subtitle}</TypographyMuted>
+    </Rows>
+  );
+}
+
+function MockInboxListItem({
+  item,
+  selected,
+  timestamp,
+  visual,
+}: {
+  item: MockInboxItem;
+  selected: boolean;
+  timestamp: ReactNode;
+  visual: InboxListItemVisual;
+}) {
+  const unread = item.kind === "issue" && item.unread;
+
+  return (
+    <div className={listItemClassName(selected, unread)}>
+      <InboxListItemAvatar visual={visual}>
+        <AvatarFallback>{item.avatarLabel}</AvatarFallback>
+      </InboxListItemAvatar>
+      <InboxListItemContent
+        title={item.title}
+        subtitle={item.preview}
+        timestamp={timestamp}
+        titleWeight={unread ? "bold" : "regular"}
+      />
+    </div>
+  );
+}
+
+function ConversationThreadMessage({
+  role,
+  avatarLabel,
+  createdAt,
+  children,
+}: {
+  role: "user" | "assistant";
+  avatarLabel?: string;
+  createdAt: string;
+  children: ReactNode;
+}) {
+  const timestamp = <RelativeTime value={createdAt} format="compact" />;
+
+  if (role === "assistant") {
+    return (
+      <Message>
+        <MessageContent>
+          {children}
+          <MessageFooter>
+            <TypographyMuted size="xsmall">{timestamp}</TypographyMuted>
+          </MessageFooter>
+        </MessageContent>
+      </Message>
+    );
+  }
+
+  return (
+    <Message align="end">
+      <MessageAvatar>
+        <Avatar>
+          <AvatarFallback>{avatarLabel}</AvatarFallback>
+        </Avatar>
+      </MessageAvatar>
+      <MessageContent>
+        <MessageBubble>{children}</MessageBubble>
+        <MessageFooter>
+          <TypographyMuted size="xsmall">{timestamp}</TypographyMuted>
+        </MessageFooter>
+      </MessageContent>
+    </Message>
+  );
+}
+
+function ConversationDetailMock({ item }: { item: MockConversationItem }) {
+  const intl = useIntl();
+
+  return (
+    <Box
+      tagName="section"
+      flexSize="fill"
+      display="flex"
+      flexDirection="column"
+      overflow="hidden"
+      background="canvas"
+    >
+      <Box tagName="header" border="bottom">
+        <Box paddingX="3u" paddingY="1.5u" display="flex" alignItems="center">
+          <Row spacing="1.5u" alignY="start">
+            <ChatCircleDotsIcon className="mt-0.5 size-5 shrink-0 text-muted-foreground" />
+            <Rows spacing="1u">
+              <TypographyH4 lineClamp={1} size="medium">
+                {item.title}
+              </TypographyH4>
+              <Row spacing="1u" alignY="center" wrap="wrap" constrainChildren={false}>
+                <Badge variant="secondary">{getSourceLabel(item.source, intl)}</Badge>
+                <StatusBadge status={CONVERSATION_STATUS_KINDS.active}>
+                  {getStatusLabel("active", intl)}
+                </StatusBadge>
+                <Text tagName="span" size="xsmall" tone="subtle">
+                  <FormattedMessage
+                    {...conversationPanelMessages.createdAt}
+                    values={{
+                      relativeTime: <RelativeTime value={item.createdAt} format="compact" />,
+                    }}
+                  />
+                </Text>
+              </Row>
+            </Rows>
+          </Row>
+        </Box>
+      </Box>
+
+      <Box minHeight="0" flexSize="grow" overflow="scrollY" scrollbarGutter="both">
+        <div className="mx-auto flex w-full max-w-4xl flex-col gap-4 px-4 py-5 sm:px-6">
+          <ConversationThreadMessage
+            role="user"
+            avatarLabel={item.avatarLabel}
+            createdAt={item.createdAt}
+          >
+            <TypographyP preserveWhitespace lineHeight="relaxed" tone="inherit" wrapStyle="pretty">
+              {item.userMessage}
+            </TypographyP>
+          </ConversationThreadMessage>
+          <ConversationThreadMessage role="assistant" createdAt={item.createdAt}>
+            <TypographyP preserveWhitespace lineHeight="relaxed">
+              {item.assistantMessage}
+            </TypographyP>
+          </ConversationThreadMessage>
+        </div>
+      </Box>
+    </Box>
+  );
+}
+
+function IssueDetailMock({
+  title,
+  description,
+  commentAuthor,
+  commentBody,
+  createdAt,
+}: {
   title: string;
   description: string;
-  locale: string;
-  statusKey: "statusOpen" | "statusInProgress" | "statusResolved";
-  project: string;
-  sourcePath: string;
-};
+  commentAuthor: string;
+  commentBody: string;
+  createdAt: string;
+}) {
+  const timestamp = <RelativeTime value={createdAt} format="compact" />;
 
-type AssistantTurn = {
-  role: "user" | "assistant";
-  text: string;
-};
-
-function InboxListItem({ item, selected }: { item: InboxItem; selected: boolean }) {
   return (
-    <div
-      className={cn(
-        "grid w-full grid-cols-[2rem_minmax(0,1fr)] gap-2 rounded-md px-2 py-2.5 transition-colors",
-        selected ? "bg-accent text-foreground" : "text-foreground",
-        item.unread && !selected && "bg-muted/40",
-      )}
+    <Box
+      tagName="section"
+      display="flex"
+      minHeight="0"
+      flexSize="grow"
+      flexDirection="column"
+      overflow="hidden"
     >
-      <Avatar className="size-8 bg-muted">
-        <AvatarFallback className="bg-muted text-xs font-medium text-foreground">
-          {item.kind === "issue" ? (
-            <HugeiconsIcon icon={ClipboardListIcon} strokeWidth={1.8} className="size-3.5" />
-          ) : (
-            item.avatarLabel
-          )}
-        </AvatarFallback>
-      </Avatar>
-      <div className="min-w-0">
-        <div className="flex min-w-0 items-center gap-2">
-          <p className={cn("truncate text-sm", item.unread && "font-semibold")}>{item.title}</p>
-          {item.unread ? <span className="size-1.5 shrink-0 rounded-full bg-primary" /> : null}
-        </div>
-        <p className="mt-1 truncate text-xs text-muted-foreground">{item.preview}</p>
-        <div className="mt-2 flex min-w-0 items-center gap-2 text-[10px] text-muted-foreground">
-          <span className="truncate">{item.meta}</span>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function IssueDetailMock({ issue }: { issue: IssueDetail }) {
-  return (
-    <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-5">
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="font-mono text-[11px] font-medium text-muted-foreground">
-          {issue.identifier}
-        </span>
-        <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] text-muted-foreground">
-          {issue.locale}
-        </span>
-        <span
-          className={cn(
-            "ms-auto text-[10px] font-medium",
-            issue.statusKey === "statusResolved"
-              ? "text-emerald-600"
-              : issue.statusKey === "statusInProgress"
-                ? "text-primary"
-                : "text-amber-700",
-          )}
+      <div className="grid h-full min-h-0 flex-1 grid-rows-[minmax(0,1fr)] overflow-hidden lg:grid-cols-[minmax(0,1fr)_3rem]">
+        <Box
+          display="flex"
+          minHeight="0"
+          minWidth="0"
+          flexDirection="column"
+          spacing="1.5u"
+          overflow="scrollY"
+          paddingX="3u"
+          paddingY="2.5u"
         >
-          <FormattedMessage {...contentOpsMockStageMessages[issue.statusKey]} />
-        </span>
-      </div>
+          <Text tagName="span" font="mono" size="xsmall" tone="subtle" numeric="tabular">
+            WEB-2
+          </Text>
+          <p className="text-lg font-semibold leading-snug text-foreground md:text-xl">{title}</p>
+          <TypographyP size="small" tone="content" lineHeight="relaxed">
+            {description}
+          </TypographyP>
 
-      <h3 className="mt-3 text-base font-semibold leading-snug text-foreground">{issue.title}</h3>
-      <p className="mt-2 text-sm leading-relaxed text-muted-foreground">{issue.description}</p>
+          <section className="mt-2 grid gap-3 border-t border-border pt-4">
+            <Row spacing="1u" alignY="start" width="auto">
+              <Avatar size="sm">
+                <AvatarFallback>MC</AvatarFallback>
+              </Avatar>
+              <Column alignY="start">
+                <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                  <Text tagName="span" size="small" weight="medium" tone="content">
+                    {commentAuthor}
+                  </Text>
+                  <Text tagName="span" size="xsmall" tone="subtle">
+                    {timestamp}
+                  </Text>
+                </div>
+                <Box paddingTop="0.25u">
+                  <TypographyP size="small">{commentBody}</TypographyP>
+                </Box>
+              </Column>
+            </Row>
+          </section>
+        </Box>
 
-      <dl className="mt-5 grid gap-3 text-xs sm:grid-cols-2">
-        <div>
-          <dt className="font-medium text-muted-foreground">
-            <FormattedMessage {...contentOpsMockStageMessages.inboxIssueProjectLabel} />
-          </dt>
-          <dd className="mt-0.5 text-foreground">{issue.project}</dd>
+        <div className="hidden min-h-0 flex-col items-center gap-1 border-s border-border py-3 lg:flex">
+          <span className="flex size-8 items-center justify-center text-muted-foreground">
+            <IssueStatusIcon status="in_progress" className="size-3.5" />
+          </span>
+          <span className="flex size-8 items-center justify-center text-muted-foreground">
+            <UserIcon className="size-3.5" />
+          </span>
+          <span className="flex size-8 items-center justify-center text-muted-foreground">
+            <TagIcon className="size-3.5" />
+          </span>
+          <span className="flex size-8 items-center justify-center text-muted-foreground">
+            <TranslateIcon className="size-3.5" />
+          </span>
+          <span className="flex size-8 items-center justify-center text-muted-foreground">
+            <CalendarIcon className="size-3.5" />
+          </span>
         </div>
-        <div>
-          <dt className="font-medium text-muted-foreground">
-            <FormattedMessage {...contentOpsMockStageMessages.inboxIssueSourceLabel} />
-          </dt>
-          <dd className="mt-0.5 font-mono text-foreground">{issue.sourcePath}</dd>
-        </div>
-      </dl>
-    </div>
-  );
-}
-
-function AssistantChatMock({ turns }: { turns: AssistantTurn[] }) {
-  const shouldReduceMotion = useReducedMotion() ?? false;
-
-  return (
-    <div className="flex min-h-0 flex-col border-t border-border/60 bg-muted/15">
-      <div className="flex items-center gap-2 border-b border-border/50 px-4 py-2.5">
-        <HugeiconsIcon
-          icon={Chat01Icon}
-          strokeWidth={1.8}
-          className="size-3.5 text-muted-foreground"
-        />
-        <span className="text-xs font-medium text-foreground">
-          <FormattedMessage {...contentOpsMockStageMessages.inboxAssistantTitle} />
-        </span>
       </div>
-
-      <div className="max-h-40 min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3">
-        <AnimatePresence initial={false}>
-          {turns.map((turn, index) => (
-            <motion.div
-              key={`${turn.role}-${index}`}
-              initial={shouldReduceMotion ? false : { opacity: 0, y: 6 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: shouldReduceMotion ? 0 : 0.24 }}
-              className={cn(
-                "max-w-[92%] rounded-2xl px-3 py-2 text-sm leading-6",
-                turn.role === "user"
-                  ? "ms-auto bg-muted text-foreground"
-                  : "bg-background text-foreground shadow-sm ring-1 ring-border/60",
-              )}
-            >
-              {turn.text}
-            </motion.div>
-          ))}
-        </AnimatePresence>
-      </div>
-    </div>
+    </Box>
   );
 }
 
 export function ContentOpsInboxPanel({ highlightedIndex = 0 }: { highlightedIndex?: number }) {
   const intl = useIntl();
+  const twoHoursAgo = isoAgo(TWO_HOURS_MS);
+  const fortyFiveMinutesAgo = isoAgo(FORTY_FIVE_MINUTES_MS);
+  const yesterday = isoAgo(YESTERDAY_MS);
 
-  const items: InboxItem[] = [
+  const items: MockInboxItem[] = [
     {
-      id: "conv-de-cta",
       kind: "conversation",
+      id: "conv-de-cta",
       title: intl.formatMessage(contentOpsMockStageMessages.inboxConvDeCtaTitle),
       preview: intl.formatMessage(contentOpsMockStageMessages.inboxConvDeCtaPreview),
-      meta: intl.formatMessage(contentOpsMockStageMessages.inboxConvDeCtaMeta),
-      avatarLabel: "SL",
+      avatarLabel: "MC",
+      source: "slack_agent",
+      createdAt: twoHoursAgo,
+      userMessage: intl.formatMessage(contentOpsMockStageMessages.inboxAssistantDeCtaQuestion),
+      assistantMessage: intl.formatMessage(contentOpsMockStageMessages.inboxAssistantDeCtaAnswer),
     },
     {
-      id: "issue-web-2",
       kind: "issue",
+      id: "issue-web-2",
       title: intl.formatMessage(contentOpsMockStageMessages.issueWeb2Title),
       preview: intl.formatMessage(contentOpsMockStageMessages.inboxIssueWeb2Preview),
-      meta: intl.formatMessage(contentOpsMockStageMessages.inboxIssueNotificationMeta),
-      avatarLabel: "MC",
+      avatarLabel: "M",
+      createdAt: fortyFiveMinutesAgo,
       unread: true,
     },
     {
-      id: "conv-glossary",
       kind: "conversation",
+      id: "conv-glossary",
       title: intl.formatMessage(contentOpsMockStageMessages.inboxConvGlossaryTitle),
       preview: intl.formatMessage(contentOpsMockStageMessages.inboxConvGlossaryPreview),
-      meta: intl.formatMessage(contentOpsMockStageMessages.inboxConvGlossaryMeta),
       avatarLabel: "AK",
+      source: "email_agent",
+      createdAt: yesterday,
+      userMessage: intl.formatMessage(contentOpsMockStageMessages.inboxAssistantGlossaryQuestion),
+      assistantMessage: intl.formatMessage(
+        contentOpsMockStageMessages.inboxAssistantGlossaryAnswer,
+      ),
     },
   ];
 
-  const issuesById: Record<string, IssueDetail> = {
-    "issue-web-2": {
-      identifier: "WEB-2",
-      title: intl.formatMessage(contentOpsMockStageMessages.issueWeb2Title),
-      description: intl.formatMessage(contentOpsMockStageMessages.inboxIssueWeb2Description),
-      locale: "fr-FR",
-      statusKey: "statusInProgress",
-      project: intl.formatMessage(contentOpsMockStageMessages.inboxIssueWeb2Project),
-      sourcePath: "checkout.json",
-    },
-  };
-
-  const assistantByItemId: Record<string, AssistantTurn[]> = {
-    "conv-de-cta": [
-      {
-        role: "user",
-        text: intl.formatMessage(contentOpsMockStageMessages.inboxAssistantDeCtaQuestion),
-      },
-      {
-        role: "assistant",
-        text: intl.formatMessage(contentOpsMockStageMessages.inboxAssistantDeCtaAnswer),
-      },
-    ],
-    "issue-web-2": [
-      {
-        role: "user",
-        text: intl.formatMessage(contentOpsMockStageMessages.inboxAssistantWeb2Question),
-      },
-      {
-        role: "assistant",
-        text: intl.formatMessage(contentOpsMockStageMessages.inboxAssistantWeb2Answer),
-      },
-    ],
-    "conv-glossary": [
-      {
-        role: "user",
-        text: intl.formatMessage(contentOpsMockStageMessages.inboxAssistantGlossaryQuestion),
-      },
-      {
-        role: "assistant",
-        text: intl.formatMessage(contentOpsMockStageMessages.inboxAssistantGlossaryAnswer),
-      },
-    ],
-  };
-
   const selectedIndex = highlightedIndex % items.length;
   const selectedItem = items[selectedIndex]!;
-  const selectedIssue =
-    selectedItem.kind === "issue" ? issuesById[selectedItem.id] : issuesById["issue-web-2"];
-  const assistantTurns = assistantByItemId[selectedItem.id] ?? [];
 
   return (
-    <div
-      className={cn(
-        CONTENT_OPS_MOCK_INNER_CLASSNAME,
-        "grid lg:grid-cols-[minmax(0,0.88fr)_minmax(0,1.12fr)]",
-      )}
-    >
-      <section className="flex min-h-0 flex-col border-b border-border/50 lg:border-b-0 lg:border-r">
-        <div className="border-b border-border/50 px-4 py-3">
-          <div className="text-sm font-semibold text-foreground">
-            <FormattedMessage {...contentOpsMockStageMessages.inboxTitle} />
-          </div>
-        </div>
-        <div className="min-h-0 flex-1 space-y-1 overflow-y-auto p-2">
-          {items.map((item, index) => (
-            <InboxListItem key={item.id} item={item} selected={index === selectedIndex} />
-          ))}
-        </div>
-      </section>
+    <div className={cn(CONTENT_OPS_MOCK_INNER_CLASSNAME, "min-h-0")}>
+      <Columns spacing="0" height="full" collapseBelow="large">
+        <Column width="1/4">
+          <section className="flex max-h-[40%] min-h-0 shrink-0 flex-col overflow-hidden border-border lg:h-full lg:max-h-none lg:shrink lg:border-e">
+            <Box minHeight="0" flexSize="grow" overflow="scrollY" padding="1u">
+              <Rows spacing="0.5u">
+                {items.map((item, index) => {
+                  const visual =
+                    item.kind === "issue"
+                      ? getNotificationListItemVisual("assigned", intl)
+                      : getConversationListItemVisual(item.source, intl);
 
-      <section className="flex min-h-0 min-h-[18rem] flex-col lg:min-h-0">
-        {selectedItem.kind === "issue" && selectedIssue ? (
-          <IssueDetailMock issue={selectedIssue} />
-        ) : (
-          <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-5">
-            <div className="flex items-start gap-3">
-              <div className="flex size-9 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground">
-                <HugeiconsIcon icon={Chat01Icon} strokeWidth={1.8} className="size-4" />
-              </div>
-              <div className="min-w-0">
-                <p className="text-sm font-semibold text-foreground">{selectedItem.title}</p>
-                <p className="mt-1 text-xs text-muted-foreground">{selectedItem.meta}</p>
-                <p className="mt-3 text-sm leading-relaxed text-muted-foreground">
-                  {selectedItem.preview}
-                </p>
-              </div>
-            </div>
-          </div>
-        )}
+                  return (
+                    <MockInboxListItem
+                      key={item.id}
+                      item={item}
+                      selected={index === selectedIndex}
+                      timestamp={<RelativeTime value={item.createdAt} format="compact" />}
+                      visual={visual}
+                    />
+                  );
+                })}
+              </Rows>
+            </Box>
+          </section>
+        </Column>
 
-        <AssistantChatMock turns={assistantTurns} />
-      </section>
+        <Column width="fluid">
+          {selectedItem.kind === "issue" ? (
+            <IssueDetailMock
+              title={selectedItem.title}
+              description={intl.formatMessage(
+                contentOpsMockStageMessages.inboxIssueWeb2Description,
+              )}
+              commentAuthor={intl.formatMessage(
+                contentOpsMockStageMessages.inboxIssueCommentAuthor,
+              )}
+              commentBody={intl.formatMessage(contentOpsMockStageMessages.inboxIssueComment)}
+              createdAt={selectedItem.createdAt}
+            />
+          ) : (
+            <ConversationDetailMock item={selectedItem} />
+          )}
+        </Column>
+      </Columns>
     </div>
   );
 }

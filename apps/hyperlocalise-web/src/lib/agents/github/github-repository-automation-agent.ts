@@ -13,7 +13,6 @@
 import { ToolLoopAgent, type ModelMessage, type ToolSet } from "ai";
 
 import { composeInstructions } from "@/agents/_runtime/compose-instructions";
-import { getHyperlocaliseAgentModel } from "@/lib/agent-runtime/loops/hyperlocalise-agent";
 import { WORKFLOW_AGENT_TIMEOUT } from "@/lib/agent-runtime/subagents/constants";
 import {
   filterToolSetByNames,
@@ -24,11 +23,20 @@ import {
   extractGenerateResultTokenUsage,
   withAgentRuntimeUsageMetering,
 } from "@/lib/billing/agent-runtime-usage";
+import { resolveHyperlocaliseAgentLanguageModel } from "@/lib/providers/organization-language-model";
 import { ensureAgentSession } from "@/lib/tools/types";
 import type { ToolContext } from "@/lib/tools/types";
 import { db } from "@/lib/database/client";
 
 const agentStepLimit = 8;
+
+/**
+ * A commit can be reviewed again on request, and each review is work of its own. The workflow run
+ * tells them apart, and stays the same when a step of one review is retried.
+ */
+function reviewOperationKey(review: string, workflowRunId: string | null | undefined) {
+  return workflowRunId ? `${review}:${workflowRunId}:agent_runs` : `${review}:agent_runs`;
+}
 
 export async function runRepositoryLocalisationAgentForCommit(input: {
   organizationId: string;
@@ -64,8 +72,13 @@ export async function runRepositoryLocalisationAgentForCommit(input: {
     ...repositoryWorkspaceToolNames,
   ]) as ToolSet;
 
+  const languageModel = await resolveHyperlocaliseAgentLanguageModel({
+    capability: "coding",
+    organizationId: input.organizationId,
+    projectId: null,
+  });
   const agent = new ToolLoopAgent({
-    model: getHyperlocaliseAgentModel(),
+    model: languageModel.model,
     tools,
     stopWhen: [(step) => step.steps.length >= agentStepLimit],
     timeout: WORKFLOW_AGENT_TIMEOUT,
@@ -94,14 +107,21 @@ export async function runRepositoryLocalisationAgentForCommit(input: {
 
   const result = await withAgentRuntimeUsageMetering({
     organizationId: input.organizationId,
-    operationKey: `github-commit-review:${input.organizationId}:${input.commitSha}:agent_runs`,
+    projectId: null,
+    operationKey: reviewOperationKey(
+      `github-commit-review:${input.organizationId}:${input.commitSha}`,
+      input.workflowRunId,
+    ),
     source: "github_repository_commit_review",
     dimensions: {
       surface: "automation",
       agent_surface: "github_commit_review",
       commit_sha: input.commitSha,
     },
+    meter: { lineItemId: "ai.agent.tokens" },
     extractTokenUsage: extractGenerateResultTokenUsage,
+    aiCreditModelId: languageModel.modelId,
+    aiCreditCredentialSource: languageModel.source === "gateway" ? "gateway" : "byok",
     run: () =>
       agent.generate({
         messages: [{ role: "user", content: prompt }] as ModelMessage[],
@@ -147,8 +167,13 @@ export async function runGithubPullRequestReviewAgent(input: {
     ...repositoryWorkspaceToolNames,
   ]) as ToolSet;
 
+  const languageModel = await resolveHyperlocaliseAgentLanguageModel({
+    capability: "coding",
+    organizationId: input.organizationId,
+    projectId: null,
+  });
   const agent = new ToolLoopAgent({
-    model: getHyperlocaliseAgentModel(),
+    model: languageModel.model,
     tools,
     stopWhen: [(step) => step.steps.length >= agentStepLimit],
     timeout: WORKFLOW_AGENT_TIMEOUT,
@@ -178,14 +203,21 @@ export async function runGithubPullRequestReviewAgent(input: {
 
   const result = await withAgentRuntimeUsageMetering({
     organizationId: input.organizationId,
-    operationKey: `github-pr-review:${input.organizationId}:${input.pullRequestNumber}:${input.headSha}:agent_runs`,
+    projectId: null,
+    operationKey: reviewOperationKey(
+      `github-pr-review:${input.organizationId}:${input.pullRequestNumber}:${input.headSha}`,
+      input.workflowRunId,
+    ),
     source: "github_pull_request_review",
     dimensions: {
       surface: "automation",
       agent_surface: "github_pull_request_review",
       commit_sha: input.headSha,
     },
+    meter: { lineItemId: "ai.agent.tokens" },
     extractTokenUsage: extractGenerateResultTokenUsage,
+    aiCreditModelId: languageModel.modelId,
+    aiCreditCredentialSource: languageModel.source === "gateway" ? "gateway" : "byok",
     run: () =>
       agent.generate({
         messages: [{ role: "user", content: prompt }] as ModelMessage[],

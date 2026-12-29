@@ -12,6 +12,8 @@ const config: StorybookConfig = {
     "@storybook/addon-docs",
     "@storybook/addon-mcp",
     "@storybook/addon-vitest",
+    // @hyperlocalise/storybook from this repository; customers register it by package name.
+    path.resolve(storybookDir, "../../storybook-addon"),
   ],
   framework: "@storybook/nextjs-vite",
   staticDirs: ["../public"],
@@ -20,25 +22,59 @@ const config: StorybookConfig = {
       storybookDir,
       "./mocks/authkit-nextjs-components.tsx",
     );
+    const workosWidgetsMock = path.resolve(storybookDir, "./mocks/workos-widgets.tsx");
+    const aiFeaturesAccessMock = path.resolve(storybookDir, "./mocks/use-ai-features-access.ts");
+    const allLocaleCatalogs = path.resolve(storybookDir, "../src/lib/app-i18n/catalogs.server.ts");
+    const autoAnimateReactMock = path.resolve(storybookDir, "./mocks/auto-animate-react.ts");
+    const leaveWorkspaceActionsMock = path.resolve(
+      storybookDir,
+      "./mocks/leave-workspace-actions.ts",
+    );
 
     viteConfig.resolve ??= {};
     const existingAlias = viteConfig.resolve.alias;
 
     if (Array.isArray(existingAlias)) {
+      // Ahead of the app's own aliases: the first match wins, and "@" matches every app path.
       viteConfig.resolve.alias = [
-        ...existingAlias,
+        {
+          // Stories switch locale without a server, so load every catalog.
+          find: "#app-i18n/catalogs",
+          replacement: allLocaleCatalogs,
+        },
         {
           find: "@workos-inc/authkit-nextjs/components",
           replacement: authkitComponentsMock,
         },
+        {
+          find: "@workos-inc/widgets",
+          replacement: workosWidgetsMock,
+        },
+        {
+          find: "@/lib/billing/use-ai-features-access",
+          replacement: aiFeaturesAccessMock,
+        },
+        {
+          find: "@formkit/auto-animate/react",
+          replacement: autoAnimateReactMock,
+        },
+        {
+          find: "@/app/auth/leave-workspace/actions",
+          replacement: leaveWorkspaceActionsMock,
+        },
+        ...existingAlias,
       ];
     } else {
       viteConfig.resolve.alias = Object.assign(
-        {},
-        existingAlias && !Array.isArray(existingAlias) ? existingAlias : {},
         {
+          "#app-i18n/catalogs": allLocaleCatalogs,
           "@workos-inc/authkit-nextjs/components": authkitComponentsMock,
+          "@workos-inc/widgets": workosWidgetsMock,
+          "@/lib/billing/use-ai-features-access": aiFeaturesAccessMock,
+          "@formkit/auto-animate/react": autoAnimateReactMock,
+          "@/app/auth/leave-workspace/actions": leaveWorkspaceActionsMock,
         },
+        existingAlias && !Array.isArray(existingAlias) ? existingAlias : {},
       );
     }
 

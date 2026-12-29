@@ -10,19 +10,38 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
+import { AppShellStoryFrame } from "@/components/app-shell/app-shell.stories.fixture";
+import { useState } from "react";
 import type { Meta, StoryObj } from "@storybook/nextjs-vite";
-import { expect, fn } from "storybook/test";
+import { http, HttpResponse } from "msw";
+import { expect, fn, userEvent, within } from "storybook/test";
 
+import {
+  approvalConversationFixture,
+  approvalNotificationFixture,
+  issueNotificationsFixture,
+  glossaryProposalsWaitingFixture,
+  guidelineSourceFailedNotificationFixture,
+  runFailedNotificationFixture,
+  sourceChangedNotificationFixture,
+  taskNotificationsFixture,
+  workspaceUpdateFixtures,
+} from "@/packages/inbox/browsing-inbox/inbox-notifications.fixture";
 import {
   conversationsFixture,
   createConversation,
   createStreamedAssistantMessage,
   currentUserFixture,
-  issueNotificationsFixture,
   linkedJobsFixture,
+  longTranscriptFixture,
   messagesFixture,
-} from "./inbox.fixture";
-import { InboxPageView } from "./inbox-page-view";
+} from "@/packages/inbox/following-conversations/conversations.fixture";
+import { approvalRequestFixture } from "@/packages/inbox/reading-updates/approval-request.fixture";
+import { InboxPageView, type InboxItemHref } from "./inbox-page-view";
+import {
+  issueSheetIssuesFixture,
+  issueSheetProjectId,
+} from "../../projects/[projectId]/issue-sheet/_components/issue-sheet.fixture";
 import { issueSheetMswHandlers } from "../../projects/[projectId]/issue-sheet/_components/issue-sheet-msw-handlers";
 
 const meta = {
@@ -30,9 +49,18 @@ const meta = {
   component: InboxPageView,
   parameters: {
     layout: "fullscreen",
+    nextjs: { appDirectory: true, navigation: { pathname: "/org/acme/inbox" } },
   },
+  decorators: [
+    (Story) => (
+      <AppShellStoryFrame>
+        <Story />
+      </AppShellStoryFrame>
+    ),
+  ],
   args: {
     organizationSlug: "acme",
+    listHref: "/org/acme/inbox",
     currentUser: currentUserFixture,
     conversations: conversationsFixture,
     conversationsIsLoading: false,
@@ -56,8 +84,7 @@ const meta = {
     streamedAssistant: null,
     onMarkAllRead: fn(),
     onLoadMoreNotifications: fn(),
-    onSelectConversation: fn(),
-    onSelectNotification: fn(),
+    onSelectItem: fn(),
     onSendMessage: fn(),
     unreadNotificationCount: 0,
   },
@@ -68,11 +95,88 @@ type Story = StoryObj<typeof meta>;
 
 export const Default: Story = {
   play: async ({ canvas }) => {
-    await expect(canvas.getByText("Translate homepage hero copy")).toBeInTheDocument();
     await expect(
-      canvas.getByText("Can you localize the hero section for French and German?"),
+      await canvas.findByRole("heading", { name: "Translate homepage hero copy" }),
     ).toBeInTheDocument();
+    await expect(
+      (await canvas.findAllByText("Can you localize the hero section for French and German?"))
+        .length,
+    ).toBeGreaterThan(0);
   },
+};
+
+export const MixedConversationAndNotifications: Story = {
+  args: {
+    notifications: issueNotificationsFixture,
+    unreadNotificationCount: 2,
+    itemHref: ((item) =>
+      item.kind === "notification"
+        ? `/org/acme/inbox/notifications/${item.id}`
+        : `/org/acme/inbox/${item.id}`) satisfies InboxItemHref,
+  },
+  render: (args) => {
+    const [selection, setSelection] = useState(args.selection);
+    const selectedConversation =
+      selection?.kind === "conversation"
+        ? args.conversations.find((conversation) => conversation.id === selection.id)
+        : undefined;
+    const selectedNotification =
+      selection?.kind === "notification"
+        ? args.notifications.find((notification) => notification.id === selection.id)
+        : undefined;
+
+    return (
+      <InboxPageView
+        {...args}
+        jobs={selectedConversation ? args.jobs : []}
+        messages={selectedConversation?.id === args.conversations[0]?.id ? args.messages : []}
+        onSelectItem={setSelection}
+        selectedConversation={selectedConversation}
+        selectedNotification={selectedNotification}
+        selection={selection}
+      />
+    );
+  },
+  parameters: {
+    msw: {
+      handlers: issueSheetMswHandlers,
+    },
+    nextjs: {
+      appDirectory: true,
+      navigation: {
+        pathname: `/org/acme/inbox/${conversationsFixture[0].id}`,
+      },
+    },
+  },
+  play: async ({ canvas }) => {
+    await expect(await canvas.findByRole("button", { name: "All" })).toBeInTheDocument();
+    await expect(await canvas.findByRole("button", { name: "Filter" })).toBeInTheDocument();
+    await expect(
+      (await canvas.findAllByText("Translate homepage hero copy")).length,
+    ).toBeGreaterThan(0);
+    await expect(await canvas.findByText("Email: Q3 release notes")).toBeInTheDocument();
+    await expect(
+      await canvas.findByText("Otto Klein assigned you to Source string needs context"),
+    ).toBeInTheDocument();
+    await expect(
+      await canvas.findByRole("button", { name: "Mark all as read" }),
+    ).toBeInTheDocument();
+    await expect(
+      (await canvas.findAllByText("Can you localize the hero section for French and German?"))
+        .length,
+    ).toBeGreaterThan(0);
+
+    await expect(
+      await canvas.findByRole("link", { name: /Otto Klein assigned you/i }),
+    ).toHaveAttribute("href", `/org/acme/inbox/notifications/${issueNotificationsFixture[0].id}`);
+    await userEvent.click(canvas.getByRole("radio", { name: "Needs you 1" }));
+    await expect(await canvas.findByText("Can you review the CTA wording?")).toBeInTheDocument();
+  },
+};
+
+/** Nobody chose an item yet: a small screen shows the list, a computer also the first item. */
+export const NothingChosen: Story = {
+  args: { ...MixedConversationAndNotifications.args, itemOpen: false },
 };
 
 export const LoadingConversations: Story = {
@@ -114,7 +218,7 @@ export const ConversationsLoadError: Story = {
     conversationsIsError: true,
   },
   play: async ({ canvas }) => {
-    await expect(canvas.getByText("Unable to load inbox.")).toBeInTheDocument();
+    await expect(canvas.getByText("Couldn't load the inbox.")).toBeInTheDocument();
   },
 };
 
@@ -140,7 +244,9 @@ export const EmailConversation: Story = {
     jobs: [],
   },
   play: async ({ canvas }) => {
-    await expect(canvas.getByText("Email: Q3 release notes")).toBeInTheDocument();
+    await expect(
+      await canvas.findByRole("heading", { name: "Email: Q3 release notes" }),
+    ).toBeInTheDocument();
     await expect(canvas.queryByPlaceholderText("Ask Hyperlocalise…")).not.toBeInTheDocument();
   },
 };
@@ -163,7 +269,7 @@ export const ArchivedConversation: Story = {
     jobs: [],
   },
   play: async ({ canvas }) => {
-    await expect(canvas.getByText("archived")).toBeInTheDocument();
+    await expect(await canvas.findByText("Archived")).toBeInTheDocument();
   },
 };
 
@@ -174,6 +280,13 @@ export const SendingMessage: Story = {
   },
 };
 
+/** Points at a query that the mocked API knows. */
+const openQueryNotification = {
+  ...issueNotificationsFixture[0],
+  issueId: issueSheetIssuesFixture[0]!.id,
+  projectId: issueSheetProjectId,
+};
+
 export const IssueNotificationSelected: Story = {
   args: {
     conversations: conversationsFixture,
@@ -181,7 +294,7 @@ export const IssueNotificationSelected: Story = {
     unreadNotificationCount: 2,
     selection: { kind: "notification", id: issueNotificationsFixture[0].id },
     selectedConversation: undefined,
-    selectedNotification: issueNotificationsFixture[0],
+    selectedNotification: openQueryNotification,
     messages: [],
     jobs: [],
   },
@@ -198,12 +311,141 @@ export const IssueNotificationSelected: Story = {
   },
   play: async ({ canvas }) => {
     await expect(
-      canvas.getByText("Otto Klein assigned you to Source string needs context"),
+      await canvas.findByText("Otto Klein assigned you to Source string needs context"),
     ).toBeInTheDocument();
-    await expect(canvas.getByRole("button", { name: "Mark all as read" })).toBeInTheDocument();
+    await expect(
+      await canvas.findByRole("button", { name: "Mark all as read" }),
+    ).toBeInTheDocument();
     await expect(
       await canvas.findByDisplayValue("Source string needs context"),
     ).toBeInTheDocument();
+  },
+};
+
+export const TaskNotificationSelected: Story = {
+  args: {
+    conversations: [],
+    notifications: taskNotificationsFixture,
+    unreadNotificationCount: 3,
+    selection: { kind: "notification", id: "notification_task_de_overdue" },
+    selectedConversation: undefined,
+    selectedNotification: taskNotificationsFixture[0],
+    messages: [],
+    jobs: [],
+  },
+  play: async ({ canvas }) => {
+    const panel = await canvas.findByRole("region", { name: "Job notification" });
+    await expect(
+      within(panel).getByRole("heading", { name: "Post-edit page-1-0-1.json" }),
+    ).toBeInTheDocument();
+    await expect(within(panel).getByText("Overdue by 6h")).toBeInTheDocument();
+    await expect(within(panel).getAllByText("German (Germany)")).not.toHaveLength(0);
+    await expect(within(panel).getByText("Otto Klein")).toBeInTheDocument();
+    await expect(within(panel).getByRole("link", { name: "Open job" })).toBeInTheDocument();
+    await expect(within(panel).getByRole("heading", { name: "History" })).toBeInTheDocument();
+    await expect(within(panel).getAllByRole("listitem")).toHaveLength(4);
+  },
+};
+
+export const GlossaryProposalsWaitingSelected: Story = {
+  args: {
+    conversations: [],
+    notifications: [glossaryProposalsWaitingFixture, ...taskNotificationsFixture],
+    unreadNotificationCount: 4,
+    selection: { kind: "notification", id: glossaryProposalsWaitingFixture.id },
+    selectedConversation: undefined,
+    selectedNotification: glossaryProposalsWaitingFixture,
+    messages: [],
+    jobs: [],
+  },
+  play: async ({ canvas }) => {
+    await expect(await canvas.findByRole("link", { name: "Review suggestions" })).toHaveAttribute(
+      "href",
+      "/org/acme/glossaries/glossary_product?tab=proposals",
+    );
+  },
+};
+
+export const RunFailedNotificationSelected: Story = {
+  args: {
+    conversations: [],
+    notifications: [runFailedNotificationFixture, ...taskNotificationsFixture],
+    unreadNotificationCount: 4,
+    selection: { kind: "notification", id: runFailedNotificationFixture.id },
+    selectedConversation: undefined,
+    selectedNotification: runFailedNotificationFixture,
+    messages: [],
+    jobs: [],
+  },
+  play: async ({ canvas }) => {
+    const { visualWorkflowId, runId } = runFailedNotificationFixture.payload;
+    await expect(await canvas.findByText(/the access token has expired/)).toBeVisible();
+    await expect(canvas.getByRole("link", { name: "Open run" })).toHaveAttribute(
+      "href",
+      `/org/acme/automations/visual-workflows/${visualWorkflowId}?run=${runId}`,
+    );
+  },
+};
+
+/** Due dates of projects, AI credit, and what stopped working, for who runs the workspace. */
+export const WorkspaceUpdatesSelected: Story = {
+  args: {
+    conversations: [],
+    notifications: [...Object.values(workspaceUpdateFixtures), ...taskNotificationsFixture],
+    unreadNotificationCount: 9,
+    selection: { kind: "notification", id: workspaceUpdateFixtures.contentSyncFailed.id },
+    selectedConversation: undefined,
+    selectedNotification: workspaceUpdateFixtures.contentSyncFailed,
+    messages: [],
+    jobs: [],
+  },
+  play: async ({ canvas }) => {
+    const panel = within(await canvas.findByRole("region", { name: "Content sync failed" }));
+    await expect(panel.getByRole("link", { name: "Open sync" })).toHaveAttribute(
+      "href",
+      "/org/acme/projects/project_marketing/sync/sync_1",
+    );
+    await expect(canvas.getByText("The latest Bitbucket sync failed")).toBeVisible();
+  },
+};
+
+export const GuidelineSourceFailedNotificationSelected: Story = {
+  args: {
+    conversations: [],
+    notifications: [guidelineSourceFailedNotificationFixture, ...taskNotificationsFixture],
+    unreadNotificationCount: 4,
+    selection: { kind: "notification", id: guidelineSourceFailedNotificationFixture.id },
+    selectedConversation: undefined,
+    selectedNotification: guidelineSourceFailedNotificationFixture,
+    messages: [],
+    jobs: [],
+  },
+  play: async ({ canvas }) => {
+    await expect(
+      await canvas.findByRole("region", { name: "Guideline with a page that can't be read" }),
+    ).toBeVisible();
+  },
+};
+
+export const SourceChangedNotificationSelected: Story = {
+  args: {
+    conversations: [],
+    notifications: [sourceChangedNotificationFixture, ...taskNotificationsFixture],
+    unreadNotificationCount: 4,
+    selection: { kind: "notification", id: sourceChangedNotificationFixture.id },
+    selectedConversation: undefined,
+    selectedNotification: sourceChangedNotificationFixture,
+    messages: [],
+    jobs: [],
+  },
+  play: async ({ canvas }) => {
+    const href = (await canvas.findByRole("link", { name: "Open 12 strings" })).getAttribute(
+      "href",
+    )!;
+    const { pathname, searchParams } = new URL(href, "https://app.example.com");
+    await expect(pathname).toBe("/org/acme/projects/project_website/files/content-editor");
+    await expect(searchParams.get("queueFilter")).toBe("source_changed");
+    await expect(searchParams.get("locale")).toBe("fr-FR");
   },
 };
 
@@ -220,8 +462,7 @@ export const IssueNotificationLoading: Story = {
     jobs: [],
   },
   play: async ({ canvas }) => {
-    await expect(canvas.getByLabelText("Loading notification")).toBeInTheDocument();
-    await expect(canvas.getByText("Loading issue")).toBeInTheDocument();
+    await expect(canvas.getByLabelText("Loading query")).toBeInTheDocument();
   },
 };
 
@@ -238,5 +479,51 @@ export const NewRequest: Story = {
     await expect(canvas.getByText("Welcome to Hyperlocalise")).toBeInTheDocument();
     await expect(canvas.getByPlaceholderText("Ask Hyperlocalise…")).toBeInTheDocument();
     await expect(canvas.getByRole("button", { name: "Send reply" })).toBeInTheDocument();
+  },
+};
+
+export const LongTranscript: Story = {
+  args: {
+    messages: longTranscriptFixture,
+  },
+  play: async ({ canvas }) => {
+    await expect(canvas.getByText(longTranscriptFixture[0]!.text)).toBeInTheDocument();
+  },
+};
+
+/** A workflow waits for the reader. The request is a conversation too, and is listed once. */
+export const ApprovalRequestSelected: Story = {
+  args: {
+    conversations: [approvalConversationFixture, ...conversationsFixture],
+    notifications: [
+      approvalNotificationFixture,
+      ...taskNotificationsFixture,
+      ...issueNotificationsFixture,
+    ],
+    unreadNotificationCount: 6,
+    selection: { kind: "notification", id: approvalNotificationFixture.id },
+    selectedConversation: undefined,
+    selectedNotification: approvalNotificationFixture,
+    messages: [],
+    jobs: [],
+  },
+  parameters: {
+    msw: {
+      handlers: [
+        http.get("*/api/orgs/:slug/workflow-approvals/interaction/:id", () =>
+          HttpResponse.json({ approval: approvalRequestFixture }),
+        ),
+        ...issueSheetMswHandlers,
+      ],
+    },
+  },
+  play: async ({ canvas }) => {
+    const panel = within(await canvas.findByRole("region", { name: "Approval request" }));
+    await expect(
+      panel.getByRole("heading", { name: "Publish the spring campaign" }),
+    ).toBeInTheDocument();
+    await expect(await panel.findByRole("button", { name: "Approve" })).toBeInTheDocument();
+    await expect(canvas.getByText(/^Waits for your approval until /)).toBeInTheDocument();
+    await expect(canvas.queryByText("Workflow approval required")).not.toBeInTheDocument();
   },
 };

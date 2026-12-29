@@ -20,6 +20,12 @@ export const contentEditorVisualEditorMessages = defineMessages({
     id: "o+9WBKhrWc",
     description: "Visual editor left sidebar title for the project file tree",
   },
+  previewAddress: {
+    defaultMessage: "Page address",
+    id: "4HN8Nl/N3h",
+    description:
+      "Accessible name of the read-only field that shows the address of the previewed page",
+  },
   progressTitle: {
     defaultMessage: "Translation progress",
     id: "6k5g5rQjwO",
@@ -31,8 +37,8 @@ export const contentEditorVisualEditorMessages = defineMessages({
     description: "Label for translated string count in visual editor progress",
   },
   inReviewCount: {
-    defaultMessage: "In review",
-    id: "BUGP6fk/PM",
+    defaultMessage: "Needs review",
+    id: "Wjdde45w7Z",
     description: "Label for in-review string count in visual editor progress",
   },
   untranslatedCount: {

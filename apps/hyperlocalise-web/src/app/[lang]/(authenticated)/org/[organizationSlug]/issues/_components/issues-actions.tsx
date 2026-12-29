@@ -12,77 +12,90 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
+import { useOpenCreateFromUrl } from "@/hooks/use-open-create-from-url";
 import { useState } from "react";
-import { PlusSignIcon } from "@hugeicons/core-free-icons";
-import { HugeiconsIcon } from "@hugeicons/react";
+import { PlusIcon } from "@phosphor-icons/react";
 import { useQuery } from "@tanstack/react-query";
 import { FormattedMessage } from "react-intl";
 
 import { Button } from "@/components/ui/button";
-import { apiClient } from "@/lib/api-client-instance";
-import { readApiResponseError } from "@/lib/api-error";
+import { goSvcErrorMessage } from "@/lib/go-svc/go-svc-error";
+import { useGoSvcClient } from "@/lib/go-svc/use-go-svc-client";
+import type { IssueSheetImportFormat } from "@/packages/queries/creating-queries/issue-sheet-import-format";
+import { PageActions } from "@/components/ui/page-actions";
 
-import { IssueSheetCreateIssueDialog } from "../../projects/[projectId]/issue-sheet/_components/issue-sheet-create-issue-dialog";
+import { WorkspaceCreateIssueDialog } from "../../projects/[projectId]/issue-sheet/_components/workspace-create-issue-dialog";
+import { ImportIssuesMenu } from "@/packages/queries/creating-queries/import-issues-menu";
 import { issuesActionsMessages } from "./issues-actions.messages";
 import { IssuesProjectImportDialog } from "./issues-project-import-dialog";
 
 export function IssuesActions({
   organizationSlug,
   onIssuesChanged,
+  onIssueCreated,
+  createdLabel = null,
 }: {
   organizationSlug: string;
   onIssuesChanged: () => Promise<void>;
+  onIssueCreated: (issue: { id: string }) => Promise<void>;
+  /** The `labelAt()` of `useDoneMark`, for a query just created. */
+  createdLabel?: string | null;
 }) {
   const [createOpen, setCreateOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
+  const [importFormat, setImportFormat] = useState<IssueSheetImportFormat>("csv");
+  const { client: goSvcClient } = useGoSvcClient();
 
   const projectsQuery = useQuery({
     queryKey: ["projects", organizationSlug],
     queryFn: async () => {
-      const response = await apiClient.api.orgs[":organizationSlug"].projects.$get({
-        param: { organizationSlug },
-      });
-      if (response.status !== 200) {
-        throw await readApiResponseError(response, "Failed to load projects");
+      try {
+        const body = await goSvcClient.project.list(organizationSlug);
+        return body.projects.map((project) => ({
+          id: project.id,
+          name: project.name,
+          icon: project.icon,
+          targetLocales: project.targetLocales ?? [],
+        }));
+      } catch (error) {
+        throw new Error(goSvcErrorMessage(error, "Couldn't load projects"), { cause: error });
       }
-      const body = await response.json();
-      return body.projects.map((project) => ({
-        id: project.id,
-        name: project.name,
-        targetLocales: project.targetLocales ?? [],
-      }));
     },
   });
 
   const projects = projectsQuery.data ?? [];
+  useOpenCreateFromUrl(() => setCreateOpen(true), { ready: !projectsQuery.isLoading });
 
   return (
     <>
-      <div className="flex flex-wrap gap-2">
-        <Button
-          type="button"
-          variant="outline"
-          onClick={() => setImportOpen(true)}
+      <PageActions>
+        <ImportIssuesMenu
+          variant="quiet"
+          size="compact"
           disabled={projectsQuery.isLoading}
-        >
-          <FormattedMessage {...issuesActionsMessages.importCsv} />
-        </Button>
+          onSelectFormat={(nextFormat) => {
+            setImportFormat(nextFormat);
+            setImportOpen(true);
+          }}
+        />
         <Button
           type="button"
+          size="compact"
+          done={createdLabel}
           onClick={() => setCreateOpen(true)}
           disabled={projectsQuery.isLoading}
         >
-          <HugeiconsIcon icon={PlusSignIcon} strokeWidth={2} data-icon="inline-start" />
+          <PlusIcon data-icon="inline-start" />
           <FormattedMessage {...issuesActionsMessages.issue} />
         </Button>
-      </div>
+      </PageActions>
 
-      <IssueSheetCreateIssueDialog
+      <WorkspaceCreateIssueDialog
         open={createOpen}
         onOpenChange={setCreateOpen}
         organizationSlug={organizationSlug}
         projects={projects}
-        onCreated={onIssuesChanged}
+        onCreated={onIssueCreated}
       />
       <IssuesProjectImportDialog
         open={importOpen}
@@ -90,6 +103,7 @@ export function IssuesActions({
         organizationSlug={organizationSlug}
         projects={projects}
         onImported={onIssuesChanged}
+        format={importFormat}
       />
     </>
   );

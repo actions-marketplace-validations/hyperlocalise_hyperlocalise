@@ -5,9 +5,9 @@ import (
 	"encoding/xml"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
-	"unicode/utf8"
 )
 
 // AndroidXMLResourcesParser parses Android string resource XML files.
@@ -22,9 +22,12 @@ var androidXMLFragmentPool = sync.Pool{
 type androidResourceEntry struct {
 	key         string
 	sourceValue string
+	context     string
 	valueRaw    string
 	valueStart  int
 	valueEnd    int
+	// pluralName names the <plurals> resource this item belongs to.
+	pluralName string
 }
 
 type androidResourceDocument struct {
@@ -33,11 +36,15 @@ type androidResourceDocument struct {
 	namespaceAttrs string
 }
 
+// androidPluralState tracks an open <plurals> or <string-array> resource.
 type androidPluralState struct {
-	name      string
-	itemCount int
-	hasOther  bool
-	startLine int
+	// array is set for a <string-array>, whose items are keyed by position.
+	array       bool
+	name        string
+	itemCount   int
+	hasOther    bool
+	startOffset int
+	context     string
 }
 
 type androidValueCapture struct {
@@ -45,19 +52,33 @@ type androidValueCapture struct {
 	name       string
 	innerStart int
 	depth      int
+	context    string
+	pluralName string
 }
 
 func (p AndroidXMLResourcesParser) Parse(content []byte) (map[string]string, error) {
+	values, _, err := p.ParseWithContext(content)
+	return values, err
+}
+
+func (p AndroidXMLResourcesParser) ParseWithContext(content []byte) (map[string]string, map[string]string, error) {
 	doc, err := parseAndroidResourceDocument(content)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	out := make(map[string]string, len(doc.entries))
+	var contextByKey map[string]string
 	for _, entry := range doc.entries {
 		out[entry.key] = entry.sourceValue
+		if context := strings.TrimSpace(entry.context); context != "" {
+			if contextByKey == nil {
+				contextByKey = make(map[string]string, len(doc.entries))
+			}
+			contextByKey[entry.key] = context
+		}
 	}
-	return out, nil
+	return out, contextByKey, nil
 }
 
 func (p AndroidXMLResourcesParser) parseWithPath(path string, content []byte) (map[string]string, map[string]string, error) {
@@ -65,11 +86,7 @@ func (p AndroidXMLResourcesParser) parseWithPath(path string, content []byte) (m
 		return nil, nil, fmt.Errorf("android resources: unsupported .xml file %q; only Android string resource files matching **/res/values*/strings.xml are supported", path)
 	}
 
-	values, err := p.Parse(content)
-	if err != nil {
-		return nil, nil, err
-	}
-	return values, nil, nil
+	return p.ParseWithContext(content)
 }
 
 // MarshalAndroidXMLResources preserves an Android resource XML template while
@@ -90,6 +107,7 @@ func (d androidResourceDocument) render(values map[string]string) ([]byte, error
 	// BOLT OPTIMIZATION: Removed redundant slices.Clone and slices.SortFunc.
 	// Entries are naturally collected in document order during parsing.
 	entries := d.entries
+	extraForms := d.androidExtraPluralForms(values)
 
 	var b strings.Builder
 	b.Grow(len(d.template))
@@ -112,19 +130,69 @@ func (d androidResourceDocument) render(values map[string]string) ([]byte, error
 			b.WriteString(entry.valueRaw)
 		}
 		cursor = entry.valueEnd
+		if extra := extraForms[entry.key]; len(extra) > 0 {
+			cursor = d.writeAndroidPluralForms(&b, entry, cursor, extra, values)
+		}
 	}
 	b.WriteString(d.template[cursor:])
 	return []byte(b.String()), nil
+}
+
+// androidExtraPluralForms finds plural forms that values translates but the template
+// lacks, such as "few" for a Polish file written from an English one. They are keyed by
+// the last item of their <plurals>, which they follow.
+func (d androidResourceDocument) androidExtraPluralForms(values map[string]string) map[string][]string {
+	present := map[string]map[string]struct{}{}
+	last := map[string]string{}
+	for _, entry := range d.entries {
+		if entry.pluralName == "" {
+			continue
+		}
+		if present[entry.pluralName] == nil {
+			present[entry.pluralName] = map[string]struct{}{}
+		}
+		present[entry.pluralName][strings.TrimPrefix(entry.key, entry.pluralName+".")] = struct{}{}
+		last[entry.pluralName] = entry.key
+	}
+	extra := map[string][]string{}
+	for name, quantities := range present {
+		if missing := targetOnlyPluralCategories(quantities, func(category string) bool {
+			_, ok := values[name+"."+category]
+			return ok
+		}); len(missing) > 0 {
+			extra[last[name]] = missing
+		}
+	}
+	return extra
+}
+
+// writeAndroidPluralForms writes items for categories after the item entry closes, with
+// that item's indentation, and returns the template offset it wrote up to.
+func (d androidResourceDocument) writeAndroidPluralForms(b *strings.Builder, entry androidResourceEntry, cursor int, categories []string, values map[string]string) int {
+	closeEnd := strings.IndexByte(d.template[entry.valueEnd:], '>')
+	if closeEnd < 0 {
+		return cursor
+	}
+	end := entry.valueEnd + closeEnd + 1
+	b.WriteString(d.template[cursor:end])
+	indent := lineIndentBefore(d.template, strings.LastIndex(d.template[:entry.valueStart], "<item"))
+	for _, category := range categories {
+		b.WriteString("\n")
+		b.WriteString(indent)
+		b.WriteString(`<item quantity="`)
+		b.WriteString(category)
+		b.WriteString(`">`)
+		b.WriteString(encodeAndroidResourceValue(values[entry.pluralName+"."+category], d.namespaceAttrs))
+		b.WriteString("</item>")
+	}
+	return end
 }
 
 func parseAndroidResourceDocument(content []byte) (androidResourceDocument, error) {
 	text := string(content)
 	// BOLT OPTIMIZATION: Hint capacity for entries based on content size.
 	// Typically an Android resource entry is at least 60-80 bytes.
-	capacity := len(content) / 80
-	if capacity < 4 {
-		capacity = 4
-	}
+	capacity := max(len(content)/80, 4)
 	doc := androidResourceDocument{template: text, entries: make([]androidResourceEntry, 0, capacity)}
 
 	decoder := xml.NewDecoder(bytes.NewReader(content))
@@ -132,10 +200,8 @@ func parseAndroidResourceDocument(content []byte) (androidResourceDocument, erro
 	rootSeen := false
 	var plural *androidPluralState
 	var capture *androidValueCapture
+	var pendingContext string
 	seenKeys := make(map[string]struct{}, capacity)
-
-	currentLine := 1
-	lastOffset := 0
 
 	for {
 		tok, err := decoder.Token()
@@ -145,10 +211,6 @@ func parseAndroidResourceDocument(content []byte) (androidResourceDocument, erro
 			}
 			return androidResourceDocument{}, fmt.Errorf("xml decode: %w", err)
 		}
-
-		offset := int(decoder.InputOffset())
-		currentLine += strings.Count(text[lastOffset:offset], "\n")
-		lastOffset = offset
 
 		switch token := tok.(type) {
 		case xml.StartElement:
@@ -173,26 +235,47 @@ func parseAndroidResourceDocument(content []byte) (androidResourceDocument, erro
 
 			switch {
 			case depth == 1:
-				nextCapture, nextPlural, err := handleAndroidTopLevelStart(text, decoder, token, seenKeys, currentLine)
+				if androidResourceUntranslatable(token) {
+					pendingContext = ""
+					depth++
+					continue
+				}
+				offset := int(decoder.InputOffset())
+				nextCapture, nextPlural, err := handleAndroidTopLevelStart(text, decoder, token, seenKeys, offset)
 				if err != nil {
 					return androidResourceDocument{}, err
 				}
 				if nextCapture != nil {
+					nextCapture.context = pendingContext
+					pendingContext = ""
 					capture = nextCapture
 				}
 				if nextPlural != nil {
+					nextPlural.context = pendingContext
+					pendingContext = ""
 					plural = nextPlural
 				}
 			case depth == 2 && plural != nil:
-				nextCapture, err := handleAndroidPluralChildStart(text, decoder, token, plural, seenKeys, currentLine)
+				offset := int(decoder.InputOffset())
+				nextCapture, err := handleAndroidPluralChildStart(text, decoder, token, plural, seenKeys, offset)
 				if err != nil {
 					return androidResourceDocument{}, err
 				}
 				if nextCapture != nil {
+					nextCapture.context = plural.context
 					capture = nextCapture
 				}
 			}
 			depth++
+		case xml.Comment:
+			if capture != nil || depth != 1 {
+				continue
+			}
+			comment := strings.TrimSpace(string(token))
+			if comment == "" {
+				continue
+			}
+			pendingContext = joinParserContext(pendingContext, comment)
 		case xml.EndElement:
 			if capture != nil {
 				if capture.depth == 0 && token.Name.Local == capture.name {
@@ -207,12 +290,15 @@ func parseAndroidResourceDocument(content []byte) (androidResourceDocument, erro
 				}
 			}
 
-			if capture == nil && depth == 2 && plural != nil && token.Name.Local == "plurals" {
+			if capture == nil && depth == 2 && plural != nil && plural.array && token.Name.Local == "string-array" {
+				plural = nil
+			}
+			if capture == nil && depth == 2 && plural != nil && !plural.array && token.Name.Local == "plurals" {
 				if plural.itemCount == 0 {
-					return androidResourceDocument{}, fmt.Errorf("android resources: <plurals name=%q> at line %d must contain at least one <item>", plural.name, plural.startLine)
+					return androidResourceDocument{}, fmt.Errorf("android resources: <plurals name=%q> at line %d must contain at least one <item>", plural.name, lineNumberAtOffset(text, plural.startOffset))
 				}
 				if !plural.hasOther {
-					return androidResourceDocument{}, fmt.Errorf("android resources: <plurals name=%q> at line %d must include an item with quantity=\"other\"", plural.name, plural.startLine)
+					return androidResourceDocument{}, fmt.Errorf("android resources: <plurals name=%q> at line %d must include an item with quantity=\"other\"", plural.name, lineNumberAtOffset(text, plural.startOffset))
 				}
 				plural = nil
 			}
@@ -235,7 +321,16 @@ func parseAndroidResourceDocument(content []byte) (androidResourceDocument, erro
 	return doc, nil
 }
 
-func handleAndroidTopLevelStart(text string, decoder *xml.Decoder, token xml.StartElement, seenKeys map[string]struct{}, currentLine int) (*androidValueCapture, *androidPluralState, error) {
+// lineNumberAtOffset counts newlines only when formatting an error. Valid files
+// never pay this cost, and invalid files pay it once per reported error.
+func lineNumberAtOffset(text string, offset int) int {
+	if offset > len(text) {
+		offset = len(text)
+	}
+	return 1 + strings.Count(text[:offset], "\n")
+}
+
+func handleAndroidTopLevelStart(text string, decoder *xml.Decoder, token xml.StartElement, seenKeys map[string]struct{}, offset int) (*androidValueCapture, *androidPluralState, error) {
 	var name string
 	translatable := true
 	for _, attr := range token.Attr {
@@ -253,7 +348,7 @@ func handleAndroidTopLevelStart(text string, decoder *xml.Decoder, token xml.Sta
 		return nil, nil, nil
 	}
 	if name == "" {
-		return nil, nil, fmt.Errorf("android resources: <%s> is missing required \"name\" attribute at line %d", token.Name.Local, currentLine)
+		return nil, nil, fmt.Errorf("android resources: <%s> is missing required \"name\" attribute at line %d", token.Name.Local, lineNumberAtOffset(text, offset))
 	}
 
 	switch token.Name.Local {
@@ -261,15 +356,27 @@ func handleAndroidTopLevelStart(text string, decoder *xml.Decoder, token xml.Sta
 		capture, err := startAndroidValueCapture(text, decoder, token, name, seenKeys)
 		return capture, nil, err
 	case "plurals":
-		return nil, &androidPluralState{name: name, startLine: currentLine}, nil
+		return nil, &androidPluralState{name: name, startOffset: offset}, nil
+	case "string-array":
+		return nil, &androidPluralState{name: name, startOffset: offset, array: true}, nil
 	default:
-		return nil, nil, fmt.Errorf("android resources: unsupported <%s> resource at line %d; supported top-level resources are <string> and <plurals>", token.Name.Local, currentLine)
+		// <integer>, <bool>, <color>, <dimen>, <integer-array>, <style> and the
+		// like hold no text to translate. They stay in the file as they are.
+		return nil, nil, nil
 	}
 }
 
-func handleAndroidPluralChildStart(text string, decoder *xml.Decoder, token xml.StartElement, plural *androidPluralState, seenKeys map[string]struct{}, currentLine int) (*androidValueCapture, error) {
+func handleAndroidPluralChildStart(text string, decoder *xml.Decoder, token xml.StartElement, plural *androidPluralState, seenKeys map[string]struct{}, offset int) (*androidValueCapture, error) {
+	if plural.array {
+		if token.Name.Local != "item" {
+			return nil, fmt.Errorf("android resources: unsupported <%s> inside <string-array name=%q> at line %d; only <item> is supported", token.Name.Local, plural.name, lineNumberAtOffset(text, offset))
+		}
+		key := plural.name + "[" + strconv.Itoa(plural.itemCount) + "]"
+		plural.itemCount++
+		return startAndroidValueCapture(text, decoder, token, key, seenKeys)
+	}
 	if token.Name.Local != "item" {
-		return nil, fmt.Errorf("android resources: unsupported <%s> inside <plurals name=%q> at line %d; only <item> is supported", token.Name.Local, plural.name, currentLine)
+		return nil, fmt.Errorf("android resources: unsupported <%s> inside <plurals name=%q> at line %d; only <item> is supported", token.Name.Local, plural.name, lineNumberAtOffset(text, offset))
 	}
 
 	var quantity string
@@ -280,7 +387,7 @@ func handleAndroidPluralChildStart(text string, decoder *xml.Decoder, token xml.
 		}
 	}
 	if quantity == "" {
-		return nil, fmt.Errorf("android resources: <item> inside <plurals name=%q> at line %d is missing required \"quantity\" attribute", plural.name, currentLine)
+		return nil, fmt.Errorf("android resources: <item> inside <plurals name=%q> at line %d is missing required \"quantity\" attribute", plural.name, lineNumberAtOffset(text, offset))
 	}
 
 	if !androidValidPluralQuantity(quantity) {
@@ -291,7 +398,11 @@ func handleAndroidPluralChildStart(text string, decoder *xml.Decoder, token xml.
 		plural.hasOther = true
 	}
 	key := plural.name + "." + quantity
-	return startAndroidValueCapture(text, decoder, token, key, seenKeys)
+	capture, err := startAndroidValueCapture(text, decoder, token, key, seenKeys)
+	if capture != nil {
+		capture.pluralName = plural.name
+	}
+	return capture, err
 }
 
 func startAndroidValueCapture(text string, decoder *xml.Decoder, token xml.StartElement, key string, seenKeys map[string]struct{}) (*androidValueCapture, error) {
@@ -316,10 +427,63 @@ func finishAndroidValueCapture(text string, decoder *xml.Decoder, capture *andro
 	return androidResourceEntry{
 		key:         capture.key,
 		sourceValue: raw,
+		context:     capture.context,
 		valueRaw:    raw,
 		valueStart:  capture.innerStart,
 		valueEnd:    closeStart,
+		pluralName:  capture.pluralName,
 	}, nil
+}
+
+// escapeAndroidResourceText applies the escapes aapt requires of text a
+// translator writes as plain prose. An unescaped apostrophe fails the build, an
+// unescaped double quote is dropped at runtime, and a leading @ or ? makes the
+// string a resource reference. Quotes inside markup tags, quotes that already
+// have a backslash, and a value wrapped in Android's own "..." quoting stay as
+// they are.
+func escapeAndroidResourceText(value string) string {
+	trimmed := strings.TrimSpace(value)
+	quoted := len(trimmed) >= 2 && trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"'
+	needsLead := len(value) > 0 && (value[0] == '@' || value[0] == '?')
+	if !needsLead && (quoted || !strings.ContainsAny(value, `'"`)) {
+		return value
+	}
+	var b strings.Builder
+	b.Grow(len(value) + 8)
+	if needsLead {
+		b.WriteByte('\\')
+	}
+	inTag := false
+	backslashes := 0
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		switch {
+		case inTag:
+			if c == '>' {
+				inTag = false
+			}
+		case c == '<' && i+1 < len(value) && (value[i+1] == '/' || value[i+1] == '!' || isXMLNameStartByte(value[i+1])):
+			inTag = true
+		case (c == '\'' || c == '"') && !quoted && backslashes%2 == 0:
+			b.WriteByte('\\')
+		}
+		if c == '\\' && !inTag {
+			backslashes++
+		} else {
+			backslashes = 0
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func androidResourceUntranslatable(token xml.StartElement) bool {
+	for _, attr := range token.Attr {
+		if attr.Name.Local == "translatable" && strings.EqualFold(strings.TrimSpace(attr.Value), "false") {
+			return true
+		}
+	}
+	return false
 }
 
 func androidValidPluralQuantity(quantity string) bool {
@@ -464,9 +628,9 @@ func fastIsXMLFragmentWellFormed(value, namespaceAttrs string) bool {
 			if !isXMLNameFast(tagName) {
 				return false
 			}
-			colonIdx := strings.IndexByte(tagName, ':')
-			if colonIdx >= 0 {
-				prefix := tagName[:colonIdx]
+			before, _, ok := strings.Cut(tagName, ":")
+			if ok {
+				prefix := before
 				if !isNamespaceDeclared(prefix, namespaceAttrs) {
 					return false
 				}
@@ -511,9 +675,9 @@ func fastIsXMLFragmentWellFormed(value, namespaceAttrs string) bool {
 				if !isXMLNameFast(attrName) {
 					return false
 				}
-				attrColon := strings.IndexByte(attrName, ':')
-				if attrColon >= 0 {
-					prefix := attrName[:attrColon]
+				before, _, ok := strings.Cut(attrName, ":")
+				if ok {
+					prefix := before
 					if !isNamespaceDeclared(prefix, namespaceAttrs) {
 						return false
 					}
@@ -598,27 +762,8 @@ func fastIsXMLFragmentWellFormed(value, namespaceAttrs string) bool {
 	return depth == 0
 }
 
-// scanXMLCharSize returns the byte length of the XML Char at value[i], or 0 if
-// the byte sequence is not a legal XML character.
-func scanXMLCharSize(value string, i int) int {
-	c := value[i]
-	if c < 0x80 {
-		if c == 0x09 || c == 0x0A || c == 0x0D || c >= 0x20 {
-			return 1
-		}
-		return 0
-	}
-	r, size := utf8.DecodeRuneInString(value[i:])
-	if r == utf8.RuneError && size == 1 {
-		return 0
-	}
-	if !isXMLCharacterRange(r) {
-		return 0
-	}
-	return size
-}
-
 func encodeAndroidResourceValue(value, namespaceAttrs string) string {
+	value = escapeAndroidResourceText(value)
 	// BOLT OPTIMIZATION: Fast-path for strings without '<', '&', or '>' to skip expensive XML well-formedness checks.
 	if !strings.ContainsAny(value, "<&>") {
 		return value

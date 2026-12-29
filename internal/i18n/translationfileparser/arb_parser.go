@@ -21,6 +21,7 @@ func (p ARBParser) Parse(content []byte) (map[string]string, error) {
 }
 
 func (p ARBParser) ParseWithContext(content []byte) (map[string]string, map[string]string, error) {
+	content = trimUTF8BOM(content)
 	var payload map[string]any
 	if err := json.Unmarshal(content, &payload); err != nil {
 		return nil, nil, fmt.Errorf("arb decode: %w", err)
@@ -74,6 +75,13 @@ func (p ARBParser) ParseWithContext(content []byte) (map[string]string, map[stri
 // present, or targetLocale is provided without one in the template, the output
 // is normalized to the requested target locale.
 func MarshalARB(template []byte, sourceTemplate []byte, values map[string]string, targetLocale string) ([]byte, error) {
+	source, _ := splitTextLayout(sourceTemplate)
+	return keepTextLayout(template, func(plain []byte) ([]byte, error) {
+		return marshalARB(plain, source, values, targetLocale)
+	})
+}
+
+func marshalARB(template []byte, sourceTemplate []byte, values map[string]string, targetLocale string) ([]byte, error) {
 	fields, err := parseARBObjectFields(template)
 	if err != nil {
 		return nil, fmt.Errorf("arb decode: %w", err)
@@ -343,12 +351,11 @@ func isARBMetadataKey(key string) bool {
 }
 
 // isSimpleJSONString reports whether s contains only characters that do not
-// require escaping in a JSON string. To maintain parity with Go's default
-// json.Marshal, we also exclude HTML-sensitive characters.
+// require escaping in a JSON string.
 func isSimpleJSONString(s string) bool {
 	for i := 0; i < len(s); i++ {
 		ch := s[i]
-		if ch < 0x20 || ch == '"' || ch == '\\' || ch == '<' || ch == '>' || ch == '&' || ch > 0x7E {
+		if ch < 0x20 || ch == '"' || ch == '\\' || ch > 0x7E {
 			return false
 		}
 	}
@@ -361,10 +368,14 @@ func writeJSONString(w *bytes.Buffer, s string) error {
 		_, _ = w.WriteString(s)
 		return w.WriteByte('"')
 	}
-	encoded, err := json.Marshal(s)
-	if err != nil {
+	// ICU rich text such as <b>{name}</b> stays readable: <, > and & are not
+	// escaped, as Flutter's own tooling writes them.
+	var encoded bytes.Buffer
+	encoder := json.NewEncoder(&encoded)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(s); err != nil {
 		return err
 	}
-	_, err = w.Write(encoded)
+	_, err := w.Write(bytes.TrimSuffix(encoded.Bytes(), []byte("\n")))
 	return err
 }

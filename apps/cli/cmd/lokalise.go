@@ -7,7 +7,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/hyperlocalise/hyperlocalise/internal/i18n/locales"
 	"github.com/hyperlocalise/hyperlocalise/internal/i18n/storage/lokalise"
@@ -79,6 +81,28 @@ type lokaliseUploadSourcesOptions struct {
 	applyTM             bool
 	skipDetectLangISO   bool
 	dryRun              bool
+	poll                bool
+	pollTimeout         time.Duration
+}
+
+type lokaliseUploadTranslationsOptions struct {
+	configPath          string
+	projectID           string
+	targetLocale        string
+	files               []string
+	format              string
+	branch              string
+	tags                []string
+	tokenEnv            string
+	apiBaseURL          string
+	timeoutSeconds      int
+	convertPlaceholders bool
+	replaceModified     bool
+	distinguishByFile   bool
+	applyTM             bool
+	dryRun              bool
+	poll                bool
+	pollTimeout         time.Duration
 }
 
 type lokaliseGlossaryCSVWriter interface {
@@ -95,6 +119,12 @@ type lokaliseSourceDownloader interface {
 
 type lokaliseSourceUploader interface {
 	UploadSourceFile(context.Context, lokalise.SourceUploadInput) (lokalise.SourceUploadResult, error)
+	WaitForQueuedProcess(context.Context, lokalise.QueuedProcessWaitInput) (lokalise.SourceUploadResult, error)
+}
+
+type lokaliseTranslationUploader interface {
+	UploadTranslationFile(context.Context, lokalise.TranslationUploadInput) (lokalise.TranslationUploadResult, error)
+	WaitForQueuedProcess(context.Context, lokalise.QueuedProcessWaitInput) (lokalise.SourceUploadResult, error)
 }
 
 var newLokaliseGlossaryCSVWriter = func(cfg lokalise.Config) (lokaliseGlossaryCSVWriter, error) {
@@ -113,14 +143,27 @@ var newLokaliseSourceUploader = func(cfg lokalise.Config) (lokaliseSourceUploade
 	return lokalise.NewHTTPClient(cfg)
 }
 
+var newLokaliseTranslationUploader = func(cfg lokalise.Config) (lokaliseTranslationUploader, error) {
+	return lokalise.NewHTTPClient(cfg)
+}
+
 func newLokaliseCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "lokalise",
 		Short: "Lokalise workflow commands",
 	}
+	cmd.AddCommand(newLokaliseBranchesCmd())
 	cmd.AddCommand(newLokaliseDownloadCmd())
+	cmd.AddCommand(newLokaliseFilesCmd())
 	cmd.AddCommand(newLokaliseGlossaryCmd())
+	cmd.AddCommand(newLokaliseKeysCmd())
+	cmd.AddCommand(newLokaliseLocalesCmd())
+	cmd.AddCommand(newLokaliseProjectsCmd())
+	cmd.AddCommand(newLokaliseStatusCmd())
 	cmd.AddCommand(newLokaliseUploadCmd())
+	cmd.AddCommand(newLokaliseTasksCmd())
+	cmd.AddCommand(newLokaliseScreenshotsCmd())
+	cmd.AddCommand(newLokaliseCommentsCmd())
 	return cmd
 }
 
@@ -214,7 +257,7 @@ func executeLokaliseDownloadTranslations(cmd *cobra.Command, o lokaliseDownloadT
 	if err != nil {
 		return err
 	}
-	result, err := client.DownloadTranslationFiles(backgroundContext(), req)
+	result, err := client.DownloadTranslationFiles(cmd.Context(), req)
 	if err != nil {
 		return fmt.Errorf("lokalise download translations: %w", err)
 	}
@@ -281,7 +324,7 @@ func executeLokaliseDownloadSources(cmd *cobra.Command, o lokaliseDownloadSource
 	if err != nil {
 		return err
 	}
-	result, err := client.DownloadSourceFile(backgroundContext(), input)
+	result, err := client.DownloadSourceFile(cmd.Context(), input)
 	if err != nil {
 		return fmt.Errorf("lokalise download sources: %w", err)
 	}
@@ -393,8 +436,7 @@ func lokaliseProjectIDWithBranch(projectID, branch string) (string, error) {
 	if strings.Contains(projectID, ":") {
 		return "", fmt.Errorf("lokalise download translations: --branch cannot be used when projectID already includes a branch")
 	}
-	// go-lokalise-api interpolates projectID into the request path directly.
-	// Escape the branch once here; storage tests assert Resty preserves it.
+	// The storage client takes a branch that is escaped already.
 	return projectID + ":" + url.PathEscape(branch), nil
 }
 
@@ -487,9 +529,9 @@ func validateLokaliseDownloadOutputPath(path string, force bool) error {
 }
 
 func removeLokaliseDownloadedOutputs(outputs []lokaliseDownloadedOutput) {
-	for i := len(outputs) - 1; i >= 0; i-- {
-		if outputs[i].removeOnRollback {
-			_ = os.Remove(outputs[i].path)
+	for _, output := range slices.Backward(outputs) {
+		if output.removeOnRollback {
+			_ = os.Remove(output.path)
 		}
 	}
 }
@@ -567,7 +609,7 @@ func resolveLokaliseDownloadSourcesConfig(cmd *cobra.Command, o lokaliseDownload
 }
 
 func loadLokaliseDownloadSourcesStorageConfig(configPath string) (lokalise.Config, error) {
-	cfg, err := i18nconfig.Load(configPath)
+	cfg, err := i18nconfig.LoadForCLI(configPath)
 	if err != nil {
 		return lokalise.Config{}, fmt.Errorf("lokalise download sources: load config: %w", err)
 	}
@@ -590,6 +632,7 @@ func newLokaliseGlossaryCmd() *cobra.Command {
 		Short: "Lokalise glossary commands",
 	}
 	cmd.AddCommand(newLokaliseGlossaryDownloadCmd())
+	cmd.AddCommand(newLokaliseGlossaryUploadCmd())
 	return cmd
 }
 
@@ -599,6 +642,7 @@ func newLokaliseUploadCmd() *cobra.Command {
 		Short: "upload files to Lokalise",
 	}
 	cmd.AddCommand(newLokaliseUploadSourcesCmd())
+	cmd.AddCommand(newLokaliseUploadTranslationsCmd())
 	return cmd
 }
 
@@ -606,6 +650,7 @@ func newLokaliseUploadSourcesCmd() *cobra.Command {
 	o := lokaliseUploadSourcesOptions{
 		tokenEnv:       defaultLokaliseAPITokenEnv,
 		timeoutSeconds: 30,
+		pollTimeout:    30 * time.Second,
 	}
 	cmd := &cobra.Command{
 		Use:          "sources",
@@ -631,6 +676,42 @@ func newLokaliseUploadSourcesCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&o.applyTM, "apply-tm", false, "apply 100% translation memory matches during import")
 	cmd.Flags().BoolVar(&o.skipDetectLangISO, "skip-detect-lang-iso", false, "skip automatic language detection by filename")
 	cmd.Flags().BoolVar(&o.dryRun, "dry-run", false, "preview command without uploading files")
+	cmd.Flags().BoolVar(&o.poll, "poll", false, "wait until the queued Lokalise import finishes")
+	cmd.Flags().DurationVar(&o.pollTimeout, "poll-timeout", o.pollTimeout, "maximum time to wait when --poll is set (lokalise2 default 30s; CI should pass a longer duration)")
+	return cmd
+}
+
+func newLokaliseUploadTranslationsCmd() *cobra.Command {
+	o := lokaliseUploadTranslationsOptions{
+		tokenEnv:       defaultLokaliseAPITokenEnv,
+		timeoutSeconds: 30,
+		pollTimeout:    30 * time.Second,
+	}
+	cmd := &cobra.Command{
+		Use:          "translations",
+		Short:        "upload translation files to Lokalise",
+		SilenceUsage: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return executeLokaliseUploadTranslations(cmd, o)
+		},
+	}
+	cmd.Flags().StringVar(&o.configPath, "config", "", "path to i18n config with storage.adapter=lokalise")
+	cmd.Flags().StringVar(&o.projectID, "project-id", "", "Lokalise project identifier")
+	cmd.Flags().StringVar(&o.targetLocale, "target-locale", "", "target locale ISO in the uploaded file")
+	cmd.Flags().StringArrayVarP(&o.files, "file", "f", nil, "translation file path(s) to upload")
+	cmd.Flags().StringVar(&o.format, "format", "", "Lokalise file format; defaults to each file extension")
+	cmd.Flags().StringVar(&o.branch, "branch", "", "Lokalise branch name")
+	cmd.Flags().StringSliceVar(&o.tags, "tag", nil, "tag(s) to assign to uploaded keys")
+	cmd.Flags().StringVar(&o.tokenEnv, "token-env", o.tokenEnv, "environment variable containing the Lokalise API token")
+	cmd.Flags().StringVar(&o.apiBaseURL, "api-base-url", "", "Lokalise API base URL")
+	cmd.Flags().IntVar(&o.timeoutSeconds, "timeout-seconds", o.timeoutSeconds, "Lokalise API timeout in seconds")
+	cmd.Flags().BoolVar(&o.convertPlaceholders, "convert-placeholders", false, "convert placeholders to Lokalise universal placeholders")
+	cmd.Flags().BoolVar(&o.replaceModified, "replace-modified", false, "replace translations modified in the uploaded file")
+	cmd.Flags().BoolVar(&o.distinguishByFile, "distinguish-by-file", false, "allow same key names in different filenames")
+	cmd.Flags().BoolVar(&o.applyTM, "apply-tm", false, "apply 100% translation memory matches during import")
+	cmd.Flags().BoolVar(&o.dryRun, "dry-run", false, "preview command without uploading files")
+	cmd.Flags().BoolVar(&o.poll, "poll", false, "wait until the queued Lokalise import finishes")
+	cmd.Flags().DurationVar(&o.pollTimeout, "poll-timeout", o.pollTimeout, "maximum time to wait when --poll is set (lokalise2 default 30s; CI should pass a longer duration)")
 	return cmd
 }
 
@@ -665,7 +746,7 @@ func newLokaliseGlossaryDownloadCmd() *cobra.Command {
 				closeOut = file.Close
 			}
 
-			result, err := client.WriteGlossaryCSV(backgroundContext(), lokalise.GlossaryDownloadInput{
+			result, err := client.WriteGlossaryCSV(cmd.Context(), lokalise.GlossaryDownloadInput{
 				ProjectID: cfg.ProjectID,
 				Locales:   o.languages,
 			}, out)
@@ -677,7 +758,7 @@ func newLokaliseGlossaryDownloadCmd() *cobra.Command {
 			if err != nil {
 				if tempPath != "" {
 					if removeErr := os.Remove(tempPath); removeErr != nil && !os.IsNotExist(removeErr) {
-						return fmt.Errorf("%w; also failed to remove temporary output: %v", err, removeErr)
+						return fmt.Errorf("%w; also failed to remove temporary output: %w", err, removeErr)
 					}
 				}
 				return err
@@ -685,7 +766,7 @@ func newLokaliseGlossaryDownloadCmd() *cobra.Command {
 			if outputPath != "" && outputPath != "-" {
 				if err := os.Rename(tempPath, outputPath); err != nil {
 					if removeErr := os.Remove(tempPath); removeErr != nil && !os.IsNotExist(removeErr) {
-						return fmt.Errorf("replace glossary csv: %w; also failed to remove temporary output: %v", err, removeErr)
+						return fmt.Errorf("replace glossary csv: %w; also failed to remove temporary output: %w", err, removeErr)
 					}
 					return fmt.Errorf("replace glossary csv: %w", err)
 				}
@@ -728,8 +809,9 @@ func executeLokaliseUploadSources(cmd *cobra.Command, o lokaliseUploadSourcesOpt
 		return err
 	}
 	processed := 0
+	ctx := lokaliseCommandContext(cmd)
 	for _, file := range files {
-		result, err := client.UploadSourceFile(backgroundContext(), lokalise.SourceUploadInput{
+		result, err := client.UploadSourceFile(ctx, lokalise.SourceUploadInput{
 			ProjectID:           cfg.ProjectID,
 			SourceLocale:        sourceLocale,
 			FilePath:            file,
@@ -749,15 +831,130 @@ func executeLokaliseUploadSources(cmd *cobra.Command, o lokaliseUploadSourcesOpt
 		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "uploaded file=%s process_id=%s status=%s type=%s\n", file, result.ProcessID, result.Status, result.Type); err != nil {
 			return err
 		}
+		result, err = waitForLokaliseUploadIfRequested(cmd, client, cfg.ProjectID, strings.TrimSpace(o.branch), result, o.poll, o.pollTimeout, o.dryRun, "lokalise upload sources")
+		if err != nil {
+			return err
+		}
+		if o.poll && !o.dryRun {
+			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "uploaded file=%s process_id=%s status=%s type=%s\n", file, result.ProcessID, result.Status, result.Type); err != nil {
+				return err
+			}
+		}
 	}
 	_, err = fmt.Fprintf(cmd.OutOrStdout(), "action=lokalise-upload-sources processed=%d\n", processed)
 	return err
 }
 
+func executeLokaliseUploadTranslations(cmd *cobra.Command, o lokaliseUploadTranslationsOptions) error {
+	files, err := validateLokaliseUploadFiles(o.files, o.format, "lokalise upload translations")
+	if err != nil {
+		return err
+	}
+	cfg, targetLocale, err := resolveLokaliseUploadTranslationsConfig(cmd, o, !o.dryRun)
+	if err != nil {
+		return err
+	}
+	modified := lokaliseModifiedTranslationsLabel(o.replaceModified)
+	if o.dryRun {
+		format := strings.TrimSpace(o.format)
+		if format == "" {
+			format = "auto"
+		}
+		_, err := fmt.Fprintf(cmd.OutOrStdout(), "dry-run action=lokalise-upload-translations project_id=%s target_locale=%s format=%s files=%d modified_translations=%s\n", cfg.ProjectID, targetLocale, format, len(files), modified)
+		return err
+	}
+
+	client, err := newLokaliseTranslationUploader(cfg)
+	if err != nil {
+		return err
+	}
+	processed := 0
+	ctx := lokaliseCommandContext(cmd)
+	for _, file := range files {
+		result, err := client.UploadTranslationFile(ctx, lokalise.TranslationUploadInput{
+			ProjectID:           cfg.ProjectID,
+			TargetLocale:        targetLocale,
+			FilePath:            file,
+			FileFormat:          strings.TrimSpace(o.format),
+			Branch:              strings.TrimSpace(o.branch),
+			Tags:                o.tags,
+			ConvertPlaceholders: o.convertPlaceholders,
+			ReplaceModified:     o.replaceModified,
+			DistinguishByFile:   o.distinguishByFile,
+			ApplyTM:             o.applyTM,
+		})
+		if err != nil {
+			return fmt.Errorf("lokalise upload translations: %w", err)
+		}
+		processed++
+		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "uploaded file=%s process_id=%s status=%s type=%s modified_translations=%s\n", file, result.ProcessID, result.Status, result.Type, modified); err != nil {
+			return err
+		}
+		result, err = waitForLokaliseUploadIfRequested(cmd, client, cfg.ProjectID, strings.TrimSpace(o.branch), result, o.poll, o.pollTimeout, o.dryRun, "lokalise upload translations")
+		if err != nil {
+			return err
+		}
+		if o.poll && !o.dryRun {
+			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "uploaded file=%s process_id=%s status=%s type=%s modified_translations=%s\n", file, result.ProcessID, result.Status, result.Type, modified); err != nil {
+				return err
+			}
+		}
+	}
+	_, err = fmt.Fprintf(cmd.OutOrStdout(), "action=lokalise-upload-translations processed=%d modified_translations=%s\n", processed, modified)
+	return err
+}
+
+func lokaliseCommandContext(cmd *cobra.Command) context.Context {
+	if cmd != nil && cmd.Context() != nil {
+		return cmd.Context()
+	}
+	return cmd.Context()
+}
+
+type lokaliseQueuedProcessWaiter interface {
+	WaitForQueuedProcess(context.Context, lokalise.QueuedProcessWaitInput) (lokalise.SourceUploadResult, error)
+}
+
+func waitForLokaliseUploadIfRequested(cmd *cobra.Command, client lokaliseQueuedProcessWaiter, projectID, branch string, result lokalise.SourceUploadResult, poll bool, pollTimeout time.Duration, dryRun bool, action string) (lokalise.SourceUploadResult, error) {
+	if !poll || dryRun {
+		return result, nil
+	}
+	if pollTimeout <= 0 {
+		return result, fmt.Errorf("%s: --poll-timeout must be greater than 0", action)
+	}
+	ctx, cancel := context.WithTimeout(lokaliseCommandContext(cmd), pollTimeout)
+	defer cancel()
+	waited, err := client.WaitForQueuedProcess(ctx, lokalise.QueuedProcessWaitInput{
+		ProjectID: projectID,
+		ProcessID: result.ProcessID,
+		Branch:    branch,
+	})
+	if strings.TrimSpace(waited.ProcessID) == "" {
+		waited.ProcessID = result.ProcessID
+		if waited.Status == "" {
+			waited.Status = result.Status
+		}
+		if waited.Type == "" {
+			waited.Type = result.Type
+		}
+	}
+	if err != nil {
+		return waited, fmt.Errorf("%s: %w", action, err)
+	}
+	return waited, nil
+}
+
+func lokaliseModifiedTranslationsLabel(replaceModified bool) string {
+	if replaceModified {
+		return "replaced"
+	}
+	return "preserved"
+}
+
 func resolveLokaliseUploadSourcesConfig(cmd *cobra.Command, o lokaliseUploadSourcesOptions, requireAuth bool) (lokalise.Config, string, error) {
 	cfg := lokalise.Config{}
 	if strings.TrimSpace(o.configPath) != "" {
-		loaded, err := i18nconfig.Load(o.configPath)
+		loaded, err := i18nconfig.LoadForCLI(o.configPath)
 		if err != nil {
 			return lokalise.Config{}, "", err
 		}
@@ -809,7 +1006,64 @@ func resolveLokaliseUploadSourcesConfig(cmd *cobra.Command, o lokaliseUploadSour
 	return cfg, strings.TrimSpace(cfg.SourceLanguage), nil
 }
 
+func resolveLokaliseUploadTranslationsConfig(cmd *cobra.Command, o lokaliseUploadTranslationsOptions, requireAuth bool) (lokalise.Config, string, error) {
+	cfg := lokalise.Config{}
+	if strings.TrimSpace(o.configPath) != "" {
+		loaded, err := i18nconfig.LoadForCLI(o.configPath)
+		if err != nil {
+			return lokalise.Config{}, "", err
+		}
+		if loaded.Storage == nil {
+			return lokalise.Config{}, "", fmt.Errorf("lokalise upload translations: --config must include storage.adapter=lokalise")
+		}
+		if !strings.EqualFold(strings.TrimSpace(loaded.Storage.Adapter), lokalise.AdapterName) {
+			return lokalise.Config{}, "", fmt.Errorf("lokalise upload translations: --config storage.adapter must be %q", lokalise.AdapterName)
+		}
+		decoded, err := lokalise.DecodeConfig(loaded.Storage.Config)
+		if err != nil {
+			return lokalise.Config{}, "", fmt.Errorf("lokalise upload translations: %w", err)
+		}
+		cfg = decoded
+	}
+
+	if lokaliseFlagChanged(cmd, "project-id") || strings.TrimSpace(cfg.ProjectID) == "" {
+		cfg.ProjectID = strings.TrimSpace(o.projectID)
+	}
+	if lokaliseFlagChanged(cmd, "token-env") || strings.TrimSpace(cfg.APITokenEnv) == "" {
+		cfg.APITokenEnv = strings.TrimSpace(o.tokenEnv)
+	}
+	if lokaliseFlagChanged(cmd, "api-base-url") || strings.TrimSpace(cfg.APIBaseURL) == "" {
+		cfg.APIBaseURL = strings.TrimSpace(o.apiBaseURL)
+	}
+	if lokaliseFlagChanged(cmd, "timeout-seconds") || cfg.TimeoutSeconds <= 0 {
+		cfg.TimeoutSeconds = o.timeoutSeconds
+	}
+
+	targetLocale := strings.TrimSpace(o.targetLocale)
+	if strings.TrimSpace(cfg.ProjectID) == "" {
+		return lokalise.Config{}, "", fmt.Errorf("lokalise upload translations: --project-id is required (or projectID in --config)")
+	}
+	if targetLocale == "" {
+		return lokalise.Config{}, "", fmt.Errorf("lokalise upload translations: --target-locale is required")
+	}
+	if requireAuth {
+		resolved, err := lokalise.ResolveConfig(cfg)
+		if err != nil {
+			return lokalise.Config{}, "", fmt.Errorf("lokalise upload translations: %w", err)
+		}
+		return resolved, targetLocale, nil
+	}
+	if strings.TrimSpace(cfg.APITokenEnv) == "" {
+		cfg.APITokenEnv = defaultLokaliseAPITokenEnv
+	}
+	return cfg, targetLocale, nil
+}
+
 func validateLokaliseSourceFiles(paths []string, format string) ([]string, error) {
+	return validateLokaliseUploadFiles(paths, format, "lokalise upload sources")
+}
+
+func validateLokaliseUploadFiles(paths []string, format, op string) ([]string, error) {
 	files := make([]string, 0, len(paths))
 	for _, path := range paths {
 		trimmed := strings.TrimSpace(path)
@@ -818,18 +1072,18 @@ func validateLokaliseSourceFiles(paths []string, format string) ([]string, error
 		}
 		info, err := os.Stat(trimmed)
 		if err != nil {
-			return nil, fmt.Errorf("lokalise upload sources: stat source file %q: %w", trimmed, err)
+			return nil, fmt.Errorf("%s: stat file %q: %w", op, trimmed, err)
 		}
 		if info.IsDir() {
-			return nil, fmt.Errorf("lokalise upload sources: source file %q is a directory", trimmed)
+			return nil, fmt.Errorf("%s: file %q is a directory", op, trimmed)
 		}
 		if strings.TrimSpace(format) == "" && strings.TrimPrefix(filepath.Ext(trimmed), ".") == "" {
-			return nil, fmt.Errorf("lokalise upload sources: could not determine file format for %q; use --format", trimmed)
+			return nil, fmt.Errorf("%s: could not determine file format for %q; use --format", op, trimmed)
 		}
 		files = append(files, trimmed)
 	}
 	if len(files) == 0 {
-		return nil, fmt.Errorf("lokalise upload sources: at least one --file is required")
+		return nil, fmt.Errorf("%s: at least one --file is required", op)
 	}
 	return files, nil
 }
@@ -910,7 +1164,7 @@ func loadLokaliseStorageConfig(configPath string) (lokalise.Config, error) {
 }
 
 func loadLokaliseStorageConfigForAction(configPath string, action string) (lokalise.Config, error) {
-	cfg, err := i18nconfig.Load(configPath)
+	cfg, err := i18nconfig.LoadForCLI(configPath)
 	if err != nil {
 		return lokalise.Config{}, fmt.Errorf("%s: load config: %w", action, err)
 	}

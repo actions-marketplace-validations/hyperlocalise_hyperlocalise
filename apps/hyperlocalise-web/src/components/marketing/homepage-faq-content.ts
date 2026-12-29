@@ -12,6 +12,9 @@
  */
 import type { FAQPage, WithContext } from "schema-dts";
 
+import type { AppLocale } from "@/lib/app-i18n/locales";
+import { jsonLdInLanguage } from "@/lib/seo/json-ld-in-language";
+
 import { getIntlShape } from "@/lib/app-i18n/intl";
 
 export type HomepageFaqItem = {
@@ -25,167 +28,184 @@ export function getHomepageFaqItems(locale: string): HomepageFaqItem[] {
   return [
     {
       question: intl.formatMessage({
-        defaultMessage: "Do I need to replace my TMS?",
-        id: "Fm4Rzqmp2/",
-        description: "Homepage FAQ question about replacing an existing TMS",
+        defaultMessage: "What is Hyperlocalise?",
+        id: "pOEw/4Kn/d",
+        description: "Homepage FAQ question 1",
       }),
       answer: intl.formatMessage({
         defaultMessage:
-          "No. Hyperlocalise works alongside your existing TMS. Keep using Phrase, Lokalise, Crowdin or Smartling while Hyperlocalise orchestrates AI agents, review workflows, context discovery and quality checks.",
-        id: "YIX0kOlYt0",
-        description: "Homepage FAQ answer about working with an existing TMS",
+          "Hyperlocalise is an agentic localisation platform and translation management system (TMS) for international growth. We translate your websites and apps with your translation memory and glossaries, transcreate ads, images and video for local cultures with Iris, and check content against each market's rules with Guidelines.",
+        id: "AekiFgAUvh",
+        description: "Homepage FAQ answer 1",
       }),
     },
     {
       question: intl.formatMessage({
-        defaultMessage: "How is Hyperlocalise different from AI translation?",
-        id: "uMB4LineFP",
-        description: "Homepage FAQ question comparing Hyperlocalise with AI translation",
+        defaultMessage: "How do I localise my website and app?",
+        id: "xj1b981fhU",
+        description: "Homepage FAQ question 2",
       }),
       answer: intl.formatMessage({
         defaultMessage:
-          "AI translation generates text. Hyperlocalise manages the entire localisation workflow—from discovering context and assigning AI agents to coordinating human review, syncing with your TMS and preventing regressions before release.",
-        id: "YjvgVDe80A",
-        description: "Homepage FAQ answer comparing Hyperlocalise with AI translation",
+          "Connect your GitHub repository, CMS or TMS. Agents pick up new strings and content as you ship, translate them with your translation memory and glossary, route them to reviewers in the CAT workspace, and sync the result back. That is continuous localisation without manual file handoffs.",
+        id: "4X/ML8XH2i",
+        description: "Homepage FAQ answer 2",
       }),
     },
     {
       question: intl.formatMessage({
-        defaultMessage: "What is Translation Intelligence?",
-        id: "DNjUZTzqsq",
-        description: "Homepage FAQ question about Translation Intelligence",
+        defaultMessage: "Can Hyperlocalise replace Phrase, Lokalise, Crowdin or Smartling?",
+        id: "yaSqLIgzu3",
+        description: "Homepage FAQ question 3",
       }),
       answer: intl.formatMessage({
         defaultMessage:
-          "Translation Intelligence is Hyperlocalise’s approach to giving AI and reviewers the context they need to make better localisation decisions. Instead of translating isolated strings, Hyperlocalise automatically surfaces repository context, terminology, previous decisions and product knowledge.",
-        id: "F6jUO01B6K",
-        description: "Homepage FAQ answer defining Translation Intelligence",
+          "Yes. Hyperlocalise is a full TMS with translation memory, glossaries, a CAT editor and review workflows. Import your translation memory and glossaries to move over, or connect your current TMS to start right away and migrate at your own pace.",
+        id: "xwWdFnLM37",
+        description: "Homepage FAQ answer 3",
+      }),
+    },
+    {
+      question: intl.formatMessage({
+        defaultMessage: "Which file formats and frameworks do you support?",
+        id: "5IldWcgBYw",
+        description: "Homepage FAQ question 4",
+      }),
+      answer: intl.formatMessage({
+        defaultMessage:
+          "JSON, JSONC, FormatJS and React Intl, ARB, XLIFF, gettext PO, Apple .strings and .stringsdict, CSV, HTML, Markdown and MDX. Sync them from your repository with the CLI or the GitHub Action.",
+        id: "qSXWDhW1/B",
+        description: "Homepage FAQ answer 4",
+      }),
+    },
+    {
+      question: intl.formatMessage({
+        defaultMessage: "How do you keep translation quality high?",
+        id: "N+smbFbjnh",
+        description: "Homepage FAQ question 5",
+      }),
+      answer: intl.formatMessage({
+        defaultMessage:
+          "Every translation uses your translation memory, glossary and style guides. Automated quality checks flag terminology and style issues, and reviewers approve in a CAT workspace with the source, target and product context side by side.",
+        id: "PHie3wwyNS",
+        description: "Homepage FAQ answer 5",
+      }),
+    },
+    {
+      question: intl.formatMessage({
+        defaultMessage: "How do you adapt marketing images and video for other markets?",
+        id: "MhfN9vbsYS",
+        description: "Homepage FAQ question 6",
+      }),
+      answer: intl.formatMessage({
+        defaultMessage:
+          "Iris, our AI localisation engine for multilingual assets, transcreates ad creative, images and video. It rewrites on-screen copy, adds subtitles and dubbing, and checks the layout in every language. Iris runs in Hyperlocalise for Mac, our desktop app.",
+        id: "rwrDndqBDM",
+        description: "Homepage FAQ answer 6",
+      }),
+    },
+    {
+      question: intl.formatMessage({
+        defaultMessage: "How do you localise ad campaigns and marketing emails?",
+        id: "KAgoq9ezfd",
+        description: "Homepage FAQ question 13",
+      }),
+      answer: intl.formatMessage({
+        defaultMessage:
+          "Iris transcreates ad copy, banners and video for each market. For email, connect Braze, HubSpot, Mailchimp, Iterable or Customer.io and localise templates and campaigns where your team already builds them.",
+        id: "pm6XQRllKJ",
+        description: "Homepage FAQ answer 13",
+      }),
+    },
+    {
+      question: intl.formatMessage({
+        defaultMessage: "How do you check content against local regulations?",
+        id: "Ccq8BmEgk8",
+        description: "Homepage FAQ question 7",
+      }),
+      answer: intl.formatMessage({
+        defaultMessage:
+          "Connect the policy and legal documents you already keep in Drive, Notion or SharePoint. Guidelines checks content against them, for example GDPR marketing claims, AI disclosures or health claims, and blocks anything that is not ready to publish.",
+        id: "5cYfbA9FcQ",
+        description: "Homepage FAQ answer 7",
+      }),
+    },
+    {
+      question: intl.formatMessage({
+        defaultMessage: "Does Hyperlocalise help with international SEO?",
+        id: "QwyTjrA7ZP",
+        description: "Homepage FAQ question 8",
+      }),
+      answer: intl.formatMessage({
+        defaultMessage:
+          "Yes. Domains publishes your multilingual pages and runs SEO and AEO checks, such as hreflang and metadata, so local customers find you in search and AI answers.",
+        id: "5Cq13vDEuS",
+        description: "Homepage FAQ answer 8",
+      }),
+    },
+    {
+      question: intl.formatMessage({
+        defaultMessage: "Can we test what works in each market?",
+        id: "l6JIbiqYrX",
+        description: "Homepage FAQ question 9",
+      }),
+      answer: intl.formatMessage({
+        defaultMessage:
+          "Yes. Hyperlab lets you run a different version in each market, measure what converts, and roll the winner out everywhere.",
+        id: "UTNOMU+ANO",
+        description: "Homepage FAQ answer 9",
+      }),
+    },
+    {
+      question: intl.formatMessage({
+        defaultMessage: "Can we ask an agent to do the work?",
+        id: "X7/gKCRQV5",
+        description: "Homepage FAQ question 10",
+      }),
+      answer: intl.formatMessage({
+        defaultMessage:
+          "Yes. Ask Hyperlocalise in Slack, Teams or GitHub, or connect it through MCP in Claude, Codex and Cursor. Agents handle the repeatable work while your team reviews and approves.",
+        id: "fNECwAHlp0",
+        description: "Homepage FAQ answer 10",
       }),
     },
     {
       question: intl.formatMessage({
         defaultMessage: "Can I use my preferred AI models?",
-        id: "YNuOCyPMCd",
-        description: "Homepage FAQ question about supported AI models",
+        id: "FWMLraU4B2",
+        description: "Homepage FAQ question 11",
       }),
       answer: intl.formatMessage({
         defaultMessage:
           "Yes. Hyperlocalise is LLM-agnostic. Use OpenAI, Anthropic, Gemini or your preferred provider, and switch models without changing your workflow.",
-        id: "NwyqQCxTLG",
-        description: "Homepage FAQ answer about supported AI models",
-      }),
-    },
-    {
-      question: intl.formatMessage({
-        defaultMessage: "Does Hyperlocalise work with GitHub?",
-        id: "2o5nZo9c+I",
-        description: "Homepage FAQ question about GitHub integration",
-      }),
-      answer: intl.formatMessage({
-        defaultMessage:
-          "Yes. Repository changes, pull requests and release workflows can automatically become localisation tasks. Hyperlocalise also adds localisation checks to your CI/CD pipeline before code reaches production.",
-        id: "G5X9k5HMha",
-        description: "Homepage FAQ answer about GitHub integration",
-      }),
-    },
-    {
-      question: intl.formatMessage({
-        defaultMessage: "How does Hyperlocalise find context automatically?",
-        id: "3067sEMny+",
-        description: "Homepage FAQ question about automatic context discovery",
-      }),
-      answer: intl.formatMessage({
-        defaultMessage:
-          "Our AI agents search your repository, documentation, translation memory and terminology to attach relevant context before translation begins. Translators and reviewers spend less time asking questions and more time shipping.",
-        id: "YrE1KC753H",
-        description: "Homepage FAQ answer about automatic context discovery",
-      }),
-    },
-    {
-      question: intl.formatMessage({
-        defaultMessage: "Can translators chat with AI inside Hyperlocalise?",
-        id: "iPIf89d9nW",
-        description: "Homepage FAQ question about chatting with AI",
-      }),
-      answer: intl.formatMessage({
-        defaultMessage:
-          "Yes. Simply ask about a string, feature or translation, and Hyperlocalise searches your repository and available context before answering.",
-        id: "AfLb8PFRl0",
-        description: "Homepage FAQ answer about chatting with AI",
-      }),
-    },
-    {
-      question: intl.formatMessage({
-        defaultMessage: "How do you ensure AI translation quality?",
-        id: "7jGjjgImqC",
-        description: "Homepage FAQ question about AI translation quality",
-      }),
-      answer: intl.formatMessage({
-        defaultMessage:
-          "Hyperlocalise combines AI with human review, regression evaluations, terminology checks and release gates so localisation quality doesn’t silently drift over time.",
-        id: "/powsKQ55L",
-        description: "Homepage FAQ answer about AI translation quality",
+        id: "mYOHssr5f8",
+        description: "Homepage FAQ answer 11",
       }),
     },
     {
       question: intl.formatMessage({
         defaultMessage: "Who is Hyperlocalise built for?",
-        id: "kU9ZZlDF/l",
-        description: "Homepage FAQ question about the target audience",
+        id: "FHgj/2FvSs",
+        description: "Homepage FAQ question 12",
       }),
       answer: intl.formatMessage({
         defaultMessage:
-          "Software companies and localisation teams that want to launch globally faster without replacing their existing tools or sacrificing translation quality.",
-        id: "5UK41gXo2F",
-        description: "Homepage FAQ answer about the target audience",
-      }),
-    },
-    {
-      question: intl.formatMessage({
-        defaultMessage: "How quickly can we get started?",
-        id: "UWwGwAtcmr",
-        description: "Homepage FAQ question about getting started",
-      }),
-      answer: intl.formatMessage({
-        defaultMessage:
-          "Most teams can connect their repositories, AI providers and existing TMS without changing how they currently manage localisation.",
-        id: "LhmocGd1bG",
-        description: "Homepage FAQ answer about getting started",
-      }),
-    },
-    {
-      question: intl.formatMessage({
-        defaultMessage: "Why do companies launch in quarters instead of days?",
-        id: "xDlcmJ2xzu",
-        description: "Homepage FAQ question about slow global launches",
-      }),
-      answer: intl.formatMessage({
-        defaultMessage:
-          "Because localisation isn’t slowed by translation anymore. Teams lose time gathering context, coordinating reviewers, switching between tools and fixing issues after release. Hyperlocalise automates these workflows so teams can move continuously.",
-        id: "sSszzKe0NY",
-        description: "Homepage FAQ answer about slow global launches",
-      }),
-    },
-    {
-      question: intl.formatMessage({
-        defaultMessage: "Do I need to migrate my existing translations?",
-        id: "HcFGSr9o03",
-        description: "Homepage FAQ question about migrating existing translations",
-      }),
-      answer: intl.formatMessage({
-        defaultMessage:
-          "No. Hyperlocalise works with your existing repositories, translation memory and TMS, so you can adopt it incrementally instead of starting from scratch.",
-        id: "k+dQ8UYqvJ",
-        description: "Homepage FAQ answer about migrating existing translations",
+          "Localisation managers, international growth and marketing teams, and developers who need to launch in new markets quickly without losing quality, brand or compliance.",
+        id: "SVRTCpilEO",
+        description: "Homepage FAQ answer 12",
       }),
     },
   ];
 }
 
-export function buildHomepageFaqJsonLd(items: readonly HomepageFaqItem[]): WithContext<FAQPage> {
+export function buildHomepageFaqJsonLd(
+  locale: AppLocale,
+  items: readonly HomepageFaqItem[],
+): WithContext<FAQPage> {
   return {
     "@context": "https://schema.org",
     "@type": "FAQPage",
+    inLanguage: jsonLdInLanguage(locale),
     mainEntity: items.map((item) => ({
       "@type": "Question",
       name: item.question,

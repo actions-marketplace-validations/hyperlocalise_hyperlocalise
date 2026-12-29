@@ -10,19 +10,20 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { and, asc, desc, eq, inArray, lt } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { Hono } from "hono";
 import { createMiddleware } from "hono/factory";
 import { validator } from "hono/validator";
 
-import { buildAccessibleInteractionsWhere, canAccessInteraction } from "@/api/auth/team-access";
+import { canAccessInteraction } from "@/api/auth/team-access";
 import type { AuthVariables } from "@/api/auth/workos";
 import { workosAuthMiddleware } from "@/api/auth/workos";
 import { badRequestResponse } from "@/api/response.schema";
 import { normalizeProjectId } from "@/lib/projects/identity/project-id";
 import { db, schema } from "@/lib/database/client";
 import type { FileStorageAdapter } from "@/lib/file-storage/types";
-import { getFileStorageAdapter } from "@/lib/file-storage/get-file-storage-adapter";
+import { getStoredFileStore } from "@/lib/file-storage/stored-file-store";
+import { storedFileAppUrlFor } from "@/lib/file-storage/stored-file-app-url";
 import { createStoredFile } from "@/lib/file-storage/records";
 import { getOwnedProject } from "@/api/routes/project/project.shared";
 import { addInteractionMessage, createInteraction } from "@/lib/conversations/interactions";
@@ -31,24 +32,33 @@ import {
   toStoredTranslationFileRef,
 } from "@/lib/conversations/stored-file-context";
 import { inferSupportedSourceUploadFormat } from "@/lib/translation/file-formats";
+import type { RepositoryAgentBitbucketContext } from "@/lib/agent-contracts/bitbucket-repository-task";
+import type { RepositoryAgentGitLabContext } from "@/lib/agent-contracts/gitlab-repository-task";
 import type { RepositoryAgentGitHubContext } from "@/lib/agent-contracts/repository-task";
 import {
+  getBitbucketRepositoryContextKey,
+  getGitlabRepositoryContextKey,
   getRepositoryContextKey,
   getWebConversationRepositorySession,
   setWebConversationRepositorySession,
 } from "@/lib/agent-runtime/loops/conversation-repository-session";
 import { resolveWebProjectRepositoryGitHubContext } from "@/lib/agents/repository-context";
+import { resolveBitbucketRepositoryContext } from "@/lib/bitbucket/repository-context";
+import { resolveGitLabProjectContext } from "@/lib/gitlab/repository-context";
+import { MAX_CONVERSATION_REPOSITORIES } from "@/lib/agent-runtime/workspaces/additional-repositories";
+import {
+  dedupeRepositoryRefs,
+  parseRepositoryRefKey,
+  repositoryRefKey,
+  type RepositoryRef,
+} from "@/lib/repositories/repository-ref";
 import { isEncodedProviderProjectId } from "@/lib/providers/jobs/tms-provider-resource-id";
 
 import { createChatStreamRoutes } from "./chat-stream.route";
 import {
-  sanitizeInteractionMessagesForRole,
-  sanitizeLastMessagePreviewForRole,
-} from "./conversation-message-parts";
-import {
   conversationIdParamsSchema,
   createConversationRequestSchema,
-  listConversationsQuerySchema,
+  type RepositoryProvider,
 } from "./conversation.schema";
 
 const maxMessageUploadBytes = 25 * 1024 * 1024;
@@ -133,7 +143,7 @@ function invalidMessagePayloadResponse(c: {
 
 async function cleanupStoredFiles(
   storedFiles: Array<typeof schema.storedFiles.$inferSelect>,
-  adapter: FileStorageAdapter,
+  adapter: FileStorageAdapter | undefined,
 ) {
   if (storedFiles.length === 0) {
     return;
@@ -145,19 +155,14 @@ async function cleanupStoredFiles(
       storedFiles.map((file) => file.id),
     ),
   );
-  await Promise.allSettled(
-    storedFiles.map((file) => adapter.delete({ keyOrUrl: file.storageKey })),
-  );
+  const files = getStoredFileStore(adapter);
+  await Promise.allSettled(storedFiles.map((file) => files.delete(file)));
 }
 
 function tooManyFilesResponse(c: {
   json(body: { error: string; maxFiles: number }, status: 400): Response;
 }) {
   return c.json({ error: "too_many_files", maxFiles: maxMessageUploadFiles }, 400);
-}
-
-function buildOrganizationFileUrl(organizationSlug: string, fileId: string) {
-  return `/api/orgs/${encodeURIComponent(organizationSlug)}/files/${fileId}`;
 }
 
 function normalizeRepositoryFullName(value: string | undefined): string | undefined {
@@ -172,13 +177,23 @@ function normalizeRepositoryFullName(value: string | undefined): string | undefi
 async function seedConversationRepositorySession(input: {
   conversationId: string;
   organizationId: string;
-  repositoryGitHubContext: RepositoryAgentGitHubContext;
+  repositoryGitHubContext?: RepositoryAgentGitHubContext;
+  repositoryGitLabContext?: RepositoryAgentGitLabContext;
+  repositoryBitbucketContext?: RepositoryAgentBitbucketContext;
+  additionalRepositories?: RepositoryRef[];
 }) {
-  const repositoryContextKey = getRepositoryContextKey(input.repositoryGitHubContext);
+  const repositoryContextKey = input.repositoryGitHubContext
+    ? getRepositoryContextKey(input.repositoryGitHubContext)
+    : input.repositoryGitLabContext
+      ? getGitlabRepositoryContextKey(input.repositoryGitLabContext)
+      : input.repositoryBitbucketContext
+        ? getBitbucketRepositoryContextKey(input.repositoryBitbucketContext)
+        : null;
 
   for (let attempt = 0; attempt < 3; attempt++) {
     const current = await getWebConversationRepositorySession(input.conversationId);
     const repositorySandboxSession =
+      repositoryContextKey &&
       current?.session.repositorySandboxSession?.repositoryContextKey === repositoryContextKey
         ? current.session.repositorySandboxSession
         : undefined;
@@ -189,6 +204,9 @@ async function seedConversationRepositorySession(input: {
       session: {
         ...current?.session,
         repositoryGitHubContext: input.repositoryGitHubContext,
+        repositoryGitLabContext: input.repositoryGitLabContext,
+        repositoryBitbucketContext: input.repositoryBitbucketContext,
+        additionalRepositories: input.additionalRepositories ?? [],
         ...(repositorySandboxSession ? { repositorySandboxSession } : {}),
       },
     });
@@ -217,18 +235,176 @@ async function resolveSelectedRepositoryGitHubContext(input: {
   return resolution.status === "resolved" ? resolution.context : null;
 }
 
+type SelectedRepositoryUnavailableError =
+  | "github_repository_not_available"
+  | "gitlab_project_not_available"
+  | "bitbucket_repository_not_available";
+
+async function resolveSelectedChatRepositoryContext(input: {
+  organizationId: string;
+  workosUserId: string;
+  repositoryFullName?: string;
+  repositoryProvider?: RepositoryProvider;
+}): Promise<
+  | { status: "none" }
+  | { status: "github"; context: RepositoryAgentGitHubContext }
+  | { status: "gitlab"; context: RepositoryAgentGitLabContext }
+  | { status: "bitbucket"; context: RepositoryAgentBitbucketContext }
+  | { status: "unavailable"; error: SelectedRepositoryUnavailableError }
+> {
+  if (!input.repositoryFullName) {
+    return { status: "none" };
+  }
+
+  // Bitbucket is chosen by name only: an unnamed provider means GitHub or GitLab, as before.
+  if (input.repositoryProvider === "bitbucket") {
+    const bitbucketContext = await resolveBitbucketRepositoryContext({
+      localOrganizationId: input.organizationId,
+      repositoryFullName: input.repositoryFullName,
+    });
+    return bitbucketContext
+      ? { status: "bitbucket", context: bitbucketContext }
+      : { status: "unavailable", error: "bitbucket_repository_not_available" };
+  }
+
+  if (input.repositoryProvider !== "gitlab") {
+    const githubContext = await resolveSelectedRepositoryGitHubContext({
+      organizationId: input.organizationId,
+      repositoryFullName: input.repositoryFullName,
+    });
+    if (githubContext) {
+      return { status: "github", context: githubContext };
+    }
+    if (input.repositoryProvider === "github") {
+      return { status: "unavailable", error: "github_repository_not_available" };
+    }
+  }
+
+  const gitlabContext = await resolveGitLabProjectContext({
+    localOrganizationId: input.organizationId,
+    workosUserId: input.workosUserId,
+    pathWithNamespace: input.repositoryFullName,
+  });
+  if (gitlabContext) {
+    return { status: "gitlab", context: gitlabContext };
+  }
+
+  return {
+    status: "unavailable",
+    error:
+      input.repositoryProvider === "gitlab"
+        ? "gitlab_project_not_available"
+        : "github_repository_not_available",
+  };
+}
+
+/**
+ * Reads the composer's `repositories` field: a JSON array of `provider:fullName` keys, the main
+ * repository first. Returns null when the field is missing and "invalid" for a malformed one.
+ */
+function parseSelectedRepositories(value: string | undefined): RepositoryRef[] | null | "invalid" {
+  if (!value) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return "invalid";
+  }
+  if (!Array.isArray(parsed)) {
+    return "invalid";
+  }
+  const refs: RepositoryRef[] = [];
+  for (const item of parsed) {
+    const ref = typeof item === "string" ? parseRepositoryRefKey(item) : null;
+    if (!ref || ref.fullName.length > 255) {
+      return "invalid";
+    }
+    refs.push(ref);
+  }
+  const unique = dedupeRepositoryRefs(refs);
+  return unique.length > MAX_CONVERSATION_REPOSITORIES ? "invalid" : unique;
+}
+
+/**
+ * Checks that every repository besides the main one can be opened, so the user hears about a
+ * missing one now rather than mid-answer. Returns the extra repositories, the main one left out.
+ */
+async function resolveAdditionalChatRepositories(input: {
+  organizationId: string;
+  workosUserId: string;
+  primary: RepositoryRef | null;
+  repositories: RepositoryRef[];
+}): Promise<
+  | { status: "ok"; repositories: RepositoryRef[] }
+  | { status: "unavailable"; error: SelectedRepositoryUnavailableError }
+> {
+  const primaryKey = input.primary ? repositoryRefKey(input.primary) : null;
+  const extra = input.repositories.filter(
+    (repository) => repositoryRefKey(repository) !== primaryKey,
+  );
+  // At most MAX_CONVERSATION_REPOSITORIES - 1 checks, so they run together.
+  const resolved = await Promise.all(
+    extra.map((repository) =>
+      resolveSelectedChatRepositoryContext({
+        organizationId: input.organizationId,
+        workosUserId: input.workosUserId,
+        repositoryFullName: repository.fullName,
+        repositoryProvider: repository.provider,
+      }),
+    ),
+  );
+  const unavailable = resolved.find((result) => result.status === "unavailable");
+  if (unavailable?.status === "unavailable") {
+    return unavailable;
+  }
+  return { status: "ok", repositories: extra };
+}
+
+function selectedRepositoryRef(
+  selected: Awaited<ReturnType<typeof resolveSelectedChatRepositoryContext>>,
+): RepositoryRef | null {
+  if (
+    selected.status === "github" ||
+    selected.status === "gitlab" ||
+    selected.status === "bitbucket"
+  ) {
+    return { provider: selected.status, fullName: selected.context.repositoryFullName };
+  }
+  return null;
+}
+
+function selectedRepositoryUnavailableResponse(
+  c: Parameters<typeof badRequestResponse>[0],
+  error: SelectedRepositoryUnavailableError,
+) {
+  if (error === "bitbucket_repository_not_available") {
+    return badRequestResponse(
+      c,
+      "bitbucket_repository_not_available",
+      "Selected Bitbucket repository is not available with the workspace's Bitbucket connection.",
+    );
+  }
+  if (error === "gitlab_project_not_available") {
+    return badRequestResponse(
+      c,
+      "gitlab_project_not_available",
+      "Selected GitLab project is not available with the connected GitLab account.",
+    );
+  }
+
+  return badRequestResponse(
+    c,
+    "github_repository_not_available",
+    "Selected GitHub repository is not enabled for this workspace.",
+  );
+}
+
 const validateConversationParams = validator("param", (value, c) => {
   const parsed = conversationIdParamsSchema.safeParse(value);
   if (!parsed.success) {
     return notFoundResponse(c);
-  }
-  return parsed.data;
-});
-
-const validateListQuery = validator("query", (value, c) => {
-  const parsed = listConversationsQuerySchema.safeParse(value);
-  if (!parsed.success) {
-    return c.json({ error: "invalid_query" }, 400);
   }
   return parsed.data;
 });
@@ -244,134 +420,39 @@ function asFiles(value: unknown) {
 
 type CreateConversationRoutesOptions = {
   fileStorageAdapter?: FileStorageAdapter;
+  deferAfterResponse?: (task: () => Promise<unknown>) => void;
 };
 
 export function createConversationRoutes(options: CreateConversationRoutesOptions = {}) {
   return new Hono<{ Variables: AuthVariables }>()
     .use("*", workosAuthMiddleware)
-    .get("/", validateListQuery, async (c) => {
-      const query = c.req.valid("query");
-
-      const conditions = [await buildAccessibleInteractionsWhere(c.var.auth)];
-      if (query.status) {
-        conditions.push(eq(schema.inboxItems.status, query.status));
-      }
-      const projectId = query.projectId ? normalizeProjectId(query.projectId) : undefined;
-      if (projectId) {
-        conditions.push(eq(schema.interactions.projectId, projectId));
-      }
-      const embedSession = c.var.crowdinEmbedSession;
-      if (embedSession) {
-        conditions.push(eq(schema.interactions.projectId, embedSession.hlProjectId));
-      }
-      if (query.cursor) {
-        const cursorDate = new Date(query.cursor);
-        if (!Number.isNaN(cursorDate.getTime())) {
-          conditions.push(lt(schema.interactions.lastMessageAt, cursorDate));
-        }
-      }
-
-      const conversations = await db
-        .select({
-          id: schema.interactions.id,
-          title: schema.interactions.title,
-          source: schema.interactions.source,
-          status: schema.inboxItems.status,
-          projectId: schema.interactions.projectId,
-          lastMessageAt: schema.interactions.lastMessageAt,
-          createdAt: schema.interactions.createdAt,
-        })
-        .from(schema.inboxItems)
-        .innerJoin(schema.interactions, eq(schema.inboxItems.interactionId, schema.interactions.id))
-        .where(and(...conditions))
-        .orderBy(desc(schema.interactions.lastMessageAt))
-        .limit(query.limit);
-
-      // Fetch last message preview for each conversation
-      const conversationIds = conversations.map((c) => c.id);
-      const lastMessages =
-        conversationIds.length > 0
-          ? await db
-              .selectDistinctOn([schema.interactionMessages.interactionId], {
-                interactionId: schema.interactionMessages.interactionId,
-                text: schema.interactionMessages.text,
-                parts: schema.interactionMessages.parts,
-                senderType: schema.interactionMessages.senderType,
-                createdAt: schema.interactionMessages.createdAt,
-              })
-              .from(schema.interactionMessages)
-              .where(inArray(schema.interactionMessages.interactionId, conversationIds))
-              .orderBy(
-                schema.interactionMessages.interactionId,
-                desc(schema.interactionMessages.createdAt),
-              )
-          : [];
-
-      const lastMessageMap = new Map<
-        string,
-        { text: string; senderType: "user" | "agent"; createdAt: Date; parts: unknown }
-      >();
-      for (const msg of lastMessages) {
-        if (!lastMessageMap.has(msg.interactionId)) {
-          lastMessageMap.set(msg.interactionId, {
-            text: msg.text,
-            parts: msg.parts,
-            senderType: msg.senderType,
-            createdAt: msg.createdAt,
-          });
-        }
-      }
-
-      const firstUserMessages =
-        conversationIds.length > 0
-          ? await db
-              .selectDistinctOn([schema.interactionMessages.interactionId], {
-                interactionId: schema.interactionMessages.interactionId,
-                senderEmail: schema.interactionMessages.senderEmail,
-              })
-              .from(schema.interactionMessages)
-              .where(
-                and(
-                  inArray(schema.interactionMessages.interactionId, conversationIds),
-                  eq(schema.interactionMessages.senderType, "user"),
-                ),
-              )
-              .orderBy(
-                schema.interactionMessages.interactionId,
-                asc(schema.interactionMessages.createdAt),
-              )
-          : [];
-
-      const participantEmailMap = new Map<string, string | null>();
-      for (const msg of firstUserMessages) {
-        participantEmailMap.set(msg.interactionId, msg.senderEmail);
-      }
-
-      return c.json(
-        {
-          conversations: conversations.map((conv) => ({
-            ...conv,
-            participantEmail: participantEmailMap.get(conv.id) ?? null,
-            lastMessage: sanitizeLastMessagePreviewForRole(
-              lastMessageMap.get(conv.id),
-              c.var.auth.membership.role,
-            ),
-          })),
-        },
-        200,
-      );
-    })
     .post("/", messageUploadBodyLimit, async (c) => {
       const body = await c.req.parseBody({ all: true });
       const parsed = createConversationRequestSchema.safeParse({
         text: asString(body.text),
         projectId: asString(body.projectId),
         repositoryFullName: asString(body.repositoryFullName),
+        repositoryProvider: asString(body.repositoryProvider),
       });
 
       if (!parsed.success) {
         return badRequestResponse(c, "invalid_conversation_payload");
       }
+      const selectedRepositories = parseSelectedRepositories(asString(body.repositories));
+      if (selectedRepositories === "invalid") {
+        return badRequestResponse(c, "invalid_conversation_payload");
+      }
+      const primaryRequest = parsed.data.repositoryFullName
+        ? {
+            repositoryFullName: parsed.data.repositoryFullName,
+            repositoryProvider: parsed.data.repositoryProvider,
+          }
+        : selectedRepositories?.[0]
+          ? {
+              repositoryFullName: selectedRepositories[0].fullName,
+              repositoryProvider: selectedRepositories[0].provider,
+            }
+          : {};
 
       const files = asFiles(body.files);
       if (!parsed.data.text && files.length === 0) {
@@ -390,15 +471,10 @@ export function createConversationRoutes(options: CreateConversationRoutesOption
         }
       }
 
-      const embedSession = c.var.crowdinEmbedSession;
       const requestedProjectId = parsed.data.projectId
         ? normalizeProjectId(parsed.data.projectId)
         : undefined;
-      const projectId = embedSession?.hlProjectId ?? requestedProjectId;
-
-      if (embedSession && requestedProjectId && requestedProjectId !== embedSession.hlProjectId) {
-        return badRequestResponse(c, "project_scope_mismatch");
-      }
+      const projectId = requestedProjectId;
 
       if (projectId) {
         const project = await getOwnedProject(c.var.auth, projectId);
@@ -407,24 +483,26 @@ export function createConversationRoutes(options: CreateConversationRoutesOption
         }
       }
 
-      if (embedSession && !projectId) {
-        return badRequestResponse(c, "project_required");
-      }
-
       const orgId = c.var.auth.activeOrganization.localOrganizationId;
-      const repositoryGitHubContext = await resolveSelectedRepositoryGitHubContext({
+      const selectedRepository = await resolveSelectedChatRepositoryContext({
         organizationId: orgId,
-        repositoryFullName: parsed.data.repositoryFullName,
+        workosUserId: c.var.auth.user.workosUserId,
+        ...primaryRequest,
       });
-      if (parsed.data.repositoryFullName && !repositoryGitHubContext) {
-        return badRequestResponse(
-          c,
-          "github_repository_not_available",
-          "Selected GitHub repository is not enabled for this workspace.",
-        );
+      if (selectedRepository.status === "unavailable") {
+        return selectedRepositoryUnavailableResponse(c, selectedRepository.error);
+      }
+      const additional = await resolveAdditionalChatRepositories({
+        organizationId: orgId,
+        workosUserId: c.var.auth.user.workosUserId,
+        primary: selectedRepositoryRef(selectedRepository),
+        repositories: selectedRepository.status === "none" ? [] : (selectedRepositories ?? []),
+      });
+      if (additional.status === "unavailable") {
+        return selectedRepositoryUnavailableResponse(c, additional.error);
       }
 
-      const adapter = options.fileStorageAdapter ?? getFileStorageAdapter();
+      const adapter = options.fileStorageAdapter;
       const organizationSlug = c.var.auth.activeOrganization.slug ?? "";
 
       const storedFileProjectId = resolveStoredFileProjectId(projectId);
@@ -477,11 +555,26 @@ export function createConversationRoutes(options: CreateConversationRoutesOption
         });
         conversation = createdConversation;
 
-        if (repositoryGitHubContext) {
+        if (selectedRepository.status === "github") {
           await seedConversationRepositorySession({
             conversationId: createdConversation.id,
             organizationId: orgId,
-            repositoryGitHubContext,
+            repositoryGitHubContext: selectedRepository.context,
+            additionalRepositories: additional.repositories,
+          });
+        } else if (selectedRepository.status === "gitlab") {
+          await seedConversationRepositorySession({
+            conversationId: createdConversation.id,
+            organizationId: orgId,
+            repositoryGitLabContext: selectedRepository.context,
+            additionalRepositories: additional.repositories,
+          });
+        } else if (selectedRepository.status === "bitbucket") {
+          await seedConversationRepositorySession({
+            conversationId: createdConversation.id,
+            organizationId: orgId,
+            repositoryBitbucketContext: selectedRepository.context,
+            additionalRepositories: additional.repositories,
           });
         }
 
@@ -506,14 +599,14 @@ export function createConversationRoutes(options: CreateConversationRoutesOption
           senderType: "user",
           senderEmail: c.var.auth.user.email,
           text: messageText,
-          attachments: storedFiles.map((file) => ({
-            id: file.id,
-            filename: file.filename,
-            contentType: file.contentType,
-            url: organizationSlug
-              ? buildOrganizationFileUrl(organizationSlug, file.id)
-              : (file.downloadUrl ?? file.storageUrl),
-          })),
+          attachments: await Promise.all(
+            storedFiles.map(async (file) => ({
+              id: file.id,
+              filename: file.filename,
+              contentType: file.contentType,
+              url: await storedFileAppUrlFor(file, organizationSlug),
+            })),
+          ),
         });
       } catch (error) {
         try {
@@ -528,47 +621,6 @@ export function createConversationRoutes(options: CreateConversationRoutesOption
       }
 
       return c.json({ conversation, message, files: responseFiles }, 201);
-    })
-    .get("/:conversationId", validateConversationParams, async (c) => {
-      const { conversationId } = c.req.valid("param");
-
-      const conversation = await canAccessInteraction(c.var.auth, conversationId);
-      if (!conversation) {
-        return notFoundResponse(c);
-      }
-
-      const messages = sanitizeInteractionMessagesForRole(
-        await db
-          .select()
-          .from(schema.interactionMessages)
-          .where(eq(schema.interactionMessages.interactionId, conversationId))
-          .orderBy(schema.interactionMessages.createdAt),
-        c.var.auth.membership.role,
-      );
-
-      return c.json({ conversation, messages }, 200);
-    })
-    .get("/:conversationId/messages", validateConversationParams, async (c) => {
-      const { conversationId } = c.req.valid("param");
-
-      const conversation = await canAccessInteraction(c.var.auth, conversationId);
-      if (!conversation) {
-        return notFoundResponse(c);
-      }
-
-      const messages = sanitizeInteractionMessagesForRole(
-        (
-          await db
-            .select()
-            .from(schema.interactionMessages)
-            .where(eq(schema.interactionMessages.interactionId, conversationId))
-            .orderBy(desc(schema.interactionMessages.createdAt))
-            .limit(50)
-        ).reverse(),
-        c.var.auth.membership.role,
-      );
-
-      return c.json({ messages }, 200);
     })
     .post(
       "/:conversationId/messages",
@@ -589,7 +641,24 @@ export function createConversationRoutes(options: CreateConversationRoutesOption
         const normalizedProjectId = normalizeProjectId(asString(body.projectId));
         const requestedProjectId =
           typeof normalizedProjectId === "string" ? normalizedProjectId : undefined;
-        const repositoryFullName = normalizeRepositoryFullName(asString(body.repositoryFullName));
+        const requestedRepositoryFullName = normalizeRepositoryFullName(
+          asString(body.repositoryFullName),
+        );
+        const repositoryProviderParse = createConversationRequestSchema
+          .pick({ repositoryProvider: true })
+          .safeParse({ repositoryProvider: asString(body.repositoryProvider) });
+        const requestedRepositoryProvider = repositoryProviderParse.success
+          ? repositoryProviderParse.data.repositoryProvider
+          : undefined;
+        const selectedRepositories = parseSelectedRepositories(asString(body.repositories));
+        if (selectedRepositories === "invalid") {
+          return invalidMessagePayloadResponse(c);
+        }
+        const repositoryFullName =
+          requestedRepositoryFullName ?? selectedRepositories?.[0]?.fullName;
+        const repositoryProvider = requestedRepositoryFullName
+          ? requestedRepositoryProvider
+          : selectedRepositories?.[0]?.provider;
 
         if (!text.trim() && files.length === 0) {
           return invalidMessagePayloadResponse(c);
@@ -611,16 +680,23 @@ export function createConversationRoutes(options: CreateConversationRoutesOption
           return c.json({ error: "conversation_not_replyable" }, 400);
         }
 
-        const repositoryGitHubContext = await resolveSelectedRepositoryGitHubContext({
+        const selectedRepository = await resolveSelectedChatRepositoryContext({
           organizationId: orgId,
+          workosUserId: c.var.auth.user.workosUserId,
           repositoryFullName,
+          repositoryProvider,
         });
-        if (repositoryFullName && !repositoryGitHubContext) {
-          return badRequestResponse(
-            c,
-            "github_repository_not_available",
-            "Selected GitHub repository is not enabled for this workspace.",
-          );
+        if (selectedRepository.status === "unavailable") {
+          return selectedRepositoryUnavailableResponse(c, selectedRepository.error);
+        }
+        const additional = await resolveAdditionalChatRepositories({
+          organizationId: orgId,
+          workosUserId: c.var.auth.user.workosUserId,
+          primary: selectedRepositoryRef(selectedRepository),
+          repositories: selectedRepository.status === "none" ? [] : (selectedRepositories ?? []),
+        });
+        if (additional.status === "unavailable") {
+          return selectedRepositoryUnavailableResponse(c, additional.error);
         }
 
         if (requestedProjectId && requestedProjectId !== conversation.projectId) {
@@ -645,7 +721,7 @@ export function createConversationRoutes(options: CreateConversationRoutesOption
           }
         }
 
-        const adapter = options.fileStorageAdapter ?? getFileStorageAdapter();
+        const adapter = options.fileStorageAdapter;
         const organizationSlug = c.var.auth.activeOrganization.slug ?? "";
 
         const storedFileProjectId = resolveStoredFileProjectId(conversation.projectId);
@@ -688,11 +764,26 @@ export function createConversationRoutes(options: CreateConversationRoutesOption
           translationFileRefs,
         );
 
-        if (repositoryGitHubContext) {
+        if (selectedRepository.status === "github") {
           await seedConversationRepositorySession({
             conversationId,
             organizationId: orgId,
-            repositoryGitHubContext,
+            repositoryGitHubContext: selectedRepository.context,
+            additionalRepositories: additional.repositories,
+          });
+        } else if (selectedRepository.status === "gitlab") {
+          await seedConversationRepositorySession({
+            conversationId,
+            organizationId: orgId,
+            repositoryGitLabContext: selectedRepository.context,
+            additionalRepositories: additional.repositories,
+          });
+        } else if (selectedRepository.status === "bitbucket") {
+          await seedConversationRepositorySession({
+            conversationId,
+            organizationId: orgId,
+            repositoryBitbucketContext: selectedRepository.context,
+            additionalRepositories: additional.repositories,
           });
         }
 
@@ -703,14 +794,14 @@ export function createConversationRoutes(options: CreateConversationRoutesOption
             senderType: "user",
             senderEmail: c.var.auth.user.email,
             text: messageText,
-            attachments: storedFiles.map((file) => ({
-              id: file.id,
-              filename: file.filename,
-              contentType: file.contentType,
-              url: organizationSlug
-                ? buildOrganizationFileUrl(organizationSlug, file.id)
-                : (file.downloadUrl ?? file.storageUrl),
-            })),
+            attachments: await Promise.all(
+              storedFiles.map(async (file) => ({
+                id: file.id,
+                filename: file.filename,
+                contentType: file.contentType,
+                url: await storedFileAppUrlFor(file, organizationSlug),
+              })),
+            ),
           });
         } catch (error) {
           await cleanupStoredFiles(storedFiles, adapter);
@@ -722,37 +813,8 @@ export function createConversationRoutes(options: CreateConversationRoutesOption
         return c.json({ message }, 201);
       },
     )
-    .get("/:conversationId/jobs", validateConversationParams, async (c) => {
-      const { conversationId } = c.req.valid("param");
-      const orgId = c.var.auth.activeOrganization.localOrganizationId;
-
-      const conversation = await canAccessInteraction(c.var.auth, conversationId);
-      if (!conversation) {
-        return notFoundResponse(c);
-      }
-
-      const jobs = await db
-        .select({
-          id: schema.jobs.id,
-          projectId: schema.jobs.projectId,
-          kind: schema.jobs.kind,
-          type: schema.translationJobDetails.type,
-          status: schema.jobs.status,
-          outcomeKind: schema.translationJobDetails.outcomeKind,
-          createdAt: schema.jobs.createdAt,
-          completedAt: schema.jobs.completedAt,
-        })
-        .from(schema.jobs)
-        .leftJoin(
-          schema.translationJobDetails,
-          eq(schema.translationJobDetails.jobId, schema.jobs.id),
-        )
-        .where(
-          and(eq(schema.jobs.organizationId, orgId), eq(schema.jobs.interactionId, conversationId)),
-        )
-        .orderBy(desc(schema.jobs.createdAt));
-
-      return c.json({ jobs }, 200);
-    })
-    .route("/:conversationId/chat", createChatStreamRoutes());
+    .route(
+      "/:conversationId/chat",
+      createChatStreamRoutes({ deferAfterResponse: options.deferAfterResponse }),
+    );
 }

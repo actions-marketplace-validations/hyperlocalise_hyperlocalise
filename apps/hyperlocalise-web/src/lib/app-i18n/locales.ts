@@ -19,7 +19,22 @@ import type { NextRequest } from "next/server";
  * When adding a locale, land catalogs here first, then promote into
  * SUPPORTED_APP_LOCALES once routing should accept it.
  */
-export const AVAILABLE_APP_CONTENT_LOCALES = ["en", "zh-CN", "vi-VN", "de-DE", "fr-FR"] as const;
+export const AVAILABLE_APP_CONTENT_LOCALES = [
+  "en",
+  "zh-CN",
+  "da-DK",
+  "nl-NL",
+  "fil-PH",
+  "fr-FR",
+  "de-DE",
+  "it-IT",
+  "ja-JP",
+  "ko-KR",
+  "pt-BR",
+  "es-ES",
+  "th-TH",
+  "vi-VN",
+] as const;
 
 /** Locales accepted by `/[lang]` routing, cookies, and the language toggle. */
 export const SUPPORTED_APP_LOCALES = AVAILABLE_APP_CONTENT_LOCALES;
@@ -46,8 +61,9 @@ export function isAvailableAppContentLocale(value: unknown): value is AppContent
 }
 
 export function normalizeAppLocale(value: string): AppLocale | null {
+  const baseTag = value.split(/-u-/i)[0] ?? value;
   const locale = SUPPORTED_APP_LOCALES.find(
-    (supportedLocale) => supportedLocale.toLowerCase() === value.toLowerCase(),
+    (supportedLocale) => supportedLocale.toLowerCase() === baseTag.toLowerCase(),
   );
 
   return locale ?? null;

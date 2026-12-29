@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -325,7 +326,7 @@ func TestHyperlocalisePullSkipsMarkdownWhenFileVariantMissing(t *testing.T) {
 		},
 	}
 
-	report, err := runHyperlocalisePull(context.Background(), rt, syncCommonOptions{})
+	report, err := runHyperlocalisePull(context.Background(), rt, syncCommonOptions{allowMissing: true})
 	if err != nil {
 		t.Fatalf("pull missing markdown variant: %v", err)
 	}
@@ -398,7 +399,7 @@ func TestHyperlocalisePullSkipsMissingImageVariants(t *testing.T) {
 		},
 	}
 
-	report, err := runHyperlocalisePull(context.Background(), rt, syncCommonOptions{})
+	report, err := runHyperlocalisePull(context.Background(), rt, syncCommonOptions{allowMissing: true})
 	if err != nil {
 		t.Fatalf("pull missing image variant: %v", err)
 	}
@@ -555,7 +556,7 @@ func TestPlanHyperlocaliseFilesExpandsBlogMarkdownGlob(t *testing.T) {
 		},
 	}
 
-	plans, err := planHyperlocaliseFiles(cfg, nil)
+	plans, err := planHyperlocaliseFiles(cfg, nil, dir)
 	if err != nil {
 		t.Fatalf("planHyperlocaliseFiles: %v", err)
 	}
@@ -734,32 +735,6 @@ func TestHyperlocalisePullReconstructsNativeFormats(t *testing.T) {
 		translate     func(key, value string) string
 		assertNative  func(t *testing.T, content string)
 	}{
-		{
-			name:          "json",
-			sourceLocale:  "en",
-			targetLocale:  "fr",
-			sourcePath:    "locales/en.json",
-			targetPath:    "locales/fr.json",
-			fromPattern:   "locales/{{source}}.json",
-			toPattern:     "locales/{{target}}.json",
-			sourceContent: `{"hello":"Hello","bye":"Bye"}`,
-			translate: func(key, value string) string {
-				switch key {
-				case "hello":
-					return "Bonjour"
-				case "bye":
-					return "Au revoir"
-				default:
-					return value
-				}
-			},
-			assertNative: func(t *testing.T, content string) {
-				t.Helper()
-				if !strings.Contains(content, `"hello": "Bonjour"`) || !strings.Contains(content, `"bye": "Au revoir"`) {
-					t.Fatalf("target content = %q, want reconstructed JSON locale file", content)
-				}
-			},
-		},
 		{
 			name:          "arb",
 			sourceLocale:  "en",
@@ -977,6 +952,170 @@ func TestHyperlocalisePullReconstructsNativeFormats(t *testing.T) {
 	}
 }
 
+// runHyperlocalisePullOne pulls one file from source to target from a server that
+// answers with body. It returns the query the CLI sent and the target file it wrote.
+func runHyperlocalisePullOne(t *testing.T, sourcePath, targetPattern, targetPath, source, existingTarget, body string) (url.Values, string) {
+	t.Helper()
+	dir := t.TempDir()
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chdir(wd)
+	})
+	if err := os.Chdir(dir); err != nil {
+		t.Fatalf("chdir project dir: %v", err)
+	}
+	writePullSourceFile(t, filepath.FromSlash(sourcePath), source)
+	if existingTarget != "" {
+		writePullSourceFile(t, filepath.FromSlash(targetPath), existingTarget)
+	}
+
+	var query url.Values
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/v1/projects/project-1/translations/download") {
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		query = r.URL.Query()
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(server.Close)
+
+	rt := &hyperlocaliseSyncRuntime{
+		cfg: &config.I18NConfig{
+			Locales: config.LocaleConfig{Source: "en", Targets: []string{"fr"}},
+			Buckets: map[string]config.BucketConfig{
+				"strings": {
+					Files: []config.BucketFileMapping{{From: sourcePath, To: targetPattern}},
+				},
+			},
+		},
+		configRoot: dir,
+		projectID:  "project-1",
+		client: &hyperlocaliseAPIClient{
+			baseURL:    server.URL,
+			apiKey:     "test-key",
+			httpClient: server.Client(),
+		},
+	}
+
+	report, err := runHyperlocalisePull(context.Background(), rt, syncCommonOptions{})
+	if err != nil {
+		t.Fatalf("pull: %v", err)
+	}
+	if report.Downloaded != 1 {
+		t.Fatalf("report = %#v, want one download", report)
+	}
+	got, err := os.ReadFile(filepath.FromSlash(targetPath))
+	if err != nil {
+		t.Fatalf("read target: %v", err)
+	}
+	return query, string(got)
+}
+
+func TestRunHyperlocalisePullWritesJSONAsDownloaded(t *testing.T) {
+	source := "{\n  \"zeta\": \"Last\",\n  \"alpha\": {\n    \"title\": \"First\"\n  }\n}\n"
+	rendered := "{\n  \"zeta\": \"Dernier\",\n  \"alpha\": {\n    \"title\": \"Premier\"\n  }\n}\n"
+	// The existing target's order would put alpha first; the downloaded file's order wins.
+	existing := "{\n  \"alpha\": {\n    \"title\": \"Ancien\"\n  },\n  \"zeta\": \"Ancien\"\n}\n"
+
+	query, got := runHyperlocalisePullOne(t, "lang/en.json", "lang/{{target}}.json", "lang/fr.json", source, existing, rendered)
+
+	if len(query) != 2 || query.Get("sourcePath") != "lang/en.json" || query.Get("locale") != "fr" {
+		t.Fatalf("query = %v, want only sourcePath and locale", query)
+	}
+	if got != rendered {
+		t.Fatalf("target = %q, want the downloaded file %q", got, rendered)
+	}
+}
+
+func TestRunHyperlocalisePullWritesNonJSONFileAsDownloaded(t *testing.T) {
+	source := "greeting: Hello\n"
+	rendered := "greeting: Bonjour\n"
+
+	_, got := runHyperlocalisePullOne(t, "lang/en.yaml", "lang/{{target}}.yaml", "lang/fr.yaml", source, "", rendered)
+
+	if got != rendered {
+		t.Fatalf("target = %q, want the downloaded file %q", got, rendered)
+	}
+}
+
+func TestRunHyperlocalisePullRebuildsNonJSONFileFromOlderServerEntries(t *testing.T) {
+	source := "greeting: Hello\n"
+
+	_, got := runHyperlocalisePullOne(t, "lang/en.yaml", "lang/{{target}}.yaml", "lang/fr.yaml", source, "", `{"greeting": "Bonjour"}`)
+
+	if got != "greeting: Bonjour\n" {
+		t.Fatalf("target = %q, want YAML rebuilt from the local source", got)
+	}
+}
+
+func TestRunHyperlocalisePullWritesReconstructedHTMLExport(t *testing.T) {
+	dir := t.TempDir()
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chdir(wd)
+	})
+	if err := os.Chdir(dir); err != nil {
+		t.Fatalf("chdir project dir: %v", err)
+	}
+
+	sourcePath := "public/page.html"
+	targetPath := "public/page.fr.html"
+	writePullSourceFile(t, filepath.FromSlash(sourcePath), "<p>Hello</p>")
+	exported := []byte("<td>&nbsp;</td><p>Bonjour</p>")
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/v1/projects/project-1/translations/download") {
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write(exported)
+	}))
+	t.Cleanup(server.Close)
+
+	rt := &hyperlocaliseSyncRuntime{
+		cfg: &config.I18NConfig{
+			Locales: config.LocaleConfig{Source: "en", Targets: []string{"fr"}},
+			Buckets: map[string]config.BucketConfig{
+				"html": {
+					Files: []config.BucketFileMapping{{
+						From: "public/page.html",
+						To:   "public/page.{{target}}.html",
+					}},
+				},
+			},
+		},
+		configRoot: dir,
+		projectID:  "project-1",
+		client: &hyperlocaliseAPIClient{
+			baseURL:    server.URL,
+			apiKey:     "test-key",
+			httpClient: server.Client(),
+		},
+	}
+
+	report, err := runHyperlocalisePull(context.Background(), rt, syncCommonOptions{})
+	if err != nil {
+		t.Fatalf("pull reconstructed HTML: %v", err)
+	}
+	if report.Downloaded != 1 {
+		t.Fatalf("report = %#v, want one downloaded export", report)
+	}
+
+	got, err := os.ReadFile(filepath.FromSlash(targetPath))
+	if err != nil {
+		t.Fatalf("read target: %v", err)
+	}
+	if string(got) != string(exported) {
+		t.Fatalf("target = %q, want reconstructed HTML", got)
+	}
+}
+
 type hyperlocalisePullReconstructCase struct {
 	name          string
 	sourceLocale  string
@@ -1092,6 +1231,11 @@ func newHyperlocalisePushTestRuntime(server *httptest.Server, extraFiles []confi
 	}}
 	files = append(files, extraFiles...)
 
+	configRoot, err := os.Getwd()
+	if err != nil {
+		configRoot = ""
+	}
+
 	return &hyperlocaliseSyncRuntime{
 		cfg: &config.I18NConfig{
 			Locales: config.LocaleConfig{
@@ -1104,7 +1248,8 @@ func newHyperlocalisePushTestRuntime(server *httptest.Server, extraFiles []confi
 				},
 			},
 		},
-		projectID: "project-1",
+		configRoot: configRoot,
+		projectID:  "project-1",
 		client: &hyperlocaliseAPIClient{
 			baseURL:    server.URL,
 			apiKey:     "test-key",
@@ -1121,5 +1266,227 @@ func writePushSourceFile(t *testing.T, path string, content string) {
 	}
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatalf("write source file: %v", err)
+	}
+}
+
+func TestHyperlocaliseCloudAliasRoundTrip(t *testing.T) {
+	for _, extension := range []string{"json", "png"} {
+		t.Run(extension, func(t *testing.T) {
+			root := t.TempDir()
+			source := "apps/web/lang/en." + extension
+			cloud := "lang/en." + extension
+			original := `{"hello":"Hello"}`
+			translated := `{"hello":"Bonjour"}`
+			writePushSourceFile(t, filepath.Join(root, source), original)
+			var uploads, downloads atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					if err := r.ParseMultipartForm(1024 * 1024); err != nil {
+						t.Error(err)
+						return
+					}
+					if got := r.FormValue("sourcePath"); got != cloud {
+						t.Errorf("cloud path = %q, want %q", got, cloud)
+					}
+					file, _, err := r.FormFile("file")
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					defer func() { _ = file.Close() }()
+					content, err := io.ReadAll(file)
+					if err != nil || string(content) != original {
+						t.Errorf("uploaded local content = %q, err = %v", content, err)
+					}
+					uploads.Add(1)
+					_, _ = w.Write([]byte(`{"file":{"id":"existing-file"}}`))
+					return
+				}
+				if got := r.URL.Query().Get("sourcePath"); got != cloud {
+					t.Errorf("download cloud path = %q, want %q", got, cloud)
+				}
+				downloads.Add(1)
+				_, _ = w.Write([]byte(translated))
+			}))
+			defer server.Close()
+			rt := newHyperlocalisePushTestRuntime(server, nil)
+			rt.configRoot = root
+			rt.cfg.Buckets["source"] = config.BucketConfig{Files: []config.BucketFileMapping{{
+				From:      "apps/web/lang/{{source}}." + extension,
+				To:        "apps/web/lang/{{target}}." + extension,
+				CloudPath: "lang/{{source}}." + extension,
+			}}}
+			if _, err := runHyperlocalisePush(t.Context(), rt, syncCommonOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := runHyperlocalisePull(t.Context(), rt, syncCommonOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			content, err := os.ReadFile(filepath.Join(root, "apps/web/lang/fr."+extension))
+			if err != nil || !strings.Contains(string(content), "Bonjour") {
+				t.Fatalf("local translation = %q, err = %v", content, err)
+			}
+			if uploads.Load() != 1 || downloads.Load() != 1 {
+				t.Fatalf("uploads = %d, downloads = %d", uploads.Load(), downloads.Load())
+			}
+		})
+	}
+}
+
+func TestHyperlocaliseCloudAliasPlanning(t *testing.T) {
+	root := t.TempDir()
+	writePushSourceFile(t, filepath.Join(root, "apps/web/_posts/en/nested/post.md"), "# Hello")
+	cfg := &config.I18NConfig{
+		Locales: config.LocaleConfig{Source: "en", Targets: []string{"fr"}},
+		Buckets: map[string]config.BucketConfig{"blog": {Files: []config.BucketFileMapping{{
+			From: "apps/web/_posts/en/**/*.md", To: "apps/web/_posts/{{target}}/**/*.md", CloudPath: "_posts/en/**/*.md",
+		}}}},
+	}
+	plans, err := planHyperlocaliseFiles(cfg, nil, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plans) != 1 || plans[0].CloudPath != "_posts/en/nested/post.md" || plans[0].TargetPaths["fr"] != "apps/web/_posts/fr/nested/post.md" {
+		t.Fatalf("unexpected plan: %+v", plans)
+	}
+	writePushSourceFile(t, filepath.Join(root, "other.md"), "# Another")
+	cfg.Buckets["other"] = config.BucketConfig{Files: []config.BucketFileMapping{{From: "other.md", To: "fr/other.md", CloudPath: "_posts/en/nested/post.md"}}}
+	if _, err := planHyperlocaliseFiles(cfg, nil, root); err == nil || !strings.Contains(err.Error(), "maps to both") {
+		t.Fatalf("expected collision error, got %v", err)
+	}
+	delete(cfg.Buckets, "other")
+	cfg.Buckets["blog"] = config.BucketConfig{Files: []config.BucketFileMapping{{From: "apps/web/_posts/en/**/*.md", To: "apps/web/_posts/{{target}}/**/*.md"}}}
+	plans, err = planHyperlocaliseFiles(cfg, nil, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plans[0].CloudPath != plans[0].SourcePath {
+		t.Fatalf("default cloud identity changed: %+v", plans[0])
+	}
+}
+
+func TestHyperlocaliseCloudPathRejectsAPILengthLimit(t *testing.T) {
+	root := t.TempDir()
+	writePushSourceFile(t, filepath.Join(root, "apps/web/en.json"), `{"hello":"Hello"}`)
+	longCloud := strings.Repeat("a", config.MaxCloudSourcePathLength-4) + ".json"
+	cfg := &config.I18NConfig{
+		Locales: config.LocaleConfig{Source: "en", Targets: []string{"fr"}},
+		Buckets: map[string]config.BucketConfig{"web": {Files: []config.BucketFileMapping{{
+			From: "apps/web/en.json", To: "apps/web/{{target}}.json", CloudPath: longCloud,
+		}}}},
+	}
+	if err := config.ValidateCloudPathMapping(cfg.Buckets["web"].Files[0]); err != nil {
+		t.Fatalf("pattern validation: %v", err)
+	}
+	_, err := planHyperlocaliseFiles(cfg, nil, root)
+	if err == nil || !strings.Contains(err.Error(), "exceeds 2048 characters") {
+		t.Fatalf("expected planning length error, got %v", err)
+	}
+}
+
+func TestHyperlocalisePushUploadsToPublicAPI(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	writePushSourceFile(t, "locales/en.json", `{"hello":"Hello"}`)
+
+	web := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		t.Fatalf("unexpected web API request: %s", r.URL.Path)
+	}))
+	t.Cleanup(web.Close)
+	var publicUploads atomic.Int32
+	public := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/files" || r.Method != http.MethodPost {
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		publicUploads.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"file":{"id":"file-1","destination":"native"}}`))
+	}))
+	t.Cleanup(public.Close)
+
+	rt := newHyperlocalisePushTestRuntime(web, nil)
+	rt.client.uploadBaseURL = public.URL
+
+	report, err := runHyperlocalisePush(context.Background(), rt, syncCommonOptions{})
+	if err != nil {
+		t.Fatalf("push source file: %v", err)
+	}
+	if publicUploads.Load() != 1 || report.UploadedFiles != 1 {
+		t.Fatalf("public uploads = %d, report = %#v; want one upload to the public API", publicUploads.Load(), report)
+	}
+}
+
+func TestHyperlocalisePushFallsBackForProjectsOfAnotherTMS(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	sourceContent := `{"hello":"Hello"}`
+	writePushSourceFile(t, "locales/en.json", sourceContent)
+
+	var webUploads atomic.Int32
+	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/files" {
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		if err := r.ParseMultipartForm(1024 * 1024); err != nil {
+			t.Fatalf("parse multipart form: %v", err)
+		}
+		file, _, err := r.FormFile("file")
+		if err != nil {
+			t.Fatalf("file part: %v", err)
+		}
+		defer func() { _ = file.Close() }()
+		content, _ := io.ReadAll(file)
+		if string(content) != sourceContent || r.FormValue("projectId") != "project-1" {
+			t.Fatalf("retried upload lost its body: %q", content)
+		}
+		webUploads.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"file":{"id":"file-1"}}`))
+	}))
+	t.Cleanup(web.Close)
+	public := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"error":"project_not_native","message":"Uploads through the API are for native projects"}`))
+	}))
+	t.Cleanup(public.Close)
+
+	rt := newHyperlocalisePushTestRuntime(web, nil)
+	rt.client.uploadBaseURL = public.URL
+
+	report, err := runHyperlocalisePush(context.Background(), rt, syncCommonOptions{})
+	if err != nil {
+		t.Fatalf("push source file: %v", err)
+	}
+	if webUploads.Load() != 1 || report.UploadedFiles != 1 {
+		t.Fatalf("web uploads = %d, report = %#v; want the upload retried on the web API", webUploads.Load(), report)
+	}
+}
+
+func TestHyperlocalisePushDoesNotRetryOtherConflicts(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	writePushSourceFile(t, "locales/en.json", `{"hello":"Hello"}`)
+
+	web := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		t.Fatalf("unexpected web API request: %s", r.URL.Path)
+	}))
+	t.Cleanup(web.Close)
+	public := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"error":"protected_branch"}`))
+	}))
+	t.Cleanup(public.Close)
+
+	rt := newHyperlocalisePushTestRuntime(web, nil)
+	rt.client.uploadBaseURL = public.URL
+
+	report, err := runHyperlocalisePush(context.Background(), rt, syncCommonOptions{})
+	if err == nil || !strings.Contains(err.Error(), "protected_branch") {
+		t.Fatalf("err = %v, want the protected_branch conflict", err)
+	}
+	if report.FailedItems != 1 {
+		t.Fatalf("report = %#v, want one failed item", report)
 	}
 }

@@ -12,31 +12,22 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft01Icon } from "@hugeicons/core-free-icons";
-import { HugeiconsIcon } from "@hugeicons/react";
+import { useEffect, useMemo, useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { FormattedMessage, useIntl } from "react-intl";
 
+import Link from "next/link";
+
 import { Button } from "@/components/ui/button";
-import { Spinner } from "@/components/ui/spinner";
+import { Box } from "@/components/ui/layout/box";
+import { isInternalStorageFilename } from "@/lib/projects/jobs/native-job-source-file-display";
 import { TypographyP } from "@/components/ui/typography";
-import { apiClient } from "@/lib/api-client-instance";
-import { useAppShellSidebar } from "@/components/app-shell/store/use-app-shell-sidebar";
+import { useGoSvcClient } from "@/lib/go-svc/use-go-svc-client";
 import { supportsProviderContentEditorFile } from "@/lib/providers/capabilities/provider-content-editor-capabilities";
 
-import {
-  ContentEditorFileTreePicker,
-  ContentEditorLocaleSelect,
-} from "../../../../_components/content-editor-header-pickers";
 import { ProjectPageShell, useProjectPageQuery } from "../../../../_components/project-page-shell";
-import {
-  contentEditorFileRepositoryPreferenceKey,
-  readCatFileRepositoryPreference,
-  writeCatFileRepositoryPreference,
-} from "./job-content-editor-repository-preference";
+import { useContentEditorRepositoryScope } from "./use-content-editor-repository-scope";
 import { selectJobContentEditorTargetLocale } from "./job-content-editor-target-locale";
 import { resolveDefaultJobContentEditorFileReference } from "./job-content-editor-default-file";
 import {
@@ -45,23 +36,49 @@ import {
   loadJobContentEditorSelectableTargetLocales,
   loadJobContentEditorTargetFile,
 } from "./load-job-content-editor-files";
-import {
-  canLookupFreshCatRepositoryContext,
-  selectJobContentEditorRepository,
-  sortJobContentEditorProviderFiles,
-} from "./select-job-content-editor-repository";
+import { sortJobContentEditorProviderFiles } from "./select-job-content-editor-repository";
 import { jobCatPageContentMessages } from "./job-content-editor-page-content.messages";
+import { useJobNameInPath } from "./use-job-name-in-path";
+import { ContentEditorBrazeIngestButton } from "@/components/content-editor/page/content-editor-braze-ingest-button";
+import { ContentEditorBrazePushButton } from "@/components/content-editor/page/content-editor-braze-push-button";
+import { ContentEditorCustomerIoIngestButton } from "@/components/content-editor/page/content-editor-customer-io-ingest-button";
+import { ContentEditorCustomerIoPushButton } from "@/components/content-editor/page/content-editor-customer-io-push-button";
+import { ContentEditorIterableIngestButton } from "@/components/content-editor/page/content-editor-iterable-ingest-button";
+import { ContentEditorIterablePushButton } from "@/components/content-editor/page/content-editor-iterable-push-button";
+import { ContentEditorGoogleDriveIngestButton } from "@/components/content-editor/page/content-editor-google-drive-ingest-button";
+import { ContentEditorGoogleDrivePushButton } from "@/components/content-editor/page/content-editor-google-drive-push-button";
+import { ContentEditorIntercomIngestButton } from "@/components/content-editor/page/content-editor-intercom-ingest-button";
+import { ContentEditorIntercomPushButton } from "@/components/content-editor/page/content-editor-intercom-push-button";
+import { ContentEditorHubspotIngestButton } from "@/components/content-editor/page/content-editor-hubspot-ingest-button";
+import { ContentEditorHubspotPushButton } from "@/components/content-editor/page/content-editor-hubspot-push-button";
+import { ContentEditorMailchimpIngestButton } from "@/components/content-editor/page/content-editor-mailchimp-ingest-button";
+import { ContentEditorMailchimpPushButton } from "@/components/content-editor/page/content-editor-mailchimp-push-button";
+import { ContentEditorLoopsIngestButton } from "@/components/content-editor/page/content-editor-loops-ingest-button";
+import { ContentEditorLoopsPushButton } from "@/components/content-editor/page/content-editor-loops-push-button";
+import { ContentEditorSanityIngestButton } from "@/components/content-editor/page/content-editor-sanity-ingest-button";
+import { ContentEditorSanityPushButton } from "@/components/content-editor/page/content-editor-sanity-push-button";
+import { ContentEditorWebflowIngestButton } from "@/components/content-editor/page/content-editor-webflow-ingest-button";
+import { ContentEditorWebflowPushButton } from "@/components/content-editor/page/content-editor-webflow-push-button";
+import { ContentEditorStoryblokIngestButton } from "@/components/content-editor/page/content-editor-storyblok-ingest-button";
+import { ContentEditorStoryblokPushButton } from "@/components/content-editor/page/content-editor-storyblok-push-button";
+import { ContentEditorZendeskIngestButton } from "@/components/content-editor/page/content-editor-zendesk-ingest-button";
+import { ContentEditorZendeskPushButton } from "@/components/content-editor/page/content-editor-zendesk-push-button";
+import { ContentEditorNotionIngestButton } from "@/components/content-editor/page/content-editor-notion-ingest-button";
+import { ContentEditorNotionPushButton } from "@/components/content-editor/page/content-editor-notion-push-button";
+import { ContentEditorPageRoot } from "@/components/content-editor/page/content-editor-page-root";
+import { createContentEditorLoadingWorkspaceState } from "@/components/content-editor/project-file/project-file-content-editor-mapper";
 import { ProjectFileContentEditorWorkspace } from "@/components/content-editor/project-file/project-file-content-editor-workspace";
-import { ContentEditorQueueToolbarHost } from "@/components/content-editor/queue/content-editor-queue-toolbar-host";
 import {
   attemptCatPageNavigation,
   type ContentEditorPageNavigationGuardRef,
 } from "@/components/content-editor/workspace/content-editor-page-navigation-guard";
+import { ContentEditorPageLoading } from "@/packages/content-editor/arranging-panels/page-loading";
 import {
   isServerQueueFilter,
   type ContentEditorQueueFilter,
   type ContentEditorQueueSort,
-} from "@/components/content-editor/queue/content-editor-queue-filter";
+} from "@/packages/content-editor/filtering-strings/queue-filter";
+import type { ContentEditorAdvancedQueueFilter } from "@/lib/projects/content-editor/content-editor-advanced-queue-filter";
 import {
   jobContentEditorQueueFilterParam,
   jobCatSearchParam,
@@ -76,15 +93,10 @@ import {
   serializeCatSourcePathsFilter,
 } from "@/lib/projects/content-editor-all-files";
 
-type JobContentEditorGithubRepository = {
-  fullName: string;
-  enabled: boolean;
-  archived: boolean;
-};
-
 function projectJobContentEditorTargetFileQueryKey(
   organizationSlug: string,
   projectId: string,
+  jobId: string,
   sourcePath: string | null,
   storedFileId: string | null,
 ) {
@@ -92,6 +104,7 @@ function projectJobContentEditorTargetFileQueryKey(
     "project-job-content-editor-target-file",
     organizationSlug,
     projectId,
+    jobId,
     sourcePath,
     storedFileId,
   ] as const;
@@ -131,10 +144,6 @@ function projectJobContentEditorProviderFilesQueryKey(
   jobId: string,
 ) {
   return ["project-job-content-editor-provider-files", organizationSlug, projectId, jobId] as const;
-}
-
-function githubInstallationRepositoriesQueryKey(organizationSlug: string) {
-  return ["github-installation-repositories", organizationSlug] as const;
 }
 
 function stringsPageHref(input: {
@@ -197,7 +206,12 @@ export function JobContentEditorPageContent({
   initialQueueFilter = "untranslated",
   initialQueueSort = "file_order",
   initialSearch = "",
+  initialQueueFilterQualifier,
+  initialQueueAdvanced,
   contentEditorAllFilesEnabled = false,
+  canWriteDictionaries = false,
+  canImportTranslations = false,
+  canManageAutomations = false,
 }: {
   organizationSlug: string;
   projectId: string;
@@ -210,12 +224,206 @@ export function JobContentEditorPageContent({
   initialQueueFilter?: ContentEditorQueueFilter;
   initialQueueSort?: ContentEditorQueueSort;
   initialSearch?: string;
+  initialQueueFilterQualifier?: string;
+  initialQueueAdvanced?: ContentEditorAdvancedQueueFilter;
   contentEditorAllFilesEnabled?: boolean;
+  canWriteDictionaries?: boolean;
+  /** Whether the role may import a bilingual file. */
+  canImportTranslations?: boolean;
+  canManageAutomations?: boolean;
 }) {
   const intl = useIntl();
   const router = useRouter();
+  const { client: goSvcClient } = useGoSvcClient();
   const pageNavigationGuardRef = useRef<ContentEditorPageNavigationGuardRef["current"]>(null);
   const taskHref = `/org/${organizationSlug}/projects/${encodeURIComponent(projectId)}/jobs/${encodeURIComponent(jobId)}`;
+  useJobNameInPath({ organizationSlug, jobId });
+  const intercomPushHeaderTrailing = canManageAutomations ? (
+    <>
+      <ContentEditorIntercomIngestButton
+        organizationSlug={organizationSlug}
+        projectId={projectId}
+        canManageAutomations={canManageAutomations}
+        sourcePath={sourcePath}
+        pageNavigationGuardRef={pageNavigationGuardRef}
+      />
+      <ContentEditorIntercomPushButton
+        organizationSlug={organizationSlug}
+        projectId={projectId}
+        canManageAutomations={canManageAutomations}
+        sourcePath={sourcePath}
+        pageNavigationGuardRef={pageNavigationGuardRef}
+      />
+      <ContentEditorSanityIngestButton
+        organizationSlug={organizationSlug}
+        projectId={projectId}
+        canManageAutomations={canManageAutomations}
+        sourcePath={sourcePath}
+        pageNavigationGuardRef={pageNavigationGuardRef}
+      />
+      <ContentEditorSanityPushButton
+        organizationSlug={organizationSlug}
+        projectId={projectId}
+        canManageAutomations={canManageAutomations}
+        sourcePath={sourcePath}
+        pageNavigationGuardRef={pageNavigationGuardRef}
+      />
+      <ContentEditorWebflowIngestButton
+        organizationSlug={organizationSlug}
+        projectId={projectId}
+        canManageAutomations={canManageAutomations}
+        sourcePath={sourcePath}
+        pageNavigationGuardRef={pageNavigationGuardRef}
+      />
+      <ContentEditorWebflowPushButton
+        organizationSlug={organizationSlug}
+        projectId={projectId}
+        canManageAutomations={canManageAutomations}
+        sourcePath={sourcePath}
+        pageNavigationGuardRef={pageNavigationGuardRef}
+      />
+      <ContentEditorStoryblokIngestButton
+        organizationSlug={organizationSlug}
+        projectId={projectId}
+        canManageAutomations={canManageAutomations}
+        sourcePath={sourcePath}
+        pageNavigationGuardRef={pageNavigationGuardRef}
+      />
+      <ContentEditorStoryblokPushButton
+        organizationSlug={organizationSlug}
+        projectId={projectId}
+        canManageAutomations={canManageAutomations}
+        sourcePath={sourcePath}
+        pageNavigationGuardRef={pageNavigationGuardRef}
+      />
+      <ContentEditorZendeskIngestButton
+        organizationSlug={organizationSlug}
+        projectId={projectId}
+        canManageAutomations={canManageAutomations}
+        sourcePath={sourcePath}
+        pageNavigationGuardRef={pageNavigationGuardRef}
+      />
+      <ContentEditorZendeskPushButton
+        organizationSlug={organizationSlug}
+        projectId={projectId}
+        canManageAutomations={canManageAutomations}
+        sourcePath={sourcePath}
+        pageNavigationGuardRef={pageNavigationGuardRef}
+      />
+      <ContentEditorNotionIngestButton
+        organizationSlug={organizationSlug}
+        projectId={projectId}
+        canManageAutomations={canManageAutomations}
+        sourcePath={sourcePath}
+        pageNavigationGuardRef={pageNavigationGuardRef}
+      />
+      <ContentEditorNotionPushButton
+        organizationSlug={organizationSlug}
+        projectId={projectId}
+        canManageAutomations={canManageAutomations}
+        sourcePath={sourcePath}
+        pageNavigationGuardRef={pageNavigationGuardRef}
+      />
+      <ContentEditorBrazeIngestButton
+        organizationSlug={organizationSlug}
+        projectId={projectId}
+        canManageAutomations={canManageAutomations}
+        sourcePath={sourcePath}
+        pageNavigationGuardRef={pageNavigationGuardRef}
+      />
+      <ContentEditorBrazePushButton
+        organizationSlug={organizationSlug}
+        projectId={projectId}
+        canManageAutomations={canManageAutomations}
+        sourcePath={sourcePath}
+        pageNavigationGuardRef={pageNavigationGuardRef}
+      />
+      <ContentEditorCustomerIoIngestButton
+        organizationSlug={organizationSlug}
+        projectId={projectId}
+        canManageAutomations={canManageAutomations}
+        sourcePath={sourcePath}
+        pageNavigationGuardRef={pageNavigationGuardRef}
+      />
+      <ContentEditorCustomerIoPushButton
+        organizationSlug={organizationSlug}
+        projectId={projectId}
+        canManageAutomations={canManageAutomations}
+        sourcePath={sourcePath}
+        pageNavigationGuardRef={pageNavigationGuardRef}
+      />
+      <ContentEditorIterableIngestButton
+        organizationSlug={organizationSlug}
+        projectId={projectId}
+        canManageAutomations={canManageAutomations}
+        sourcePath={sourcePath}
+        pageNavigationGuardRef={pageNavigationGuardRef}
+      />
+      <ContentEditorLoopsIngestButton
+        organizationSlug={organizationSlug}
+        projectId={projectId}
+        canManageAutomations={canManageAutomations}
+        sourcePath={sourcePath}
+        pageNavigationGuardRef={pageNavigationGuardRef}
+      />
+      <ContentEditorIterablePushButton
+        organizationSlug={organizationSlug}
+        projectId={projectId}
+        canManageAutomations={canManageAutomations}
+        sourcePath={sourcePath}
+        pageNavigationGuardRef={pageNavigationGuardRef}
+      />
+      <ContentEditorLoopsPushButton
+        organizationSlug={organizationSlug}
+        projectId={projectId}
+        canManageAutomations={canManageAutomations}
+        sourcePath={sourcePath}
+        pageNavigationGuardRef={pageNavigationGuardRef}
+      />
+      <ContentEditorHubspotIngestButton
+        organizationSlug={organizationSlug}
+        projectId={projectId}
+        canManageAutomations={canManageAutomations}
+        sourcePath={sourcePath}
+        pageNavigationGuardRef={pageNavigationGuardRef}
+      />
+      <ContentEditorHubspotPushButton
+        organizationSlug={organizationSlug}
+        projectId={projectId}
+        canManageAutomations={canManageAutomations}
+        sourcePath={sourcePath}
+        pageNavigationGuardRef={pageNavigationGuardRef}
+      />
+      <ContentEditorMailchimpIngestButton
+        organizationSlug={organizationSlug}
+        projectId={projectId}
+        canManageAutomations={canManageAutomations}
+        sourcePath={sourcePath}
+        pageNavigationGuardRef={pageNavigationGuardRef}
+      />
+      <ContentEditorMailchimpPushButton
+        organizationSlug={organizationSlug}
+        projectId={projectId}
+        canManageAutomations={canManageAutomations}
+        sourcePath={sourcePath}
+        pageNavigationGuardRef={pageNavigationGuardRef}
+      />
+      <ContentEditorGoogleDriveIngestButton
+        organizationSlug={organizationSlug}
+        projectId={projectId}
+        canManageAutomations={canManageAutomations}
+        sourcePath={sourcePath}
+        pageNavigationGuardRef={pageNavigationGuardRef}
+      />
+      <ContentEditorGoogleDrivePushButton
+        organizationSlug={organizationSlug}
+        projectId={projectId}
+        canManageAutomations={canManageAutomations}
+        sourcePath={sourcePath}
+        pageNavigationGuardRef={pageNavigationGuardRef}
+      />
+    </>
+  ) : null;
   const canUseAllFiles = contentEditorAllFilesEnabled;
   const requestedAllFiles = isContentEditorAllFilesSourcePath(sourcePath) && Boolean(sourcePath);
   const allFiles = canUseAllFiles && requestedAllFiles;
@@ -232,6 +440,7 @@ export function JobContentEditorPageContent({
     enabled: !hasFileReference || allFiles,
     queryFn: async () => {
       const files = await loadJobContentEditorJobSourceFiles({
+        goSvcClient,
         organizationSlug,
         projectId,
         jobId,
@@ -248,19 +457,21 @@ export function JobContentEditorPageContent({
     enabled: hasFileReference,
   });
   // allFiles uses projectQuery + job file lists
-  useAppShellSidebar({ forceCollapsed: hasFileReference });
   const targetFileQuery = useQuery({
     queryKey: projectJobContentEditorTargetFileQueryKey(
       organizationSlug,
       projectId,
+      jobId,
       sourcePath,
       storedFileId,
     ),
     enabled: hasFileReference && !allFiles,
     queryFn: () =>
       loadJobContentEditorTargetFile({
+        goSvcClient,
         organizationSlug,
         projectId,
+        jobId,
         sourcePath,
         storedFileId,
       }),
@@ -270,34 +481,25 @@ export function JobContentEditorPageContent({
     queryKey: projectJobContentEditorProviderFilesQueryKey(organizationSlug, projectId, jobId),
     enabled: (hasFileReference && !isNativeJob) || allFiles,
     queryFn: () =>
-      loadJobContentEditorProviderJobFiles({ organizationSlug, projectId, jobId, targetLocale }),
+      loadJobContentEditorProviderJobFiles({
+        goSvcClient,
+        organizationSlug,
+        projectId,
+        jobId,
+        targetLocale,
+      }),
   });
 
   const jobLocalesQuery = useQuery({
     queryKey: projectJobContentEditorSelectableLocalesQueryKey(organizationSlug, projectId, jobId),
     enabled: hasFileReference || allFiles,
     queryFn: () =>
-      loadJobContentEditorSelectableTargetLocales({ organizationSlug, projectId, jobId }),
-  });
-
-  const repositoriesQuery = useQuery({
-    queryKey: githubInstallationRepositoriesQueryKey(organizationSlug),
-    enabled: hasFileReference,
-    queryFn: async () => {
-      const response = await apiClient.api.orgs[":organizationSlug"]["github-installation"][
-        "repositories"
-      ].$get({
-        param: { organizationSlug },
-        query: {},
-      });
-
-      if (!response.ok) {
-        throw new Error("Failed to load GitHub repositories");
-      }
-
-      const body = (await response.json()) as { repositories: JobContentEditorGithubRepository[] };
-      return body.repositories;
-    },
+      loadJobContentEditorSelectableTargetLocales({
+        goSvcClient,
+        organizationSlug,
+        projectId,
+        jobId,
+      }),
   });
 
   const providerFiles = useMemo(
@@ -309,78 +511,40 @@ export function JobContentEditorPageContent({
   );
 
   const selectedFile = targetFileQuery.data?.status === "found" ? targetFileQuery.data.file : null;
+  const selectedBranch =
+    targetFileQuery.data?.status === "found" ? (targetFileQuery.data.branch ?? null) : null;
   const isNativeFile = isNativeJob || Boolean(selectedFile && !selectedFile.provider);
-
-  const enabledRepositoryFullNames = useMemo(
-    () =>
-      (repositoriesQuery.data ?? [])
-        .filter((repository) => repository.enabled && !repository.archived)
-        .map((repository) => repository.fullName),
-    [repositoriesQuery.data],
-  );
 
   const repositoryPreferencePath = allFiles
     ? CONTENT_EDITOR_ALL_FILES_SOURCE_PATH
     : selectedFile?.sourcePath;
-  const repositoryPreferenceKey = repositoryPreferencePath
-    ? contentEditorFileRepositoryPreferenceKey(
-        organizationSlug,
-        projectId,
-        repositoryPreferencePath,
-      )
-    : null;
+  const repositoryScope = useContentEditorRepositoryScope({
+    organizationSlug,
+    projectId,
+    enabled: hasFileReference,
+    preferencePath: repositoryPreferencePath ?? null,
+  });
 
-  const [repositoryOverride, setRepositoryOverride] = useState<string | null>(null);
-
-  useEffect(() => {
-    setRepositoryOverride(null);
-  }, [repositoryPreferenceKey]);
-
-  const autoSelectedRepositoryFullName = useMemo(() => {
-    if (!repositoryPreferenceKey) {
-      return null;
-    }
-
-    return selectJobContentEditorRepository({
-      enabledRepositoryFullNames,
-      savedRepositoryFullName: readCatFileRepositoryPreference(repositoryPreferenceKey),
-    });
-  }, [enabledRepositoryFullNames, repositoryPreferenceKey]);
-
-  const selectedRepositoryFullName = repositoryOverride ?? autoSelectedRepositoryFullName;
-
-  const handleRepositoryChange = (
-    nextRepositoryFullName: string,
-    destinationSourcePath?: string,
-  ) => {
-    const preferencePath =
-      destinationSourcePath ?? (allFiles ? CONTENT_EDITOR_ALL_FILES_SOURCE_PATH : sourcePath);
-    if (!preferencePath) {
-      return;
-    }
-
-    writeCatFileRepositoryPreference(
-      contentEditorFileRepositoryPreferenceKey(organizationSlug, projectId, preferencePath),
-      nextRepositoryFullName,
+  const handleRepositoryChange = (nextValue: string, destinationSourcePath?: string) => {
+    repositoryScope.chooseRepository(
+      nextValue,
+      destinationSourcePath ??
+        (allFiles ? CONTENT_EDITOR_ALL_FILES_SOURCE_PATH : (sourcePath ?? undefined)),
     );
-    setRepositoryOverride(nextRepositoryFullName);
   };
 
-  const repositoryBanner =
-    repositoriesQuery.isError ||
-    (enabledRepositoryFullNames.length > 1 && !selectedRepositoryFullName) ? (
-      <div className="shrink-0 border-b border-border px-3 py-1.5 sm:px-4 lg:px-6">
-        {repositoriesQuery.isError ? (
-          <TypographyP className="text-xs text-muted-foreground">
-            <FormattedMessage {...jobCatPageContentMessages.repositoriesLoadFailed} />
-          </TypographyP>
-        ) : (
-          <TypographyP className="text-xs text-muted-foreground">
-            <FormattedMessage {...jobCatPageContentMessages.selectRepositoryForContext} />
-          </TypographyP>
-        )}
-      </div>
-    ) : null;
+  const repositoryBanner = repositoryScope.isError ? (
+    <Box
+      flexSize="fixed"
+      border="bottom"
+      paddingX={{ base: "1.5u", small: "2u", large: "3u" }}
+      paddingY="0.5u"
+    >
+      <TypographyP size="xsmall" tone="subtle">
+        <FormattedMessage {...jobCatPageContentMessages.repositoriesLoadFailed} />
+      </TypographyP>
+    </Box>
+  ) : null;
 
   const jobTargetLocales = jobLocalesQuery.data ?? [];
   const activeTargetLocale = selectJobContentEditorTargetLocale({
@@ -404,6 +568,21 @@ export function JobContentEditorPageContent({
     };
 
     attemptCatPageNavigation(pageNavigationGuardRef, navigate);
+  };
+
+  const navigateToAllFiles = (nextSourcePaths: string[], nextTargetLocale: string) => {
+    attemptCatPageNavigation(pageNavigationGuardRef, () => {
+      const params = buildCatNavigationSearchParams(window.location.search, {
+        sourcePath: CONTENT_EDITOR_ALL_FILES_SOURCE_PATH,
+        sourcePaths: serializeCatSourcePathsFilter(nextSourcePaths),
+        targetLocale: nextTargetLocale,
+        storedFileId: null,
+        segment: null,
+      });
+      router.push(
+        `/org/${organizationSlug}/projects/${encodeURIComponent(projectId)}/jobs/${encodeURIComponent(jobId)}/strings?${params.toString()}`,
+      );
+    });
   };
 
   useEffect(() => {
@@ -467,27 +646,22 @@ export function JobContentEditorPageContent({
   if (!hasFileReference) {
     if (defaultFileQuery.isLoading) {
       return (
-        <ProjectPageShell>
-          <div className="flex min-h-48 items-center justify-center gap-2 rounded-lg border border-border bg-card p-5">
-            <Spinner />
-            <TypographyP className="text-sm text-muted-foreground">
-              <FormattedMessage {...jobCatPageContentMessages.loadingWorkspace} />
-            </TypographyP>
-          </div>
-        </ProjectPageShell>
+        <ContentEditorPageLoading
+          label={<FormattedMessage {...jobCatPageContentMessages.loadingWorkspace} />}
+        />
       );
     }
 
     if (defaultFileQuery.isError) {
       return (
         <ProjectPageShell>
-          <div className="rounded-lg border border-border bg-card p-5">
-            <TypographyP className="text-sm text-flame-100">
+          <Box borderRadius="medium" border="standard" background="surface" padding="2u">
+            <TypographyP tone="critical" size="small">
               {defaultFileQuery.error instanceof Error
                 ? defaultFileQuery.error.message
                 : intl.formatMessage(jobCatPageContentMessages.unableToLoadTaskFiles)}
             </TypographyP>
-          </div>
+          </Box>
         </ProjectPageShell>
       );
     }
@@ -501,22 +675,19 @@ export function JobContentEditorPageContent({
 
       return (
         <ProjectPageShell>
-          <div className="rounded-lg border border-border bg-card p-5">
-            <TypographyP className="text-sm text-muted-foreground">{emptyStateMessage}</TypographyP>
-          </div>
+          <Box borderRadius="medium" border="standard" background="surface" padding="2u">
+            <TypographyP size="small" tone="subtle">
+              {emptyStateMessage}
+            </TypographyP>
+          </Box>
         </ProjectPageShell>
       );
     }
 
     return (
-      <ProjectPageShell>
-        <div className="flex min-h-48 items-center justify-center gap-2 rounded-lg border border-border bg-card p-5">
-          <Spinner />
-          <TypographyP className="text-sm text-muted-foreground">
-            <FormattedMessage {...jobCatPageContentMessages.openingWorkspace} />
-          </TypographyP>
-        </div>
-      </ProjectPageShell>
+      <ContentEditorPageLoading
+        label={<FormattedMessage {...jobCatPageContentMessages.openingWorkspace} />}
+      />
     );
   }
 
@@ -543,14 +714,9 @@ export function JobContentEditorPageContent({
       (!selectedTargetLocale && jobLocalesQuery.isLoading)
     ) {
       return (
-        <ProjectPageShell>
-          <div className="flex min-h-48 items-center justify-center gap-2 rounded-lg border border-border bg-card p-5">
-            <Spinner />
-            <TypographyP className="text-sm text-muted-foreground">
-              <FormattedMessage {...jobCatPageContentMessages.loadingWorkspace} />
-            </TypographyP>
-          </div>
-        </ProjectPageShell>
+        <ContentEditorPageLoading
+          label={<FormattedMessage {...jobCatPageContentMessages.loadingWorkspace} />}
+        />
       );
     }
 
@@ -558,27 +724,31 @@ export function JobContentEditorPageContent({
     if (projectQuery.isSuccess && !sourceLocale) {
       return (
         <ProjectPageShell>
-          <div className="rounded-lg border border-border bg-card p-5">
-            <TypographyP className="text-sm text-flame-100">
+          <Box borderRadius="medium" border="standard" background="surface" padding="2u">
+            <TypographyP tone="critical" size="small">
               <FormattedMessage {...jobCatPageContentMessages.projectMissingSourceLocale} />
             </TypographyP>
-          </div>
+          </Box>
         </ProjectPageShell>
       );
     }
 
-    if (!sourceLocale || !selectedTargetLocale) {
+    if (!sourceLocale) {
+      return (
+        <ContentEditorPageLoading
+          label={<FormattedMessage {...jobCatPageContentMessages.loadingWorkspace} />}
+        />
+      );
+    }
+
+    if (!selectedTargetLocale) {
       return (
         <ProjectPageShell>
-          <div className="rounded-lg border border-border bg-card p-5">
-            <TypographyP className="text-sm text-muted-foreground">
-              {!sourceLocale ? (
-                <FormattedMessage {...jobCatPageContentMessages.loadingWorkspace} />
-              ) : (
-                <FormattedMessage {...jobCatPageContentMessages.noTargetLocaleForTask} />
-              )}
+          <Box borderRadius="medium" border="standard" background="surface" padding="2u">
+            <TypographyP size="small" tone="subtle">
+              <FormattedMessage {...jobCatPageContentMessages.noTargetLocaleForTask} />
             </TypographyP>
-          </div>
+          </Box>
         </ProjectPageShell>
       );
     }
@@ -604,122 +774,107 @@ export function JobContentEditorPageContent({
       if (!nextSourcePath) {
         return;
       }
-      const params = buildCatNavigationSearchParams(window.location.search, {
-        sourcePath: nextSourcePath,
-        targetLocale: selectedTargetLocale,
-        storedFileId: null,
-        sourcePaths: null,
-        segment: null,
+      attemptCatPageNavigation(pageNavigationGuardRef, () => {
+        const params = buildCatNavigationSearchParams(window.location.search, {
+          sourcePath: nextSourcePath,
+          targetLocale: selectedTargetLocale,
+          storedFileId: null,
+          sourcePaths: null,
+          segment: null,
+        });
+        router.push(
+          `/org/${organizationSlug}/projects/${encodeURIComponent(projectId)}/jobs/${encodeURIComponent(jobId)}/strings?${params.toString()}`,
+        );
       });
-      router.push(
-        `/org/${organizationSlug}/projects/${encodeURIComponent(projectId)}/jobs/${encodeURIComponent(jobId)}/strings?${params.toString()}`,
-      );
     };
 
     const handleJobSelectAllFiles = () => {
-      const params = buildCatNavigationSearchParams(window.location.search, {
-        sourcePath: CONTENT_EDITOR_ALL_FILES_SOURCE_PATH,
-        sourcePaths: serializeCatSourcePathsFilter(jobSourcePaths),
-        targetLocale: selectedTargetLocale,
-        storedFileId: null,
-        segment: null,
-      });
-      router.push(
-        `/org/${organizationSlug}/projects/${encodeURIComponent(projectId)}/jobs/${encodeURIComponent(jobId)}/strings?${params.toString()}`,
-      );
+      navigateToAllFiles(jobSourcePaths, selectedTargetLocale);
     };
 
     return (
-      <main className="-mx-4 -my-5 flex h-[var(--app-shell-content-height)] min-h-0 flex-col overflow-hidden bg-background sm:-mx-6 lg:-mx-8">
-        <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border px-3 py-2 sm:px-4 lg:px-6">
-          <div className="flex min-w-0 shrink-0 items-center gap-2">
-            <Button
-              variant="outline"
-              size="icon-sm"
-              className="size-8 shrink-0"
-              render={<Link href={taskHref} />}
-            >
-              <HugeiconsIcon icon={ArrowLeft01Icon} className="size-4" />
-            </Button>
-
-            <ContentEditorFileTreePicker
-              files={jobFiles}
-              selectedSourcePath=""
-              onSelectFile={handleJobFileChange}
-              allFilesSelected
-              onSelectAllFiles={canUseAllFiles ? handleJobSelectAllFiles : undefined}
-              repositoryFullNames={enabledRepositoryFullNames}
-              selectedRepositoryFullName={selectedRepositoryFullName}
-              onRepositoryChange={handleRepositoryChange}
-            />
-
-            {jobTargetLocales.length > 0 ? (
-              <ContentEditorLocaleSelect
-                targetLocales={jobTargetLocales}
-                selectedTargetLocale={selectedTargetLocale}
-                onTargetLocaleChange={handleAllFilesLocaleChange}
-              />
-            ) : null}
-          </div>
-
-          <ContentEditorQueueToolbarHost />
-        </div>
-
-        {repositoryBanner}
-
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-3 py-2 sm:px-4 lg:px-6">
-          <ProjectFileContentEditorWorkspace
-            key={`${CONTENT_EDITOR_ALL_FILES_SOURCE_PATH}:${selectedTargetLocale}`}
-            organizationSlug={organizationSlug}
-            projectId={projectId}
-            sourceLocale={sourceLocale}
-            sourcePath={CONTENT_EDITOR_ALL_FILES_SOURCE_PATH}
-            targetLocale={selectedTargetLocale}
-            highlightLocale={selectedTargetLocale}
-            repositoryFullName={selectedRepositoryFullName}
-            canLookupFreshContext={canLookupFreshCatRepositoryContext(
-              enabledRepositoryFullNames,
-              selectedRepositoryFullName,
-            )}
-            initialSegmentKey={initialSegmentKey}
-            initialQueueFilter={initialQueueFilter}
-            initialQueueSort={initialQueueSort}
-            initialSearch={initialSearch}
-            sourcePathsFilter={serializeCatSourcePathsFilter(jobSourcePaths)}
-            layout="fullscreen"
-            className="min-h-0 flex-1"
-            pageNavigationGuardRef={pageNavigationGuardRef}
-          />
-        </div>
-      </main>
+      <ContentEditorPageRoot
+        initialState={createContentEditorLoadingWorkspaceState({
+          sourcePath: CONTENT_EDITOR_ALL_FILES_SOURCE_PATH,
+          sourceLocale,
+          targetLocale: selectedTargetLocale,
+        })}
+        initialQueueFilter={initialQueueFilter}
+        initialQueueSort={initialQueueSort}
+        initialSearch={initialSearch}
+        chrome={{
+          files: jobFiles,
+          selectedSourcePath: null,
+          allFiles: true,
+          canUseAllFiles,
+          targetLocale: selectedTargetLocale,
+          targetLocales: jobTargetLocales,
+          repositoryFullNames: repositoryScope.selectValues,
+          selectedRepositoryFullName: repositoryScope.selectedValue,
+          activitySourcePath: CONTENT_EDITOR_ALL_FILES_SOURCE_PATH,
+          organizationSlug,
+          projectId,
+          showFileSidebar: true,
+        }}
+        back={{ to: "job", href: taskHref }}
+        actions={{
+          onSelectFile: handleJobFileChange,
+          onSelectAllFiles: canUseAllFiles ? handleJobSelectAllFiles : undefined,
+          onLocaleChange: handleAllFilesLocaleChange,
+          onRepositoryChange: handleRepositoryChange,
+        }}
+        headerTrailing={intercomPushHeaderTrailing}
+        banners={repositoryBanner}
+      >
+        <ProjectFileContentEditorWorkspace
+          organizationSlug={organizationSlug}
+          projectId={projectId}
+          projectSource={projectQuery.data?.source}
+          sourceLocale={sourceLocale}
+          sourcePath={CONTENT_EDITOR_ALL_FILES_SOURCE_PATH}
+          targetLocale={selectedTargetLocale}
+          highlightLocale={selectedTargetLocale}
+          repositoryScope={repositoryScope.lookupScope}
+          canLookupFreshContext={repositoryScope.canLookupFreshContext}
+          isRepositoryMissing={repositoryScope.isRepositoryMissing}
+          initialSegmentKey={initialSegmentKey}
+          initialQueueFilter={initialQueueFilter}
+          initialQueueSort={initialQueueSort}
+          initialSearch={initialSearch}
+          initialQueueFilterQualifier={initialQueueFilterQualifier}
+          initialQueueAdvanced={initialQueueAdvanced}
+          jobId={jobId}
+          sourcePathsFilter={serializeCatSourcePathsFilter(jobSourcePaths)}
+          layout="fullscreen"
+          className="min-h-0 flex-1"
+          pageNavigationGuardRef={pageNavigationGuardRef}
+          canWriteDictionaries={canWriteDictionaries}
+          canImportTranslations={canImportTranslations}
+        />
+      </ContentEditorPageRoot>
     );
   }
 
   if (targetFileQuery.isLoading || projectQuery.isLoading) {
     return (
-      <ProjectPageShell>
-        <div className="flex min-h-48 items-center justify-center gap-2 rounded-lg border border-border bg-card p-5">
-          <Spinner />
-          <TypographyP className="text-sm text-muted-foreground">
-            <FormattedMessage {...jobCatPageContentMessages.loadingWorkspace} />
-          </TypographyP>
-        </div>
-      </ProjectPageShell>
+      <ContentEditorPageLoading
+        label={<FormattedMessage {...jobCatPageContentMessages.loadingWorkspace} />}
+      />
     );
   }
 
-  if (targetFileQuery.isError || projectQuery.isError) {
+  if (targetFileQuery.isError || projectQuery.isLoadingError) {
     return (
       <ProjectPageShell>
-        <div className="rounded-lg border border-border bg-card p-5">
-          <TypographyP className="text-sm text-flame-100">
-            {projectQuery.error instanceof Error
+        <Box borderRadius="medium" border="standard" background="surface" padding="2u">
+          <TypographyP tone="critical" size="small">
+            {projectQuery.isLoadingError && projectQuery.error instanceof Error
               ? projectQuery.error.message
               : targetFileQuery.error instanceof Error
                 ? targetFileQuery.error.message
                 : intl.formatMessage(jobCatPageContentMessages.unableToLoadTaskFiles)}
           </TypographyP>
-        </div>
+        </Box>
       </ProjectPageShell>
     );
   }
@@ -727,32 +882,40 @@ export function JobContentEditorPageContent({
   if (targetFileQuery.data?.status === "list_truncated") {
     return (
       <ProjectPageShell>
-        <div className="rounded-lg border border-border bg-card p-5">
-          <TypographyP className="font-mono text-sm text-foreground">
-            {targetFileQuery.data.reference}
-          </TypographyP>
-          <TypographyP className="mt-2 text-sm text-muted-foreground">
+        <Box borderRadius="medium" border="standard" background="surface" padding="2u">
+          <TypographyP size="small" tone="subtle">
             <FormattedMessage
               {...jobCatPageContentMessages.listTruncated}
               values={{ fetchedCount: targetFileQuery.data.fetchedCount }}
             />
           </TypographyP>
-        </div>
+          <BackToJobButton href={taskHref} />
+        </Box>
       </ProjectPageShell>
     );
   }
 
   if (!selectedFile) {
+    // Name the file only by a name people know, never by its storage id.
+    const missingFileName = readableJobFileName(
+      (targetFileQuery.data?.status === "not_found" ? targetFileQuery.data.filename : null) ??
+        sourcePath,
+    );
     return (
       <ProjectPageShell>
-        <div className="rounded-lg border border-border bg-card p-5">
-          <TypographyP className="font-mono text-sm text-foreground">
-            {sourcePath ?? storedFileId}
-          </TypographyP>
-          <TypographyP className="mt-2 text-sm text-muted-foreground">
+        <Box borderRadius="medium" border="standard" background="surface" padding="2u">
+          {missingFileName ? (
+            <Box paddingBottom="1u">
+              <TypographyP breakBehavior="anywhere" size="small" tone="content">
+                {missingFileName}
+              </TypographyP>
+            </Box>
+          ) : null}
+          <TypographyP size="small" tone="subtle">
             <FormattedMessage {...jobCatPageContentMessages.sourceFileNoLongerLinked} />
           </TypographyP>
-        </div>
+          <BackToJobButton href={taskHref} />
+        </Box>
       </ProjectPageShell>
     );
   }
@@ -761,38 +924,20 @@ export function JobContentEditorPageContent({
   if (projectQuery.isSuccess && !sourceLocale) {
     return (
       <ProjectPageShell>
-        <div className="rounded-lg border border-border bg-card p-5">
-          <TypographyP className="text-sm text-flame-100">
+        <Box borderRadius="medium" border="standard" background="surface" padding="2u">
+          <TypographyP tone="critical" size="small">
             <FormattedMessage {...jobCatPageContentMessages.projectMissingSourceLocale} />
           </TypographyP>
-        </div>
+        </Box>
       </ProjectPageShell>
     );
   }
 
   if (!sourceLocale) {
     return (
-      <ProjectPageShell>
-        <div className="flex min-h-48 items-center justify-center gap-2 rounded-lg border border-border bg-card p-5">
-          <Spinner />
-          <TypographyP className="text-sm text-muted-foreground">
-            <FormattedMessage {...jobCatPageContentMessages.loadingWorkspace} />
-          </TypographyP>
-        </div>
-      </ProjectPageShell>
-    );
-  }
-
-  if (repositoriesQuery.isLoading) {
-    return (
-      <ProjectPageShell>
-        <div className="flex min-h-48 items-center justify-center gap-2 rounded-lg border border-border bg-card p-5">
-          <Spinner />
-          <TypographyP className="text-sm text-muted-foreground">
-            <FormattedMessage {...jobCatPageContentMessages.loadingWorkspace} />
-          </TypographyP>
-        </div>
-      </ProjectPageShell>
+      <ContentEditorPageLoading
+        label={<FormattedMessage {...jobCatPageContentMessages.loadingWorkspace} />}
+      />
     );
   }
 
@@ -800,86 +945,85 @@ export function JobContentEditorPageContent({
     if (!activeTargetLocale) {
       return (
         <ProjectPageShell>
-          <div className="rounded-lg border border-border bg-card p-5">
-            <TypographyP className="text-sm text-muted-foreground">
+          <Box borderRadius="medium" border="standard" background="surface" padding="2u">
+            <TypographyP size="small" tone="subtle">
               <FormattedMessage {...jobCatPageContentMessages.noTargetLocaleForTaskFile} />
             </TypographyP>
-          </div>
+          </Box>
         </ProjectPageShell>
       );
     }
 
     return (
-      <main className="-mx-4 -my-5 flex h-[var(--app-shell-content-height)] min-h-0 flex-col overflow-hidden bg-background sm:-mx-6 lg:-mx-8">
-        <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border px-3 py-2 sm:px-4 lg:px-6">
-          <div className="flex min-w-0 shrink-0 items-center gap-2">
-            <Button
-              variant="outline"
-              size="icon-sm"
-              className="size-8 shrink-0"
-              render={<Link href={taskHref} />}
-            >
-              <HugeiconsIcon icon={ArrowLeft01Icon} className="size-4" />
-            </Button>
-
-            <ContentEditorFileTreePicker
-              files={[selectedFile]}
-              selectedSourcePath={selectedFile.sourcePath}
-              onSelectFile={() => undefined}
-              repositoryFullNames={enabledRepositoryFullNames}
-              selectedRepositoryFullName={selectedRepositoryFullName}
-              onRepositoryChange={handleRepositoryChange}
-            />
-
-            {jobTargetLocales.length > 0 ? (
-              <ContentEditorLocaleSelect
-                targetLocales={jobTargetLocales}
-                selectedTargetLocale={activeTargetLocale}
-                onTargetLocaleChange={handleLocaleChange}
-              />
-            ) : null}
-          </div>
-
-          <ContentEditorQueueToolbarHost />
-        </div>
-
-        {repositoryBanner}
-
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-3 py-2 sm:px-4 lg:px-6">
-          <ProjectFileContentEditorWorkspace
-            key={`${selectedFile.sourcePath}:${activeTargetLocale}`}
-            organizationSlug={organizationSlug}
-            projectId={projectId}
-            sourceLocale={sourceLocale}
-            sourcePath={selectedFile.sourcePath}
-            targetLocale={activeTargetLocale}
-            highlightLocale={activeTargetLocale}
-            repositoryFullName={selectedRepositoryFullName}
-            canLookupFreshContext={canLookupFreshCatRepositoryContext(
-              enabledRepositoryFullNames,
-              selectedRepositoryFullName,
-            )}
-            initialSegmentKey={initialSegmentKey}
-            initialQueueFilter={initialQueueFilter}
-            initialQueueSort={initialQueueSort}
-            initialSearch={initialSearch}
-            layout="fullscreen"
-            className="min-h-0 flex-1"
-            pageNavigationGuardRef={pageNavigationGuardRef}
-          />
-        </div>
-      </main>
+      <ContentEditorPageRoot
+        initialState={createContentEditorLoadingWorkspaceState({
+          sourcePath: selectedFile.sourcePath,
+          sourceLocale,
+          targetLocale: activeTargetLocale,
+        })}
+        initialQueueFilter={initialQueueFilter}
+        initialQueueSort={initialQueueSort}
+        initialSearch={initialSearch}
+        chrome={{
+          files: [selectedFile],
+          selectedSourcePath: selectedFile.sourcePath,
+          allFiles: false,
+          canUseAllFiles: false,
+          targetLocale: activeTargetLocale,
+          targetLocales: jobTargetLocales,
+          repositoryFullNames: repositoryScope.selectValues,
+          selectedRepositoryFullName: repositoryScope.selectedValue,
+          activitySourcePath: selectedFile.sourcePath,
+          organizationSlug,
+          projectId,
+          showFileSidebar: true,
+        }}
+        back={{ to: "job", href: taskHref }}
+        actions={{
+          onSelectFile: () => undefined,
+          onLocaleChange: handleLocaleChange,
+          onRepositoryChange: handleRepositoryChange,
+        }}
+        headerTrailing={intercomPushHeaderTrailing}
+        banners={repositoryBanner}
+      >
+        <ProjectFileContentEditorWorkspace
+          organizationSlug={organizationSlug}
+          projectId={projectId}
+          projectSource={projectQuery.data?.source}
+          sourceLocale={sourceLocale}
+          sourcePath={selectedFile.sourcePath}
+          branch={selectedBranch}
+          targetLocale={activeTargetLocale}
+          highlightLocale={activeTargetLocale}
+          repositoryScope={repositoryScope.lookupScope}
+          canLookupFreshContext={repositoryScope.canLookupFreshContext}
+          isRepositoryMissing={repositoryScope.isRepositoryMissing}
+          initialSegmentKey={initialSegmentKey}
+          initialQueueFilter={initialQueueFilter}
+          initialQueueSort={initialQueueSort}
+          initialSearch={initialSearch}
+          initialQueueFilterQualifier={initialQueueFilterQualifier}
+          initialQueueAdvanced={initialQueueAdvanced}
+          jobId={jobId}
+          layout="fullscreen"
+          className="min-h-0 flex-1"
+          pageNavigationGuardRef={pageNavigationGuardRef}
+          canWriteDictionaries={canWriteDictionaries}
+          canImportTranslations={canImportTranslations}
+        />
+      </ContentEditorPageRoot>
     );
   }
 
   if (!supportsProviderContentEditorFile(selectedFile) || !selectedFile.provider) {
     return (
       <ProjectPageShell>
-        <div className="rounded-lg border border-border bg-card p-5">
-          <TypographyP className="text-sm text-muted-foreground">
+        <Box borderRadius="medium" border="standard" background="surface" padding="2u">
+          <TypographyP size="small" tone="subtle">
             <FormattedMessage {...jobCatPageContentMessages.stringEditingUnsupported} />
           </TypographyP>
-        </div>
+        </Box>
       </ProjectPageShell>
     );
   }
@@ -889,11 +1033,11 @@ export function JobContentEditorPageContent({
   if (!selectedTargetLocale) {
     return (
       <ProjectPageShell>
-        <div className="rounded-lg border border-border bg-card p-5">
-          <TypographyP className="text-sm text-muted-foreground">
+        <Box borderRadius="medium" border="standard" background="surface" padding="2u">
+          <TypographyP size="small" tone="subtle">
             <FormattedMessage {...jobCatPageContentMessages.noTargetLocaleForProviderFile} />
           </TypographyP>
-        </div>
+        </Box>
       </ProjectPageShell>
     );
   }
@@ -918,97 +1062,102 @@ export function JobContentEditorPageContent({
       return;
     }
 
-    const params = buildCatNavigationSearchParams(window.location.search, {
-      sourcePath: nextSourcePath,
-      targetLocale: nextTargetLocale,
-      storedFileId: null,
-      sourcePaths: null,
-      segment: null,
+    attemptCatPageNavigation(pageNavigationGuardRef, () => {
+      const params = buildCatNavigationSearchParams(window.location.search, {
+        sourcePath: nextSourcePath,
+        targetLocale: nextTargetLocale,
+        storedFileId: null,
+        sourcePaths: null,
+        segment: null,
+      });
+      router.push(
+        `/org/${organizationSlug}/projects/${encodeURIComponent(projectId)}/jobs/${encodeURIComponent(jobId)}/strings?${params.toString()}`,
+      );
     });
-    router.push(
-      `/org/${organizationSlug}/projects/${encodeURIComponent(projectId)}/jobs/${encodeURIComponent(jobId)}/strings?${params.toString()}`,
-    );
   };
 
   return (
-    <main className="-mx-4 -my-5 flex h-[var(--app-shell-content-height)] min-h-0 flex-col overflow-hidden bg-background sm:-mx-6 lg:-mx-8">
-      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border px-3 py-2 sm:px-4 lg:px-6">
-        <div className="flex min-w-0 shrink-0 items-center gap-2">
-          <Button
-            variant="outline"
-            size="icon-sm"
-            className="size-8 shrink-0"
-            render={<Link href={taskHref} />}
-          >
-            <HugeiconsIcon icon={ArrowLeft01Icon} className="size-4" />
-          </Button>
+    <ContentEditorPageRoot
+      initialState={createContentEditorLoadingWorkspaceState({
+        sourcePath: selectedFile.sourcePath,
+        sourceLocale,
+        targetLocale: selectedTargetLocale,
+      })}
+      initialQueueFilter={initialQueueFilter}
+      initialQueueSort={initialQueueSort}
+      initialSearch={initialSearch}
+      chrome={{
+        files: providerFiles,
+        selectedSourcePath: selectedFile.sourcePath,
+        allFiles: false,
+        canUseAllFiles,
+        targetLocale: selectedTargetLocale,
+        targetLocales: jobTargetLocales,
+        repositoryFullNames: repositoryScope.selectValues,
+        selectedRepositoryFullName: repositoryScope.selectedValue,
+        activitySourcePath: selectedFile.sourcePath,
+        organizationSlug,
+        projectId,
+        showFileSidebar: true,
+      }}
+      back={{ to: "job", href: taskHref }}
+      actions={{
+        onSelectFile: handleFileChange,
+        onSelectAllFiles: canUseAllFiles
+          ? () =>
+              navigateToAllFiles(
+                providerFiles.map((file) => file.sourcePath),
+                selectedTargetLocale,
+              )
+          : undefined,
+        onLocaleChange: handleLocaleChange,
+        onRepositoryChange: handleRepositoryChange,
+      }}
+      headerTrailing={intercomPushHeaderTrailing}
+      banners={repositoryBanner}
+    >
+      <ProjectFileContentEditorWorkspace
+        organizationSlug={organizationSlug}
+        projectId={projectId}
+        projectSource={projectQuery.data?.source}
+        sourceLocale={sourceLocale}
+        sourcePath={selectedFile.sourcePath}
+        externalResourceId={selectedFile.provider.externalResourceId}
+        resourceType={selectedFile.provider.resourceType}
+        targetLocale={selectedTargetLocale}
+        repositoryScope={repositoryScope.lookupScope}
+        canLookupFreshContext={repositoryScope.canLookupFreshContext}
+        isRepositoryMissing={repositoryScope.isRepositoryMissing}
+        initialSegmentKey={initialSegmentKey}
+        initialQueueFilter={initialQueueFilter}
+        initialQueueSort={initialQueueSort}
+        initialSearch={initialSearch}
+        initialQueueFilterQualifier={initialQueueFilterQualifier}
+        initialQueueAdvanced={initialQueueAdvanced}
+        layout="fullscreen"
+        className="min-h-0 flex-1"
+        pageNavigationGuardRef={pageNavigationGuardRef}
+        canWriteDictionaries={canWriteDictionaries}
+        canImportTranslations={canImportTranslations}
+      />
+    </ContentEditorPageRoot>
+  );
+}
 
-          <ContentEditorFileTreePicker
-            files={providerFiles}
-            selectedSourcePath={selectedFile.sourcePath}
-            onSelectFile={handleFileChange}
-            allFilesSelected={false}
-            onSelectAllFiles={
-              canUseAllFiles
-                ? () => {
-                    const params = buildCatNavigationSearchParams(window.location.search, {
-                      sourcePath: CONTENT_EDITOR_ALL_FILES_SOURCE_PATH,
-                      sourcePaths: serializeCatSourcePathsFilter(
-                        providerFiles.map((file) => file.sourcePath),
-                      ),
-                      targetLocale: selectedTargetLocale,
-                      storedFileId: null,
-                      segment: null,
-                    });
-                    router.push(
-                      `/org/${organizationSlug}/projects/${encodeURIComponent(projectId)}/jobs/${encodeURIComponent(jobId)}/strings?${params.toString()}`,
-                    );
-                  }
-                : undefined
-            }
-            repositoryFullNames={enabledRepositoryFullNames}
-            selectedRepositoryFullName={selectedRepositoryFullName}
-            onRepositoryChange={handleRepositoryChange}
-          />
+function readableJobFileName(name: string | null | undefined) {
+  const trimmed = name?.trim();
+  if (!trimmed || trimmed === "file" || isInternalStorageFilename(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
 
-          {jobTargetLocales.length > 0 ? (
-            <ContentEditorLocaleSelect
-              targetLocales={jobTargetLocales}
-              selectedTargetLocale={selectedTargetLocale}
-              onTargetLocaleChange={handleLocaleChange}
-            />
-          ) : null}
-        </div>
-
-        <ContentEditorQueueToolbarHost />
-      </div>
-
-      {repositoryBanner}
-
-      <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-3 py-2 sm:px-4 lg:px-6">
-        <ProjectFileContentEditorWorkspace
-          key={`${selectedFile.sourcePath}:${selectedTargetLocale}`}
-          organizationSlug={organizationSlug}
-          projectId={projectId}
-          sourceLocale={sourceLocale}
-          sourcePath={selectedFile.sourcePath}
-          externalResourceId={selectedFile.provider.externalResourceId}
-          resourceType={selectedFile.provider.resourceType}
-          targetLocale={selectedTargetLocale}
-          repositoryFullName={selectedRepositoryFullName}
-          canLookupFreshContext={canLookupFreshCatRepositoryContext(
-            enabledRepositoryFullNames,
-            selectedRepositoryFullName,
-          )}
-          initialSegmentKey={initialSegmentKey}
-          initialQueueFilter={initialQueueFilter}
-          initialQueueSort={initialQueueSort}
-          initialSearch={initialSearch}
-          layout="fullscreen"
-          className="min-h-0 flex-1"
-          pageNavigationGuardRef={pageNavigationGuardRef}
-        />
-      </div>
-    </main>
+function BackToJobButton({ href }: { href: string }) {
+  return (
+    <Box paddingTop="2u">
+      <Button variant="outline" size="sm" render={<Link href={href} />}>
+        <FormattedMessage {...jobCatPageContentMessages.backToJob} />
+      </Button>
+    </Box>
   );
 }

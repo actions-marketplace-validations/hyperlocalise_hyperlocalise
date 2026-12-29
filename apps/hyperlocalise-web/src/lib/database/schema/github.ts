@@ -113,6 +113,38 @@ export const slackInstallationStates = pgTable(
 );
 
 /**
+ * Stores the Hyperlocalise-hosted Slack Connect channel and latest client
+ * invite for a workspace. Used for the dashboard shared-channel banner.
+ */
+export const slackConnectInvites = pgTable(
+  "slack_connect_invites",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    organizationId: uuid("organization_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    slackChannelId: text("slack_channel_id").notNull(),
+    slackChannelName: text("slack_channel_name").notNull(),
+    lastInviteId: text("last_invite_id"),
+    lastInvitedEmail: text("last_invited_email"),
+    lastInvitedAt: timestamp("last_invited_at", { withTimezone: true }),
+    lastInvitedByUserId: uuid("last_invited_by_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    dismissedAt: timestamp("dismissed_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdateFn(() => new Date()),
+  },
+  (table) => [
+    uniqueIndex("slack_connect_invites_organization_id_key").on(table.organizationId),
+    index("idx_slack_connect_invites_channel_id").on(table.slackChannelId),
+  ],
+);
+
+/**
  * Stores repositories visible through a GitHub installation, including repository identifiers, names, default branch, enabled state, and sync timestamps.
  */
 export const githubInstallationRepositories = pgTable(
@@ -143,8 +175,6 @@ export const githubInstallationRepositories = pgTable(
       table.githubInstallationId,
       table.githubRepositoryId,
     ),
-    index("idx_github_installation_repositories_org").on(table.organizationId),
-    index("idx_github_installation_repositories_installation").on(table.githubInstallationId),
     index("idx_github_installation_repositories_org_enabled").on(
       table.organizationId,
       table.enabled,
@@ -345,44 +375,6 @@ export const githubRepositoryAutomationCommitResults = pgTable(
       table.jobId,
       table.commitSha,
     ),
-    index("idx_github_repository_automation_commit_results_job").on(table.jobId),
-  ],
-);
-
-/**
- * Stores GitHub i18n setup attempts initiated by users, including repository identity, base branch, status, detected locale count, workflow run, and pull request output.
- */
-export const githubI18nSetupRuns = pgTable(
-  "github_i18n_setup_runs",
-  {
-    id: uuid("id").defaultRandom().primaryKey(),
-    organizationId: uuid("organization_id")
-      .notNull()
-      .references(() => organizations.id, { onDelete: "cascade" }),
-    actorUserId: uuid("actor_user_id")
-      .notNull()
-      .references(() => users.id, { onDelete: "cascade" }),
-    githubInstallationId: bigintText("github_installation_id").notNull(),
-    githubRepositoryId: bigintText("github_repository_id").notNull(),
-    repositoryFullName: text("repository_full_name").notNull(),
-    baseBranch: text("base_branch").notNull(),
-    status: text("status").notNull().default("queued"),
-    errorCode: text("error_code"),
-    errorMessage: text("error_message"),
-    pullRequestUrl: text("pull_request_url"),
-    pullRequestNumber: integer("pull_request_number"),
-    detectedLocaleCount: integer("detected_locale_count"),
-    workflowRunId: text("workflow_run_id"),
-    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-    updatedAt: timestamp("updated_at", { withTimezone: true })
-      .notNull()
-      .defaultNow()
-      .$onUpdateFn(() => new Date()),
-  },
-  (table) => [
-    index("idx_github_i18n_setup_runs_org_repo").on(table.organizationId, table.githubRepositoryId),
-    index("idx_github_i18n_setup_runs_status").on(table.status),
-    index("idx_github_i18n_setup_runs_created_at").on(table.createdAt),
   ],
 );
 
@@ -423,7 +415,6 @@ export const githubAutoReviewRepositories = pgTable(
       table.organizationId,
       table.githubInstallationRepositoryId,
     ),
-    index("idx_github_auto_review_repositories_org").on(table.organizationId),
     index("idx_github_auto_review_repositories_repo").on(table.githubInstallationRepositoryId),
   ],
 );

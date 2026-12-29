@@ -15,21 +15,29 @@ import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 const {
   dispatchGithubRepositoryAutomationForPushMock,
   dispatchWorkspaceAutomationsForGithubPushMock,
+  startGithubPushContentSyncsMock,
   loggerErrorMock,
   loggerInfoMock,
 } = vi.hoisted(() => ({
   dispatchGithubRepositoryAutomationForPushMock: vi.fn(),
   dispatchWorkspaceAutomationsForGithubPushMock: vi.fn(),
+  startGithubPushContentSyncsMock: vi.fn(),
   loggerErrorMock: vi.fn(),
   loggerInfoMock: vi.fn(),
 }));
 
-vi.mock("@/lib/log", () => ({
-  createLogger: vi.fn(() => ({
-    error: loggerErrorMock,
-    info: loggerInfoMock,
-  })),
-}));
+vi.mock("@/lib/log", async () => {
+  const { createTestLogger } = await import("@/test/create-test-logger");
+  return {
+    createLogger: vi.fn(() =>
+      createTestLogger({
+        error: loggerErrorMock,
+        info: loggerInfoMock,
+      }),
+    ),
+    serializeErrorForLog: vi.fn((error: Error) => ({ error })),
+  };
+});
 
 vi.mock("./github-repository-automation-dispatcher", () => ({
   dispatchGithubRepositoryAutomationForPush: dispatchGithubRepositoryAutomationForPushMock,
@@ -38,6 +46,12 @@ vi.mock("./github-repository-automation-dispatcher", () => ({
 vi.mock("../workspace-automation-dispatcher", () => ({
   dispatchWorkspaceAutomationsForGithubPush: dispatchWorkspaceAutomationsForGithubPushMock,
 }));
+
+vi.mock("@/lib/projects/content-sync/project-content-sync", () => ({
+  startGithubPushContentSyncs: startGithubPushContentSyncsMock,
+}));
+
+vi.mock("@/workflows/adapters", () => ({ createProjectContentSyncQueue: vi.fn() }));
 
 import { handleGithubPushWebhook } from "./github-push-webhook";
 

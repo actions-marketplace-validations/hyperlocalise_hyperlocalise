@@ -46,7 +46,7 @@ function automation(input: {
     status: "active",
     name: "GitHub automation",
     instructions: "Run GitHub workflows.",
-    model: "openai/gpt-5.6-luna",
+    model: "openai/gpt-6-luna",
     projectId: input.projectId ?? "project-1",
     triggerConfig: input.triggerConfig,
     repositoryTarget: {
@@ -303,5 +303,26 @@ describe("workspace automation GitHub mapping", () => {
         "main",
       ),
     ).toBe(true);
+  });
+
+  it("dispatches GitHub content sync on matching push branches", () => {
+    const contentSync = {
+      ...automation({
+        triggerConfig: { mode: "github", branches: ["**"], events: ["push"] },
+        toolConfig: {},
+      }),
+      kind: "content_sync" as const,
+      syncConfig: {
+        provider: "github" as const,
+        connectionId: "repo-1",
+        resourceKey: "acme/web",
+        providerFolder: "locales",
+        projectFolder: "github/acme/web",
+      },
+    };
+
+    expect(workspaceAutomationShouldDispatchOnGithubPush(contentSync, "main")).toBe(true);
+    expect(workspaceAutomationShouldDispatchOnGithubPush(contentSync, "feature/x")).toBe(true);
+    expect(workspaceAutomationShouldDispatchOnGithubPullRequest(contentSync, "main")).toBe(false);
   });
 });

@@ -18,7 +18,7 @@ import {
   validatePublicHttpUrl,
   type SsrfGuardError,
 } from "@/lib/security/ssrf-guard";
-import { resolvePublicHostAddress } from "@/lib/security/ssrf-guard-dns";
+import { publicHostLookup, resolvePublicHostAddress } from "@/lib/security/ssrf-guard-dns";
 
 export const MAX_PUBLIC_HTTP_RESPONSE_BYTES = 5 * 1024 * 1024;
 export const MAX_PUBLIC_VIDEO_HTTP_RESPONSE_BYTES = 25 * 1024 * 1024;
@@ -99,6 +99,89 @@ export async function withPublicHttpFetch<T>(
   } finally {
     await dispatcher.close();
   }
+}
+
+/**
+ * A `fetch` that reaches only public addresses, for clients that make their own requests to an
+ * address a customer gave. It checks every request, looks each host up itself, and never follows a
+ * redirect. Call `close` when done: it also ends streams that are still open.
+ */
+export function createPublicHttpFetch(options?: { maxResponseSize?: number }): {
+  fetch: (url: string | URL, init?: RequestInit) => Promise<Response>;
+  close: () => Promise<void>;
+} {
+  const dispatcher = new Agent({
+    connect: { lookup: publicHostLookup },
+    maxResponseSize: options?.maxResponseSize ?? MAX_PUBLIC_HTTP_RESPONSE_BYTES,
+  });
+
+  return {
+    fetch: async (url, init) => {
+      const urlResult = validatePublicHttpUrl(url.toString());
+      if (isErr(urlResult)) {
+        throw new Error(formatSsrfGuardError(urlResult.error));
+      }
+      const requestInit = { ...init, dispatcher, redirect: "error" } as UndiciRequestInit;
+      return (await undiciFetch(url, requestInit)) as unknown as Response;
+    },
+    close: () => dispatcher.destroy(),
+  };
+}
+
+/**
+ * Read at most `maxBytes` of the body and drop the rest, instead of failing.
+ * For formats where a prefix is still useful, such as large XML sitemaps.
+ */
+export async function readResponseBodyPrefix(
+  response: Response,
+  maxBytes = MAX_PUBLIC_HTTP_RESPONSE_BYTES,
+): Promise<{ body: Uint8Array; truncated: boolean }> {
+  if (!response.body) {
+    return { body: new Uint8Array(), truncated: false };
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let truncated = false;
+
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (!value) {
+        continue;
+      }
+      const remaining = maxBytes - total;
+      if (value.byteLength > remaining) {
+        chunks.push(value.subarray(0, remaining));
+        total += remaining;
+        truncated = true;
+        break;
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+    if (!truncated && total >= maxBytes) {
+      truncated = !(await reader.read()).done;
+    }
+    if (truncated) {
+      await reader.cancel().catch(() => undefined);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const body = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  return { body, truncated };
 }
 
 export async function readBoundedResponseBody(

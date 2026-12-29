@@ -1,0 +1,99 @@
+---
+title: "Localise a video"
+description: "Translate a video's on-screen copy for each market against your glossaries and translation memory, then replay the video in every market to check the layout."
+---
+
+A video creative keeps every word on screen as a **message**, with one catalog of translations per market. You translate the messages in the **Language** view, and the video plays in any market with that market's copy. For speech, see [Subtitles and dubbing](/desktop/localise/subtitles-and-dubbing).
+
+## Before you start
+
+- **Sign in** to use your workspace's glossaries, translation memory, and guidelines.
+- **Get the copy into messages.** On-screen text can only be translated once it's a message. Videos the agent builds already work this way. If the **Language** view says **This video has no translatable copy yet.**, ask the agent: "Move the on-screen copy into messages so it can be translated."
+- **Starting from a finished video?** If you have a rendered video, such as an agency master or a social cut, rather than a Hyperlocalise creative, ask the agent to recreate it first: "Recreate this video so every word can be localised." The agent reads the cuts and the copy burned into the picture, and rebuilds the video with every word as a message.
+
+## 1. Open the Language view
+
+Open the video creative and select **Language** in the editor header. Select **Edit** to go back to the timeline.
+
+| Where | What it shows |
+| --- | --- |
+| **Languages**, on the left | The original and every market, each with a small picture and how far it is, such as **3 left to translate**. **Add language** is at the end. |
+| The video, in the middle | The market you picked, with a numbered frame on each piece of text. |
+| **Words**, on the right | Every text in the video, in the order it appears. |
+| The strip under the video | The same numbers, placed where each text first appears. Drag the line to move through the video. |
+
+## 2. Add markets
+
+1. Select **Add language**.
+2. Search for markets, or type a locale such as `fr-CA` and choose **Add _locale_**. Tick every market you need.
+3. Confirm. Each market appears in the list on the left.
+
+## 3. Translate
+
+1. Pick a market on the left.
+2. Select **Translate _N_ texts** to fill in every empty translation. Existing translations are kept, so you can run it again after you add copy.
+3. Check each text. The words show its number, description, and time, then the original and the translation. Click the translation to edit it. Your change is saved when you click away.
+4. Select **Save to TM** to save the approved copy to translation memory.
+
+Click a text's number in the words or in the strip to go to its moment in the video. **TM · approved** or **TM match** means the text is in translation memory.
+
+The buttons at the top of the words hold what Hyperlocalise uses when it translates:
+
+- **Glossary**: the terms in this video, including the ones marked **Forbidden** or **Keep**.
+- **Guidelines** that apply.
+- **Notes** for this market, such as tone or terms to keep.
+
+### Change one text
+
+Click a text to pick it. Under the list you can:
+
+- Select **Shorter** to get a shorter translation, or **Translate** for a new one.
+- Select **Keep in _language_** to leave the original wording, such as a product name.
+- Select **Undo** to go back.
+
+After a fix, Hyperlocalise offers the same one in your other markets, for example **Shorter in 3 other languages**. You see the new wording for each market, and **Undo all** takes them back.
+
+### Ask Iris for a change
+
+The **Ask Iris** line under the words asks the agent about the text you picked. Type a request, or choose a suggestion such as **Three shorter versions** or **Make every text fit**.
+
+When Iris changes a text, you see the old and new wording. Select **Keep** or **Undo** for each one, or **Keep all** or **Undo all**.
+
+### Give the video more room
+
+- **Wide view** (<kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>&#92;</kbd>) fills the window with the video. The panels float over it, and the words show one text at a time.
+- **Show/Hide UI** (<kbd>⌘</kbd> <kbd>&#92;</kbd>) hides everything but the video.
+
+Press the same keys to go back.
+
+## 4. Check each market's layout
+
+Translations run longer or shorter than the original. German, Finnish, and French are often 20–35% longer; Chinese and Japanese are often shorter.
+
+1. In the Language view, pick a market. A text that doesn't fit has an amber number and says **Runs over its place**. The top of the words counts them, for example **2 run over**.
+2. Click the text and select **Shorter**, or type a shorter translation.
+3. Play the video. Look for lines that wrap badly, missing characters, right-to-left text in the wrong direction, and copy that no longer fits its moment.
+
+You can also check a market from **Edit**. Pick it in the market menu in the transport bar under the canvas, then click a text on the canvas to fix its translation beside it.
+
+<Warning>
+  In **Edit**, typing directly into a text on the canvas changes the **original** copy, not the market's. Use the panel beside the text, or the Language view.
+</Warning>
+
+The agent can check every market for you: "Check the layout in every locale and fix any text that overflows." It replays the video in each market and captures the busiest moments.
+
+## 5. Localise pictures in the video
+
+Pictures with copy baked in need their own version per market. Select the picture and run **Localise image** from the command palette. See [A picture inside a video](/desktop/localise/images#a-picture-inside-a-video).
+
+## 6. Export every market
+
+Open **Export** in the editor header and select **All _N_ versions**. Hyperlocalise renders a Full HD MP4 for every market into the creative's `exports/` folder, named `<name>.<locale>.mp4`.
+
+For other formats and sizes, see [Export](/desktop/creatives/export).
+
+## Ask the agent instead
+
+- "Localise this video for France, Germany, and Japan, then check the layout in every locale."
+- "The German headline is too long in the second scene. Shorten it without losing the offer."
+- "Use 'vous', not 'tu', in the French copy."

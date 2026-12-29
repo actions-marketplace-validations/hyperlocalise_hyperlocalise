@@ -14,16 +14,53 @@ import { autorun } from "mobx";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { ContentEditorIntelligenceStore } from "./content-editor-intelligence-store";
+import { ContentEditorLayoutStore } from "@/packages/content-editor/arranging-panels/layout-store";
 import { ContentEditorQueueStore } from "./content-editor-queue-store";
 import { ContentEditorSegmentDraft } from "./content-editor-segment-draft";
 import { ContentEditorSegmentStore } from "./content-editor-segment-store";
 import { ContentEditorWorkspaceUiStore } from "./content-editor-workspace-ui-store";
+import { ContentEditorWorkspaceOrchestrator } from "../content-editor-workspace-orchestrator";
+import {
+  CAT_FILES_PANEL_COLLAPSED_STORAGE_KEY,
+  CAT_SHORTCUT_HINTS_HIDDEN_STORAGE_KEY,
+} from "@/packages/content-editor/arranging-panels/remembered-panels";
 
 const queueSegments = [
   { id: "seg-01", index: 1, key: "first", sourceText: "First" },
   { id: "seg-02", index: 2, key: "second", sourceText: "Second" },
   { id: "seg-03", index: 3, key: "third", sourceText: "Third" },
 ] as const;
+
+it("keeps server snapshot objects as given instead of observable copies", () => {
+  const intelligence = new ContentEditorIntelligenceStore();
+  const record = { glossaryTerms: [] };
+  const checks = [{ id: "check", label: "QA", status: "warn" as const, message: "Check" }];
+  intelligence.setSegment("first", record);
+  intelligence.setChecks("first", checks, true);
+
+  expect(intelligence.bySegment.first).toBe(record);
+  expect(intelligence.segmentFormatChecks.first).toBe(checks);
+  expect(intelligence.formatChecks).toBe(checks);
+
+  const segments = new ContentEditorSegmentStore();
+  const comments = [{ id: "comment", body: "Hi", type: "comment" as const }];
+  segments.setComments("first", comments as never);
+  expect(segments.comments.get("first")).toBe(comments);
+});
+
+it("does not invalidate another segment's intelligence when checks arrive", () => {
+  const store = new ContentEditorIntelligenceStore();
+  store.setSegment("first", { glossaryTerms: [] });
+  let runs = 0;
+  const dispose = autorun(() => {
+    const first = store.bySegment.first;
+    runs += 1;
+    return first;
+  });
+  store.setSegment("second", { glossaryTerms: [], aiSuggestion: "Bonjour" });
+  expect(runs).toBe(1);
+  dispose();
+});
 
 describe("ContentEditorQueueStore", () => {
   it("constructs without throwing when storage is unavailable", () => {
@@ -143,6 +180,140 @@ describe("ContentEditorQueueStore", () => {
     expect(queue.selectedSegmentId).toBe("seg-01");
     expect([...queue.checkedSegmentIds]).toEqual([]);
   });
+
+  describe("Shift-click ranges", () => {
+    const order = ["seg-01", "seg-02", "seg-03", "seg-04", "seg-05"];
+    const ticked = (queue: ContentEditorQueueStore) => [...queue.checkedSegmentIds].sort();
+
+    it("ticks every row from the last box clicked to the Shift-clicked one, either way round", () => {
+      const queue = new ContentEditorQueueStore();
+      queue.checkFromClick("seg-04", true);
+      queue.checkFromClick("seg-02", true, order);
+
+      expect(ticked(queue)).toEqual(["seg-02", "seg-03", "seg-04"]);
+    });
+
+    it("gives the range the clicked box's new state, so a Shift-click can untick", () => {
+      const queue = new ContentEditorQueueStore();
+      queue.selectAll(order);
+      queue.checkFromClick("seg-02", false);
+      queue.checkFromClick("seg-04", false, order);
+
+      expect(ticked(queue)).toEqual(["seg-01", "seg-05"]);
+    });
+
+    it("starts the next range at the last box clicked, Shift or not", () => {
+      const queue = new ContentEditorQueueStore();
+      queue.checkFromClick("seg-01", true);
+      queue.checkFromClick("seg-02", true, order);
+      queue.checkFromClick("seg-05", true, order);
+
+      expect(ticked(queue)).toEqual(order);
+      queue.checkFromClick("seg-03", false, order);
+      expect(ticked(queue)).toEqual(["seg-01", "seg-02"]);
+    });
+
+    it("ticks just the clicked row with no earlier click, or one no longer in the list", () => {
+      const queue = new ContentEditorQueueStore();
+      queue.checkFromClick("seg-03", true, order);
+      expect(ticked(queue)).toEqual(["seg-03"]);
+
+      // The list no longer shows seg-03, as after a search.
+      queue.checkFromClick("seg-05", true, ["seg-04", "seg-05"]);
+      expect(ticked(queue)).toEqual(["seg-03", "seg-05"]);
+    });
+
+    it.each([
+      ["the filter changes", (queue: ContentEditorQueueStore) => queue.setFilter("untranslated")],
+      ["the sort changes", (queue: ContentEditorQueueStore) => queue.setSort("untranslated_first")],
+      ["Select is turned off", (queue: ContentEditorQueueStore) => queue.setSelectionMode(false)],
+      [
+        "the file or language changes",
+        (queue: ContentEditorQueueStore) => queue.resetForFileScope(),
+      ],
+    ])("forgets the start when %s", (_case, change) => {
+      const queue = new ContentEditorQueueStore();
+      queue.checkFromClick("seg-01", true);
+      change(queue);
+      queue.checkFromClick("seg-04", true, order);
+
+      expect(ticked(queue)).toEqual(["seg-04"]);
+    });
+
+    it("keeps the start through a search that still lists it", () => {
+      const queue = new ContentEditorQueueStore();
+      queue.checkFromClick("seg-02", true);
+      queue.setSearch("second");
+      queue.checkFromClick("seg-05", true, ["seg-02", "seg-04", "seg-05"]);
+
+      expect(ticked(queue)).toEqual(["seg-02", "seg-04", "seg-05"]);
+    });
+  });
+  it("keeps the row objects it is given, so per-row caches stay keyed by them", () => {
+    const queue = new ContentEditorQueueStore();
+    const first = { ...queueSegments[0], inlineTags: [] };
+    queue.replace([first]);
+
+    expect(queue.segmentMeta.get("seg-01")).toBe(first);
+    expect(queue.segments[0]).toBe(first);
+  });
+
+  it("does not re-sort or notify the order when a row changes in place", () => {
+    const queue = new ContentEditorQueueStore();
+    queue.replace([...queueSegments]);
+    const order = queue.orderedSegmentIds;
+    let orderRuns = 0;
+    const dispose = autorun(() => {
+      const ids = queue.orderedSegmentIds;
+      orderRuns += 1;
+      return ids;
+    });
+
+    queue.upsert({ ...queueSegments[1], sourceText: "Second, edited" });
+    queue.setHidden(["seg-03"], true);
+
+    expect(orderRuns).toBe(1);
+    expect(queue.orderedSegmentIds).toBe(order);
+    expect(queue.segments.map((segment) => segment.sourceText)).toEqual([
+      "First",
+      "Second, edited",
+      "Third",
+    ]);
+    dispose();
+  });
+
+  it("re-sorts when rows arrive, leave or move", () => {
+    const queue = new ContentEditorQueueStore();
+    queue.merge([queueSegments[2], queueSegments[0]]);
+    expect(queue.orderedSegmentIds).toEqual(["seg-01", "seg-03"]);
+
+    queue.upsert(queueSegments[1]);
+    expect(queue.orderedSegmentIds).toEqual(["seg-01", "seg-02", "seg-03"]);
+
+    queue.upsert({ ...queueSegments[0], index: 4 });
+    expect(queue.orderedSegmentIds).toEqual(["seg-02", "seg-03", "seg-01"]);
+
+    queue.remove("seg-03");
+    expect(queue.orderedSegmentIds).toEqual(["seg-02", "seg-01"]);
+
+    queue.clearSegments();
+    expect(queue.segments).toEqual([]);
+  });
+
+  it("keeps the same segments array when nothing in it changed", () => {
+    const queue = new ContentEditorQueueStore();
+    queue.replace([...queueSegments]);
+    const seen: unknown[] = [];
+    const dispose = autorun(() => {
+      seen.push(queue.segments);
+    });
+
+    queue.upsert(queueSegments[0]);
+    queue.select("seg-02");
+
+    expect(seen).toHaveLength(1);
+    dispose();
+  });
 });
 
 describe("ContentEditorSegmentDraft", () => {
@@ -174,10 +345,9 @@ describe("ContentEditorSegmentDraft", () => {
     const draft = new ContentEditorSegmentDraft("seg-01", "Saved", "reviewed");
     let notifications = 0;
     const dispose = autorun(() => {
-      void draft.targetText;
-      void draft.savedTargetText;
-      void draft.status;
+      const values = [draft.targetText, draft.savedTargetText, draft.status];
       notifications += 1;
+      return values;
     });
 
     notifications = 0;
@@ -316,78 +486,223 @@ describe("ContentEditorIntelligenceStore", () => {
 });
 
 describe("ContentEditorWorkspaceUiStore", () => {
-  it("tracks view mode and page limit", () => {
+  it("tracks file-view dirty flags, source pane, and generate dialog", () => {
     const ui = new ContentEditorWorkspaceUiStore();
 
-    ui.setViewMode("side-by-side");
+    ui.applyFileViewViewer("image");
+    expect(ui.fileViewSourcePaneVisible).toBe(true);
 
-    expect(ui.viewMode).toBe("side-by-side");
-    expect(ui.pageLimit).toBe(20);
-    expect(ui.isSideBySideView).toBe(true);
-    expect(ui.isFileView).toBe(false);
+    ui.setFileViewImageLayersDirty(true);
+    ui.setFileViewGenerateDialogOpen(true);
+    ui.toggleFileViewSourcePane();
+    expect(ui.fileViewImageLayersDirty).toBe(true);
+    expect(ui.fileViewGenerateDialogOpen).toBe(true);
+    expect(ui.fileViewSourcePaneVisible).toBe(false);
 
-    ui.setViewMode("file");
+    ui.applyFileViewViewer("markdown");
+    expect(ui.fileViewImageLayersDirty).toBe(false);
+    expect(ui.fileViewGenerateDialogOpen).toBe(false);
+    expect(ui.fileViewDocumentReviewBlocked).toBe(true);
+    expect(ui.fileViewSourcePaneVisible).toBe(false);
 
-    expect(ui.isFileView).toBe(true);
-    expect(ui.pageLimit).toBe(50);
+    ui.applyFileViewViewer("markdown");
+    ui.setFileViewDocumentReviewBlocked(false);
+    expect(ui.fileViewDocumentReviewBlocked).toBe(false);
   });
 
-  it("honors an explicit initial view mode without reading storage", () => {
-    const getItem = vi.fn().mockReturnValue("side-by-side");
-    vi.stubGlobal("localStorage", { getItem, setItem: vi.fn() });
+  it("opens the translation memory for a search and remembers which was handled", () => {
+    const ui = new ContentEditorWorkspaceUiStore();
+
+    ui.requestTmSearch("save changes");
+    expect(ui.detailsTab).toBe("details");
+    expect(ui.tmSearchRequest).toEqual({ query: "save changes", nonce: 1 });
+
+    ui.markTmSearchRequestHandled(1);
+    ui.requestTmSearch("");
+    expect(ui.tmSearchRequest).toEqual({ query: "", nonce: 2 });
+    expect(ui.tmSearchHandledNonce).toBe(1);
+
+    ui.markTmSearchRequestHandled(2);
+    ui.markTmSearchRequestHandled(1);
+    expect(ui.tmSearchHandledNonce).toBe(2);
+  });
+
+  it("opens one toolbar dialog at a time and keeps the export format across openings", () => {
+    const ui = new ContentEditorWorkspaceUiStore();
+
+    expect(ui.chromeDialog).toBeNull();
+    expect(ui.exportFormat).toBe("csv");
+
+    ui.openChromeDialog("export");
+    ui.setExportFormat("xliff");
+    ui.openChromeDialog("import");
+    expect(ui.chromeDialog).toBe("import");
+
+    ui.openChromeDialog("activity");
+    expect(ui.chromeDialog).toBe("activity");
+
+    ui.closeChromeDialog();
+    ui.openChromeDialog("export");
+    expect(ui.chromeDialog).toBe("export");
+    expect(ui.exportFormat).toBe("xliff");
+  });
+
+  it("persists the shortcut hint preference", () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => store.set(key, value),
+    });
 
     try {
-      const ui = new ContentEditorWorkspaceUiStore("comfortable");
+      const ui = new ContentEditorWorkspaceUiStore();
+      expect(ui.shortcutHintsHidden).toBe(false);
 
-      expect(ui.viewMode).toBe("comfortable");
-      expect(ui.isSideBySideView).toBe(false);
-      expect(getItem).not.toHaveBeenCalled();
+      ui.setShortcutHintsHidden(true);
+
+      expect(store.get(CAT_SHORTCUT_HINTS_HIDDEN_STORAGE_KEY)).toBe("true");
+      expect(new ContentEditorWorkspaceUiStore().shortcutHintsHidden).toBe(true);
     } finally {
       vi.unstubAllGlobals();
     }
   });
 
-  it("does not persist view mode changes when initialViewMode was set", () => {
+  it("persists the files panel collapse state", () => {
+    const store = new Map<string, string>();
+    const setItem = vi.fn((key: string, value: string) => store.set(key, value));
+    vi.stubGlobal("localStorage", { getItem: (key: string) => store.get(key) ?? null, setItem });
+
+    try {
+      const ui = new ContentEditorWorkspaceUiStore();
+
+      expect(ui.filesPanelCollapsed).toBe(false);
+
+      ui.toggleFilesPanel();
+
+      expect(ui.filesPanelCollapsed).toBe(true);
+      expect(setItem).toHaveBeenCalledWith(CAT_FILES_PANEL_COLLAPSED_STORAGE_KEY, "true");
+
+      expect(new ContentEditorWorkspaceUiStore().filesPanelCollapsed).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("toggles the docked sidebars instead while the workspace host is on screen", () => {
+    const setItem = vi.fn();
+    vi.stubGlobal("localStorage", { getItem: vi.fn(() => null), setItem });
+
+    try {
+      const layout = new ContentEditorLayoutStore({ readSavedLayout: () => null });
+      const ui = new ContentEditorWorkspaceUiStore({ layout });
+      layout.openFamily("strings");
+      layout.setHostMounted(true);
+      const applyPending = () =>
+        layout.handleModelChanged(layout.pendingModel!, {
+          reason: "setModel",
+          isUserInteraction: false,
+        });
+
+      expect(ui.filesPanelCollapsed).toBe(false);
+
+      ui.toggleFilesPanel();
+      layout.toggleSlot("right");
+      applyPending();
+      expect(ui.filesPanelCollapsed).toBe(true);
+      expect(layout.visibleViews).toEqual(["grid"]);
+      // The docked layout keeps its own state.
+      expect(setItem).not.toHaveBeenCalled();
+
+      ui.openDetailsTab("qa");
+      applyPending();
+      expect(layout.visibleViews).toEqual(["grid", "qa"]);
+
+      layout.setHostMounted(false);
+      expect(ui.filesPanelCollapsed).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("keeps collapsed Details sections in memory and keeps the Activity filter", () => {
+    const setItem = vi.fn();
+    vi.stubGlobal("localStorage", { getItem: vi.fn(() => '["tm"]'), setItem });
+
+    try {
+      const ui = new ContentEditorWorkspaceUiStore();
+      expect(ui.detailsSections.isCollapsed("tm")).toBe(false);
+
+      ui.detailsSections.toggle("tm");
+      ui.detailsSections.setCollapsed("source", true);
+      expect(ui.detailsSections.isCollapsed("tm")).toBe(true);
+      expect(ui.detailsSections.isCollapsed("source")).toBe(true);
+      expect(setItem).not.toHaveBeenCalled();
+
+      ui.setSegmentActivityFilter("edits");
+      expect(ui.segmentActivityFilter).toBe("edits");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("skips persistence when collapse state is applied transiently", () => {
     const setItem = vi.fn();
     vi.stubGlobal("localStorage", { getItem: vi.fn(), setItem });
 
     try {
-      const ui = new ContentEditorWorkspaceUiStore("comfortable");
-      ui.setViewMode("side-by-side");
+      const ui = new ContentEditorWorkspaceUiStore();
+      ui.setFilesPanelCollapsed(true, { persist: false });
 
-      expect(ui.viewMode).toBe("side-by-side");
+      expect(ui.filesPanelCollapsed).toBe(true);
       expect(setItem).not.toHaveBeenCalled();
     } finally {
       vi.unstubAllGlobals();
     }
   });
 
-  it("tracks hovered segment and preview loading state", () => {
+  it("tracks the virtualized side-by-side viewport and load range", () => {
     const ui = new ContentEditorWorkspaceUiStore();
 
-    ui.setHoveredSegment("seg-02");
-    ui.setPreviewLoadingState("seg-02", {
-      isTargetLoading: true,
-      isCommentsLoading: false,
+    ui.setSideBySideViewport({
+      visibleSegmentIds: ["seg-01", "seg-02"],
+      loadSegmentIds: ["seg-01", "seg-02", "seg-03"],
     });
 
-    expect(ui.hoveredSegmentId).toBe("seg-02");
-
-    ui.clearHoveredSegment();
-
-    expect(ui.hoveredSegmentId).toBeNull();
-    expect(ui.previewTargetLoading).toBe(true);
-  });
-
-  it("tracks the virtualized side-by-side segment range", () => {
-    const ui = new ContentEditorWorkspaceUiStore();
-
-    ui.setVisibleSideBySideSegmentIds(["seg-01", "seg-02"]);
-
     expect(ui.visibleSideBySideSegmentIds).toEqual(["seg-01", "seg-02"]);
+    expect(ui.loadSideBySideSegmentIds).toEqual(["seg-01", "seg-02", "seg-03"]);
 
-    ui.setVisibleSideBySideSegmentIds([]);
+    ui.setSideBySideViewport({ visibleSegmentIds: [], loadSegmentIds: [] });
 
     expect(ui.visibleSideBySideSegmentIds).toEqual([]);
+    expect(ui.loadSideBySideSegmentIds).toEqual([]);
+  });
+
+  it("persists selection mode and clears checked strings when it is turned off", () => {
+    const storage = new Map<string, string>();
+    vi.stubGlobal("window", {
+      localStorage: {
+        getItem: vi.fn((key: string) => storage.get(key) ?? null),
+        setItem: vi.fn((key: string, value: string) => storage.set(key, value)),
+      },
+    });
+
+    try {
+      const orchestrator = new ContentEditorWorkspaceOrchestrator();
+
+      orchestrator.setSelectionMode(true);
+      expect(orchestrator.queue.selectionMode).toBe(true);
+      expect(storage.get("content-editor-queue:selection-mode:v1")).toBe("true");
+
+      orchestrator.queue.toggleChecked("seg-1", true);
+      orchestrator.queue.toggleChecked("seg-2", true);
+      expect(orchestrator.queue.checkedSegmentIds.size).toBe(2);
+
+      orchestrator.setSelectionMode(false);
+      expect(orchestrator.queue.selectionMode).toBe(false);
+      expect(orchestrator.queue.checkedSegmentIds.size).toBe(0);
+      expect(storage.get("content-editor-queue:selection-mode:v1")).toBe("false");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

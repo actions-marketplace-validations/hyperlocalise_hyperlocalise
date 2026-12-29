@@ -10,15 +10,20 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 
 import { hasCapability } from "@/api/auth/policy";
-import { formatMemberDisplayName } from "@/api/routes/member/member.shared";
+import { formatMemberDisplayName } from "@/lib/members/member-management";
 import { db, schema, type DatabaseClient } from "@/lib/database/client";
 import type { OrganizationMembershipRole } from "@/lib/database/types";
 import { err, isErr, ok, type Result } from "@/lib/primitives/result/results";
+import {
+  loadProjectGrantEntries,
+  projectGrantVisibilitySql,
+} from "@/lib/projects/access/project-grant-scope";
 import { backfillOrganizationProjectTeams } from "@/lib/teams/default-workspace-team";
 import { isActiveOrganizationMembership } from "@/lib/workos/constants";
+import { vendorTeamMemberSql } from "@/lib/workos/vendor-membership";
 
 export type IssueAssigneeNotAssignableError = {
   code: "assignee_not_assignable";
@@ -77,9 +82,14 @@ async function ensureProjectTeamBackfilled(
 
 function membershipHasProjectAccess(
   role: OrganizationMembershipRole,
+  inVendorTeam: boolean,
   projectTeamId: string | null,
   memberTeamIds: Set<string>,
 ) {
+  // A vendor reaches only tasks on files (`job-owner.ts`), whatever their role.
+  if (inVendorTeam) {
+    return false;
+  }
   if (hasCapability(role, "teams:write")) {
     return true;
   }
@@ -115,6 +125,10 @@ export async function assertAssignableIssueAssignee(input: {
       userId: schema.organizationMemberships.userId,
       role: schema.organizationMemberships.role,
       workosMembershipId: schema.organizationMemberships.workosMembershipId,
+      inVendorTeam: vendorTeamMemberSql(
+        schema.organizationMemberships.userId,
+        schema.organizationMemberships.organizationId,
+      ),
     })
     .from(schema.organizationMemberships)
     .where(
@@ -125,11 +139,26 @@ export async function assertAssignableIssueAssignee(input: {
     )
     .limit(1);
 
-  if (!membership || !isActiveOrganizationMembership(membership.workosMembershipId)) {
+  if (
+    !membership ||
+    !isActiveOrganizationMembership(membership.workosMembershipId) ||
+    membership.inVendorTeam
+  ) {
     return err({ code: "assignee_not_assignable" });
   }
 
   if (hasCapability(membership.role, "teams:write")) {
+    return ok(undefined);
+  }
+
+  // A share opens the project's queries too, as go-svc's IssueProjectMemberSQL has it.
+  const grants = await loadProjectGrantEntries({
+    organizationId: input.organizationId,
+    userId: input.assigneeUserId,
+    projectId: input.projectId,
+    database,
+  });
+  if (grants.length > 0) {
     return ok(undefined);
   }
 
@@ -197,6 +226,15 @@ export async function listAssignableIssueMembers(input: {
       avatarUrl: schema.users.avatarUrl,
       role: schema.organizationMemberships.role,
       workosMembershipId: schema.organizationMemberships.workosMembershipId,
+      inVendorTeam: vendorTeamMemberSql(
+        schema.users.id,
+        schema.organizationMemberships.organizationId,
+      ),
+      hasGrant: sql<boolean>`${projectGrantVisibilitySql({
+        organizationId: input.organizationId,
+        userId: schema.users.id,
+        projectIdColumn: sql`${input.projectId}`,
+      })}`,
     })
     .from(schema.organizationMemberships)
     .innerJoin(schema.users, eq(schema.organizationMemberships.userId, schema.users.id))
@@ -235,12 +273,15 @@ export async function listAssignableIssueMembers(input: {
   }
 
   return activeMemberships
-    .filter((row) =>
-      membershipHasProjectAccess(
-        row.role,
-        project.teamId,
-        memberTeamIdsByUser.get(row.userId) ?? new Set(),
-      ),
+    .filter(
+      (row) =>
+        row.hasGrant ||
+        membershipHasProjectAccess(
+          row.role,
+          row.inVendorTeam,
+          project.teamId,
+          memberTeamIdsByUser.get(row.userId) ?? new Set(),
+        ),
     )
     .map((row) => ({
       userId: row.userId,

@@ -20,6 +20,8 @@ const {
   getSlackConnectorTeamIdMock,
   initializeMock,
   postChannelMessageMock,
+  postBlocksMock,
+  postMessageMock,
   withBotTokenMock,
 } = vi.hoisted(() => ({
   chatConstructorMock: vi.fn(),
@@ -28,7 +30,9 @@ const {
   getInstallationMock: vi.fn(),
   getSlackConnectorTeamIdMock: vi.fn(),
   initializeMock: vi.fn(),
-  postChannelMessageMock: vi.fn(async () => undefined),
+  postChannelMessageMock: vi.fn(async (): Promise<unknown> => undefined),
+  postMessageMock: vi.fn(async (): Promise<unknown> => undefined),
+  postBlocksMock: vi.fn(async () => ({ ts: "1700000000.000300" })),
   withBotTokenMock: vi.fn(async <T>(_token: string, fn: () => T) => fn()),
 }));
 
@@ -68,6 +72,8 @@ vi.mock("chat", () => ({
         adapterName,
         getInstallation: getInstallationMock,
         postChannelMessage: postChannelMessageMock,
+        postMessage: postMessageMock,
+        webClient: { chat: { postMessage: postBlocksMock } },
         withBotToken: withBotTokenMock,
       };
     }
@@ -86,14 +92,14 @@ function createDeferred<T>() {
 }
 
 async function waitForInitializeCall() {
-  for (let attempt = 0; attempt < 20; attempt++) {
-    if (initializeMock.mock.calls.length > 0) {
-      return;
-    }
-    await Promise.resolve();
-  }
+  await vi.waitFor(() => {
+    expect(initializeMock.mock.calls.length).toBeGreaterThan(0);
+  });
+}
 
-  throw new Error("expected Slack chat initialization to start");
+async function loadPostSlackChannelMessage() {
+  vi.resetModules();
+  return import("./post-channel-message");
 }
 
 describe("postSlackChannelMessage", () => {
@@ -110,10 +116,92 @@ describe("postSlackChannelMessage", () => {
     initializeMock.mockResolvedValue(undefined);
   });
 
+  it("returns the ts of the message it posted to the channel", async () => {
+    postChannelMessageMock.mockResolvedValueOnce({
+      id: "1700000000.000100",
+      threadId: "slack:C123:1700000000.000100",
+      raw: { ts: "1700000000.000100" },
+    });
+    const { postSlackChannelMessage } = await loadPostSlackChannelMessage();
+
+    await expect(
+      postSlackChannelMessage({ organizationId: "org-1", channelId: "C123", text: "hello" }),
+    ).resolves.toEqual({ ts: "1700000000.000100" });
+    expect(postChannelMessageMock).toHaveBeenCalledWith("slack:C123", { markdown: "hello" });
+    expect(postMessageMock).not.toHaveBeenCalled();
+  });
+
+  it("posts a reply in the thread it is given", async () => {
+    postMessageMock.mockResolvedValueOnce({ id: "1700000000.000200", raw: {} });
+    const { postSlackChannelMessage } = await loadPostSlackChannelMessage();
+
+    await expect(
+      postSlackChannelMessage({
+        organizationId: "org-1",
+        channelId: "C123",
+        text: "reply",
+        threadTs: "1700000000.000100",
+      }),
+    ).resolves.toEqual({ ts: "1700000000.000200" });
+    expect(postMessageMock).toHaveBeenCalledWith("slack:C123:1700000000.000100", {
+      markdown: "reply",
+    });
+    expect(postChannelMessageMock).not.toHaveBeenCalled();
+  });
+
+  it("uploads files with the reply", async () => {
+    const files = [{ data: Buffer.from("{}"), filename: "fr.json", mimeType: "application/json" }];
+    const { postSlackChannelMessage } = await loadPostSlackChannelMessage();
+
+    await postSlackChannelMessage({
+      organizationId: "org-1",
+      channelId: "C123",
+      text: "reply",
+      threadTs: "1700000000.000100",
+      files,
+    });
+    expect(postMessageMock).toHaveBeenCalledWith("slack:C123:1700000000.000100", {
+      markdown: "reply",
+      files,
+    });
+  });
+
+  it("posts the files first, then the text with a button under it", async () => {
+    const files = [{ data: Buffer.from("{}"), filename: "fr.json" }];
+    const url = "https://app.example.com/org/acme/jobs/1";
+    const { postSlackChannelMessage } = await loadPostSlackChannelMessage();
+
+    await expect(
+      postSlackChannelMessage({
+        organizationId: "org-1",
+        channelId: "C123",
+        text: "🟢 **Translated:** `a<b>.json`",
+        threadTs: "1700000000.000100",
+        files,
+        button: { text: "Open the job", url },
+      }),
+    ).resolves.toEqual({ ts: "1700000000.000300" });
+    expect(postMessageMock).toHaveBeenCalledWith("slack:C123:1700000000.000100", {
+      markdown: "",
+      files,
+    });
+    expect(postBlocksMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        channel: "C123",
+        thread_ts: "1700000000.000100",
+        text: "🟢 Translated: a&lt;b&gt;.json",
+        blocks: [
+          { type: "markdown", text: "🟢 **Translated:** `a<b>.json`" },
+          expect.objectContaining({ elements: [expect.objectContaining({ url })] }),
+        ],
+      }),
+    );
+  });
+
   it("shares initialization across concurrent callers before posting messages", async () => {
     const initialized = createDeferred<void>();
     initializeMock.mockReturnValueOnce(initialized.promise);
-    const { postSlackChannelMessage } = await import("./post-channel-message");
+    const { postSlackChannelMessage } = await loadPostSlackChannelMessage();
 
     const firstPost = postSlackChannelMessage({
       organizationId: "org-1",
@@ -153,7 +241,7 @@ describe("postSlackChannelMessage", () => {
 
   it("fails when the organization has no Slack connector team", async () => {
     getSlackConnectorTeamIdMock.mockReturnValueOnce(null);
-    const { postSlackChannelMessage } = await import("./post-channel-message");
+    const { postSlackChannelMessage } = await loadPostSlackChannelMessage();
 
     await expect(
       postSlackChannelMessage({
@@ -169,7 +257,7 @@ describe("postSlackChannelMessage", () => {
 
   it("fails when the Slack installation token is missing", async () => {
     getInstallationMock.mockResolvedValueOnce(null);
-    const { postSlackChannelMessage } = await import("./post-channel-message");
+    const { postSlackChannelMessage } = await loadPostSlackChannelMessage();
 
     await expect(
       postSlackChannelMessage({

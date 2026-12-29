@@ -16,14 +16,9 @@ import { defineMessages } from "react-intl";
 
 export const nativeJobDetailContentMessages = defineMessages({
   failedToLoadJob: {
-    defaultMessage: "Failed to load job ({status})",
-    id: "VCIZRHU93Q",
+    defaultMessage: "Couldn't load the job ({status})",
+    id: "ArfN+rWmow",
     description: "Error when the native job detail request fails",
-  },
-  failedToUpdateJob: {
-    defaultMessage: "Failed to update job",
-    id: "pF/btP7bSZ",
-    description: "Error when a native job title, description, or owner update fails",
   },
   jobWrongProject: {
     defaultMessage: "Job does not belong to this project",
@@ -31,110 +26,136 @@ export const nativeJobDetailContentMessages = defineMessages({
     description: "Error when a loaded job belongs to a different project",
   },
   failedToRetryJob: {
-    defaultMessage: "Failed to retry job",
-    id: "ucza3Qc9pI",
+    defaultMessage: "Couldn't retry the job",
+    id: "Syhk5k5HMB",
     description: "Toast and error fallback when retrying a job fails",
   },
   jobQueuedForRetry: {
     defaultMessage: "Job queued for retry",
-    id: "0Qa7RnRI7o",
-    description: "Success toast after queuing a job retry",
+    id: "3TEUeysSDq",
+    description: "Shown for two seconds under the page's buttons, after queuing a job retry",
   },
   failedToMarkJobFailed: {
-    defaultMessage: "Failed to mark job as failed",
-    id: "sQRAmiZqfA",
+    defaultMessage: "Couldn't mark the job as failed",
+    id: "i/RV3r+U32",
     description: "Toast and error fallback when marking a job failed fails",
   },
   jobMarkedAsFailed: {
     defaultMessage: "Job marked as failed",
-    id: "WjVOOBdiGx",
-    description: "Success toast after marking a job as failed",
+    id: "Zj8eJSZNIM",
+    description: "Shown for two seconds under the page's buttons, after marking a job as failed",
   },
   failedToCancelJob: {
-    defaultMessage: "Failed to cancel job",
-    id: "fOd0uv4R/b",
+    defaultMessage: "Couldn't cancel the job",
+    id: "W9lgDGMOOx",
     description: "Toast and error fallback when cancelling a job fails",
   },
   jobCancelled: {
     defaultMessage: "Job cancelled",
-    id: "Bb2DHr7bXd",
-    description: "Success toast after cancelling a job",
+    id: "M3wqQPQgQP",
+    description: "Shown for two seconds under the page's buttons, after cancelling a job",
   },
-  openInProvider: {
-    defaultMessage: "Open in {providerKind}",
-    id: "onLY1zBVa5",
-    description: "Button label to open the job in the external TMS provider",
+  cancelledWithLaterSteps: {
+    defaultMessage: "Job cancelled, with {count, plural, one {# later job} other {# later jobs}}",
+    id: "FfgZ4gPLjO",
+    description:
+      "Shown for two seconds under the page's buttons, after cancelling a job and the jobs that came after it",
   },
-  retrying: {
-    defaultMessage: "Retrying…",
-    id: "g++q7Fa3R5",
-    description: "Button label while a job retry is in progress",
+  taskReopened: {
+    defaultMessage: "Job reopened",
+    id: "GTTy5TryQx",
+    description:
+      "Shown for two seconds under the page's buttons, after reopening a job that was marked done",
   },
-  retryJob: {
-    defaultMessage: "Retry job",
-    id: "FMwo8I+LLV",
-    description: "Button label to retry a failed or cancelled job",
-  },
-  cancelJob: {
-    defaultMessage: "Cancel job",
-    id: "ls6eXbtmYv",
-    description: "Button label to open the cancel job confirmation dialog",
-  },
-  markAsFailed: {
-    defaultMessage: "Mark as failed",
-    id: "dveuxEzy1E",
-    description: "Button label to open the mark-as-failed confirmation dialog",
-  },
-  openEditor: {
-    defaultMessage: "Open Editor",
-    id: "znlespRIYt",
-    description: "Button label to open the job Content Editor",
-  },
-  markFailedTitle: {
-    defaultMessage: "Mark job as failed?",
-    id: "hy+niFk4Hc",
-    description: "Title of the mark-as-failed confirmation dialog",
-  },
-  markFailedDescription: {
+  taskReopenedWithLaterSteps: {
     defaultMessage:
-      "This will stop the job from appearing queued or running and prevent the current workflow run from updating it later.",
-    id: "vEvX8KwGFa",
-    description: "Description in the mark-as-failed confirmation dialog",
+      "{count, plural, one {Job reopened, # later job waits} other {Job reopened, # later jobs wait}}",
+    id: "iOndm8Ts6p",
+    description:
+      "Shown for two seconds under the page's buttons, after reopening a job whose next steps had already opened and now wait again",
   },
-  cancel: {
-    defaultMessage: "Cancel",
-    id: "djWAPr32N4",
-    description: "Dismiss button in the mark-as-failed confirmation dialog",
-  },
-  marking: {
-    defaultMessage: "Marking…",
-    id: "r90dkDmgjO",
-    description: "Confirm button label while marking a job as failed",
-  },
-  markFailedConfirm: {
-    defaultMessage: "Mark failed",
-    id: "kiUN7wuEU1",
-    description: "Confirm button to mark a job as failed",
-  },
-  cancelJobTitle: {
-    defaultMessage: "Cancel this job?",
-    id: "y4bTNRxrtq",
-    description: "Title of the cancel job confirmation dialog",
-  },
-  cancelJobDescription: {
+  laterStepFinished: {
     defaultMessage:
-      "The job will move to cancelled and stop running. You can create a new job if you need the work again.",
-    id: "cZBJLZRh+f",
-    description: "Description in the cancel job confirmation dialog",
+      "A step after this job is already finished or cancelled, so the job can't be reopened.",
+    id: "UJd33EAs2A",
+    description:
+      "Error toast when reopening a job whose next step was already finished or cancelled",
   },
-  keepJob: {
-    defaultMessage: "Keep job",
-    id: "+sh3FsSzlz",
-    description: "Dismiss button in the cancel job confirmation dialog",
+  failedToReopenTask: {
+    defaultMessage: "Couldn't reopen the job",
+    id: "Zb8F40oW0y",
+    description: "Fallback error toast when reopening a job fails",
   },
-  cancelling: {
-    defaultMessage: "Cancelling…",
-    id: "h1D+z3ez58",
-    description: "Confirm button label while cancelling a job",
+  taskMarkedDone: {
+    defaultMessage: "Job marked done",
+    id: "Y51dpv15gx",
+    description:
+      "Shown for two seconds under the page's buttons, after marking a job for people done",
+  },
+  failedToMarkTaskDone: {
+    defaultMessage: "Couldn't mark the job done",
+    id: "R+67GmS3EE",
+    description: "Toast and error fallback when marking a job done fails",
+  },
+  taskAlreadyClosed: {
+    defaultMessage: "This job was already finished or cancelled.",
+    id: "SJMIcT1CCG",
+    description: "Error toast when marking a job done after someone else finished or cancelled it",
+  },
+  taskQaMustFix: {
+    defaultMessage:
+      "{count, plural, one {# QA issue must be fixed} other {# QA issues must be fixed}} before this job can be marked done. Fix the translations, or ask a manager to ignore the issues.",
+    id: "HURkx07Et4",
+    description:
+      "Error toast when marking a job done while findings from must-fix QA checks are still open on its file",
+  },
+  taskClaimed: {
+    defaultMessage: "Job claimed",
+    id: "1F+ITEMO15",
+    description: "Shown for two seconds under the page's buttons, after the reader claims a job",
+  },
+  taskReleased: {
+    defaultMessage: "Job given back",
+    id: "/CfG8MMCxa",
+    description:
+      "Shown for two seconds under the page's buttons, after the reader gives a claimed job back to its group",
+  },
+  taskAlreadyClaimed: {
+    defaultMessage: "Someone else claimed this job first",
+    id: "Ud62BhN0NI",
+    description: "Error when the reader tries to claim a job another person just claimed",
+  },
+  failedToClaimTask: {
+    defaultMessage: "Couldn't claim this job",
+    id: "E8RQYn6IMA",
+    description: "Error when claiming a job fails",
+  },
+  failedToReleaseTask: {
+    defaultMessage: "Couldn't give this job back",
+    id: "EU3qWSZzqy",
+    description: "Error when giving a claimed job back fails",
+  },
+  taskUnclaimed: {
+    defaultMessage: "Nobody yet",
+    id: "AKYgQnlC9B",
+    description: "Assignee shown on a job given to a group when nobody has claimed it",
+  },
+  taskOwnerIsYou: {
+    defaultMessage: "You",
+    id: "awbUUCWziq",
+    description:
+      "Assignee shown on a job's page to the person who owns the job, when they see the page only because they own it",
+  },
+  taskNoLongerYours: {
+    defaultMessage: "This job is finished or was given to someone else.",
+    id: "rKH96zCvhH",
+    description:
+      "Notice when someone who reached a job only because they own it opens it after it was finished, cancelled or reassigned",
+  },
+  taskNotAssignedToYou: {
+    defaultMessage: "You can only mark done a job assigned to you.",
+    id: "B4bRmk+t52",
+    description:
+      "Error toast when someone without review rights marks done a job not assigned to them",
   },
 });

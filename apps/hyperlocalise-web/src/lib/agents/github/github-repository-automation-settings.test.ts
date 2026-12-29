@@ -36,6 +36,21 @@ describe("github repository automation settings", () => {
     });
   });
 
+  it("keeps a commit message that is left out, and goes back to ours when it is empty", () => {
+    const merge = (
+      base: typeof DEFAULT_GITHUB_REPOSITORY_AUTOMATION_SETTINGS,
+      commitMessage?: string,
+    ) =>
+      mergeGithubRepositoryAutomationSettings(base, {
+        workflows: { pullTranslations: { enabled: true, commitMessage } },
+      });
+
+    const saved = merge(DEFAULT_GITHUB_REPOSITORY_AUTOMATION_SETTINGS, "WEB-12 Texts");
+    expect(saved.workflows.pullTranslations.commitMessage).toBe("WEB-12 Texts");
+    expect(merge(saved).workflows.pullTranslations.commitMessage).toBe("WEB-12 Texts");
+    expect(merge(saved, "").workflows.pullTranslations.commitMessage).toBeUndefined();
+  });
+
   it("requires a trigger when any workflow is enabled", () => {
     expect(
       validateGithubRepositoryAutomationSettings({
@@ -212,6 +227,20 @@ describe("github repository automation settings", () => {
     );
 
     expect(next.toISOString()).toBe("2026-03-08T07:00:00.000Z");
+  });
+
+  it("runs once when the clock goes back and the selected hour comes twice", () => {
+    const schedule = {
+      mode: "scheduled",
+      cadence: "daily",
+      hourUtc: 1,
+      timezone: "America/New_York",
+    } as const;
+    const first = computeNextScheduledRunAt(schedule, new Date("2026-11-01T04:30:00.000Z"));
+    const second = computeNextScheduledRunAt(schedule, first);
+
+    expect(first.toISOString()).toBe("2026-11-01T05:00:00.000Z");
+    expect(second.toISOString()).toBe("2026-11-02T06:00:00.000Z");
   });
 
   it("schedules weekly runs at the local weekday and hour", () => {

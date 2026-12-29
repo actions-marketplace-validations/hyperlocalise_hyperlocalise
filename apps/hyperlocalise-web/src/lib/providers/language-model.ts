@@ -16,10 +16,21 @@ import type { LanguageModel } from "ai";
 
 import { hyperlocaliseAgentModelId } from "@/lib/agent-runtime/loops/model-id";
 import type { LlmProvider } from "@/lib/database/types";
+import {
+  hyperlocaliseImageModelId,
+  hyperlocaliseTtsModelId,
+  hyperlocaliseTranscribeModelId,
+  hyperlocaliseVideoModelId,
+} from "@/lib/providers/managed-model-ids";
+
+export {
+  hyperlocaliseImageModelId,
+  hyperlocaliseTtsModelId,
+  hyperlocaliseTranscribeModelId,
+  hyperlocaliseVideoModelId,
+};
 
 export const hyperlocaliseManagedGatewayModelId = `openai/${hyperlocaliseAgentModelId}`;
-export const hyperlocaliseImageModelId = "openai/gpt-image-2";
-export const hyperlocaliseVideoModelId = "bytedance/seedance-2.5";
 
 export type AgentLanguageModelSource = LlmProvider | "gateway";
 
@@ -47,6 +58,14 @@ export function getManagedVideoModel() {
   return hyperlocaliseVideoModelId;
 }
 
+export function getManagedTtsModel() {
+  return hyperlocaliseTtsModelId;
+}
+
+export function getManagedTranscribeModel() {
+  return hyperlocaliseTranscribeModelId;
+}
+
 export function resolveProviderLanguageModel(input: {
   provider: LlmProvider;
   apiKey: string;
@@ -69,7 +88,9 @@ export function resolveProviderLanguageModel(input: {
         apiKey: input.apiKey,
         ...(baseURL ? { baseURL } : {}),
       });
-      return provider(input.model);
+      // The default model targets the Responses API, which Gemini's OpenAI-compatible
+      // endpoint does not serve. Chat Completions is the surface all three document.
+      return provider.chat(input.model);
     }
   }
 }

@@ -15,6 +15,9 @@ import type {
   ProjectFileRecord,
 } from "@/api/routes/project/project.schema";
 import { apiClient } from "@/lib/api-client-instance";
+import { GoSvcClientError, type GoSvcClient } from "@/lib/go-svc/go-svc-client";
+import { goSvcErrorMessage } from "@/lib/go-svc/go-svc-error";
+import { DEFAULT_PROJECT_BRANCH_NAME } from "@/lib/projects/branches/project-branch-name";
 import {
   parseProviderJobId,
   parseProviderProjectId,
@@ -33,8 +36,13 @@ import { resolveJobContentEditorSelectableTargetLocales } from "./job-content-ed
 export const PROJECT_FILES_FETCH_LIMIT = 1_000;
 
 export type JobContentEditorTargetFileLoadResult =
-  | { status: "found"; file: ProjectFileRecord }
-  | { status: "not_found"; reference: string }
+  | {
+      status: "found";
+      file: ProjectFileRecord;
+      /** The file's branch when it is not the default branch. */
+      branch?: string | null;
+    }
+  | { status: "not_found"; reference: string; filename?: string | null }
   | { status: "list_truncated"; reference: string; fetchedCount: number };
 
 function projectFileDetailToRecord(
@@ -60,24 +68,39 @@ function projectFileDetailToRecord(
 }
 
 async function fetchProjectFiles(input: {
+  goSvcClient: GoSvcClient;
   organizationSlug: string;
   projectId: string;
   origin?: "all" | "repository" | "provider";
 }) {
-  const response = await apiClient.api.orgs[":organizationSlug"].projects[":projectId"].files.$get({
-    param: { organizationSlug: input.organizationSlug, projectId: input.projectId },
-    query: {
-      limit: String(PROJECT_FILES_FETCH_LIMIT),
-      ...(input.origin ? { origin: input.origin } : {}),
-    },
-  });
+  if (parseProviderProjectId(input.projectId)) {
+    const response = await apiClient.api.orgs[":organizationSlug"].projects[
+      ":projectId"
+    ].files.$get({
+      param: { organizationSlug: input.organizationSlug, projectId: input.projectId },
+      query: {
+        limit: String(PROJECT_FILES_FETCH_LIMIT),
+        ...(input.origin ? { origin: input.origin } : {}),
+      },
+    });
 
-  if (!response.ok) {
-    throw new Error(`Failed to load task files (${response.status})`);
+    if (!response.ok) {
+      throw new Error(`Couldn't load the job files (${response.status})`);
+    }
+
+    const body = (await response.json()) as { files: ProjectFileRecord[] };
+    return body.files;
   }
 
-  const body = (await response.json()) as { files: ProjectFileRecord[] };
-  return body.files;
+  try {
+    const body = await input.goSvcClient.project.files(input.organizationSlug, input.projectId, {
+      limit: PROJECT_FILES_FETCH_LIMIT,
+      ...(input.origin ? { origin: input.origin } : {}),
+    });
+    return body.files as ProjectFileRecord[];
+  } catch (error) {
+    throw new Error(goSvcErrorMessage(error, "Couldn't load the job files"), { cause: error });
+  }
 }
 
 export function resolveJobContentEditorTargetFromStoredFileId(
@@ -101,9 +124,85 @@ export function resolveJobContentEditorTargetFromStoredFileId(
   return { status: "not_found", reference: storedFileId };
 }
 
-export async function loadJobContentEditorTargetFile(input: {
+/**
+ * The file a native job is on, on its branch, as go-svc resolves it from the upload the job was
+ * made for. Null when the job carries no such file.
+ */
+export function resolveJobContentEditorTargetFromTaskFile(
+  job: JobDetailRecord | null,
+): JobContentEditorTargetFileLoadResult | null {
+  const taskFile = job?.taskFile ?? null;
+  const jobFile = job ? nativeJobToProjectFileRecord(job) : null;
+  if (!taskFile || !jobFile) {
+    return null;
+  }
+
+  return {
+    status: "found",
+    file: { ...jobFile, sourcePath: taskFile.sourcePath },
+    branch: taskFile.branch === DEFAULT_PROJECT_BRANCH_NAME ? null : taskFile.branch,
+  };
+}
+
+/**
+ * The project file list holds the latest upload of each file, while a native job keeps the
+ * stored file id of the upload it was made for. Once the file is uploaded or synced again, that
+ * id is no longer listed, so look the file up by the path the job is on instead.
+ */
+export function resolveJobContentEditorTargetFromJob(
+  files: ProjectFileRecord[],
+  storedFileId: string,
+  job: JobDetailRecord | null,
+): JobContentEditorTargetFileLoadResult {
+  const byStoredFileId = resolveJobContentEditorTargetFromStoredFileId(files, storedFileId);
+  if (byStoredFileId.status === "found" || !job) {
+    return byStoredFileId;
+  }
+
+  const jobFile = nativeJobToProjectFileRecord(job);
+  const jobSourcePath = job.sourcePath ?? jobFile?.sourcePath ?? null;
+  const file = jobSourcePath
+    ? (files.find((entry) => !entry.provider && entry.sourcePath === jobSourcePath) ?? null)
+    : null;
+
+  if (file) {
+    return { status: "found", file };
+  }
+
+  if (byStoredFileId.status === "list_truncated") {
+    return byStoredFileId;
+  }
+
+  return {
+    status: "not_found",
+    reference: storedFileId,
+    filename: jobFile?.filename ?? null,
+  };
+}
+
+async function fetchNativeJobDetailOrNull(input: {
+  goSvcClient: GoSvcClient;
   organizationSlug: string;
   projectId: string;
+  jobId: string;
+}) {
+  if (parseProviderJobId(input.jobId)) {
+    return null;
+  }
+
+  try {
+    const job = await fetchJobDetail(input.goSvcClient, input.organizationSlug, input.jobId);
+    return job.projectId === input.projectId ? job : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function loadJobContentEditorTargetFile(input: {
+  goSvcClient: GoSvcClient;
+  organizationSlug: string;
+  projectId: string;
+  jobId?: string | null;
   sourcePath: string | null;
   storedFileId: string | null;
 }): Promise<JobContentEditorTargetFileLoadResult> {
@@ -127,42 +226,58 @@ export async function loadJobContentEditorTargetFile(input: {
   }
 
   if (input.storedFileId) {
+    // The job names its own file and branch, so a large project's file list is not needed.
+    const job = input.jobId
+      ? await fetchNativeJobDetailOrNull({
+          goSvcClient: input.goSvcClient,
+          organizationSlug: input.organizationSlug,
+          projectId: input.projectId,
+          jobId: input.jobId,
+        })
+      : null;
+    const taskFileTarget = resolveJobContentEditorTargetFromTaskFile(job);
+    if (taskFileTarget) {
+      return taskFileTarget;
+    }
+
     const files = await fetchProjectFiles({
+      goSvcClient: input.goSvcClient,
       organizationSlug: input.organizationSlug,
       projectId: input.projectId,
     });
-
-    return resolveJobContentEditorTargetFromStoredFileId(files, input.storedFileId);
+    return resolveJobContentEditorTargetFromJob(files, input.storedFileId, job);
   }
 
   return { status: "not_found", reference: "" };
 }
 
 async function fetchTmsProviderLiveJobFiles(input: {
+  goSvcClient: GoSvcClient;
   organizationSlug: string;
   encodedJobId: string;
 }) {
-  const response = await apiClient.api.orgs[":organizationSlug"]["tms-provider"].jobs[
-    ":encodedJobId"
-  ].files.$get({
-    param: { organizationSlug: input.organizationSlug, encodedJobId: input.encodedJobId },
-  });
-
-  if (!response.ok) {
-    throw new Error(`Failed to load task files (${response.status})`);
-  }
-
-  const body = (await response.json()) as { files: TmsProviderLiveFile[] };
+  const body = await input.goSvcClient.tms.listJobFiles<TmsProviderLiveFile>(
+    input.organizationSlug,
+    input.encodedJobId,
+  );
   return body.files.map(tmsLiveFileToProjectFileRecord);
 }
 
-async function fetchJobDetail(organizationSlug: string, jobId: string) {
+async function fetchJobDetail(goSvcClient: GoSvcClient, organizationSlug: string, jobId: string) {
+  try {
+    const body = await goSvcClient.job.get<JobDetailRecord>(organizationSlug, jobId);
+    return body.job;
+  } catch (error) {
+    if (!(error instanceof GoSvcClientError) || error.status !== 404) {
+      throw error;
+    }
+  }
   const response = await apiClient.api.orgs[":organizationSlug"].jobs[":jobId"].$get({
     param: { organizationSlug, jobId },
   });
 
   if (!response.ok) {
-    throw new Error(`Failed to load task (${response.status})`);
+    throw new Error(`Couldn't load job (${response.status})`);
   }
 
   const body = (await response.json()) as { job: JobDetailRecord };
@@ -193,7 +308,7 @@ export function assertProviderJobBelongsToProject(encodedJobId: string, projectI
     : parsedJob.externalProjectId === projectId;
 
   if (!projectMatches) {
-    throw new Error("Task does not belong to this project");
+    throw new Error("Job does not belong to this project");
   }
 }
 
@@ -222,34 +337,34 @@ export function mapSyncedProviderSourceFiles(input: {
 }
 
 export async function loadJobContentEditorSelectableTargetLocales(input: {
+  goSvcClient: GoSvcClient;
   organizationSlug: string;
   projectId: string;
   jobId: string;
 }) {
   const parsedJobId = parseProviderJobId(input.jobId);
   if (parsedJobId) {
-    const response = await apiClient.api.orgs[":organizationSlug"]["tms-provider"].jobs[
-      ":encodedJobId"
-    ].$get({
-      param: {
-        organizationSlug: input.organizationSlug,
-        encodedJobId: input.jobId,
-      },
-    });
-
-    if (!response.ok) {
-      return [];
+    let job: { externalTargetLocales?: string[] };
+    try {
+      ({ job } = await input.goSvcClient.tms.getJob<typeof job>(
+        input.organizationSlug,
+        input.jobId,
+      ));
+    } catch (error) {
+      if (error instanceof GoSvcClientError) {
+        return [];
+      }
+      throw error;
     }
 
-    const body = (await response.json()) as { job: { externalTargetLocales?: string[] } };
     return resolveJobContentEditorSelectableTargetLocales({
-      externalTargetLocales: body.job.externalTargetLocales ?? null,
+      externalTargetLocales: job.externalTargetLocales ?? null,
       reviewTargetLocale: null,
       inputPayload: null,
     });
   }
 
-  const job = await fetchJobDetail(input.organizationSlug, input.jobId);
+  const job = await fetchJobDetail(input.goSvcClient, input.organizationSlug, input.jobId);
   if (job.projectId !== input.projectId) {
     return [];
   }
@@ -258,6 +373,7 @@ export async function loadJobContentEditorSelectableTargetLocales(input: {
 }
 
 export async function loadJobContentEditorProviderJobFiles(input: {
+  goSvcClient: GoSvcClient;
   organizationSlug: string;
   projectId: string;
   jobId: string;
@@ -268,14 +384,16 @@ export async function loadJobContentEditorProviderJobFiles(input: {
   if (parsedJobId) {
     assertProviderJobBelongsToProject(input.jobId, input.projectId);
     return fetchTmsProviderLiveJobFiles({
+      goSvcClient: input.goSvcClient,
       organizationSlug: input.organizationSlug,
       encodedJobId: input.jobId,
     });
   }
 
-  const job = input.job ?? (await fetchJobDetail(input.organizationSlug, input.jobId));
+  const job =
+    input.job ?? (await fetchJobDetail(input.goSvcClient, input.organizationSlug, input.jobId));
   if (job.projectId !== input.projectId) {
-    throw new Error("Task does not belong to this project");
+    throw new Error("Job does not belong to this project");
   }
 
   const encodedJobId = resolveEncodedProviderJobId({
@@ -289,6 +407,7 @@ export async function loadJobContentEditorProviderJobFiles(input: {
   if (encodedJobId) {
     assertProviderJobBelongsToProject(encodedJobId, input.projectId);
     return fetchTmsProviderLiveJobFiles({
+      goSvcClient: input.goSvcClient,
       organizationSlug: input.organizationSlug,
       encodedJobId,
     });
@@ -302,6 +421,7 @@ export async function loadJobContentEditorProviderJobFiles(input: {
 }
 
 export async function loadJobContentEditorJobSourceFiles(input: {
+  goSvcClient: GoSvcClient;
   organizationSlug: string;
   projectId: string;
   jobId: string;
@@ -311,9 +431,9 @@ export async function loadJobContentEditorJobSourceFiles(input: {
     return loadJobContentEditorProviderJobFiles(input);
   }
 
-  const job = await fetchJobDetail(input.organizationSlug, input.jobId);
+  const job = await fetchJobDetail(input.goSvcClient, input.organizationSlug, input.jobId);
   if (job.projectId !== input.projectId) {
-    throw new Error("Task does not belong to this project");
+    throw new Error("Job does not belong to this project");
   }
 
   const providerFiles = await loadJobContentEditorProviderJobFiles({ ...input, job });

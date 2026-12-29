@@ -1,0 +1,394 @@
+---
+title: "Phrase Strings CLI workflows with Hyperlocalise"
+sidebarTitle: "Phrase Strings"
+description: "Reuse .phrase.yml to push sources and pull Phrase Strings translations with Hyperlocalise, and compare it with the Phrase CLI."
+---
+
+Use `hyperlocalise phrase` to push source files, wait for uploads, and pull
+translations from Phrase Strings using supported `.phrase.yml` settings. Phrase
+Strings workflows share one executable with local AI translation, checks, and
+other TMS commands in the [all-in-one localization CLI](/cli).
+
+This command family targets Phrase Strings. It does not establish compatibility
+with Phrase TMS projects or every product in the Phrase suite.
+
+## Start with a Phrase Strings push and pull
+
+[Install Hyperlocalise](/cli/getting-started/install), set `PHRASE_ACCESS_TOKEN`
+in your shell or CI secret manager, and prepare `.phrase.yml` with source and
+target mappings. Replace a literal `access_token` secret in the config with
+`$PHRASE_ACCESS_TOKEN`. Use a project where your token can upload and download files.
+
+```bash
+hyperlocalise phrase config validate --config .phrase.yml
+hyperlocalise phrase push --config .phrase.yml --wait
+# Translate the target locales in Phrase Strings before pulling.
+hyperlocalise phrase pull --config .phrase.yml
+```
+
+Push waits for the upload to finish processing, not for translations to be
+completed. Pull writes the configured target files. Review the output before
+committing. Follow [reuse an existing .phrase.yml](/cli/guides/phrase-existing-config)
+for a complete configuration and compatibility checks.
+
+## Hyperlocalise vs the official Phrase Strings CLI
+
+Hyperlocalise is a Phrase Strings CLI alternative for supported file workflows.
+Both use `push` and `pull` with `.phrase.yml`; Hyperlocalise adds other TMS commands
+and local translation under one executable. Supported configuration is a subset,
+so validate behavior as well as syntax when migrating.
+
+| Task | Official Phrase Strings CLI | Hyperlocalise |
+| --- | --- | --- |
+| Push configured files | `phrase push` | `hyperlocalise phrase push` |
+| Wait for processing | `phrase push --wait` | `hyperlocalise phrase push --wait` |
+| Pull configured files | `phrase pull` | `hyperlocalise phrase pull` |
+| List project locales | `phrase locales list` | `hyperlocalise phrase locales list` |
+| Full API commands and automatic cleanup | Consult the official command/config reference | See the gap inventory below; automatic push cleanup is unsupported |
+
+See [official Phrase Strings CLI documentation](https://support.phrase.com/hc/en-us/articles/5808300599068-Using-the-CLI-Strings)
+for operations outside this command family.
+
+
+## Command reference
+
+```bash
+hyperlocalise phrase init [--project-id <id>] [--format <format>] [--file <path>] [--host <url>] [--source-locale <id>] [--token-env <name>] [--force]
+hyperlocalise phrase config validate [--config <path>]
+hyperlocalise phrase push [--config <path>] [--project-id <id>] [--source-locale <id>] [--file <path>] [--format <format>] [--wait] [--wait-timeout <duration>] [--dry-run]
+hyperlocalise phrase pull [--config <path>] [--project-id <id>] [--target-locale <id>] [--format <format>] [--output <path>] [--dry-run]
+hyperlocalise phrase projects list [--output text|json] [--token-env <name>] [--api-base-url <url>]
+hyperlocalise phrase status [--config <path>] [--project-id <id>] [--branch <name>] [--target-locale <locale>] [--fail-if-incomplete] [--output text|json]
+hyperlocalise phrase branches list [--config <path>] [--project-id <id>] [--output text|json]
+hyperlocalise phrase branches create --name <name> [--base <branch>] [--config <path>] [--project-id <id>]
+hyperlocalise phrase branches delete --name <name> [--config <path>] [--project-id <id>] [--dry-run]
+hyperlocalise phrase keys list [--config <path>] [--project-id <id>] [--branch <name>] [--query <query>] [--output text|json]
+hyperlocalise phrase locales list [--config <path>] [--project-id <id>] [--branch <name>] [--output text|json]
+hyperlocalise phrase uploads cleanup --id <upload_id> [--config <path>] [--project-id <id>] [--dry-run]
+hyperlocalise phrase upload sources [--config <path>] [--project-id <id>] [--source-locale <id>] [--file <path>] [--format <format>] [--branch <name>] [--tag <tag>] [--token-env <name>] [--api-base-url <url>] [--update-translations] [--skip-upload-tags] [--wait] [--wait-timeout <duration>] [--dry-run]
+hyperlocalise phrase upload translations --target-locale <locale> --file <path> --format <format> [--config <path>] [--project-id <id>] [--branch <name>] [--tag <tag>] [--token-env <name>] [--api-base-url <url>] [--update-translations] [--skip-upload-tags] [--wait] [--wait-timeout <duration>] [--dry-run]
+hyperlocalise phrase download sources --project-id <id> --source-locale <locale> --format <format> [--output <path>] [--branch <name>] [--tag <tag>] [--token-env <name>] [--api-base-url <url>] [--force] [--dry-run]
+hyperlocalise phrase download translations [--config <path>] [--project-id <id>] [--target-locale <locale>] [--format <format>] [--output <path>] [--branch <name>] [--tag <tag>] [--token-env <name>] [--api-base-url <url>] [--force] [--dry-run]
+hyperlocalise phrase jobs list [--state draft|in_progress|completed] [--output text|json] [--config <path>] [--project-id <id>] [--branch <name>] [--token-env <name>] [--api-base-url <url>]
+hyperlocalise phrase jobs create --name <name> [--source-locale-id <id>] [--target-locale-id <id>] [--key-id <id>] [--tag <tag>] [--briefing <text>] [--due-date <time>] [--ticket-url <url>] [--autotranslate] [--config <path>] [--project-id <id>] [--branch <name>] [--token-env <name>] [--api-base-url <url>]
+hyperlocalise phrase jobs start --job-id <id> [--config <path>] [--project-id <id>] [--branch <name>] [--token-env <name>] [--api-base-url <url>]
+hyperlocalise phrase jobs complete --job-id <id> [--config <path>] [--project-id <id>] [--branch <name>] [--token-env <name>] [--api-base-url <url>]
+hyperlocalise phrase jobs delete --job-id <id> [--dry-run] [--config <path>] [--project-id <id>] [--branch <name>] [--token-env <name>] [--api-base-url <url>]
+hyperlocalise phrase screenshots list [--output text|json] [--config <path>] [--project-id <id>] [--branch <name>] [--token-env <name>] [--api-base-url <url>]
+hyperlocalise phrase screenshots upload --file <path> [--name <name>] [--description <text>] [--config <path>] [--project-id <id>] [--branch <name>] [--token-env <name>] [--api-base-url <url>]
+hyperlocalise phrase screenshots delete --screenshot-id <id> [--dry-run] [--config <path>] [--project-id <id>] [--branch <name>] [--token-env <name>] [--api-base-url <url>]
+hyperlocalise phrase comments list --key-id <id> [--output text|json] [--config <path>] [--project-id <id>] [--branch <name>] [--token-env <name>] [--api-base-url <url>]
+hyperlocalise phrase comments create --key-id <id> --text <text> [--locale-id <id>] [--config <path>] [--project-id <id>] [--branch <name>] [--token-env <name>] [--api-base-url <url>]
+hyperlocalise phrase comments delete --key-id <id> --comment-id <id> [--dry-run] [--config <path>] [--project-id <id>] [--branch <name>] [--token-env <name>] [--api-base-url <url>]
+hyperlocalise phrase pre-translate --id <id> [--type locale|job|translation_key|upload] [--wait] [--wait-timeout <duration>] [--poll-interval <duration>] [--config <path>] [--project-id <id>] [--token-env <name>] [--api-base-url <url>]
+hyperlocalise phrase glossary list --account-id <id> [--output text|json] [--token-env <name>] [--api-base-url <url>]
+hyperlocalise phrase glossary create --account-id <id> --name <name> [--project-id <id>] [--token-env <name>] [--api-base-url <url>]
+hyperlocalise phrase glossary upload --account-id <id> --glossary-id <id> --input <file.csv> [--token-env <name>] [--api-base-url <url>] [--dry-run]
+hyperlocalise phrase glossary download --account-id <id> --glossary-id <id> [--language <locale>] [--output <path>] [--token-env <name>] [--api-base-url <url>] [--force] [--dry-run]
+hyperlocalise phrase tm list [--name <name>] [--output text|json] [--token-env <name>] [--api-base-url <url>]
+hyperlocalise phrase tm create --name <name> --source-language <code> --target-language <code> [--note <text>] [--token-env <name>] [--api-base-url <url>]
+hyperlocalise phrase tm upload --tm-id <id> --input <file.tmx> [--wait] [--wait-timeout <duration>] [--token-env <name>] [--api-base-url <url>]
+hyperlocalise phrase tm download --tm-id <id> --source-language <code> --target-language <code> [--format csv|tmx] [--output <path>] [--token-env <name>] [--api-base-url <url>] [--force] [--dry-run]
+```
+
+`tm` also accepts the alias `translation-memory`.
+
+## What this command family does
+
+These commands operate on Phrase Strings file mode with `.phrase.yml` (or explicit flags).
+
+They are separate from Hyperlocalise native `i18n.yml` and `sync push` / `sync pull` workflows. Use shared TMS sync when you want Hyperlocalise-managed entry sync through the [Phrase adapter](/cli/storage/phrase). Use this surface when you want a closer replacement for Phrase Strings CLI file workflows.
+
+Use them for:
+
+- scaffold a non-interactive `.phrase.yml` with `phrase init`
+- source-file upload from `phrase.push.sources` (`push` is an alias of `upload sources`)
+- translation download into `phrase.pull.targets` (`pull` is an alias of `download translations`)
+- project and locale listing (`projects list`, `locales list`)
+- translation progress, with a CI gate (`status`)
+- branch list, create, and delete (`branches`)
+- key listing with Phrase search syntax (`keys list`)
+- jobs, screenshots, and key comments (`jobs`, `screenshots`, `comments`)
+- machine translation of a locale, job, key, or upload (`pre-translate`)
+- import of a translated file for one locale (`upload translations`)
+- source download with explicit flags (no config-file mode)
+- glossary list, create, CSV upload, and CSV download
+- translation-memory list, create, TMX upload, and CSV/TMX download
+- config validation against `.phrase.yml`
+
+`phrase init` refuses to overwrite an existing `.phrase.yml` unless you pass `--force`. When `--project-id` is set and `PHRASE_ACCESS_TOKEN` or `PHRASE_API_TOKEN` is available, init calls Phrase to set `phrase.push.sources[].params.locale_id` to the project default locale; otherwise it falls back to `en`. Pass `--source-locale` to override. Do not commit a generated config that contains secrets.
+
+## Config lookup
+
+If `--config` is omitted, Hyperlocalise checks `PHRASEAPP_CONFIG`, then `.phrase.yml` in the current directory, then `$HOME/.phrase.yml`.
+
+In config mode, Hyperlocalise resolves the token in this order:
+
+1. `phrase.access_token` as a literal value, or as `$VAR` / `${VAR}` from that named environment variable
+2. `PHRASE_ACCESS_TOKEN`, then `PHRASE_API_TOKEN`, only when `phrase.access_token` is omitted or empty
+
+If `phrase.access_token` is an environment reference (`$VAR` / `${VAR}`), Hyperlocalise uses that variable only. An unset or empty reference does **not** fall through to `PHRASE_ACCESS_TOKEN` or `PHRASE_API_TOKEN`. Set the referenced variable, or omit `access_token` so the default env vars apply.
+
+Manual flag commands (and config mode when you pass `--token-env`) read `--token-env` (default `PHRASE_API_TOKEN`). If you set a custom `--token-env` and it is empty, Hyperlocalise then tries `PHRASE_API_TOKEN`. `--api-base-url` overrides `phrase.host`.
+
+`upload sources` and `download translations` use config mode when you pass `--config`, or when a config file resolves and you do not set `--project-id`, `--format`, or (for upload) `--file` / (for download) `--output`. `status`, `branches`, `keys list`, `jobs`, `screenshots`, `comments`, `pre-translate`, and `upload translations` read the project ID, token, and host from the config unless you set `--project-id` without `--config`. `projects list`, `download sources`, and the `glossary` and `tm` commands are flag-only.
+
+## Command notes
+
+`status` prints keys, untranslated keys, and unverified translations for each locale. `--target-locale` accepts a locale ID, name, or code. `--fail-if-incomplete` exits non-zero unless every listed locale has no untranslated keys and no unverified translations. Phrase returns these numbers one locale at a time, so the command sends one request for each locale.
+
+`branches delete` needs the exact branch name. Phrase refuses to delete a branch that has open jobs. `--dry-run` finds the branch and does not delete it.
+
+`keys list --query` uses Phrase search syntax, such as `name:home.*` or `tags:web`.
+
+`jobs create` makes a draft. `jobs start` hands it to the translators, and `jobs complete` closes it. Add keys with `--key-id` or `--tag`.
+
+`pre-translate` starts pre-translation in Phrase and returns. Pass `--wait` to wait for the result. It runs with the pre-translation settings of the Phrase project.
+
+`comments` work on one key at a time, because Phrase has no list of all comments in a project. `jobs delete`, `screenshots delete`, and `comments delete` accept `--dry-run`, which checks that the item exists and does not delete it.
+
+`upload translations` takes the locale from `--target-locale`, not from the filename. It adds translations that are missing. Pass `--update-translations` to also replace translations that exist.
+
+`glossary upload` reads the CSV that `glossary download` writes. Only `source_term` is required. It adds terms and translations that the glossary does not have, and it never changes existing ones, so you can run it again after an error. `--dry-run` counts the additions and does not send them.
+
+The `tm` commands use the Phrase TMS API. `tm upload` returns when Phrase accepts the file; pass `--wait` to wait for the import to finish.
+
+## Supported config fields
+
+These drive Hyperlocalise Phrase file mode under the `phrase:` key:
+
+- `access_token`
+- `project_id`
+- `file_format`
+- `host`
+- `locale_mapping`
+- `push.sources[].file`
+- `push.sources[].project_id`
+- `push.sources[].params.locale_id`
+- `push.sources[].params.file_format`
+- `push.sources[].params.branch`
+- `push.sources[].params.tags`
+- `push.sources[].params.update_translations`
+- `push.sources[].params.update_translation_keys`
+- `push.sources[].params.update_descriptions`
+- `push.sources[].params.skip_upload_tags`
+- `push.sources[].params.skip_unverification`
+- `push.sources[].params.file_encoding`
+- `push.sources[].params.locale_mapping`
+- `push.sources[].params.format_options`
+- `push.sources[].params.autotranslate`
+- `push.sources[].params.mark_reviewed`
+- `pull.targets[].file`
+- `pull.targets[].project_id`
+- `pull.targets[].params.locale_id`
+- `pull.targets[].params.file_format`
+- `pull.targets[].params.branch`
+- `pull.targets[].params.tags`
+- `pull.targets[].params.include_empty_translations`
+- `pull.targets[].params.exclude_empty_zero_forms`
+- `pull.targets[].params.include_translated_keys`
+- `pull.targets[].params.keep_notranslate_tags`
+- `pull.targets[].params.encoding`
+- `pull.targets[].params.include_unverified_translations`
+- `pull.targets[].params.use_last_reviewed_version`
+- `pull.targets[].params.fallback_locale_id`
+- `pull.targets[].params.format_options`
+- `pull.targets[].params.source_locale_id`
+- `pull.targets[].params.translation_key_prefix`
+- `pull.targets[].params.filter_by_prefix`
+- `pull.targets[].params.use_locale_fallback`
+- `pull.targets[].params.skip_unverified_translations`
+
+Path placeholders in `file` values: `<locale_name>`, `<locale_code>`, `<tag>`, `<tags>`.
+
+Unlike Crowdin file mode, unknown top-level YAML keys under `.phrase.yml` are silently dropped. Only fields listed above are applied.
+
+These `push.sources[].params` and `pull.targets[].params` values apply in **config mode** only. Manual flag mode exposes a smaller set (`--update-translations`, `--skip-upload-tags`, `--branch`, `--tag`).
+
+`--dry-run` with locale placeholders in config may require `--source-locale` or `--target-locale` because dry-run cannot call Phrase to enumerate locales.
+
+## Strings CLI gap inventory
+
+| Official Strings CLI | Hyperlocalise today |
+| --- | --- |
+| `phrase init` | Supported (non-interactive scaffold; no wizard; resolves default `locale_id` when token is set) |
+| `phrase push` | Supported (`upload sources` alias, same config resolution) |
+| `phrase push --wait` | Supported (also `upload sources --wait`; polls until `success` or `error`/`failed`; unknown states fail closed; `--wait-timeout` default 10m; still prints `upload_id` if wait fails) |
+| `phrase pull` | Supported (`download translations` alias, same config resolution) |
+| `phrase locales list` | Supported (`--output text\|json`) |
+| `phrase uploads cleanup --id` | Supported (deletes **keys** unmentioned in that upload, not translations only; `--dry-run` lists and does not delete; refuses non-`success` uploads) |
+| `delete_unmentioned_keys` in `.phrase.yml` / `push --cleanup` | Unsupported (do not auto-run cleanup from `push`) |
+| Push param `translation_key_prefix` | Unsupported (parsed on pull only) |
+| `phrase projects list` | `projects list` |
+| `phrase branches list` / `create` / `delete` | `branches list` / `create` / `delete` (no merge or compare) |
+| `phrase keys list` | `keys list` |
+| Locale statistics | `status` |
+| Glossary and TM create, list, and upload | `glossary` and `tm` commands (glossary upload is CSV and adds only; TM upload is TMX) |
+| Jobs, screenshots, key comments, and pre-translations | `jobs`, `screenshots`, `comments`, and `pre-translate` (no edits, reviews, or per-locale job steps) |
+| Rest of the API CLI (`keys create`, `translations`, `locales create`) | Out of scope |
+
+## Examples
+
+```bash
+hyperlocalise phrase init --project-id abc123 --format json --file ./locales/en.json
+hyperlocalise phrase config validate
+hyperlocalise phrase push --dry-run
+hyperlocalise phrase push --wait
+hyperlocalise phrase locales list --output json
+hyperlocalise phrase pull
+hyperlocalise phrase uploads cleanup --id <upload_id> --dry-run
+```
+
+Upload one source file with flags:
+
+```bash
+hyperlocalise phrase upload sources \
+  --project-id project-uuid \
+  --source-locale en-US \
+  --file ./locales/en.json \
+  --format json \
+  --tag app \
+  --update-translations
+```
+
+Upload an existing French translation, then check that French is complete:
+
+```bash
+hyperlocalise phrase upload translations \
+  --project-id project-uuid \
+  --target-locale fr-FR \
+  --file ./locales/fr.json \
+  --format json \
+  --wait
+hyperlocalise phrase status --project-id project-uuid --target-locale fr-FR --fail-if-incomplete
+```
+
+Download a source locale to a file:
+
+```bash
+hyperlocalise phrase download sources \
+  --project-id project-uuid \
+  --source-locale en-US \
+  --format json \
+  --output ./locales/en.json \
+  --force
+```
+
+`download sources` does not read `.phrase.yml`. Credentials come from `--token-env` (default `PHRASE_API_TOKEN`) or `PHRASE_API_TOKEN`.
+
+Download one locale with flags. Use `%locale%` in `--output` when you pass more than one `--target-locale`:
+
+```bash
+hyperlocalise phrase download translations \
+  --project-id project-uuid \
+  --target-locale fr-FR \
+  --format json \
+  --output ./locales/%locale%.json \
+  --force
+```
+
+Or configure the same workflow in `.phrase.yml`:
+
+```yaml
+phrase:
+  access_token: $PHRASE_ACCESS_TOKEN
+  project_id: project-uuid
+  file_format: json
+  host: https://api.phrase.com/v2
+  locale_mapping:
+    fr-FR: fr
+  push:
+    sources:
+      - file: ./locales/en.json
+        params:
+          locale_id: en-US
+          tags: app,source
+          update_translations: true
+  pull:
+    targets:
+      - file: ./locales/<locale_name>.json
+        params:
+          locale_id: fr-FR
+          include_unverified_translations: false
+```
+
+Download a glossary:
+
+```bash
+hyperlocalise phrase glossary download \
+  --account-id account-uuid \
+  --glossary-id glossary-uuid \
+  --output ./glossary.csv \
+  --force
+```
+
+Download translation memory as TMX:
+
+```bash
+hyperlocalise phrase tm download \
+  --tm-id tm-uuid \
+  --source-language en \
+  --target-language fr \
+  --format tmx \
+  --output ./memory.tmx \
+  --force
+```
+
+## Live smoke (throwaway Phrase project)
+
+Use a **dedicated throwaway Strings project**, not production. Cleanup deletes **keys**, not only translations.
+
+1. In Phrase, create a Strings project with source locale `en` and at least one target (for example `fr`).
+2. Create an access token (read/write). Do not commit it. In PowerShell:
+
+```powershell
+$env:PHRASE_ACCESS_TOKEN = "<token>"
+```
+
+On bash: `export PHRASE_ACCESS_TOKEN=<token>`.
+
+3. In an empty temp directory (set the token first so `init` can resolve the project default locale):
+
+```bash
+go run ./apps/cli phrase init --project-id <project_id> --format json --file ./locales/en.json
+mkdir -p locales
+cat > locales/en.json <<'EOF'
+{
+  "hello": { "message": "Hello" },
+  "unused": { "message": "drop me" }
+}
+EOF
+go run ./apps/cli phrase config validate
+go run ./apps/cli phrase locales list
+go run ./apps/cli phrase push --dry-run
+go run ./apps/cli phrase push --wait
+```
+
+If no token is set at init time, `locale_id` defaults to `en`; edit `.phrase.yml` or rerun `init --force` after exporting `PHRASE_ACCESS_TOKEN`. Use Phrase JSON (`{"key":{"message":"..."}}`) when the project expects structured JSON, not flat `{"key":"value"}`.
+
+Confirm the last command prints `upload_id=...` and `state=success` (not `processing`). Copy the upload id.
+
+4. Pull:
+
+```bash
+go run ./apps/cli phrase pull --force
+```
+
+Confirm a target file appears under `locales/` (or the path in `.phrase.yml`).
+
+5. Cleanup dry-run, then skip or run for real only if this project is disposable:
+
+```bash
+go run ./apps/cli phrase uploads cleanup --id <upload_id> --dry-run
+# deletes keys not present in that upload — do not run on a shared project
+# go run ./apps/cli phrase uploads cleanup --id <upload_id>
+```
+
+Do not commit `.phrase.yml`. Official `phrase` CLI is optional for comparison (`phrase push --wait`); Hyperlocalise’s commands are `go run ./apps/cli phrase ...`.
+
+## Related workflows
+
+- [One CLI for your TMS workflows](/cli/storage/overview)
+- [Local AI translation](/cli/workflows/local-generation)
+- [Localization file formats](/cli/reference/formats/overview)
+- [Hyperlocalise Platform integration with Phrase Strings](https://www.hyperlocalise.com/en/integrations/phrase)

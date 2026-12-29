@@ -14,13 +14,13 @@
  */
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useIntl } from "react-intl";
-import { toast } from "sonner";
 
-import { apiClient } from "@/lib/api-client-instance";
-import { readApiResponseError } from "@/lib/api-error";
+import { useFailureNotice } from "@/components/ui/failure-notice";
+import { goSvcErrorMessage } from "@/lib/go-svc/go-svc-error";
+import { useGoSvcClient } from "@/lib/go-svc/use-go-svc-client";
 
-import { issueWatchControlMessages as messages } from "./issue-watch-control.messages";
-import { type IssueDetailIssue } from "./issue-detail-utils";
+import { issueWatchControlMessages as messages } from "@/packages/queries/answering-queries/issue-watch-control.messages";
+import type { IssueDetailIssue } from "@/packages/queries/answering-queries/issue-detail";
 import { issueDetailQueryKey } from "./use-issue-detail-query";
 import { issueSubscribersQueryKey } from "./use-issue-subscribers-query";
 
@@ -34,12 +34,11 @@ export function useIssueSubscriptionMutations({
   issueId: string;
 }) {
   const intl = useIntl();
+  const failure = useFailureNotice();
   const queryClient = useQueryClient();
+  const { client: goSvcClient } = useGoSvcClient();
   const detailKey = issueDetailQueryKey(organizationSlug, projectId, issueId);
   const subscribersKey = issueSubscribersQueryKey(organizationSlug, projectId, issueId);
-  const subscription =
-    apiClient.api.orgs[":organizationSlug"].projects[":projectId"]["issue-sheet"][":issueId"]
-      .subscription;
 
   const setWatching = (isWatching: boolean) => {
     queryClient.setQueryData<IssueDetailIssue>(detailKey, (current) =>
@@ -49,19 +48,19 @@ export function useIssueSubscriptionMutations({
 
   const watch = useMutation({
     mutationFn: async () => {
-      const response = await subscription.$post({
-        param: { organizationSlug, projectId, issueId },
-      } as never);
-      if (response.status !== 201) {
-        throw await readApiResponseError(response, "Failed to watch issue");
+      try {
+        await goSvcClient.issueSheet.watch(organizationSlug, projectId, issueId);
+      } catch (error) {
+        throw new Error(goSvcErrorMessage(error, "Couldn't watch the issue"), { cause: error });
       }
     },
     onMutate: () => {
+      failure.clear();
       setWatching(true);
     },
     onError: () => {
       setWatching(false);
-      toast.error(intl.formatMessage(messages.watchError));
+      failure.show(intl.formatMessage(messages.watchError));
     },
     onSettled: () => {
       void queryClient.invalidateQueries({ queryKey: detailKey });
@@ -71,19 +70,19 @@ export function useIssueSubscriptionMutations({
 
   const unwatch = useMutation({
     mutationFn: async () => {
-      const response = await subscription.$delete({
-        param: { organizationSlug, projectId, issueId },
-      } as never);
-      if (response.status !== 204) {
-        throw await readApiResponseError(response, "Failed to unwatch issue");
+      try {
+        await goSvcClient.issueSheet.unwatch(organizationSlug, projectId, issueId);
+      } catch (error) {
+        throw new Error(goSvcErrorMessage(error, "Couldn't unwatch the issue"), { cause: error });
       }
     },
     onMutate: () => {
+      failure.clear();
       setWatching(false);
     },
     onError: () => {
       setWatching(true);
-      toast.error(intl.formatMessage(messages.watchError));
+      failure.show(intl.formatMessage(messages.watchError));
     },
     onSettled: () => {
       void queryClient.invalidateQueries({ queryKey: detailKey });
@@ -95,5 +94,6 @@ export function useIssueSubscriptionMutations({
     watch,
     unwatch,
     isPending: watch.isPending || unwatch.isPending,
+    failureNotice: failure.notice,
   };
 }

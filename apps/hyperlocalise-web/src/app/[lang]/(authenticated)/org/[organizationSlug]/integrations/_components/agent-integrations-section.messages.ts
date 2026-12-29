@@ -56,17 +56,6 @@ export const agentIntegrationsSectionMessages = defineMessages({
     id: "rponYzKMZ3",
     description: "Linear integration description on the integrations page",
   },
-  jiraName: {
-    defaultMessage: "Jira",
-    id: "i8B+GP5gs5",
-    description: "Jira integration name on the integrations page",
-  },
-  jiraDescription: {
-    defaultMessage:
-      "Create Jira issues from translation blockers and keep localization work in sync.",
-    id: "jEkf8VDO5/",
-    description: "Jira integration description on the integrations page",
-  },
   customerEngagementCategory: {
     defaultMessage: "Customer engagement",
     id: "XAv/tvkT+9",
@@ -78,8 +67,9 @@ export const agentIntegrationsSectionMessages = defineMessages({
     description: "Braze integration name on the integrations page",
   },
   brazeDescription: {
-    defaultMessage: "Localize campaigns, in-app messages, and customer journeys in Braze.",
-    id: "eENPAn2kRY",
+    defaultMessage:
+      "Localize Braze email templates and Content Blocks. Campaigns and Canvas are upcoming.",
+    id: "Yb4Y1JetMA",
     description: "Braze integration description on the integrations page",
   },
   iterableName: {
@@ -108,8 +98,9 @@ export const agentIntegrationsSectionMessages = defineMessages({
     description: "HubSpot integration name on the integrations page",
   },
   hubspotDescription: {
-    defaultMessage: "Localize marketing emails, landing pages, and CRM messages in HubSpot.",
-    id: "NCfwtZnJJa",
+    defaultMessage:
+      "Localize emails, forms, blog posts, landing pages, and website pages in HubSpot.",
+    id: "bfBd1OoAHf",
     description: "HubSpot integration description on the integrations page",
   },
   mailchimpName: {
@@ -151,5 +142,40 @@ export const agentIntegrationsSectionMessages = defineMessages({
     defaultMessage: "Send localized transactional email through Resend.",
     id: "HYHV9OorEn",
     description: "Resend integration description on the integrations page",
+  },
+  guidelinesCategory: {
+    defaultMessage: "Guidelines",
+    id: "kg1/W3O+Sr",
+    description: "Integrations page section heading for guideline source connectors",
+  },
+  googleDriveName: {
+    defaultMessage: "Google Drive",
+    id: "EQ48eGG7/X",
+    description: "Google Drive integration name on the integrations page",
+  },
+  googleDriveDescription: {
+    defaultMessage: "Import brand guidelines and style docs from Google Drive.",
+    id: "EgJBlBjf3r",
+    description: "Google Drive integration description on the integrations page",
+  },
+  sharepointName: {
+    defaultMessage: "SharePoint",
+    id: "LxzxKCrG8Q",
+    description: "SharePoint integration name on the integrations page",
+  },
+  sharepointDescription: {
+    defaultMessage: "Import localization guidance from SharePoint.",
+    id: "YgXBEI+WDA",
+    description: "SharePoint integration description on the integrations page",
+  },
+  notionName: {
+    defaultMessage: "Notion",
+    id: "geRgaRor6g",
+    description: "Notion integration name on the integrations page",
+  },
+  notionDescription: {
+    defaultMessage: "Import style guides and market notes from Notion.",
+    id: "m9ESiA+Ppw",
+    description: "Notion integration description on the integrations page",
   },
 });

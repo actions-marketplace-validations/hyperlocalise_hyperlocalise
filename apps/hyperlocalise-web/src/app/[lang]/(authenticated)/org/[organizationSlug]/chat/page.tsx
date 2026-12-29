@@ -11,12 +11,17 @@
  * Version 2.0 or later.
  */
 import { redirect } from "next/navigation";
+import { generateAuthenticatedPageMetadata } from "@/lib/seo/authenticated-page-metadata";
 
-export default async function ChatPage({
-  params,
-}: {
-  params: Promise<{ organizationSlug: string }>;
-}) {
+export async function generateMetadata({ params }: { params: Promise<{ lang: string }> }) {
+  return generateAuthenticatedPageMetadata(params, "inboxNew");
+}
+
+export default function ChatPage({ params }: { params: Promise<{ organizationSlug: string }> }) {
+  return <ChatPageLoader params={params} />;
+}
+
+async function ChatPageLoader({ params }: { params: Promise<{ organizationSlug: string }> }) {
   const { organizationSlug } = await params;
-  redirect(`/org/${organizationSlug}/inbox/new`);
+  return redirect(`/org/${organizationSlug}/inbox/new`);
 }

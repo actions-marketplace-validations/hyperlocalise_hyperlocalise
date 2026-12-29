@@ -12,19 +12,24 @@
  */
 import { MarketingFooter } from "@/components/marketing/marketing-footer";
 import { footerColumns } from "@/components/marketing/marketing-page-content";
+import type { LocalisationAuditRelatedScore } from "@/lib/localisation-audit/related-scores";
 import type { LocalisationAuditStanding } from "@/lib/localisation-audit/store";
 import type {
+  LocalisationAuditProgressSnapshot,
   LocalisationAuditProgressStage,
   LocalisationAuditReport,
   LocalisationAuditTeaser,
 } from "@/lib/localisation-audit/types";
+import { Box } from "@/components/ui/layout/box";
 
 import { LocalisationAuditResult } from "./localisation-audit-result";
+import { LocalisationAuditResultErrorBoundary } from "./localisation-audit-result-error-boundary";
 
 type LocalisationAuditResultPageProps = {
   locale: string;
   domainSlug: string;
   standing: LocalisationAuditStanding | null;
+  relatedScores?: LocalisationAuditRelatedScore[];
   audit: {
     id: string;
     domainKey: string;
@@ -33,6 +38,7 @@ type LocalisationAuditResultPageProps = {
     status: string;
     attemptNumber?: number;
     progressStage?: LocalisationAuditProgressStage | null;
+    progressSnapshot?: LocalisationAuditProgressSnapshot | null;
     score: number | null;
     teaser: LocalisationAuditTeaser | null;
     report: LocalisationAuditReport | null;
@@ -50,19 +56,26 @@ export function LocalisationAuditResultPage({
   locale,
   domainSlug,
   standing,
+  relatedScores = [],
   audit,
 }: LocalisationAuditResultPageProps) {
   return (
-    <div className="min-h-screen bg-background text-foreground">
-      <div className="mx-auto max-w-7xl">
-        <LocalisationAuditResult
-          locale={locale}
-          domainSlug={domainSlug}
-          initialAudit={audit}
-          standing={standing}
-        />
+    <Box minHeight="screen" background="canvas" textColor="foreground">
+      <Box centered maxWidth="page">
+        <LocalisationAuditResultErrorBoundary
+          scope="report"
+          resetKeys={[domainSlug, audit.id, audit.status]}
+        >
+          <LocalisationAuditResult
+            locale={locale}
+            domainSlug={domainSlug}
+            initialAudit={audit}
+            standing={standing}
+            relatedScores={relatedScores}
+          />
+        </LocalisationAuditResultErrorBoundary>
         <MarketingFooter columns={footerColumns} />
-      </div>
-    </div>
+      </Box>
+    </Box>
   );
 }

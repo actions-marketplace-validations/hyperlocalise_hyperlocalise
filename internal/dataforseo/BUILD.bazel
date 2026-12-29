@@ -1,0 +1,32 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "dataforseo",
+    srcs = [
+        "ai.go",
+        "client.go",
+        "config.go",
+        "doc.go",
+        "envelope.go",
+        "errors.go",
+        "keyword_parse.go",
+        "labs.go",
+        "serp.go",
+        "serp_parse.go",
+        "types.go",
+    ],
+    importpath = "github.com/hyperlocalise/hyperlocalise/internal/dataforseo",
+    visibility = ["//:__subpackages__"],
+)
+
+go_test(
+    name = "dataforseo_test",
+    srcs = [
+        "client_test.go",
+        "endpoints_test.go",
+        "keyword_parse_test.go",
+        "serp_parse_test.go",
+    ],
+    embed = [":dataforseo"],
+    deps = ["@com_github_stretchr_testify//require"],
+)

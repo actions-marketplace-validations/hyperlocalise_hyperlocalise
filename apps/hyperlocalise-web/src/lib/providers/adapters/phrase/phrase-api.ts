@@ -65,11 +65,22 @@ export interface PhraseProject {
   updatedAt: string | null;
 }
 
+export interface PhraseLocaleStatistics {
+  keysTotalCount: number;
+  keysUntranslatedCount: number;
+  wordsTotalCount: number;
+  translationsCompletedCount: number;
+  translationsUnverifiedCount: number;
+  unverifiedWordsCount: number;
+  missingWordsCount: number;
+}
+
 export interface PhraseLocale {
   id: string;
   name: string;
   code: string | null;
   default: boolean;
+  statistics?: PhraseLocaleStatistics | null;
 }
 
 export interface PhraseBranch {
@@ -325,6 +336,13 @@ export class PhraseApiClient {
     });
   }
 
+  async getLocale(projectId: string, localeId: string): Promise<PhraseLocale> {
+    const record = await this.get<PhraseLocaleApiRecord>(
+      `/projects/${encodeURIComponent(projectId)}/locales/${encodeURIComponent(localeId)}`,
+    );
+    return normalizePhraseLocale(record);
+  }
+
   async listBranches(projectId: string): Promise<PhraseBranch[]> {
     return this.paginate({
       buildPath: (page, perPage) =>
@@ -452,27 +470,6 @@ export class PhraseApiClient {
     );
 
     return pageItems.length > 0 ? 1 : 0;
-  }
-
-  async listCommentReplies(
-    projectId: string,
-    keyId: string,
-    commentId: string,
-    options: PhraseListOptions = {},
-  ): Promise<PhraseKeyComment[]> {
-    return this.paginate({
-      buildPath: (page, perPage) =>
-        this.buildPath(
-          `/projects/${encodeURIComponent(projectId)}/keys/${encodeURIComponent(keyId)}/comments/${encodeURIComponent(commentId)}/replies`,
-          {
-            page,
-            per_page: perPage,
-            branch: options.branch,
-            order: "asc",
-          },
-        ),
-      normalize: (record) => normalizePhraseKeyComment(record as PhraseKeyCommentApiRecord),
-    });
   }
 
   async listTranslations(
@@ -659,73 +656,6 @@ export class PhraseApiClient {
     return normalizePhraseKey(record);
   }
 
-  async upsertTranslation(
-    projectId: string,
-    input: {
-      keyId: string;
-      localeName: string;
-      content: string;
-      branch?: string | null;
-      unverified?: boolean;
-    },
-  ): Promise<PhraseTranslation> {
-    const listOptions = input.branch ? { branch: input.branch } : {};
-    const updatePayload = {
-      content: input.content,
-      unverified: input.unverified ?? false,
-    };
-
-    try {
-      const record = await this.post<PhraseTranslationApiRecord>(
-        `/projects/${encodeURIComponent(projectId)}/translations`,
-        {
-          key_id: input.keyId,
-          locale_name: input.localeName,
-          ...updatePayload,
-        },
-        { branch: input.branch },
-      );
-
-      return normalizePhraseTranslation(record);
-    } catch (error) {
-      if (!isPhraseTranslationConflict(error)) {
-        throw error;
-      }
-    }
-
-    const existing = await this.findTranslationForKey(
-      projectId,
-      input.keyId,
-      input.localeName,
-      listOptions,
-    );
-    if (!existing) {
-      throw new PhraseApiError(
-        `Phrase translation already exists for key ${input.keyId} in locale ${input.localeName}, but it could not be resolved for update`,
-        409,
-        null,
-      );
-    }
-
-    const record = await this.patch<PhraseTranslationApiRecord>(
-      `/projects/${encodeURIComponent(projectId)}/translations/${encodeURIComponent(existing.id)}`,
-      updatePayload,
-      { branch: input.branch },
-    );
-
-    return normalizePhraseTranslation(record);
-  }
-
-  private async findTranslationForKey(
-    projectId: string,
-    keyId: string,
-    localeName: string,
-    options: PhraseListOptions,
-  ): Promise<PhraseTranslation | null> {
-    const translations = await this.listTranslations(projectId, localeName, options);
-    return translations.find((translation) => translation.keyId === keyId) ?? null;
-  }
-
   buildLocaleDownloadMetadata(input: {
     projectId: string;
     locale: PhraseLocale;
@@ -873,16 +803,6 @@ export function phraseStringsAuthorizationHeader(token: string): string {
   return `token ${trimmed}`;
 }
 
-function isPhraseTranslationConflict(error: unknown): boolean {
-  if (!(error instanceof PhraseApiError)) return false;
-  if (error.status === 409) return true;
-  if (error.status === 422) {
-    const body = error.responseBody as { message?: string } | null;
-    return typeof body?.message === "string" && /already exist/i.test(body.message);
-  }
-  return false;
-}
-
 type PhraseProjectApiRecord = {
   id: string;
   name: string;
@@ -893,11 +813,22 @@ type PhraseProjectApiRecord = {
   updated_at?: string | null;
 };
 
+type PhraseLocaleStatisticsApiRecord = {
+  keys_total_count?: number | null;
+  keys_untranslated_count?: number | null;
+  words_total_count?: number | null;
+  translations_completed_count?: number | null;
+  translations_unverified_count?: number | null;
+  unverified_words_count?: number | null;
+  missing_words_count?: number | null;
+};
+
 type PhraseLocaleApiRecord = {
   id: string;
   name: string;
   code?: string | null;
   default?: boolean;
+  statistics?: PhraseLocaleStatisticsApiRecord | null;
 };
 
 type PhraseBranchApiRecord = {
@@ -1020,12 +951,35 @@ function normalizePhraseProject(project: PhraseProjectApiRecord): PhraseProject 
   };
 }
 
+function asLocaleCount(value: number | null | undefined) {
+  return typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.round(value)) : 0;
+}
+
+function normalizePhraseLocaleStatistics(
+  statistics: PhraseLocaleStatisticsApiRecord | null | undefined,
+): PhraseLocaleStatistics | null {
+  if (!statistics) {
+    return null;
+  }
+
+  return {
+    keysTotalCount: asLocaleCount(statistics.keys_total_count),
+    keysUntranslatedCount: asLocaleCount(statistics.keys_untranslated_count),
+    wordsTotalCount: asLocaleCount(statistics.words_total_count),
+    translationsCompletedCount: asLocaleCount(statistics.translations_completed_count),
+    translationsUnverifiedCount: asLocaleCount(statistics.translations_unverified_count),
+    unverifiedWordsCount: asLocaleCount(statistics.unverified_words_count),
+    missingWordsCount: asLocaleCount(statistics.missing_words_count),
+  };
+}
+
 function normalizePhraseLocale(locale: PhraseLocaleApiRecord): PhraseLocale {
   return {
     id: locale.id,
     name: locale.name,
     code: locale.code ?? null,
     default: locale.default ?? false,
+    statistics: normalizePhraseLocaleStatistics(locale.statistics),
   };
 }
 

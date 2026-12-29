@@ -10,12 +10,14 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { and, eq } from "drizzle-orm";
+import { and, eq, ne, sql } from "drizzle-orm";
 
 import {
   VideoLocalizationError,
   regenerateVideoFromAttachment,
 } from "@/lib/agents/video-generation";
+import { mediaLocalizationOperationKey } from "@/lib/billing/media-localization-operation-key";
+import { ManagedAiCreditAccessError } from "@/lib/billing/managed-ai-credit";
 import {
   buildVideoLocalizationPrompt,
   localizedVideoOutputFilename,
@@ -30,6 +32,12 @@ import {
   withPublicHttpFetch,
 } from "@/lib/security/public-http-fetch";
 import { assertMp4DurationSupported } from "@/lib/translation/mp4-duration";
+import {
+  fileVariantStillAt,
+  isFileVariantStale,
+  type FileVariantBase,
+  type StaleFileVariantError,
+} from "./file-variant-base";
 
 export type ProjectVideoVariantStatus =
   (typeof schema.projectTranslationStatusEnum.enumValues)[number];
@@ -41,6 +49,8 @@ export type VideoVariantError =
   | { code: "source_file_not_found" }
   | { code: "source_bytes_missing" }
   | { code: "approved_locked" }
+  | { code: "variant_branch_conflict" }
+  | StaleFileVariantError
   | { code: "video_fetch_failed"; message: string }
   | { code: "video_ssrf_blocked" }
   | { code: "unsupported_video_format" }
@@ -48,7 +58,22 @@ export type VideoVariantError =
   | { code: "video_duration_unsupported" }
   | { code: "video_model_unavailable" }
   | { code: "video_edit_region_blocked" }
+  | {
+      code: "ai_credit_insufficient";
+      requiredAmountUsd: number;
+      remainingAmountUsd: number;
+    }
+  | { code: "ai_credit_unavailable"; message: string }
   | { code: "video_localization_failed"; message: string };
+
+function variantBoundToOtherSourceFile(
+  existingFileId: string | null | undefined,
+  requestedFileId?: string | null,
+): boolean {
+  const existing = existingFileId?.trim();
+  const requested = requestedFileId?.trim();
+  return Boolean(existing && requested && existing !== requested);
+}
 
 export function projectVideoAssetPath(input: {
   organizationSlug: string;
@@ -94,8 +119,10 @@ export async function ensureVideoVariantsForSourceFile(input: {
             schema.projectVideoVariants.targetLocale,
           ],
           set: {
-            repositorySourceFileId: input.repositorySourceFileId ?? null,
-            externalTmsFileId: input.externalTmsFileId ?? null,
+            // Keep the first bound source file. Rebinding a clone after #3343
+            // would let deleting that clone CASCADE-delete the shared variant.
+            repositorySourceFileId: sql`coalesce(${schema.projectVideoVariants.repositorySourceFileId}, excluded.repository_source_file_id)`,
+            externalTmsFileId: sql`coalesce(${schema.projectVideoVariants.externalTmsFileId}, excluded.external_tms_file_id)`,
             updatedAt: new Date(),
           },
         })
@@ -137,12 +164,20 @@ export async function updateVideoVariantStatus(input: {
   targetLocale: string;
   status: ProjectVideoVariantStatus;
   actorUserId?: string | null;
+  repositorySourceFileId?: string | null;
+  /** The caller cannot approve: an approved file stays as it is. */
+  keepApproved?: boolean;
   db?: typeof db;
 }): Promise<Result<typeof schema.projectVideoVariants.$inferSelect, VideoVariantError>> {
   const database = input.db ?? db;
   const existing = await getVideoVariant(input);
   if (!existing) {
     return err({ code: "variant_not_found" });
+  }
+  if (
+    variantBoundToOtherSourceFile(existing.repositorySourceFileId, input.repositorySourceFileId)
+  ) {
+    return err({ code: "variant_branch_conflict" });
   }
 
   const reviewedAt = input.status === "approved" || input.status === "rejected" ? new Date() : null;
@@ -155,11 +190,16 @@ export async function updateVideoVariantStatus(input: {
       reviewedAt,
       updatedAt: new Date(),
     })
-    .where(eq(schema.projectVideoVariants.id, existing.id))
+    .where(
+      and(
+        eq(schema.projectVideoVariants.id, existing.id),
+        input.keepApproved ? ne(schema.projectVideoVariants.status, "approved") : undefined,
+      ),
+    )
     .returning();
 
   if (!updated) {
-    return err({ code: "variant_not_found" });
+    return err({ code: input.keepApproved ? "approved_locked" : "variant_not_found" });
   }
 
   return ok(updated);
@@ -255,6 +295,9 @@ export async function fetchVideoBytesFromUrl(
 }
 
 function mapGenerationError(error: unknown): VideoVariantError {
+  if (error instanceof ManagedAiCreditAccessError) {
+    return { code: "ai_credit_unavailable", message: error.message };
+  }
   if (error instanceof VideoLocalizationError) {
     if (error.code === "video_localization_failed") {
       return { code: "video_localization_failed", message: error.message };
@@ -289,6 +332,12 @@ export async function localizeAndStoreVideoVariant(input: {
     sourcePath: input.sourcePath,
     targetLocale: input.targetLocale,
   });
+
+  if (
+    variantBoundToOtherSourceFile(existing?.repositorySourceFileId, input.repositorySourceFileId)
+  ) {
+    return err({ code: "variant_branch_conflict" });
+  }
 
   if (existing?.status === "approved" && !input.force) {
     return err({ code: "approved_locked" });
@@ -338,7 +387,10 @@ export async function localizeAndStoreVideoVariant(input: {
       prompt,
       {
         organizationId: input.organizationId,
-        operationKey: `video-localization:variant:${input.projectId}:${input.sourcePath}:${input.targetLocale}`,
+        projectId: input.projectId,
+        operationKey: mediaLocalizationOperationKey(
+          `video-localization:variant:${input.projectId}:${input.sourcePath}:${input.targetLocale}`,
+        ),
         source: "project_video_variant",
         dimensions: {
           channel: "project",
@@ -403,12 +455,15 @@ export async function localizeAndStoreVideoVariant(input: {
         eq(schema.projectVideoVariants.projectId, input.projectId),
         eq(schema.projectVideoVariants.sourcePath, input.sourcePath),
         eq(schema.projectVideoVariants.targetLocale, input.targetLocale),
+        // Generating took a while: someone may have approved the video meanwhile.
+        input.force ? undefined : ne(schema.projectVideoVariants.status, "approved"),
       ),
     )
     .returning();
 
   if (!updated) {
-    return err({ code: "variant_not_found" });
+    const latest = await getVideoVariant(input);
+    return err({ code: latest?.status === "approved" ? "approved_locked" : "variant_not_found" });
   }
 
   return ok(updated);
@@ -426,10 +481,26 @@ export async function replaceVideoVariantBytes(input: {
   externalTmsFileId?: string | null;
   createdByUserId?: string | null;
   force?: boolean;
+  baseStoredFileId?: FileVariantBase;
 }): Promise<Result<typeof schema.projectVideoVariants.$inferSelect, VideoVariantError>> {
   const existing = await getVideoVariant(input);
+  if (
+    variantBoundToOtherSourceFile(existing?.repositorySourceFileId, input.repositorySourceFileId)
+  ) {
+    return err({ code: "variant_branch_conflict" });
+  }
   if (existing?.status === "approved" && !input.force) {
     return err({ code: "approved_locked" });
+  }
+  const currentStoredFileId = existing?.storedFileId ?? null;
+  const isStale = await isFileVariantStale({
+    organizationId: input.organizationId,
+    base: input.baseStoredFileId,
+    currentStoredFileId,
+    content: input.content,
+  });
+  if (isStale) {
+    return err({ code: "stale_base", currentStoredFileId });
   }
 
   const duration = assertMp4DurationSupported(input.content);
@@ -486,12 +557,26 @@ export async function replaceVideoVariantBytes(input: {
         eq(schema.projectVideoVariants.projectId, input.projectId),
         eq(schema.projectVideoVariants.sourcePath, input.sourcePath),
         eq(schema.projectVideoVariants.targetLocale, input.targetLocale),
+        fileVariantStillAt(
+          schema.projectVideoVariants.storedFileId,
+          input.baseStoredFileId === undefined ? undefined : currentStoredFileId,
+        ),
+        input.force ? undefined : ne(schema.projectVideoVariants.status, "approved"),
       ),
     )
     .returning();
 
   if (!updated) {
-    return err({ code: "variant_not_found" });
+    const latest = await getVideoVariant(input);
+    if (
+      latest &&
+      input.baseStoredFileId !== undefined &&
+      latest.storedFileId !== currentStoredFileId
+    ) {
+      // Someone else's save landed after this one was checked.
+      return err({ code: "stale_base", currentStoredFileId: latest.storedFileId });
+    }
+    return err({ code: latest?.status === "approved" ? "approved_locked" : "variant_not_found" });
   }
 
   return ok(updated);

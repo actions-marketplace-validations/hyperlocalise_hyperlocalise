@@ -10,25 +10,38 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { Suspense } from "react";
-
-import { hasCapability } from "@/api/auth/policy";
-import { FeatureTeaserPage } from "@/components/feature-teaser/feature-teaser-page";
+import { canUseWorkspaceAutomationAssistant } from "@/lib/agents/workspace-automation-assistant-access";
+import { PlanFeaturePage } from "@/components/plan-feature-page/plan-feature-page";
 import {
   createDefaultWorkspaceAutomationFormState,
   createWorkspaceAutomationFormStateFromTemplate,
 } from "@/lib/agents/workspace-automation-view-model";
 import { getMergedWorkspaceAutomationTemplates } from "@/lib/agents/workspace-automation-templates.server";
+import { autumnFeatureIds } from "@/lib/billing/autumn-ids";
 import {
   evaluateWorkspaceFeatureFlags,
-  getWorkspaceFeatureFlagEnabled,
-  workspaceAutomationsFlag,
+  getAutumnWorkspaceBooleanFeatureEnabled,
 } from "@/lib/flags/workspace-flags";
 import { requireAppAuthContext } from "@/lib/workos/app-auth";
+import { generateAuthenticatedPageMetadata } from "@/lib/seo/authenticated-page-metadata";
 
 import { AutomationsNewPageContent } from "../../../../automations/_components/automations-new-page-content";
 
-export default async function ProjectNewAutomationPage({
+export async function generateMetadata({ params }: { params: Promise<{ lang: string }> }) {
+  return generateAuthenticatedPageMetadata(params, "projectAutomationNew");
+}
+
+export default function ProjectNewAutomationPage({
+  params,
+  searchParams,
+}: {
+  params: Promise<{ organizationSlug: string; projectId: string }>;
+  searchParams: Promise<{ template?: string }>;
+}) {
+  return <ProjectNewAutomationPageLoader params={params} searchParams={searchParams} />;
+}
+
+async function ProjectNewAutomationPageLoader({
   params,
   searchParams,
 }: {
@@ -38,13 +51,19 @@ export default async function ProjectNewAutomationPage({
   const { organizationSlug, projectId } = await params;
   const { template } = await searchParams;
   const auth = await requireAppAuthContext({ organizationSlug });
-  const automationsEnabled = await getWorkspaceFeatureFlagEnabled(workspaceAutomationsFlag, auth);
+  const automationsEnabled = await getAutumnWorkspaceBooleanFeatureEnabled(
+    autumnFeatureIds.automations,
+    auth,
+  );
 
   if (!automationsEnabled) {
-    return <FeatureTeaserPage feature="automations" scope="project" />;
+    return <PlanFeaturePage feature="automations" organizationSlug={organizationSlug} />;
   }
 
-  const flags = await evaluateWorkspaceFeatureFlags(auth);
+  const [flags, assistantEnabled] = await Promise.all([
+    evaluateWorkspaceFeatureFlags(auth),
+    canUseWorkspaceAutomationAssistant(auth),
+  ]);
   const templates = getMergedWorkspaceAutomationTemplates();
   const templateForm = template
     ? createWorkspaceAutomationFormStateFromTemplate(template, templates)
@@ -55,14 +74,13 @@ export default async function ProjectNewAutomationPage({
   };
 
   return (
-    <Suspense fallback={null}>
-      <AutomationsNewPageContent
-        organizationSlug={organizationSlug}
-        projectId={projectId}
-        initialForm={initialForm}
-        knowledgeAvailable={flags.knowledge}
-        canUpdateKnowledgeMemory={hasCapability(auth.membership.role, "workspace:update")}
-      />
-    </Suspense>
+    <AutomationsNewPageContent
+      organizationSlug={organizationSlug}
+      projectId={projectId}
+      initialForm={initialForm}
+      knowledgeAvailable={flags.knowledge}
+      assistantEnabled={assistantEnabled}
+      startsFromTemplate={Boolean(template)}
+    />
   );
 }

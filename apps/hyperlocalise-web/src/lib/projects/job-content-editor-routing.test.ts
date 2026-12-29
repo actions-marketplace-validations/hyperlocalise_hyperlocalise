@@ -35,6 +35,13 @@ function createJob(
 }
 
 describe("canOpenJobContentEditor", () => {
+  it("does not offer the editor for a task still waiting for the job it comes after", () => {
+    const task = createJob({ kind: "proofread", afterJobId: "job_post_edit" });
+    expect(canOpenJobContentEditor({ ...task, status: "queued" })).toBe(false);
+    expect(canOpenJobContentEditor({ ...task, status: "waiting_for_review" })).toBe(true);
+    expect(canOpenJobContentEditor(createJob({ kind: "proofread", status: "queued" }))).toBe(true);
+  });
+
   it("allows provider-backed translation and review jobs", () => {
     expect(canOpenJobContentEditor(createJob())).toBe(true);
     expect(canOpenJobContentEditor(createJob({ kind: "review" }))).toBe(true);
@@ -101,6 +108,36 @@ describe("resolveDefaultJobContentEditorQueueFilter", () => {
         status: "waiting_for_review",
       }),
     ).toBe("needs_review");
+  });
+
+  it("opens a person's translate task on the untranslated strings", () => {
+    expect(
+      resolveDefaultJobContentEditorQueueFilter({
+        kind: "translation",
+        status: "waiting_for_review",
+        inputPayload: { metadata: { workflowTaskStep: "translate" } },
+      }),
+    ).toBe("untranslated");
+    expect(
+      buildJobContentEditorHref(
+        "acme",
+        "project-1",
+        createJob({
+          externalProviderKind: null,
+          externalTargetLocales: null,
+          id: "job_translate_task",
+          kind: "translation",
+          status: "waiting_for_review",
+          inputPayload: {
+            sourceFileId: "file_home_json",
+            targetLocales: ["fr-FR"],
+            metadata: { workflowTaskStep: "translate" },
+          },
+        }),
+      ),
+    ).toBe(
+      "/org/acme/projects/project-1/jobs/job_translate_task/strings?storedFileId=file_home_json&targetLocale=fr-FR&queueFilter=untranslated",
+    );
   });
 
   it("defaults translation jobs to untranslated", () => {
@@ -179,5 +216,48 @@ describe("buildJobContentEditorHref", () => {
     ).toBe(
       "/org/acme/projects/project-1/jobs/job_native_proofread/strings?storedFileId=file_home_json&targetLocale=fr-FR&queueFilter=needs_review",
     );
+  });
+});
+
+describe("key jobs", () => {
+  const keyJob = createJob({
+    id: "job_keys_1",
+    kind: "proofread",
+    type: "keys",
+    externalProviderKind: null,
+    externalTargetLocales: null,
+    inputPayload: { sourceLocale: "en-US", targetLocales: ["fr-FR", "de-DE"] },
+  });
+
+  it("opens the project content editor filtered to the job's strings", () => {
+    expect(canOpenJobContentEditor(keyJob)).toBe(true);
+    const href = buildJobContentEditorHref("acme", "project 1", keyJob);
+    const url = new URL(href!, "https://app.test");
+    expect(url.pathname).toBe("/org/acme/projects/project%201/strings");
+    expect(url.searchParams.get("locale")).toBe("fr-FR");
+    expect(JSON.parse(url.searchParams.get("queueAdvanced")!)).toEqual({ jobId: "job_keys_1" });
+    expect(url.searchParams.has("queueFilter")).toBe(false);
+  });
+
+  it("opens the editor on the branch the job's strings are on", () => {
+    const onBranch = {
+      ...keyJob,
+      inputPayload: { sourceLocale: "en-US", targetLocales: ["fr-FR"], branch: "release" },
+    };
+    const url = new URL(
+      buildJobContentEditorHref("acme", "project 1", onBranch)!,
+      "https://app.test",
+    );
+    expect(url.searchParams.get("branch")).toBe("release");
+    expect(
+      new URL(
+        buildJobContentEditorHref("acme", "project 1", keyJob)!,
+        "https://app.test",
+      ).searchParams.has("branch"),
+    ).toBe(false);
+  });
+
+  it("does not open string jobs", () => {
+    expect(canOpenJobContentEditor({ ...keyJob, type: "string" })).toBe(false);
   });
 });

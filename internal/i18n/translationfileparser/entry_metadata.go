@@ -18,6 +18,16 @@ type IngestEntry struct {
 	Path        string
 	Kind        string
 	Format      string
+	Context     string
+	// InlineTags names what each Office placeholder in Text stands for, such as <b> or
+	// <drawing/>, by placeholder name.
+	InlineTags map[string]string
+	// Position is the entry's place in the file, counted from 1, so the editor can show
+	// strings in reading order. 0 when the format does not report one.
+	Position int
+	// Plural is set when the entry is one form of a plural message, such as an Android
+	// <plurals> item.
+	Plural *PluralForm
 }
 
 var maxLengthCommentPattern = regexp.MustCompile(`(?i)(?:max[\s._-]?length|character[\s._-]?limit|hl:max-length)\s*[:=]\s*(\d+)`)
@@ -105,6 +115,47 @@ func applyMaxLengthByKey(entries map[string]IngestEntry, maxLengthByKey map[stri
 	for key, entry := range entries {
 		if maxLength, ok := maxLengthByKey[key]; ok && maxLength > 0 {
 			entry.MaxLength = maxLength
+		}
+		out[key] = entry
+	}
+	return out
+}
+
+// applyPositionsByKeyOrder numbers the entries in the order of keys, from 1. Keys that are
+// not entries are passed over; entries missing from keys keep no position.
+func applyPositionsByKeyOrder(entries map[string]IngestEntry, keys []string) map[string]IngestEntry {
+	position := 0
+	for _, key := range keys {
+		entry, ok := entries[key]
+		if !ok || entry.Position > 0 {
+			continue
+		}
+		position++
+		entry.Position = position
+		entries[key] = entry
+	}
+	return entries
+}
+
+func joinParserContext(parts ...string) string {
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if text := strings.TrimSpace(part); text != "" {
+			out = append(out, text)
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+func applyContextByKey(entries map[string]IngestEntry, contextByKey map[string]string) map[string]IngestEntry {
+	if len(contextByKey) == 0 {
+		return entries
+	}
+
+	out := make(map[string]IngestEntry, len(entries))
+	for key, entry := range entries {
+		if context := strings.TrimSpace(contextByKey[key]); context != "" {
+			entry.Context = context
 		}
 		out[key] = entry
 	}

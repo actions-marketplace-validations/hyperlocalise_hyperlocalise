@@ -16,12 +16,14 @@ import type { IntlShape } from "react-intl";
 
 import { buildGlobalNavigationGroups } from "@/components/app-shell/navigation-config";
 import {
+  DISABLED_WORKSPACE_FEATURE_FLAGS,
   WORKSPACE_AUTOMATIONS_FLAG,
   WORKSPACE_KNOWLEDGE_FLAG,
 } from "@/lib/flags/workos-flag-entities";
 import {
   filterNavigationByWorkspaceFlags,
   annotateNavigationByWorkspaceFlags,
+  groupPreviewNavigationGroups,
 } from "@/lib/flags/workspace-flag-navigation";
 import { getIntlShape } from "@/lib/app-i18n/intl";
 
@@ -31,6 +33,7 @@ const waitUntilReady = vi.fn().mockResolvedValue(undefined);
 vi.mock("@workos-inc/authkit-nextjs", () => ({
   getFeatureFlagsRuntimeClient: () => ({
     isEnabled,
+    on: vi.fn(),
     waitUntilReady,
   }),
 }));
@@ -43,6 +46,61 @@ vi.mock("@/lib/workos/config", () => ({
     cookiePassword: "test-workos-cookie-password-at-least-32-chars",
   }),
 }));
+
+describe("waitForWorkosFeatureFlags", () => {
+  beforeEach(() => {
+    vi.resetModules();
+    waitUntilReady.mockReset();
+  });
+
+  it("resolves once the flags are downloaded, with the caller's time limit", async () => {
+    waitUntilReady.mockResolvedValue(undefined);
+
+    const { waitForWorkosFeatureFlags } = await import("./workos-adapter");
+
+    await expect(waitForWorkosFeatureFlags({ timeoutMs: 10_000 })).resolves.toBe(true);
+    expect(waitUntilReady).toHaveBeenCalledWith({ timeoutMs: 10_000 });
+  });
+
+  it("rejects when the flags cannot be downloaded in time", async () => {
+    waitUntilReady.mockRejectedValue(new Error("waitUntilReady timed out"));
+
+    const { waitForWorkosFeatureFlags } = await import("./workos-adapter");
+
+    await expect(waitForWorkosFeatureFlags({ timeoutMs: 10 })).rejects.toThrow("timed out");
+  });
+});
+
+describe("readWorkosFeatureFlag", () => {
+  beforeEach(() => {
+    vi.resetModules();
+    isEnabled.mockReset();
+  });
+
+  it("asks the runtime client with the organization and user ids", async () => {
+    isEnabled.mockResolvedValue(true);
+
+    const { readWorkosFeatureFlag } = await import("./workos-adapter");
+
+    await expect(
+      readWorkosFeatureFlag(WORKSPACE_KNOWLEDGE_FLAG, { organization: { id: "org_123" } }),
+    ).resolves.toBe(true);
+    expect(isEnabled).toHaveBeenCalledWith(WORKSPACE_KNOWLEDGE_FLAG, {
+      organizationId: "org_123",
+      userId: undefined,
+    });
+  });
+
+  it("lets a failed check through instead of answering false", async () => {
+    isEnabled.mockRejectedValue(new Error("evaluation failed"));
+
+    const { readWorkosFeatureFlag } = await import("./workos-adapter");
+
+    await expect(
+      readWorkosFeatureFlag(WORKSPACE_KNOWLEDGE_FLAG, { organization: { id: "org_123" } }),
+    ).rejects.toThrow("evaluation failed");
+  });
+});
 
 describe("workosAdapter", () => {
   beforeEach(() => {
@@ -154,39 +212,64 @@ describe("workosAdapter", () => {
 const intl = getIntlShape("en") as IntlShape;
 
 describe("annotateNavigationByWorkspaceFlags", () => {
-  it("marks Automations, Guideline, and Domains as preview when workspace flags are disabled", () => {
+  it("marks Queries, Guideline, and Automations as preview when workspace flags are disabled", () => {
     const groups = buildGlobalNavigationGroups("acme", intl);
     const annotated = annotateNavigationByWorkspaceFlags(groups, {
+      aiFeatures: false,
+      aiDisabled: false,
       automations: false,
       knowledge: false,
       visualMock: false,
-      domains: false,
+      visualWorkflows: false,
+      queriesBoard: false,
+      domainSearchData: false,
       glossarySearch: false,
+      uxAudit: false,
     });
 
-    const automationsItem = annotated
+    const queriesItem = annotated
       .flatMap((group) => group.items)
-      .find((item) => item.label === "Automations");
+      .find((item) => item.label === "Queries");
     const guidelineItem = annotated
       .flatMap((group) => group.items)
       .find((item) => item.label === "Guideline");
-    const domainsItem = annotated
+    const reportsItem = annotated
       .flatMap((group) => group.items)
-      .find((item) => item.label === "Domains");
+      .find((item) => item.label === "Reports");
+    const automationsItem = annotated
+      .flatMap((group) => group.items)
+      .find((item) => item.label === "Automations");
 
-    expect(automationsItem?.preview).toBe(true);
+    expect(queriesItem?.preview).toBe(true);
     expect(guidelineItem?.preview).toBe(true);
-    expect(domainsItem?.preview).toBe(true);
+    expect(reportsItem?.preview).toBeUndefined();
+    expect(automationsItem?.preview).toBe(true);
+  });
+
+  it("leaves UX audit out until its flag is on", () => {
+    const groups = buildGlobalNavigationGroups("acme", intl);
+    const labels = (uxAudit: boolean) =>
+      annotateNavigationByWorkspaceFlags(groups, { ...DISABLED_WORKSPACE_FEATURE_FLAGS, uxAudit })
+        .flatMap((group) => group.items)
+        .map((item) => item.label);
+
+    expect(labels(false)).not.toContain("UX audit");
+    expect(labels(true)).toContain("UX audit");
   });
 
   it("clears preview badges when workspace flags are enabled", () => {
     const groups = buildGlobalNavigationGroups("acme", intl);
     const annotated = annotateNavigationByWorkspaceFlags(groups, {
+      aiFeatures: true,
+      aiDisabled: false,
       automations: true,
       knowledge: true,
       visualMock: true,
-      domains: true,
+      visualWorkflows: true,
+      queriesBoard: true,
+      domainSearchData: true,
       glossarySearch: true,
+      uxAudit: true,
     });
 
     const flaggedItems = annotated
@@ -198,43 +281,114 @@ describe("annotateNavigationByWorkspaceFlags", () => {
 });
 
 describe("filterNavigationByWorkspaceFlags", () => {
-  it("removes Automations, Guideline, and Domains when workspace flags are disabled", () => {
+  it("removes Queries and Guideline when workspace flags are disabled", () => {
     const groups = buildGlobalNavigationGroups("acme", intl);
     const filtered = filterNavigationByWorkspaceFlags(groups, {
+      aiFeatures: false,
+      aiDisabled: false,
       automations: false,
       knowledge: false,
       visualMock: false,
-      domains: false,
+      visualWorkflows: false,
+      queriesBoard: false,
+      domainSearchData: false,
       glossarySearch: false,
+      uxAudit: false,
     });
 
     const itemLabels = filtered.flatMap((group) => group.items.map((item) => item.label));
 
-    expect(itemLabels).not.toContain("Automations");
+    expect(itemLabels).not.toContain("Queries");
     expect(itemLabels).not.toContain("Guideline");
-    expect(itemLabels).toContain("Issues");
-    expect(itemLabels).toContain("New Request");
-    expect(itemLabels).toContain("AI Engine");
+    expect(itemLabels).toContain("Reports");
+    expect(itemLabels).not.toContain("Automations");
+    expect(itemLabels).not.toContain("AI Engine");
     expect(itemLabels).not.toContain("Domains");
+    expect(itemLabels).toContain("New Request");
     expect(itemLabels).toContain("Projects");
+    expect(itemLabels).toContain("Settings");
   });
 
-  it("keeps Automations, Guideline, Issues, and Domains when workspace flags are enabled", () => {
+  it("keeps Queries, Reports, Guideline, and Automations when workspace flags are enabled", () => {
     const groups = buildGlobalNavigationGroups("acme", intl);
     const filtered = filterNavigationByWorkspaceFlags(groups, {
+      aiFeatures: true,
+      aiDisabled: false,
       automations: true,
       knowledge: true,
       visualMock: true,
-      domains: true,
+      visualWorkflows: true,
+      queriesBoard: true,
+      domainSearchData: true,
       glossarySearch: true,
+      uxAudit: true,
     });
 
     const itemLabels = filtered.flatMap((group) => group.items.map((item) => item.label));
 
-    expect(itemLabels).toContain("Automations");
+    expect(itemLabels).toContain("New Request");
     expect(itemLabels).toContain("Guideline");
-    expect(itemLabels).toContain("Issues");
-    expect(itemLabels).toContain("Domains");
-    expect(itemLabels).toContain("AI Engine");
+    expect(itemLabels).toContain("Queries");
+    expect(itemLabels).toContain("Reports");
+    expect(itemLabels).toContain("Automations");
+    expect(itemLabels).not.toContain("Domains");
+    expect(itemLabels).not.toContain("AI Engine");
+  });
+});
+
+describe("groupPreviewNavigationGroups", () => {
+  it("moves preview items into a Try section and leaves enabled items in place", () => {
+    const groups = annotateNavigationByWorkspaceFlags(buildGlobalNavigationGroups("acme", intl), {
+      aiFeatures: false,
+      aiDisabled: false,
+      automations: false,
+      knowledge: false,
+      visualMock: false,
+      visualWorkflows: false,
+      queriesBoard: false,
+      domainSearchData: false,
+      glossarySearch: false,
+      uxAudit: false,
+    });
+    const grouped = groupPreviewNavigationGroups(groups, "Try");
+
+    const tryGroup = grouped.find((group) => group.label === "Try");
+    const workspaceGroup = grouped.find((group) => group.label === "Workspace");
+    const promotedLabels = grouped[0]?.items.map((item) => item.label) ?? [];
+
+    expect(tryGroup?.items.map((item) => item.label)).toEqual([
+      "Queries",
+      "Automations",
+      "Guideline",
+    ]);
+    expect(workspaceGroup?.items.map((item) => item.label)).not.toContain("Queries");
+    expect(workspaceGroup?.items.map((item) => item.label)).toContain("Inbox");
+    expect(workspaceGroup?.items.map((item) => item.label)).toContain("QA");
+    expect(promotedLabels).toContain("New Request");
+    expect(promotedLabels).toContain("Overview");
+    expect(promotedLabels).toContain("Projects");
+    expect(workspaceGroup?.items.map((item) => item.label)).toContain("Reports");
+  });
+
+  it("omits the Try section when no items are in preview", () => {
+    const groups = annotateNavigationByWorkspaceFlags(buildGlobalNavigationGroups("acme", intl), {
+      aiFeatures: true,
+      aiDisabled: false,
+      automations: true,
+      knowledge: true,
+      visualMock: true,
+      visualWorkflows: true,
+      queriesBoard: true,
+      domainSearchData: true,
+      glossarySearch: true,
+      uxAudit: true,
+    });
+    const grouped = groupPreviewNavigationGroups(groups, "Try");
+
+    expect(grouped.some((group) => group.label === "Try")).toBe(false);
+    expect(grouped.flatMap((group) => group.items.map((item) => item.label))).toContain("Queries");
+    expect(grouped.flatMap((group) => group.items.map((item) => item.label))).toContain(
+      "Guideline",
+    );
   });
 });

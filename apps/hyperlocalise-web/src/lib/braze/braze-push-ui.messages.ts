@@ -1,0 +1,85 @@
+"use client";
+
+/*
+ * Copyright (c) 2026 Hyperlocalise Pty Ltd
+ *
+ * Use of this software is governed by the Business Source License 1.1
+ * included in this application's LICENSE file.
+ *
+ * Change Date: Four years after publication of the applicable version.
+ *
+ * On the Change Date, in accordance with the Business Source License, use
+ * of this software will be governed by the GNU General Public License
+ * Version 2.0 or later.
+ */
+import { defineMessages } from "react-intl";
+
+export const brazePushUiMessages = defineMessages({
+  pushButton: {
+    id: "MaPGsx9bEV",
+    defaultMessage: "Push to Braze",
+    description:
+      "Button that opens the dialog to write approved template translations as Braze copies",
+  },
+  pushQueued: {
+    id: "8BjXjIaYA0",
+    defaultMessage: "Braze copies queued",
+    description: "Toast after a Braze push automation run is queued",
+  },
+  pushFailed: {
+    id: "5hISfFboGu",
+    defaultMessage: "Couldn't start the Braze push",
+    description: "Toast when queuing a Braze push automation run fails",
+  },
+  selectItemsTitle: {
+    id: "FlPWUrrx1/",
+    defaultMessage: "Push to Braze",
+    description: "Title of the Content editor dialog for choosing Braze templates to push",
+  },
+  selectItemsDescription: {
+    id: "oaXbMTwJdB",
+    defaultMessage:
+      "Choose which mapped templates to write as locale-suffixed Braze copies. This does not change the source or publish.",
+    description: "Description of the Braze template picker dialog",
+  },
+  pushPolicyOverwrite: {
+    id: "bw1KuJJnSd",
+    defaultMessage: "Overwrite Braze copies when the remote copy is newer.",
+    description: "Explains the selected automation overwrites newer Braze copies on push",
+  },
+  pushPolicyKeepRemote: {
+    id: "DYx0KmJWtA",
+    defaultMessage: "Keep Braze copies that people edited after the last push.",
+    description: "Explains the selected automation keeps newer Braze copies",
+  },
+  searchItemsLabel: {
+    defaultMessage: "Search templates",
+    id: "k0hm/w7zMc",
+    description: "Accessible label for the Braze template search field",
+  },
+  loadingItems: {
+    id: "hTDYqJqQym",
+    defaultMessage: "Loading templates",
+    description: "Shown while mapped Braze templates load",
+  },
+  loadItemsError: {
+    id: "KgnCf/E2fs",
+    defaultMessage: "Couldn't load templates",
+    description: "Error when mapped Braze templates fail to load",
+  },
+  noItems: {
+    id: "XzOJmiyvap",
+    defaultMessage: "No mapped templates",
+    description: "Empty state when a Braze automation has no mapped templates",
+  },
+  noMatchingItems: {
+    id: "D2gUlNzO0G",
+    defaultMessage: "No matching templates",
+    description: "Empty state when template search matches nothing",
+  },
+  pushSelectedItems: {
+    id: "fut6xXSrSN",
+    defaultMessage: "Push {count, plural, one {# template} other {# templates}}",
+    description: "Confirm pushing the selected Braze templates as locale copies",
+  },
+});

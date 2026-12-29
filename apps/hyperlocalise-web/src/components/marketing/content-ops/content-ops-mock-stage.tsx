@@ -12,27 +12,27 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { createElement, useCallback, useEffect, useMemo, useState } from "react";
 import {
-  Clock01Icon,
-  File01Icon,
-  LanguageSquareIcon,
+  FileIcon,
+  TranslateIcon,
   PauseIcon,
   PlayIcon,
-  Rocket01Icon,
-  Search01Icon,
-} from "@hugeicons/core-free-icons";
-import { HugeiconsIcon } from "@hugeicons/react";
+  RocketLaunchIcon,
+} from "@phosphor-icons/react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import Image from "next/image";
 import { useIntl } from "react-intl";
 
 import {
-  LAVENDER_MESH_GRADIENT_SRC,
+  BLUSH_MESH_GRADIENT_SRC,
   MeshStage,
-  SAGE_MESH_GRADIENT_SRC,
+  MIST_MESH_GRADIENT_SRC,
+  ROSE_MESH_GRADIENT_SRC,
 } from "@/components/marketing/hero-frame-mesh-stage";
+import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/primitives/cn";
+import { Row } from "@/components/ui/layout/row";
 
 import {
   ContentOpsAgentTerminal,
@@ -49,22 +49,14 @@ import {
 } from "./content-ops-mock-stage.messages";
 
 const TAB_HOLD_MS = 9000;
-const TAB_ORDER: ContentOpsMockTabId[] = [
-  "triage",
-  "campaign",
-  "seo-blog",
-  "brand",
-  "brief-to-publish",
-  "editor",
-];
+const TAB_ORDER: ContentOpsMockTabId[] = ["triage", "campaign", "seo-blog", "brand", "editor"];
 
-const MESH_BY_TAB: Record<ContentOpsMockTabId, string> = {
-  triage: SAGE_MESH_GRADIENT_SRC,
-  campaign: LAVENDER_MESH_GRADIENT_SRC,
-  "seo-blog": SAGE_MESH_GRADIENT_SRC,
-  brand: LAVENDER_MESH_GRADIENT_SRC,
-  "brief-to-publish": SAGE_MESH_GRADIENT_SRC,
-  editor: LAVENDER_MESH_GRADIENT_SRC,
+const MESH_BY_TAB: Record<ContentOpsMockTabId, { src: string; mix: string }> = {
+  triage: { src: MIST_MESH_GRADIENT_SRC, mix: ROSE_MESH_GRADIENT_SRC },
+  campaign: { src: MIST_MESH_GRADIENT_SRC, mix: BLUSH_MESH_GRADIENT_SRC },
+  "seo-blog": { src: ROSE_MESH_GRADIENT_SRC, mix: MIST_MESH_GRADIENT_SRC },
+  brand: { src: ROSE_MESH_GRADIENT_SRC, mix: BLUSH_MESH_GRADIENT_SRC },
+  editor: { src: BLUSH_MESH_GRADIENT_SRC, mix: MIST_MESH_GRADIENT_SRC },
 };
 
 type TabConfig = {
@@ -77,7 +69,6 @@ const TABS: TabConfig[] = [
   { id: "campaign", labelKey: "tabCampaign" },
   { id: "seo-blog", labelKey: "tabSeoBlog" },
   { id: "brand", labelKey: "tabBrand" },
-  { id: "brief-to-publish", labelKey: "tabBriefToPublish" },
   { id: "editor", labelKey: "tabEditor" },
 ];
 
@@ -98,17 +89,17 @@ export function ContentOpsMockStage({
     () => ({
       id: "campaign",
       automationName: intl.formatMessage(contentOpsMockStageMessages.campaignAutomationName),
-      triggerIcon: <HugeiconsIcon icon={Rocket01Icon} strokeWidth={1.8} className="size-3.5" />,
+      triggerIcon: <RocketLaunchIcon className="size-3.5" />,
       triggerLabel: intl.formatMessage(contentOpsMockStageMessages.triggerGtmBrief),
       instructions: intl.formatMessage(contentOpsMockStageMessages.campaignInstructions),
       tools: [
         {
-          icon: <HugeiconsIcon icon={File01Icon} strokeWidth={1.8} className="size-3.5" />,
+          icon: <FileIcon className="size-3.5" />,
           label: intl.formatMessage(contentOpsMockStageMessages.toolCms),
           description: intl.formatMessage(contentOpsMockStageMessages.toolCmsDescription),
         },
         {
-          icon: <HugeiconsIcon icon={LanguageSquareIcon} strokeWidth={1.8} className="size-3.5" />,
+          icon: <TranslateIcon className="size-3.5" />,
           label: intl.formatMessage(contentOpsMockStageMessages.toolTranslate),
           description: intl.formatMessage(contentOpsMockStageMessages.toolTranslateDescription),
         },
@@ -135,55 +126,6 @@ export function ContentOpsMockStage({
     }),
     [intl],
   );
-
-  const seoScene: ContentOpsTerminalScene = useMemo(() => {
-    const highlightStep = intl.formatMessage(contentOpsMockStageMessages.stepSeo3);
-    return {
-      id: "seo-blog",
-      automationName: intl.formatMessage(contentOpsMockStageMessages.seoAutomationName),
-      triggerIcon: <HugeiconsIcon icon={Clock01Icon} strokeWidth={1.8} className="size-3.5" />,
-      triggerLabel: intl.formatMessage(contentOpsMockStageMessages.triggerSeoSchedule),
-      instructions: intl.formatMessage(contentOpsMockStageMessages.seoInstructions),
-      tools: [
-        {
-          icon: <HugeiconsIcon icon={Search01Icon} strokeWidth={1.8} className="size-3.5" />,
-          label: intl.formatMessage(contentOpsMockStageMessages.toolSearch),
-          description: intl.formatMessage(contentOpsMockStageMessages.toolSearchDescription),
-        },
-        {
-          icon: <HugeiconsIcon icon={Search01Icon} strokeWidth={1.8} className="size-3.5" />,
-          label: intl.formatMessage(contentOpsMockStageMessages.toolAhrefs),
-          description: intl.formatMessage(contentOpsMockStageMessages.toolAhrefsDescription),
-        },
-        {
-          icon: <HugeiconsIcon icon={File01Icon} strokeWidth={1.8} className="size-3.5" />,
-          label: intl.formatMessage(contentOpsMockStageMessages.toolCms),
-          description: intl.formatMessage(contentOpsMockStageMessages.toolCmsDescription),
-        },
-        {
-          icon: (
-            <Image
-              src="/images/slack-logo.svg"
-              alt=""
-              width={14}
-              height={14}
-              className="size-3.5"
-            />
-          ),
-          label: intl.formatMessage(contentOpsMockStageMessages.toolSlack),
-          description: intl.formatMessage(contentOpsMockStageMessages.toolSlackSeoDescription),
-        },
-      ],
-      steps: [
-        intl.formatMessage(contentOpsMockStageMessages.stepSeo1),
-        intl.formatMessage(contentOpsMockStageMessages.stepSeo2),
-        highlightStep,
-        intl.formatMessage(contentOpsMockStageMessages.stepSeo4),
-        intl.formatMessage(contentOpsMockStageMessages.stepSeo5),
-      ],
-      highlightSteps: new Set([highlightStep]),
-    };
-  }, [intl]);
 
   const handleTabSelect = useCallback((tabId: ContentOpsMockTabId) => {
     setAutoplayEnabled(false);
@@ -212,6 +154,7 @@ export function ContentOpsMockStage({
   }, [activeTab, autoplayEnabled, shouldReduceMotion]);
 
   const pauseAutoplay = !autoplayEnabled || shouldReduceMotion;
+  const activeMesh = MESH_BY_TAB[activeTab];
 
   useEffect(() => {
     if (activeTab !== "triage" || pauseAutoplay) {
@@ -227,50 +170,51 @@ export function ContentOpsMockStage({
 
   return (
     <div className={cn("space-y-4", className)}>
-      <div className="flex items-center gap-2">
+      <Row spacing="1u" alignY="center" width="auto">
         <div className="-mx-1 flex min-w-0 flex-1 gap-2 overflow-x-auto pb-1">
           {TABS.map((tab) => (
-            <button
+            <Button
               key={tab.id}
               type="button"
+              variant="pill"
+              data-active={activeTab === tab.id ? "" : undefined}
               onClick={() => handleTabSelect(tab.id)}
-              className={cn(
-                "shrink-0 cursor-pointer rounded-full border px-4 py-2 text-left text-sm font-medium transition-all duration-200",
-                activeTab === tab.id
-                  ? "border-primary/35 bg-primary/8 text-foreground shadow-sm"
-                  : "border-border/60 bg-background text-muted-foreground hover:border-border hover:text-foreground",
-              )}
             >
               {intl.formatMessage(contentOpsMockStageMessages[tab.labelKey])}
-            </button>
+            </Button>
           ))}
         </div>
-        <button
+        <Button
           type="button"
+          variant="pill"
+          size="icon"
           onClick={handleAutoplayToggle}
-          className="inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full border border-border/60 bg-background text-muted-foreground transition-colors hover:border-border hover:text-foreground"
           aria-label={intl.formatMessage(
             autoplayEnabled && !shouldReduceMotion
               ? contentOpsMockStageMessages.autoplayPause
               : contentOpsMockStageMessages.autoplayResume,
           )}
         >
-          <HugeiconsIcon
-            icon={autoplayEnabled && !shouldReduceMotion ? PauseIcon : PlayIcon}
-            strokeWidth={2}
-            className="size-3.5"
-          />
-        </button>
-      </div>
+          {createElement(autoplayEnabled && !shouldReduceMotion ? PauseIcon : PlayIcon, {
+            className: "size-3.5",
+          })}
+        </Button>
+      </Row>
 
-      <MeshStage meshSrc={MESH_BY_TAB[activeTab]} priority={priority} layout="breakout">
+      <MeshStage
+        meshSrc={activeMesh.src}
+        mixSrc={activeMesh.mix}
+        priority={priority}
+        layout="breakout"
+        entranceAnimation="none"
+      >
         <AnimatePresence mode="wait">
           <motion.div
             key={activeTab}
-            initial={{ opacity: 0, y: 8 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -8 }}
-            transition={{ duration: 0.28, ease: [0.19, 1, 0.22, 1] }}
+            initial={shouldReduceMotion ? false : { opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={shouldReduceMotion ? undefined : { opacity: 0 }}
+            transition={{ duration: shouldReduceMotion ? 0 : 0.2 }}
             className="w-full"
           >
             <ContentOpsMockAppShell activeTab={activeTab}>
@@ -278,11 +222,10 @@ export function ContentOpsMockStage({
                 <ContentOpsInboxPanel highlightedIndex={triageHighlightIndex % 3} />
               ) : null}
               {activeTab === "campaign" ? <ContentOpsAgentTerminal scene={campaignScene} /> : null}
-              {activeTab === "seo-blog" ? <ContentOpsAgentTerminal scene={seoScene} /> : null}
-              {activeTab === "brand" ? <ContentOpsBrandPanel /> : null}
-              {activeTab === "brief-to-publish" ? (
+              {activeTab === "seo-blog" ? (
                 <ContentOpsFlowPanel pauseAutoplay={pauseAutoplay} />
               ) : null}
+              {activeTab === "brand" ? <ContentOpsBrandPanel /> : null}
               {activeTab === "editor" ? (
                 <ContentOpsEditorPanel pauseAutoplay={pauseAutoplay} />
               ) : null}

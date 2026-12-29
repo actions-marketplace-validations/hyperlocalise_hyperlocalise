@@ -39,20 +39,77 @@ var safeLocalePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
 
 // I18NConfig defines the i18n configuration file structure.
 type I18NConfig struct {
+	// Version pins the Hyperlocalise CLI version, for example hyperlocalise@1.2.3.
+	Version       string                  `json:"version,omitempty"`
 	Locales       LocaleConfig            `json:"locales" jsonschema:"required"`
 	Buckets       map[string]BucketConfig `json:"buckets" jsonschema:"required"`
 	Groups        map[string]GroupConfig  `json:"groups,omitempty"`
 	LLM           LLMConfig               `json:"llm" jsonschema:"required"`
+	Translation   *TranslationConfig      `json:"translation,omitempty"`
+	MT            *MTConfig               `json:"mt,omitempty"`
 	Hyperlocalise *HyperlocaliseConfig    `json:"hyperlocalise,omitempty"`
 	Storage       *StorageConfig          `json:"storage,omitempty"`
 	Cache         CacheConfig             `json:"cache,omitempty"`
+	Spellcheck    *SpellcheckConfig       `json:"spellcheck,omitempty"`
+	QA            *QAConfig               `json:"qa,omitempty"`
 }
 
-// LocaleConfig configures source/target locales and fallback hierarchy.
+// QAConfig points to a local snapshot of the project's cloud QA policy and
+// configures decision-model checks for `check --ai`.
+type QAConfig struct {
+	PolicyFile string         `json:"policy_file,omitempty"`
+	AI         *AICheckConfig `json:"ai,omitempty"`
+}
+
+// AICheckConfig configures `hyperlocalise check --ai`.
+type AICheckConfig struct {
+	// Provider is auto (default), gemini (GEMINI_API_KEY, Google AI Studio)
+	// or gateway (AI_GATEWAY_API_KEY, Vercel AI Gateway).
+	Provider string `json:"provider,omitempty" jsonschema:"enum=auto,enum=gemini,enum=gateway"`
+	// Model is a decision model: google/gemini-decision-2 (default) or
+	// typesafe-ai/jev (gateway only).
+	Model string `json:"model,omitempty"`
+	// Checks limits the checks run. Empty runs all of them.
+	Checks []string `json:"checks,omitempty"`
+	// Severity of AI findings: warning (default) or error.
+	Severity string `json:"severity,omitempty" jsonschema:"enum=warning,enum=error"`
+	// Thresholds set the probability at or above which a Yes/No check is
+	// reported, and for quality the lowest acceptable 0-1 score.
+	Thresholds map[string]float64 `json:"thresholds,omitempty"`
+}
+
+// AICheckNames lists the checks `check --ai` supports.
+var AICheckNames = []string{"mistranslation", "omission", "wrong_term", "untranslated", "tone_mismatch", "quality"}
+
+// SpellcheckConfig points at resolved per-locale allow-list files.
+type SpellcheckConfig struct {
+	DictionaryDir string `json:"dictionary_dir,omitempty"`
+}
+
+// LocaleConfig configures source/target locales, fallback hierarchy, and copies.
 type LocaleConfig struct {
 	Source    string              `json:"source" jsonschema:"required"`
 	Targets   []string            `json:"targets" jsonschema:"required"`
 	Fallbacks map[string][]string `json:"fallbacks,omitempty"`
+	// Copies maps a target locale to the locale whose catalog should be copied
+	// instead of translated. Example: en-AU copies en-GB.
+	Copies map[string]string `json:"copies,omitempty"`
+	// Mapping maps a target locale to the code written into local target paths for
+	// {{target}} and [locale]. Example: pt-BR maps to pt_BR. Native sync merges it over the
+	// project's localeCodeMapping. The locale sent to the API is never mapped.
+	Mapping map[string]string `json:"mapping,omitempty"`
+}
+
+// CopyOrigin returns the locale that locale copies, if configured.
+func (c LocaleConfig) CopyOrigin(locale string) (string, bool) {
+	if len(c.Copies) == 0 {
+		return "", false
+	}
+	origin, ok := c.Copies[locale]
+	if !ok || strings.TrimSpace(origin) == "" {
+		return "", false
+	}
+	return origin, true
 }
 
 // BucketConfig defines file mappings for a bucket.
@@ -60,10 +117,22 @@ type BucketConfig struct {
 	Files []BucketFileMapping `json:"files" jsonschema:"required"`
 }
 
+// MaxCloudSourcePathLength matches the Hyperlocalise API sourcePath limit on upload and download.
+const MaxCloudSourcePathLength = 2048
+
 // BucketFileMapping defines source/target file paths for a bucket.
 type BucketFileMapping struct {
 	From string `json:"from" jsonschema:"required"`
 	To   string `json:"to" jsonschema:"required"`
+	// CloudPath preserves the Cloud source identity independently of local paths.
+	CloudPath string `json:"cloud_path,omitempty"`
+	// SRX is an optional sentence-segmentation spec for `run`.
+	// Use a built-in template name (default, html, markdown) or a project-relative SRX 2.0 file.
+	SRX string `json:"srx,omitempty"`
+	// ImportSettings is an optional project-relative JSON file of import filters, in the
+	// shape `hl entries --import-settings` reads. `run` translates only the strings a
+	// .json or .jsonc source's JSON filters include and leaves every other value as it is.
+	ImportSettings string `json:"import_settings,omitempty"`
 }
 
 // GroupConfig selects locales and buckets.
@@ -109,12 +178,22 @@ type StorageConfig struct {
 
 // HyperlocaliseConfig configures the public Hyperlocalise web API used by sync commands.
 type HyperlocaliseConfig struct {
-	ProjectID      string `json:"project_id,omitempty"`
-	ProjectIDEnv   string `json:"project_id_env,omitempty"`
-	APIBaseURL     string `json:"api_base_url,omitempty"`
-	APIKeyEnv      string `json:"api_key_env,omitempty"`
-	TimeoutSeconds int    `json:"timeout_seconds,omitempty"`
+	ProjectID    string `json:"project_id,omitempty"`
+	ProjectIDEnv string `json:"project_id_env,omitempty"`
+	APIBaseURL   string `json:"api_base_url,omitempty"`
+	// PublicAPIBaseURL is where `sync push` uploads source files. It defaults to the public API
+	// when api_base_url is the default, and to api_base_url otherwise.
+	PublicAPIBaseURL string `json:"public_api_base_url,omitempty"`
+	APIKeyEnv        string `json:"api_key_env,omitempty"`
+	TimeoutSeconds   int    `json:"timeout_seconds,omitempty"`
 }
+
+const (
+	// DefaultHyperlocaliseAPIBaseURL is the web app's API.
+	DefaultHyperlocaliseAPIBaseURL = "https://hyperlocalise.com/api"
+	// DefaultHyperlocalisePublicAPIBaseURL is the public API.
+	DefaultHyperlocalisePublicAPIBaseURL = "https://public-api.hyperlocalise.com"
+)
 
 // CacheConfig configures the remote caching service client.
 type CacheConfig struct {
@@ -249,6 +328,10 @@ func normalizeYAMLValue(value any) (any, error) {
 
 // Validate validates all cross-field i18n configuration semantics.
 func (c I18NConfig) Validate() error {
+	if err := c.validateVersion(); err != nil {
+		return err
+	}
+
 	targetSet, err := c.validateLocales()
 	if err != nil {
 		return err
@@ -268,6 +351,13 @@ func (c I18NConfig) Validate() error {
 		return err
 	}
 
+	if err := c.validateMT(); err != nil {
+		return err
+	}
+	if err := c.validateTranslation(groupSet); err != nil {
+		return err
+	}
+
 	if err := c.validateStorage(); err != nil {
 		return err
 	}
@@ -275,6 +365,12 @@ func (c I18NConfig) Validate() error {
 		return err
 	}
 	if err := c.validateCache(); err != nil {
+		return err
+	}
+	if err := c.validateSpellcheck(); err != nil {
+		return err
+	}
+	if err := c.validateAICheck(); err != nil {
 		return err
 	}
 
@@ -295,8 +391,17 @@ func (c *I18NConfig) applyHyperlocaliseDefaults() {
 }
 
 func (c *HyperlocaliseConfig) applyDefaults() {
-	if strings.TrimSpace(c.APIBaseURL) == "" {
-		c.APIBaseURL = "https://hyperlocalise.com/api"
+	defaultAPI := strings.TrimRight(strings.TrimSpace(c.APIBaseURL), "/")
+	if defaultAPI == "" {
+		c.APIBaseURL = DefaultHyperlocaliseAPIBaseURL
+	}
+	if strings.TrimSpace(c.PublicAPIBaseURL) == "" {
+		// A workspace on another API host (staging, a local server) keeps uploading there.
+		if defaultAPI == "" || defaultAPI == DefaultHyperlocaliseAPIBaseURL {
+			c.PublicAPIBaseURL = DefaultHyperlocalisePublicAPIBaseURL
+		} else {
+			c.PublicAPIBaseURL = c.APIBaseURL
+		}
 	}
 	if strings.TrimSpace(c.APIKeyEnv) == "" {
 		c.APIKeyEnv = "HYPERLOCALISE_API_KEY"
@@ -384,6 +489,14 @@ func (c I18NConfig) validateLocales() (map[string]struct{}, error) {
 		return nil, err
 	}
 
+	if err := c.validateCopies(targetSet); err != nil {
+		return nil, err
+	}
+
+	if err := c.validateLocaleMapping(); err != nil {
+		return nil, err
+	}
+
 	return targetSet, nil
 }
 
@@ -429,10 +542,155 @@ func (c I18NConfig) validateFallbacks(targetSet map[string]struct{}) error {
 	return nil
 }
 
+// LocaleMappingCodeMaxLength is the longest export code locales.mapping accepts, as the
+// project's localeCodeMapping does.
+const LocaleMappingCodeMaxLength = 64
+
+var localeMappingCodePattern = regexp.MustCompile(`^[A-Za-z0-9_+.-]+$`)
+
+// ValidateLocaleMappingCode reports whether code can be written for a locale in a path.
+func ValidateLocaleMappingCode(code string) error {
+	if code == "" || len(code) > LocaleMappingCodeMaxLength {
+		return fmt.Errorf("must be 1 to %d characters", LocaleMappingCodeMaxLength)
+	}
+	if !localeMappingCodePattern.MatchString(code) {
+		return fmt.Errorf("invalid code %q: use letters, digits, '_', '+', '.' or '-'", code)
+	}
+	if code == "." || strings.Contains(code, "..") {
+		return fmt.Errorf("invalid code %q: must not be '.' or contain '..'", code)
+	}
+	return nil
+}
+
+func (c I18NConfig) validateLocaleMapping() error {
+	for locale, code := range c.Locales.Mapping {
+		if strings.TrimSpace(locale) == "" {
+			return fmt.Errorf("locales.mapping: locale key must not be empty")
+		}
+		if err := ValidateLocaleMappingCode(code); err != nil {
+			return fmt.Errorf("locales.mapping.%s: %w", locale, err)
+		}
+	}
+	return nil
+}
+
+func (c I18NConfig) validateCopies(targetSet map[string]struct{}) error {
+	for locale, origin := range c.Locales.Copies {
+		if _, exists := targetSet[locale]; !exists {
+			return fmt.Errorf("locales.copies.%s: copy key must exist in locales.targets", locale)
+		}
+
+		if strings.TrimSpace(origin) == "" {
+			return fmt.Errorf("locales.copies.%s: origin must not be empty", locale)
+		}
+
+		if origin == locale {
+			return fmt.Errorf("locales.copies.%s: self-reference is not allowed", locale)
+		}
+
+		if origin != c.Locales.Source {
+			if _, exists := targetSet[origin]; !exists {
+				return fmt.Errorf("locales.copies.%s: origin %q must be in locales.targets or locales.source", locale, origin)
+			}
+		}
+
+		if _, originIsCopy := c.Locales.Copies[origin]; originIsCopy {
+			return fmt.Errorf("locales.copies.%s: origin %q is itself a copy locale; copy from that locale's origin instead", locale, origin)
+		}
+
+		if _, hasFallback := c.Locales.Fallbacks[locale]; hasFallback {
+			return fmt.Errorf("locales.copies.%s: must not also be set in locales.fallbacks", locale)
+		}
+	}
+
+	return nil
+}
+
+func (c I18NConfig) spellcheckDictionaryDir() string {
+	if c.Spellcheck == nil {
+		return ""
+	}
+	return strings.TrimSpace(c.Spellcheck.DictionaryDir)
+}
+
+func (c I18NConfig) validateSpellcheck() error {
+	dir := c.spellcheckDictionaryDir()
+	if dir == "" {
+		return nil
+	}
+	normalized := filepath.ToSlash(dir)
+	for _, segment := range strings.Split(normalized, "/") {
+		if segment == ".." {
+			return fmt.Errorf("spellcheck.dictionary_dir must not contain parent directory traversal")
+		}
+	}
+	return nil
+}
+
+func (c I18NConfig) validateAICheck() error {
+	if c.QA == nil || c.QA.AI == nil {
+		return nil
+	}
+	ai := c.QA.AI
+	switch strings.ToLower(strings.TrimSpace(ai.Provider)) {
+	case "", "auto", "gemini", "gateway":
+	default:
+		return fmt.Errorf("qa.ai.provider: must be auto, gemini or gateway")
+	}
+	switch strings.ToLower(strings.TrimSpace(ai.Severity)) {
+	case "", "warning", "error":
+	default:
+		return fmt.Errorf("qa.ai.severity: must be warning or error")
+	}
+	known := make(map[string]bool, len(AICheckNames))
+	for _, name := range AICheckNames {
+		known[name] = true
+	}
+	for i, name := range ai.Checks {
+		if !known[strings.ToLower(strings.TrimSpace(name))] {
+			return fmt.Errorf("qa.ai.checks[%d]: unknown check %q", i, name)
+		}
+	}
+	for name, value := range ai.Thresholds {
+		if !known[name] {
+			return fmt.Errorf("qa.ai.thresholds.%s: unknown check", name)
+		}
+		if value <= 0 || value > 1 {
+			return fmt.Errorf("qa.ai.thresholds.%s: must be in (0, 1]", name)
+		}
+	}
+	return nil
+}
+
+// ResolveSpellcheckDictionaryDir returns the overlay directory from --dictionary-dir,
+// then spellcheck.dictionary_dir. Relative paths join configDir.
+func ResolveSpellcheckDictionaryDir(cfg *I18NConfig, flagDir, configDir string) string {
+	dir := strings.TrimSpace(flagDir)
+	if dir == "" && cfg != nil {
+		dir = cfg.spellcheckDictionaryDir()
+	}
+	if dir == "" {
+		return ""
+	}
+	if filepath.IsAbs(dir) {
+		return dir
+	}
+	if strings.TrimSpace(configDir) == "" {
+		return dir
+	}
+	return filepath.Join(configDir, dir)
+}
+
 func (c I18NConfig) validateProjectPaths(configDir string) error {
 	root, err := canonicalPathForContainment(configDir)
 	if err != nil {
 		return fmt.Errorf("resolve config directory: %w", err)
+	}
+
+	if dir := c.spellcheckDictionaryDir(); dir != "" {
+		if err := validateProjectPath(root, dir); err != nil {
+			return fmt.Errorf("spellcheck.dictionary_dir: %w", err)
+		}
 	}
 
 	for bucketName, bucket := range c.Buckets {
@@ -442,6 +700,12 @@ func (c I18NConfig) validateProjectPaths(configDir string) error {
 			}
 			if err := validateProjectPath(root, file.To); err != nil {
 				return fmt.Errorf("buckets.%s.files[%d].to: %w", bucketName, i, err)
+			}
+			if err := validateSRXPath(root, file.SRX); err != nil {
+				return fmt.Errorf("buckets.%s.files[%d].srx: %w", bucketName, i, err)
+			}
+			if err := validateProjectFilePath(root, file.ImportSettings); err != nil {
+				return fmt.Errorf("buckets.%s.files[%d].import_settings: %w", bucketName, i, err)
 			}
 		}
 	}
@@ -593,13 +857,92 @@ func validateBucket(name string, bucket BucketConfig) error {
 			return fmt.Errorf("buckets.%s.files[%d].to: must not be empty", name, i)
 		}
 
+		if err := ValidateCloudPathMapping(file); err != nil {
+			return fmt.Errorf("buckets.%s.files[%d].cloud_path: %w", name, i, err)
+		}
+
 		fromSuffix := getFileSuffix(file.From)
 		toSuffix := getFileSuffix(file.To)
 		if !containsPlaceholder(fromSuffix) && !containsPlaceholder(toSuffix) && fromSuffix != toSuffix && !isSupportedImageSuffixPair(fromSuffix, toSuffix) {
 			return fmt.Errorf("buckets.%s.files[%d]: file suffix mismatch: from=%q and to=%q must have the same extension", name, i, file.From, file.To)
 		}
+		if err := validateSRXSpec(name, i, file.SRX); err != nil {
+			return err
+		}
+		if settings := strings.TrimSpace(file.ImportSettings); settings != "" {
+			if err := validateRelativeConfigPath(settings); err != nil {
+				return fmt.Errorf("buckets.%s.files[%d].import_settings: %w", name, i, err)
+			}
+		}
 	}
 
+	return nil
+}
+
+func validateSRXSpec(bucketName string, index int, spec string) error {
+	trimmed := strings.TrimSpace(spec)
+	if trimmed == "" || isNamedSRXTemplate(trimmed) {
+		return nil
+	}
+	if err := validateRelativeConfigPath(trimmed); err != nil {
+		return fmt.Errorf("buckets.%s.files[%d].srx: %w", bucketName, index, err)
+	}
+	return nil
+}
+
+func validateSRXPath(root, spec string) error {
+	if isNamedSRXTemplate(spec) {
+		return nil
+	}
+	return validateProjectFilePath(root, spec)
+}
+
+// validateProjectFilePath checks that a non-empty path names an existing file inside the project.
+func validateProjectFilePath(root, path string) error {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return nil
+	}
+	if err := validateProjectPath(root, trimmed); err != nil {
+		return err
+	}
+	candidate := trimmed
+	if !filepath.IsAbs(candidate) {
+		candidate = filepath.Join(root, candidate)
+	}
+	cleaned, err := canonicalPathForContainment(candidate)
+	if err != nil {
+		return fmt.Errorf("resolve path: %w", err)
+	}
+	info, err := os.Stat(cleaned)
+	if err != nil {
+		return fmt.Errorf("file %q does not exist", trimmed)
+	}
+	if info.IsDir() {
+		return fmt.Errorf("path %q must be a file", trimmed)
+	}
+	return nil
+}
+
+func isNamedSRXTemplate(spec string) bool {
+	switch strings.ToLower(strings.TrimSpace(spec)) {
+	case "default", "html", "markdown":
+		return true
+	default:
+		return false
+	}
+}
+
+func validateRelativeConfigPath(value string) error {
+	normalized := filepath.ToSlash(strings.TrimSpace(value))
+	if normalized == "" {
+		return fmt.Errorf("must not be empty")
+	}
+	for _, segment := range strings.Split(normalized, "/") {
+		if segment == ".." {
+			return fmt.Errorf("path must not contain parent directory traversal")
+		}
+	}
 	return nil
 }
 
@@ -837,6 +1180,42 @@ func (c I18NConfig) validateCache() error {
 	}
 	if c.Cache.TimeoutSeconds < 0 {
 		return fmt.Errorf("cache.timeout_seconds: must be >= 0")
+	}
+	return nil
+}
+
+// ValidateCloudPathMapping validates a logical Cloud path, without filesystem access.
+func ValidateCloudPathMapping(file BucketFileMapping) error {
+	if file.CloudPath == "" {
+		return nil
+	}
+	pattern := file.CloudPath
+	if strings.TrimSpace(pattern) != pattern || strings.ContainsAny(pattern, "\\:\x00\r\n") {
+		return fmt.Errorf("must be a relative slash-separated path")
+	}
+	for _, segment := range strings.Split(pattern, "/") {
+		if segment == "" || segment == "." || segment == ".." {
+			return fmt.Errorf("must not contain empty, dot, or parent segments")
+		}
+	}
+	if strings.ContainsAny(strings.ReplaceAll(pattern, "{{source}}", "en"), "{}") || strings.Contains(pattern, "[locale]") {
+		return fmt.Errorf("only the {{source}} locale placeholder is supported")
+	}
+	fromGlob := strings.IndexAny(file.From, "*?[")
+	cloudGlob := strings.IndexAny(pattern, "*?[")
+	if (fromGlob < 0) != (cloudGlob < 0) || (fromGlob >= 0 && file.From[fromGlob:] != pattern[cloudGlob:]) {
+		return fmt.Errorf("must preserve the source glob suffix")
+	}
+	if getFileSuffix(file.From) != getFileSuffix(pattern) {
+		return fmt.Errorf("must preserve the source file extension")
+	}
+	return nil
+}
+
+// ValidateCloudSourcePathLength rejects resolved Cloud identities longer than the API allows.
+func ValidateCloudSourcePathLength(path string) error {
+	if len(path) > MaxCloudSourcePathLength {
+		return fmt.Errorf("exceeds %d characters (got %d)", MaxCloudSourcePathLength, len(path))
 	}
 	return nil
 }

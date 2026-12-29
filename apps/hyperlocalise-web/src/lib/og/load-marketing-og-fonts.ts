@@ -35,32 +35,25 @@ function readFont(fileName: string) {
 }
 
 /**
- * Satori resolves one face per family name, so each loaded file must embed every
- * glyph we need for that face. These TTFs are Google Fonts downloads with Latin,
- * Latin-ext, and Vietnamese (or CJK) coverage baked in — matching the locale
- * heading faces chosen in `src/app/layout.tsx`.
+ * Satori resolves one face per family name + weight, so each loaded file must
+ * embed every glyph we need for that face. These static TTFs are derived from Google Fonts
+ * with Latin, Latin-ext, and Vietnamese coverage baked in.
+ *
+ * Google Sans Flex has no CJK glyphs. Simplified Chinese OG images keep Noto Serif SC as a
+ * coverage face so Satori does not tofu.
  */
-const interFontPromise = readFont("inter-400-vietnamese-complete.ttf").then(
-  (data): MarketingOgFont => ({
-    name: "Inter",
-    data,
-    weight: 400,
-    style: "normal",
-  }),
-);
+const googleSansFlexRegularFontPromise = readFont(
+  "google-sans-flex-400-vietnamese-complete.ttf",
+).then((data): MarketingOgFont => ({
+  name: "Google Sans Flex",
+  data,
+  weight: 400,
+  style: "normal",
+}));
 
-const domineFontPromise = readFont("domine-700-latin-ext-complete.ttf").then(
+const googleSansFlexBoldFontPromise = readFont("google-sans-flex-700-vietnamese-complete.ttf").then(
   (data): MarketingOgFont => ({
-    name: "Domine",
-    data,
-    weight: 700,
-    style: "normal",
-  }),
-);
-
-const notoSerifFontPromise = readFont("noto-serif-700-vietnamese-complete.ttf").then(
-  (data): MarketingOgFont => ({
-    name: "Noto Serif",
+    name: "Google Sans Flex",
     data,
     weight: 700,
     style: "normal",
@@ -78,32 +71,27 @@ const notoSerifScFontPromise = readFont("noto-serif-sc-chinese-simplified-700-no
 
 /**
  * Load OG fonts for a marketing locale.
- * Mirrors `headingFontForLocale` in `src/app/layout.tsx`: Domine for Latin locales,
- * Noto Serif for Vietnamese, Noto Serif SC for Simplified Chinese.
+ * Google Sans Flex Bold for headings and Google Sans Flex Regular for body. zh-CN still loads
+ * Noto Serif SC so CJK glyphs render in Satori.
  */
 export async function loadMarketingOgFonts(locale: AppLocale): Promise<MarketingOgFonts> {
-  if (locale === "vi-VN") {
-    const [headingFont, bodyFont] = await Promise.all([notoSerifFontPromise, interFontPromise]);
-    return {
-      headingFontFamily: "Noto Serif",
-      bodyFontFamily: "Inter",
-      fonts: [headingFont, bodyFont],
-    };
-  }
+  const [headingFont, bodyFont] = await Promise.all([
+    googleSansFlexBoldFontPromise,
+    googleSansFlexRegularFontPromise,
+  ]);
 
   if (locale === "zh-CN") {
-    const [headingFont, bodyFont] = await Promise.all([notoSerifScFontPromise, interFontPromise]);
+    const cjkFont = await notoSerifScFontPromise;
     return {
       headingFontFamily: "Noto Serif SC",
-      bodyFontFamily: "Noto Serif SC, Inter",
-      fonts: [headingFont, bodyFont],
+      bodyFontFamily: "Noto Serif SC, Google Sans Flex",
+      fonts: [cjkFont, headingFont, bodyFont],
     };
   }
 
-  const [headingFont, bodyFont] = await Promise.all([domineFontPromise, interFontPromise]);
   return {
-    headingFontFamily: "Domine",
-    bodyFontFamily: "Inter",
+    headingFontFamily: "Google Sans Flex",
+    bodyFontFamily: "Google Sans Flex",
     fonts: [headingFont, bodyFont],
   };
 }

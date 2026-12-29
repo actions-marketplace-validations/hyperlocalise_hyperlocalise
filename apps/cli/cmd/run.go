@@ -8,12 +8,12 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
 
+	"github.com/hyperlocalise/hyperlocalise/apps/cli/internal/atomicfile"
 	"github.com/hyperlocalise/hyperlocalise/apps/cli/internal/cliotel"
 	"github.com/hyperlocalise/hyperlocalise/apps/cli/internal/i18n/runsvc"
 	"github.com/hyperlocalise/hyperlocalise/apps/cli/internal/progressui"
@@ -30,6 +30,7 @@ type runOptions struct {
 	interactive               bool
 	dryRun                    bool
 	force                     bool
+	keepCompletedOnFailure    bool
 	prune                     bool
 	pruneLimit                int
 	pruneForce                bool
@@ -43,10 +44,12 @@ type runOptions struct {
 	targetLocales             []string
 	sourcePaths               []string
 	outputPath                string
+	outputEntriesPath         string
 	experimentalContextMemory bool
 	contextMemoryScope        string
 	contextMemoryMaxChars     int
 	outputDetail              string
+	srx                       string
 }
 
 var runFunc = runsvc.Run
@@ -78,6 +81,7 @@ func newRunCmd() *cobra.Command {
 	cmd.Flags().StringVar(&o.configPath, "config", "", "path to i18n config")
 	cmd.Flags().BoolVar(&o.dryRun, "dry-run", o.dryRun, "preview planned translation work without executing")
 	cmd.Flags().BoolVar(&o.force, "force", o.force, "rerun all planned tasks and ignore lockfile skip state")
+	cmd.Flags().BoolVar(&o.keepCompletedOnFailure, "keep-completed-on-failure", o.keepCompletedOnFailure, "keep lockfile entries for successful keys when other keys in the same target fail; still rolls back if the target file cannot be written")
 	cmd.Flags().BoolVar(&o.prune, "prune", o.prune, "remove target keys that no longer exist in source files")
 	cmd.Flags().IntVar(&o.pruneLimit, "prune-max-deletions", 100, "maximum stale keys that can be deleted in one run before requiring an explicit override")
 	cmd.Flags().BoolVar(&o.pruneForce, "prune-force", o.pruneForce, "bypass prune deletion safety limit")
@@ -90,12 +94,14 @@ func newRunCmd() *cobra.Command {
 	cmd.Flags().StringSliceVar(&o.locales, "locale", nil, "only run tasks for the given target locale(s)")
 	cmd.Flags().StringSliceVar(&o.targetLocaleAlias, "target-locale", nil, "alias for --locale")
 	cmd.Flags().StringVar(&o.outputPath, "output", "", "report output JSON path")
+	cmd.Flags().StringVar(&o.outputEntriesPath, "output-entries", "", "write each string's result (status, written value, error) as JSON to this path")
 	cmd.Flags().StringVar(&o.prefilledEntriesPath, "prefilled-entries", "", "JSON file of prefilled translations: flat {entryId:value} with --prefilled-target-path, or locale-keyed {locale:{entryId:value}}")
 	cmd.Flags().StringVar(&o.prefilledTargetPath, "prefilled-target-path", "", "target output path for flat --prefilled-entries (omit for locale-keyed maps)")
 	cmd.Flags().BoolVar(&o.experimentalContextMemory, "experimental-context-memory", o.experimentalContextMemory, "enable experimental two-stage context memory generation before translation")
 	cmd.Flags().StringVar(&o.contextMemoryScope, "context-memory-scope", runsvc.ContextMemoryScopeFile, "scope for experimental context memory: file|bucket|group")
 	cmd.Flags().IntVar(&o.contextMemoryMaxChars, "context-memory-max-chars", 1200, "maximum context memory characters injected into each translation request")
 	cmd.Flags().StringVar(&o.outputDetail, "output-detail", runsvc.ReportJSONDetailSummary, "for --output JSON: summary (default; counts, tokens, failures, warnings only—no task or prune lists) or full (complete report including tasks and batches)")
+	cmd.Flags().StringVar(&o.srx, "srx", "", "override buckets.*.files[].srx for this run (default, html, markdown, or a project-relative SRX 2.0 file)")
 
 	return cmd
 }
@@ -284,7 +290,9 @@ func executeRun(cmd *cobra.Command, o runOptions) error {
 	)
 
 	output := cmd.OutOrStdout()
-	runCtx, stop := signal.NotifyContext(spanCtx, os.Interrupt)
+	// The root context already cancels on SIGINT/SIGTERM; this cancel lets the progress UI stop
+	// the run when it captures Ctrl+C as a key press.
+	runCtx, stop := context.WithCancel(spanCtx)
 	defer stop()
 
 	var renderer *progressui.Renderer
@@ -314,6 +322,7 @@ func executeRun(cmd *cobra.Command, o runOptions) error {
 		ConfigPath:                o.configPath,
 		DryRun:                    o.dryRun,
 		Force:                     o.force,
+		KeepCompletedOnFailure:    o.keepCompletedOnFailure,
 		Prune:                     o.prune,
 		PruneLimit:                o.pruneLimit,
 		PruneForce:                o.pruneForce,
@@ -330,6 +339,8 @@ func executeRun(cmd *cobra.Command, o runOptions) error {
 		PrefilledEntries:          prefilled.Flat,
 		PrefilledByLocale:         prefilled.ByLocale,
 		PrefilledTargetPath:       prefilledTargetPath,
+		SRX:                       o.srx,
+		CollectEntries:            strings.TrimSpace(o.outputEntriesPath) != "",
 	}
 	if renderer != nil {
 		input.OnEvent = func(event runsvc.Event) {
@@ -369,6 +380,10 @@ func executeRun(cmd *cobra.Command, o runOptions) error {
 	if writeErr := writeRunReportArtifact(o.outputPath, report, jsonDetail); writeErr != nil {
 		span.SetStatus(codes.Error, "write_run_report_artifact")
 		return fmt.Errorf("write run report artifact: %w", writeErr)
+	}
+	if writeErr := writeRunEntriesArtifact(o.outputEntriesPath, report.Entries); writeErr != nil {
+		span.SetStatus(codes.Error, "write_run_entries_artifact")
+		return fmt.Errorf("write run entries: %w", writeErr)
 	}
 
 	if err != nil {
@@ -420,6 +435,26 @@ func writeRunReportArtifact(path string, report runsvc.Report, jsonDetail string
 	}
 	out = append(out, '\n')
 	return os.WriteFile(trimmed, out, 0o644)
+}
+
+// writeRunEntriesArtifact writes --output-entries atomically: a reader never sees half a file,
+// even when the run itself failed.
+func writeRunEntriesArtifact(path string, entries *runsvc.EntriesResult) error {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return nil
+	}
+	if entries == nil {
+		entries = &runsvc.EntriesResult{SchemaVersion: runsvc.EntriesResultSchemaVersion, Files: []runsvc.EntriesResultFile{}}
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(entries); err != nil {
+		return err
+	}
+	return atomicfile.WriteFile(trimmed, buf.Bytes(), atomicfile.Options{CreateDirs: true})
 }
 
 func writeRunReport(w io.Writer, report runsvc.Report, dryRun bool) error {

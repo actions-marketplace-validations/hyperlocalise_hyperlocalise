@@ -13,8 +13,15 @@
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 const generateTextMock = vi.fn();
-const loadOrganizationTranslationModelMock = vi.fn();
+const loadContentEditorSuggestionModelMock = vi.fn();
 const assembleStringTranslationContextSnapshotMock = vi.fn();
+const trackAiCallTokenUsageMock = vi.fn();
+
+vi.mock("@/lib/ai/ai-policy", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/ai/ai-policy")>()),
+  readAiDisabledBy: vi.fn(async () => null),
+  assertAiSwitchedOn: vi.fn(async () => undefined),
+}));
 
 vi.mock("ai", async (importOriginal) => {
   const actual = await importOriginal<typeof import("ai")>();
@@ -33,12 +40,150 @@ vi.mock("./generation", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./generation")>();
   return {
     ...actual,
-    loadOrganizationTranslationModel: (...args: unknown[]) =>
-      loadOrganizationTranslationModelMock(...args),
+    loadContentEditorSuggestionModel: (...args: unknown[]) =>
+      loadContentEditorSuggestionModelMock(...args),
+  };
+});
+
+vi.mock("@/lib/billing/agent-runtime-usage", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/billing/agent-runtime-usage")>();
+  return {
+    ...actual,
+    trackAiCallTokenUsage: (...args: unknown[]) => trackAiCallTokenUsageMock(...args),
   };
 });
 
 import { generateContentEditorAiRecommendation } from "./content-editor-core";
+
+const meteringInput = {
+  projectId: "proj_1",
+  organizationId: "org_1",
+  sourcePath: "en-US.json",
+  filename: "en-US.json",
+  sourceLocale: "en-US",
+  targetLocale: "de",
+  key: "settings.save",
+  sourceText: "Save",
+  targetText: "",
+};
+
+function mockMeteringModelAndContext() {
+  loadContentEditorSuggestionModelMock.mockResolvedValue({
+    ok: true,
+    project: { name: "Hyperlocalise", translationContext: "" },
+    model: {},
+    modelId: "anthropic/claude-sonnet-5.5",
+    credentialSource: "byok",
+  });
+  assembleStringTranslationContextSnapshotMock.mockResolvedValue({
+    ok: true,
+    snapshot: {
+      project: { id: "proj_1", name: "Hyperlocalise", translationContext: "" },
+      glossaryTerms: [],
+      translationMemoryMatches: [],
+    },
+  });
+}
+
+describe("generateContentEditorAiRecommendation metering", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockMeteringModelAndContext();
+  });
+
+  it("records the suggestion's tokens against the workspace's model", async () => {
+    generateTextMock.mockResolvedValue({
+      response: { modelId: "openai/m" },
+      output: { suggestion: "Speichern", reasoning: "Standard UI verb." },
+      usage: { inputTokens: 1200, outputTokens: 30, totalTokens: 1230 },
+    });
+
+    const result = await generateContentEditorAiRecommendation(meteringInput);
+
+    expect(result.ok).toBe(true);
+    expect(trackAiCallTokenUsageMock).toHaveBeenCalledWith(
+      {
+        organizationId: "org_1",
+        source: "content_editor_ai_suggestion",
+        lineItemId: "ai.translate.tokens",
+        tokenUsage: { inputTokens: 1200, outputTokens: 30, totalTokens: 1230 },
+        modelId: "anthropic/claude-sonnet-5.5",
+        credentialSource: "byok",
+        projectId: "proj_1",
+      },
+      { defer: undefined },
+    );
+  });
+
+  it("records a rewrite as AI tokens", async () => {
+    generateTextMock.mockResolvedValue({
+      response: { modelId: "openai/m" },
+      output: { suggestion: "Speichern", reasoning: "Shorter." },
+      usage: { inputTokens: 1200, outputTokens: 30, totalTokens: 1230 },
+    });
+
+    await generateContentEditorAiRecommendation({ ...meteringInput, rewrite: true });
+
+    expect(trackAiCallTokenUsageMock).toHaveBeenCalledWith(
+      expect.objectContaining({ lineItemId: "ai.agent.tokens" }),
+      { defer: undefined },
+    );
+  });
+
+  it("still records tokens when the suggestion is rejected after the call", async () => {
+    generateTextMock.mockResolvedValue({
+      response: { modelId: "openai/m" },
+      output: { suggestion: "Einstellungen speichern", reasoning: "Too long." },
+      usage: { inputTokens: 800, outputTokens: 20, totalTokens: 820 },
+    });
+
+    const result = await generateContentEditorAiRecommendation({ ...meteringInput, maxLength: 5 });
+
+    expect(result.ok).toBe(false);
+    expect(trackAiCallTokenUsageMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("names the caller's source when one is given", async () => {
+    generateTextMock.mockResolvedValue({
+      response: { modelId: "openai/m" },
+      output: { suggestion: "Speichern", reasoning: "Standard UI verb." },
+      usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 },
+    });
+
+    await generateContentEditorAiRecommendation(meteringInput, {
+      usageSource: "workspace_crowdin_review_suggestion",
+    });
+
+    expect(trackAiCallTokenUsageMock).toHaveBeenCalledWith(
+      expect.objectContaining({ source: "workspace_crowdin_review_suggestion" }),
+      { defer: undefined },
+    );
+  });
+
+  it("hands the charge to the route to run after the response", async () => {
+    generateTextMock.mockResolvedValue({
+      response: { modelId: "openai/m" },
+      output: { suggestion: "Speichern", reasoning: "Standard UI verb." },
+      usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 },
+    });
+    const deferBilling = vi.fn();
+
+    await generateContentEditorAiRecommendation(meteringInput, { deferBilling });
+
+    expect(trackAiCallTokenUsageMock).toHaveBeenCalledWith(expect.anything(), {
+      defer: deferBilling,
+    });
+  });
+
+  it("records nothing when the model call fails", async () => {
+    generateTextMock.mockRejectedValue(new Error("provider unavailable"));
+
+    const result = await generateContentEditorAiRecommendation(meteringInput);
+
+    expect(result.ok).toBe(false);
+    expect(trackAiCallTokenUsageMock).not.toHaveBeenCalled();
+  });
+});
 
 describe("generateContentEditorAiRecommendation", () => {
   beforeEach(() => {
@@ -46,7 +191,7 @@ describe("generateContentEditorAiRecommendation", () => {
   });
 
   it("returns a recommendation using file and agent context", async () => {
-    loadOrganizationTranslationModelMock.mockResolvedValue({
+    loadContentEditorSuggestionModelMock.mockResolvedValue({
       ok: true,
       project: {
         name: "Hyperlocalise",
@@ -67,6 +212,7 @@ describe("generateContentEditorAiRecommendation", () => {
       },
     });
     generateTextMock.mockResolvedValue({
+      response: { modelId: "openai/m" },
       output: {
         suggestion: "Dang nhap vao khong gian lam viec",
         reasoning: "Matches the sign-in screen tone and keeps the workspace metaphor.",
@@ -117,7 +263,7 @@ describe("generateContentEditorAiRecommendation", () => {
   });
 
   it("defaults reasoning display locale to en when omitted", async () => {
-    loadOrganizationTranslationModelMock.mockResolvedValue({
+    loadContentEditorSuggestionModelMock.mockResolvedValue({
       ok: true,
       project: {
         name: "Hyperlocalise",
@@ -138,6 +284,7 @@ describe("generateContentEditorAiRecommendation", () => {
       },
     });
     generateTextMock.mockResolvedValue({
+      response: { modelId: "openai/m" },
       output: {
         suggestion: "Bonjour",
         reasoning: "Natural French greeting.",
@@ -167,7 +314,7 @@ describe("generateContentEditorAiRecommendation", () => {
   });
 
   it("maps model setup failures to a result error", async () => {
-    loadOrganizationTranslationModelMock.mockResolvedValue({
+    loadContentEditorSuggestionModelMock.mockResolvedValue({
       ok: false,
       code: "translation_project_not_found",
       message: "translation project proj_1 was not found",
@@ -195,7 +342,7 @@ describe("generateContentEditorAiRecommendation", () => {
 
   it("passes an abort signal to generateText", async () => {
     const abortSignal = new AbortController().signal;
-    loadOrganizationTranslationModelMock.mockResolvedValue({
+    loadContentEditorSuggestionModelMock.mockResolvedValue({
       ok: true,
       project: {
         name: "Hyperlocalise",
@@ -216,6 +363,7 @@ describe("generateContentEditorAiRecommendation", () => {
       },
     });
     generateTextMock.mockResolvedValue({
+      response: { modelId: "openai/m" },
       output: {
         suggestion: "Bonjour",
         reasoning: "Natural French greeting.",
@@ -244,7 +392,7 @@ describe("generateContentEditorAiRecommendation", () => {
   });
 
   it("rethrows abort errors from generateText", async () => {
-    loadOrganizationTranslationModelMock.mockResolvedValue({
+    loadContentEditorSuggestionModelMock.mockResolvedValue({
       ok: true,
       project: {
         name: "Hyperlocalise",

@@ -37,7 +37,7 @@ vi.mock("@/lib/agents/image-generation", () => ({
 
 import { createProjectTestFixture } from "@/api/routes/project/project.fixture";
 import { db, schema } from "@/lib/database/client";
-import { isErr, isOk } from "@/lib/primitives/result/results";
+import { err, isErr, isOk } from "@/lib/primitives/result/results";
 
 import {
   localizeImageUrlTranslation,
@@ -149,6 +149,51 @@ describe("image URL translation approved locks", () => {
     });
   });
 
+  it("does not replace the translation when the request is aborted during generation", async () => {
+    const { key, organization, project } = await createApprovedImageUrlTranslationFixture();
+    fetchImageBytesFromUrl.mockResolvedValue({
+      ok: true,
+      value: {
+        content: Buffer.from("source-image"),
+        contentType: "image/png",
+        filename: "hero.png",
+      },
+    });
+    const abort = new AbortController();
+    regenerateImageFromAttachment.mockImplementation(async () => {
+      abort.abort();
+      return { image: Buffer.from("localized-image"), mimeType: "image/png" };
+    });
+
+    const result = await localizeImageUrlTranslation({
+      organizationId: organization.id,
+      projectId: project.id,
+      translationKeyId: key.id,
+      targetLocale: "fr-FR",
+      sourceLocale: "en-US",
+      origin: "https://app.example.com",
+      force: true,
+      signal: abort.signal,
+    });
+
+    expect(isErr(result)).toBe(true);
+    if (isOk(result)) {
+      throw new Error("expected aborted generation to be discarded");
+    }
+    expect(result.error).toEqual({ code: "aborted" });
+    expect(fetchImageBytesFromUrl).toHaveBeenCalledWith(key.sourceText, {
+      signal: abort.signal,
+    });
+    expect(createStoredFile).not.toHaveBeenCalled();
+
+    await expect(
+      getTranslation({ translationKeyId: key.id, targetLocale: "fr-FR" }),
+    ).resolves.toMatchObject({
+      text: "https://cdn.example.com/assets/hero-approved-fr.png",
+      status: "approved",
+    });
+  });
+
   it("does not replace approved image URL translation bytes unless forced", async () => {
     const { key, organization, project } = await createApprovedImageUrlTranslationFixture();
 
@@ -181,4 +226,54 @@ describe("image URL translation approved locks", () => {
       },
     });
   });
+
+  it.each(["generated", "uploaded"] as const)(
+    "keeps an approval made while the %s image was being stored",
+    async (how) => {
+      const { key, organization, project, translation } =
+        await createApprovedImageUrlTranslationFixture();
+      const setStatus = (status: "approved" | "needs_review") =>
+        db
+          .update(schema.projectTranslations)
+          .set({ status })
+          .where(eq(schema.projectTranslations.id, translation.id));
+      await setStatus("needs_review");
+      createStoredFile.mockImplementationOnce(async () => {
+        await setStatus("approved");
+        return { id: "file_new" };
+      });
+      const file = {
+        content: Buffer.from("new-image"),
+        contentType: "image/png",
+        filename: "hero.png",
+      };
+      fetchImageBytesFromUrl.mockResolvedValue({ ok: true, value: file });
+      regenerateImageFromAttachment.mockResolvedValue({
+        image: file.content,
+        mimeType: "image/png",
+      });
+
+      const target = {
+        organizationId: organization.id,
+        projectId: project.id,
+        translationKeyId: key.id,
+        targetLocale: "fr-FR",
+        origin: "https://app.example.com",
+      };
+      const result =
+        how === "generated"
+          ? await localizeImageUrlTranslation({
+              ...target,
+              sourceLocale: "en-US",
+              contextLines: [],
+            })
+          : await replaceImageUrlTranslationBytes({ ...target, ...file });
+
+      expect(createStoredFile).toHaveBeenCalledOnce();
+      expect(result).toEqual(err({ code: "approved_locked" }));
+      await expect(
+        getTranslation({ translationKeyId: key.id, targetLocale: "fr-FR" }),
+      ).resolves.toMatchObject({ text: translation.text, status: "approved" });
+    },
+  );
 });

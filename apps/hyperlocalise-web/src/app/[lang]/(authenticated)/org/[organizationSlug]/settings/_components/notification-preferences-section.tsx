@@ -12,134 +12,158 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { FormattedMessage, useIntl } from "react-intl";
-import { toast } from "sonner";
 
-import { TypographyP } from "@/components/ui/typography";
-import { apiClient } from "@/lib/api-client-instance";
-import type { UserNotificationEmailFormat } from "@/lib/database/schema/issue-sheet";
-import { DEFAULT_USER_NOTIFICATION_PREFERENCES } from "@/lib/notifications/user-notification-preferences";
-
+import { useFailureNotice } from "@/components/ui/failure-notice";
+import { Rows } from "@/components/ui/layout/rows";
+import { LoadError } from "@/components/ui/load-error";
+import { LoadingRows } from "@/components/ui/loading-shapes";
+import { useGoSvcClient } from "@/lib/go-svc/use-go-svc-client";
+import { DAILY_DIGEST_HOUR } from "@/lib/notifications/daily-digest";
+import {
+  notificationsQueryKey,
+  notificationsUnreadCountQueryKey,
+} from "@/lib/notifications/inbox-query-keys";
+import type { WorkspaceNotificationPreferences } from "@/lib/notifications/user-notification-preferences";
+import { slackChannelMessages } from "@/packages/workspace/setting-preferences/slack-channel.messages";
 import {
   NotificationPreferencesForm,
   type NotificationPreferencesFormValues,
-} from "./notification-preferences-form";
-import { notificationPreferencesFormMessages as messages } from "./notification-preferences-form.messages";
+  type ProjectLevel,
+} from "@/packages/workspace/setting-preferences/notification-preferences-form";
+import { notificationPreferencesFormMessages as messages } from "@/packages/workspace/setting-preferences/notification-preferences-form.messages";
 
-function normalizePreferences(value: unknown): NotificationPreferencesFormValues {
-  if (value && typeof value === "object" && "emailEnabled" in value && "emailFormat" in value) {
-    const record = value as { emailEnabled: unknown; emailFormat: unknown };
-    return {
-      emailEnabled: Boolean(record.emailEnabled),
-      emailFormat: record.emailFormat === "immediate" ? "immediate" : "digest",
-    };
-  }
-  return { ...DEFAULT_USER_NOTIFICATION_PREFERENCES };
+import { useSlackDirectMessages } from "./use-slack-direct-messages";
+
+function formValues(
+  preferences: WorkspaceNotificationPreferences,
+): NotificationPreferencesFormValues {
+  const { emailEnabled, emailFormat, inboxOff = [], emailOff = [], slackOff = [] } = preferences;
+  return { emailEnabled, emailFormat, inboxOff, emailOff, slackOff };
 }
 
-async function fetchPreferences(
-  organizationSlug: string,
-): Promise<NotificationPreferencesFormValues> {
-  const response = await apiClient.api.orgs[":organizationSlug"]["notification-preferences"].$get({
-    param: { organizationSlug },
-  });
-  const body: unknown = await response.json().catch(() => null);
-  if (!response.ok) {
-    throw new Error("Failed to load notification preferences");
-  }
-  if (body && typeof body === "object" && "preferences" in body) {
-    return normalizePreferences(body.preferences);
-  }
-  return { ...DEFAULT_USER_NOTIFICATION_PREFERENCES };
-}
-
-export function NotificationPreferencesSection({ organizationSlug }: { organizationSlug: string }) {
+export function NotificationPreferencesSection({
+  organizationSlug,
+  userEmail,
+}: {
+  organizationSlug: string;
+  userEmail: string;
+}) {
   const intl = useIntl();
+  const failure = useFailureNotice();
+  const { client: goSvcClient } = useGoSvcClient();
   const queryClient = useQueryClient();
+  const slackMessages = useSlackDirectMessages({ organizationSlug, userEmail });
   const queryKey = ["notification-preferences", organizationSlug] as const;
-  const { data, isLoading, isError } = useQuery({
+  const preferences = useQuery({
     queryKey,
-    queryFn: () => fetchPreferences(organizationSlug),
+    queryFn: async (): Promise<WorkspaceNotificationPreferences> =>
+      (await goSvcClient.inbox.getPreferences(organizationSlug)).preferences,
   });
-  const [values, setValues] = useState<NotificationPreferencesFormValues>(
-    DEFAULT_USER_NOTIFICATION_PREFERENCES,
-  );
-
-  useEffect(() => {
-    if (data) {
-      setValues(data);
-    }
-  }, [data]);
-
-  const saveMutation = useMutation({
-    mutationFn: async (
-      next: NotificationPreferencesFormValues,
-    ): Promise<NotificationPreferencesFormValues> => {
-      const response = await apiClient.api.orgs[":organizationSlug"][
-        "notification-preferences"
-      ].$put({
-        param: { organizationSlug },
-        json: next,
-      });
-      const body: unknown = await response.json().catch(() => null);
-      if (!response.ok) {
-        throw new Error("Failed to save notification preferences");
-      }
-      if (body && typeof body === "object" && "preferences" in body) {
-        return normalizePreferences(body.preferences);
-      }
-      return next;
-    },
-    onMutate: (next) => {
-      const previous =
-        queryClient.getQueryData<NotificationPreferencesFormValues>(queryKey) ??
-        data ??
-        DEFAULT_USER_NOTIFICATION_PREFERENCES;
-      setValues(next);
-      return { previous };
-    },
-    onSuccess: (saved) => {
-      setValues(saved);
-      void queryClient.setQueryData(queryKey, saved);
-    },
-    onError: (_error, _next, context) => {
-      const previous = context?.previous ?? data ?? DEFAULT_USER_NOTIFICATION_PREFERENCES;
-      setValues(previous);
-      void queryClient.setQueryData(queryKey, previous);
-      toast.error(intl.formatMessage(messages.saveError));
-    },
+  const projects = useQuery({
+    queryKey: ["translation-projects", organizationSlug, "notification-preferences"],
+    queryFn: async () => (await goSvcClient.project.list(organizationSlug)).projects,
   });
 
-  function persist(next: NotificationPreferencesFormValues) {
-    saveMutation.mutate(next);
+  /** Shows a change before it is saved. The saves go out one after another, so the last one stays. */
+  async function showNow(
+    change: (current: WorkspaceNotificationPreferences) => WorkspaceNotificationPreferences,
+  ) {
+    failure.clear();
+    await queryClient.cancelQueries({ queryKey });
+    queryClient.setQueryData<WorkspaceNotificationPreferences>(
+      queryKey,
+      (current) => current && change(current),
+    );
+  }
+  const saving = {
+    scope: { id: `notification-preferences:${organizationSlug}` },
+    onSettled: () =>
+      Promise.all([
+        queryClient.invalidateQueries({ queryKey }),
+        // The Inbox and its count leave out what was just turned off.
+        queryClient.invalidateQueries({ queryKey: notificationsQueryKey(organizationSlug) }),
+        queryClient.invalidateQueries({
+          queryKey: notificationsUnreadCountQueryKey(organizationSlug),
+        }),
+      ]),
+  };
+
+  const save = useMutation({
+    ...saving,
+    mutationFn: (next: NotificationPreferencesFormValues) =>
+      goSvcClient.inbox.updatePreferences(organizationSlug, next),
+    onMutate: (next) => showNow((current) => ({ ...current, ...next })),
+    onError: (error) => failure.show(intl.formatMessage(messages.saveError), error),
+  });
+  const saveLevel = useMutation({
+    ...saving,
+    mutationFn: ({ projectId, level }: { projectId: string; level: ProjectLevel }) =>
+      goSvcClient.inbox.updateProjectLevel(organizationSlug, projectId, level),
+    onMutate: ({ projectId, level }) =>
+      showNow((current) => {
+        const { [projectId]: _previous, ...others } = current.projectLevels ?? {};
+        return {
+          ...current,
+          projectLevels: level === "all" ? others : { ...others, [projectId]: level },
+        };
+      }),
+    onError: (error, { projectId }) => {
+      const project = projects.data?.find(({ id }) => id === projectId)?.name ?? "";
+      failure.show(intl.formatMessage(messages.projectSaveError, { project }), error);
+    },
+  });
+
+  if (preferences.isLoading) {
+    return <LoadingRows label={<FormattedMessage {...messages.loading} />} rows={6} value flush />;
   }
 
-  if (isLoading) {
+  if (!preferences.data) {
     return (
-      <TypographyP className="text-sm text-muted-foreground">
-        <FormattedMessage {...messages.saving} />
-      </TypographyP>
+      <LoadError
+        size="compact"
+        title={<FormattedMessage {...messages.loadError} />}
+        onRetry={() => void preferences.refetch()}
+        retrying={preferences.isFetching}
+      />
     );
   }
 
-  if (isError) {
-    return (
-      <TypographyP className="text-sm text-destructive">
-        <FormattedMessage {...messages.loadError} />
-      </TypographyP>
-    );
-  }
-
+  const values = formValues(preferences.data);
+  const levels = preferences.data.projectLevels ?? {};
   return (
-    <NotificationPreferencesForm
-      values={values}
-      isSaving={saveMutation.isPending}
-      onEmailEnabledChange={(emailEnabled) => persist({ ...values, emailEnabled })}
-      onEmailFormatChange={(emailFormat: UserNotificationEmailFormat) =>
-        persist({ ...values, emailFormat })
-      }
-    />
+    <Rows spacing="2u">
+      {failure.notice}
+      <NotificationPreferencesForm
+        values={values}
+        dailyEmailHour={DAILY_DIGEST_HOUR}
+        onChange={(change) => save.mutate({ ...values, ...change })}
+        projects={projects.data?.map(({ id, name, icon }) => ({
+          id,
+          name,
+          icon,
+          level: levels[id] ?? "all",
+        }))}
+        onProjectLevelChange={(projectId, level) => saveLevel.mutate({ projectId, level })}
+        slack={slackMessages.slack}
+      />
+      {slackMessages.loadFailed ? (
+        <LoadError
+          size="compact"
+          title={<FormattedMessage {...slackChannelMessages.loadError} />}
+          onRetry={slackMessages.retry}
+          retrying={slackMessages.retrying}
+        />
+      ) : null}
+      {projects.isLoadingError ? (
+        <LoadError
+          size="compact"
+          title={<FormattedMessage {...messages.projectsLoadError} />}
+          onRetry={() => void projects.refetch()}
+          retrying={projects.isFetching}
+        />
+      ) : null}
+    </Rows>
   );
 }

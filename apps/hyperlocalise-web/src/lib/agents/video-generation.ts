@@ -13,9 +13,12 @@
 import { experimental_generateVideo as generateVideo } from "ai";
 
 import { withAgentRuntimeUsageMetering } from "@/lib/billing/agent-runtime-usage";
+import { getManagedAiPricingConfig } from "@/lib/billing/managed-ai-pricing";
 import { getManagedVideoModel, hyperlocaliseVideoModelId } from "@/lib/providers/language-model";
 
 export { hyperlocaliseVideoModelId };
+
+const DEFAULT_VIDEO_DURATION_SECONDS = 5;
 
 export type VideoGenerationResult = {
   video: Buffer;
@@ -25,6 +28,7 @@ export type VideoGenerationResult = {
 
 export type VideoGenerationBilling = {
   organizationId: string;
+  projectId: string | null;
   operationKey: string;
   source?: string;
   interactionId?: string | null;
@@ -48,6 +52,18 @@ export class VideoLocalizationError extends Error {
 
 function getVideoModel() {
   return getManagedVideoModel();
+}
+
+function videoGenerationId(providerMetadata: unknown) {
+  if (!providerMetadata || typeof providerMetadata !== "object") return undefined;
+  const gateway = Reflect.get(providerMetadata, "gateway");
+  if (!gateway || typeof gateway !== "object") return undefined;
+  const generationId = Reflect.get(gateway, "generationId");
+  if (typeof generationId === "string") return generationId;
+  const asyncJob = Reflect.get(gateway, "asyncJob");
+  if (!asyncJob || typeof asyncJob !== "object") return undefined;
+  const jobId = Reflect.get(asyncJob, "jobId");
+  return typeof jobId === "string" ? jobId : undefined;
 }
 
 function isRegionBlockedMessage(message: string) {
@@ -77,8 +93,13 @@ function wrapVideoGenerationError(error: unknown): VideoLocalizationError {
 async function generateVideoFromPrompt(
   videoBuffer: Buffer,
   prompt: string,
-  durationSeconds?: number,
-): Promise<{ video: Buffer; mimeType: string }> {
+  durationSeconds: number,
+): Promise<{
+  video: Buffer;
+  mimeType: string;
+  durationSeconds: number;
+  providerGenerationId?: string;
+}> {
   const model = getVideoModel();
   const result = await generateVideo({
     model,
@@ -86,7 +107,7 @@ async function generateVideoFromPrompt(
     inputReferences: [{ data: videoBuffer, mediaType: "video/mp4" }],
     aspectRatio: "adaptive",
     generateAudio: true,
-    ...(durationSeconds != null ? { duration: durationSeconds } : {}),
+    duration: durationSeconds,
     providerOptions: {
       bytedance: {
         pollTimeoutMs: 600_000,
@@ -102,6 +123,8 @@ async function generateVideoFromPrompt(
   return {
     video: Buffer.from(generatedVideo.uint8Array),
     mimeType: generatedVideo.mediaType || "video/mp4",
+    durationSeconds,
+    providerGenerationId: videoGenerationId(result.providerMetadata),
   };
 }
 
@@ -125,29 +148,62 @@ export async function regenerateVideoFromAttachment(
     );
   }
 
+  const normalizedDurationSeconds = durationSeconds ?? DEFAULT_VIDEO_DURATION_SECONDS;
   const run = async () => {
     try {
-      const generated = await generateVideoFromPrompt(videoBuffer, prompt, durationSeconds);
-      return { ...generated, prompt };
+      const generated = await generateVideoFromPrompt(
+        videoBuffer,
+        prompt,
+        normalizedDurationSeconds,
+      );
+      return {
+        video: generated.video,
+        mimeType: generated.mimeType,
+        prompt,
+        billing: {
+          durationSeconds: generated.durationSeconds,
+          providerGenerationId: generated.providerGenerationId,
+        },
+      };
     } catch (error) {
       throw wrapVideoGenerationError(error);
     }
   };
 
   if (!billing) {
-    return run();
+    const result = await run();
+    return { video: result.video, mimeType: result.mimeType, prompt: result.prompt };
   }
 
-  return withAgentRuntimeUsageMetering({
+  const source = billing.source ?? "video_localization";
+  const dimensions = {
+    surface: "video",
+    agent_surface: "video_localization",
+    ...billing.dimensions,
+  };
+  const result = await withAgentRuntimeUsageMetering({
     organizationId: billing.organizationId,
+    projectId: billing.projectId,
     operationKey: billing.operationKey,
-    source: billing.source ?? "video_localization",
+    source,
     interactionId: billing.interactionId,
-    dimensions: {
-      surface: "video",
-      agent_surface: "video_localization",
-      ...billing.dimensions,
-    },
+    dimensions,
     run,
+    meter: (generated) => ({
+      lineItemId: "media.video",
+      unit: "second",
+      quantity: generated.billing.durationSeconds,
+      modelId: hyperlocaliseVideoModelId,
+      providerGenerationId: generated.billing.providerGenerationId,
+      hasAudio: true,
+    }),
+    extractTokenUsage: (generated) => ({
+      inputTokens: 0,
+      outputTokens: generated.billing.durationSeconds,
+      totalTokens: generated.billing.durationSeconds,
+    }),
+    aiCreditModelId: getManagedAiPricingConfig().videoModelId,
+    aiCreditCredentialSource: "gateway",
   });
+  return { video: result.video, mimeType: result.mimeType, prompt: result.prompt };
 }

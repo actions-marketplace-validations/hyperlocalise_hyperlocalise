@@ -130,6 +130,8 @@ export async function runContentfulAgent(
     });
 
     const tools = buildContentfulAgentTools(session);
+    // Stays on Hyperlocalise's model: step 0 requires the translation tool, which some
+    // workspace models refuse. The field translations themselves use the workspace's key.
     const agent = new ToolLoopAgent({
       model: getHyperlocaliseAgentModel(),
       instructions: composedInstructions,
@@ -154,6 +156,7 @@ export async function runContentfulAgent(
 
     await withAgentRuntimeUsageMetering({
       organizationId: input.organizationId,
+      projectId: run.projectId,
       operationKey: `contentful-agent:${run.id}:agent_runs`,
       source: "contentful_agent",
       dimensions: {
@@ -161,6 +164,7 @@ export async function runContentfulAgent(
         agent_surface: "contentful",
         entry_id: run.entryId,
       },
+      meter: { lineItemId: "ai.agent.tokens" },
       extractTokenUsage: extractGenerateResultTokenUsage,
       run: () =>
         agent.generate({

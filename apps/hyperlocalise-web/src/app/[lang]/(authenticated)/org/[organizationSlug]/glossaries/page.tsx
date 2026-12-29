@@ -10,26 +10,32 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { Suspense } from "react";
-
-import { hasCapability } from "@/api/auth/policy";
+import { pageAccess } from "../_components/page-access";
 import { requireAppAuthContext } from "@/lib/workos/app-auth";
+import { generateAuthenticatedPageMetadata } from "@/lib/seo/authenticated-page-metadata";
+
 import { GlossariesPageContent } from "./_components/glossaries-page-content";
 
-export default async function GlossariesPage({
+export async function generateMetadata({ params }: { params: Promise<{ lang: string }> }) {
+  return generateAuthenticatedPageMetadata(params, "glossaries");
+}
+
+export default function GlossariesPage({
   params,
 }: {
   params: Promise<{ organizationSlug: string }>;
 }) {
+  return <GlossariesPageLoader params={params} />;
+}
+
+async function GlossariesPageLoader({ params }: { params: Promise<{ organizationSlug: string }> }) {
   const { organizationSlug } = await params;
   const auth = await requireAppAuthContext({ organizationSlug });
 
   return (
-    <Suspense fallback={null}>
-      <GlossariesPageContent
-        organizationSlug={organizationSlug}
-        canManageGlossaries={hasCapability(auth.membership.role, "glossaries:write")}
-      />
-    </Suspense>
+    <GlossariesPageContent
+      organizationSlug={organizationSlug}
+      {...pageAccess.glossaries(auth.membership.role)}
+    />
   );
 }

@@ -1,7 +1,7 @@
 ---
-title: "Hyperlocalise à l’honneur dans Startmate : parler le langage de chacun"
+title: "Hyperlocalise à l’honneur dans Startmate : parler la langue de chacun"
 date: 2026-07-17T00:00:00.000Z
-excerpt: Startmate s’est entretenu avec Minh Cung, fondateur de Hyperlocalise, pour discuter des nuances culturelles, de la localisation par IA et des raisons pour lesquelles une traduction mot à mot ne suffit jamais.
+excerpt: Startmate s’est entretenu avec Minh Cung, fondateur d’Hyperlocalise, au sujet des nuances culturelles, de la localisation par l’IA et des raisons pour lesquelles une traduction mot à mot ne suffit jamais.
 category: Entreprise
 coverImage: /images/blog/startmate-speaking-everyones-language-minh-cung.png
 tags:
@@ -18,32 +18,32 @@ tags:
   - product localisation
 ---
 
-We are excited to share that Hyperlocalise has been featured by [Startmate](https://startmate.com/) in _[Speaking everyone's language: In Conversation with Minh Cung, Hyperlocalise](https://startmate.com/writing/speaking-everyones-language-in-conversation-with-minh-cung-hyperlocalise)_ — an interview with our founder, [Minh Cung](https://www.linkedin.com/in/minhcung/).
+Nous sommes ravis de vous annoncer qu’Hyperlocalise a été mis à l’honneur par [Startmate](https://startmate.com/) dans _[Parler la langue de chacun : conversation avec Minh Cung, Hyperlocalise](https://startmate.com/writing/speaking-everyones-language-in-conversation-with-minh-cung-hyperlocalise)_ — une interview de notre fondateur, [Minh Cung](https://www.linkedin.com/in/minhcung/).
 
-L’article, écrit par Taylor Jackson, met en lumière le problème que nous constatons chaque jour : les entreprises s’implantent sur de nouveaux marchés et leur message ne trouve plus son public. Une phrase qui fonctionne en Australie peut passer complètement à côté en Asie. Une traduction qui ignore la culture ne sonne pas seulement faux — elle peut modifier le sens d’une manière que les équipes n’avaient jamais envisagée.
+L’article, écrit par Taylor Jackson, met en lumière le problème auquel nous sommes confrontés chaque jour : les entreprises s’implantent sur de nouveaux marchés et leurs messages ne font plus mouche. Une expression qui fonctionne en Australie peut complètement tomber à plat en Asie. Une traduction qui ignore la culture ne sonne pas seulement faux : elle peut modifier le sens d’une manière que les équipes n’ont jamais voulue.
 
 ## L’écart mis en évidence par Startmate
 
-L’entretien de Startmate met l’accent sur un problème que les équipes de localisation connaissent bien. Recruter localement sur chaque marché est coûteux et lent. Confier ce travail à des équipes déjà débordées et ensevelies sous les feuilles de calcul n’est guère mieux.
+L'entretien de Startmate met en lumière un problème bien connu des équipes de localisation. Recruter localement sur chaque marché coûte cher et prend du temps. Confier ce travail à des équipes déjà surchargées et ensevelies sous les feuilles de calcul n'est guère mieux.
 
-As Minh put it in the conversation: localisation teams often do not have the capacity to grow. They are living in Excel. Hyperlocalise exists to free that capacity — so people can spend less time on mechanical work and more time on creative, cultural judgment.
+Comme Minh l’a dit lors de la conversation : les équipes de localisation n’ont souvent pas les moyens de monter en puissance. Elles vivent dans Excel. Hyperlocalise existe pour leur libérer du temps — afin que les personnes en consacrent moins aux tâches mécaniques et davantage au discernement créatif et culturel.
 
-C’est au cœur de ce que nous construisons. Nos agents d’IA prennent des contenus marketing, produit et commerciaux dans une langue et les adaptent dans une autre, tout en préservant les nuances culturelles, la cohérence de la marque et les contraintes des outils que les équipes utilisent déjà — notamment Canva, PDF et Photoshop.
+C’est le cœur de ce que nous construisons. Nos agents IA prennent des contenus marketing, produit et commerciaux dans une langue et les adaptent à une autre, tout en préservant les nuances culturelles, la cohérence de la marque et les contraintes des outils que les équipes utilisent déjà, notamment Canva, PDF et Photoshop.
 
-## Pourquoi cette histoire résonne en nous
+## Pourquoi cette histoire résonne
 
-The interview also touches on something personal. Minh's own experience navigating language and culture in Australia shaped how he sees the problem. Meaning does not travel cleanly across borders. The tools that help teams keep that meaning intact still feel incomplete.
+L’entretien aborde aussi un sujet personnel. L’expérience de Minh, qui a dû composer avec la langue et la culture en Australie, a façonné sa perception du problème. Le sens ne se transmet pas fidèlement d’un pays à l’autre. Les outils qui aident les équipes à préserver ce sens semblent encore incomplets.
 
-Minh joined [Startmate's Launch Club](https://startmate.com/) program, which gave early structure, pacing, and investor readiness while that idea took shape. The article also notes where we are now: running pilots, building waitlist interest across the US, Israel, and Europe, and working toward a longer-term vision of globalisation business intelligence — helping companies understand language alongside legal, cultural, and market context for every new market they enter.
+Minh a rejoint le programme [Launch Club](https://startmate.com/) de Startmate, qui lui a apporté une structure dès le départ, un rythme et une préparation aux échanges avec les investisseurs, tandis que cette idée prenait forme. L’article indique également où nous en sommes aujourd’hui : nous menons des projets pilotes, suscitons l’intérêt pour notre liste d’attente aux États-Unis, en Israël et en Europe, et œuvrons à la réalisation d’une vision à plus long terme de l’intelligence économique de la mondialisation — aider les entreprises à comprendre les langues ainsi que les contextes juridiques, culturels et commerciaux de chaque nouveau marché où elles s’implantent.
 
-Un exemple de l’entretien nous est resté en mémoire : des élèves traduisant leurs devoirs pour que leurs parents migrants puissent les aider à apprendre. Briser les barrières linguistiques et culturelles n’est pas seulement un problème pour les entreprises. Il s’agit d’assurer l’égalité des chances.
+Un exemple tiré de l’entretien nous est resté en mémoire : des élèves qui traduisent leurs devoirs afin que leurs parents migrants puissent les aider dans leur apprentissage. Briser les barrières linguistiques et culturelles n’est pas seulement un enjeu pour les entreprises. C’est une question d’égalité des chances.
 
-## Lisez la conversation complète
+## Lisez toute la conversation
 
-Vous pouvez lire l’entretien complet de Startmate ici :
+Vous pouvez lire l’intégralité de l’entretien avec Startmate ici :
 
-[Speaking everyone's language: In Conversation with Minh Cung, Hyperlocalise](https://startmate.com/writing/speaking-everyones-language-in-conversation-with-minh-cung-hyperlocalise)
+[Parler la langue de chacun : entretien avec Minh Cung, Hyperlocalise](https://startmate.com/writing/speaking-everyones-language-in-conversation-with-minh-cung-hyperlocalise)
 
-Thank you to [Startmate](https://startmate.com/) and Taylor Jackson for the conversation, and to everyone supporting Hyperlocalise as we build localisation that understands culture, not just words.
+Merci à [Startmate](https://startmate.com/) et à Taylor Jackson pour cette conversation, ainsi qu’à toutes les personnes qui soutiennent Hyperlocalise alors que nous développons une localisation qui comprend la culture, pas seulement les mots.
 
-If you are exploring how to adapt product and brand content for global markets without losing meaning, [join the waitlist](/) or [read more about translation intelligence](/blog/what-is-translation-intelligence).
+Si vous cherchez à comprendre comment adapter les contenus de produits et de marque aux marchés internationaux sans en perdre le sens, [inscrivez-vous sur la liste d’attente](/) ou [en savoir plus sur l’intelligence de traduction](/blog/what-is-translation-intelligence).

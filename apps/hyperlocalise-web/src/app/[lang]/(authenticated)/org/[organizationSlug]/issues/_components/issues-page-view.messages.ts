@@ -15,29 +15,20 @@
 import { defineMessages } from "react-intl";
 
 export const issuesPageViewMessages = defineMessages({
-  pageDescription: {
-    defaultMessage: "Triage open work across this workspace.",
-    id: "zi+sjAi385",
-    description: "Short description under the workspace Issues page title",
+  pageTitle: {
+    defaultMessage: "Queries",
+    id: "0PhWie0NMV",
+    description: "Workspace Queries page title",
   },
   loadError: {
-    defaultMessage: "Issues could not be loaded.",
-    id: "Cgi0SFaOp5",
-    description: "Error state when workspace issues fail to load",
+    defaultMessage: "Couldn't load queries.",
+    id: "yCG3JA3jXp",
+    description: "Error state when the workspace Queries page fails to load",
   },
-  empty: {
-    defaultMessage: "No issues match this view.",
-    id: "rWc6Iosb8n",
-    description: "Empty state when the filtered workspace issues list has no rows",
-  },
-  loadingMore: {
-    defaultMessage: "Loading...",
-    id: "aaZ+fOJPdY",
-    description: "Button label while more workspace issues are loading",
-  },
-  loadMore: {
-    defaultMessage: "Load more",
-    id: "Mb+6tFSPF+",
-    description: "Button to load more workspace issues",
+  searchPlaceholder: {
+    defaultMessage: "Search title, description, project, or source path",
+    id: "7iQ9LK5QS0",
+    description:
+      "Placeholder of the search field above the list of issues, naming what it searches",
   },
 });

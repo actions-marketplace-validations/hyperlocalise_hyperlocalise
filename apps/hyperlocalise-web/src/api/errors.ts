@@ -11,13 +11,15 @@
  * Version 2.0 or later.
  */
 import type { Context } from "hono";
-import { validator } from "hono/validator";
 import type { z } from "zod";
 
+import { VendorAccessDeniedError } from "@/api/auth/vendor-access";
 import { createLogger } from "@/lib/log";
+import { safeErrorLogFields } from "@/lib/safe-error-log-fields";
 
 import {
   badRequestResponse,
+  forbiddenResponse,
   internalErrorResponse,
   notFoundResponse,
   type JsonContext,
@@ -48,29 +50,6 @@ export function validationErrorResponse(
   return badRequestResponse(c, code, message, details);
 }
 
-/**
- * Build a Hono `validator` callback that maps Zod parse failures to the
- * standard error envelope.
- *
- * Example:
- *   const validateBody = createZodValidator("json", bodySchema, "invalid_body");
- *   app.post("/", validateBody, handler);
- */
-export function createZodValidator<T>(
-  target: "json" | "param" | "query" | "header" | "cookie",
-  schema: z.ZodType<T>,
-  errorCode = "invalid_payload",
-  errorMessage = "Request validation failed",
-) {
-  return validator(target, (value, c) => {
-    const parsed = schema.safeParse(value);
-    if (!parsed.success) {
-      return validationErrorResponse(c, errorCode, errorMessage, parsed.error.issues);
-    }
-    return parsed.data;
-  });
-}
-
 // ---------------------------------------------------------------------------
 // App-level error handlers
 // ---------------------------------------------------------------------------
@@ -91,8 +70,12 @@ export function handleUnexpectedError(err: Error, c: Context): Response {
     return c.res;
   }
 
-  // Log the full error for observability; return a safe message to the client.
-  logger.error({ error: err.message, stack: err.stack }, "Unhandled API error");
+  // Routes that read the session themselves (plugin and MCP sign-in) refuse a vendor here.
+  if (err instanceof VendorAccessDeniedError) {
+    return forbiddenResponse(c as unknown as JsonContext, "forbidden", "Insufficient permissions");
+  }
+
+  logger.error(safeErrorLogFields(err), "Unhandled API error");
 
   return internalErrorResponse(
     c as unknown as JsonContext,

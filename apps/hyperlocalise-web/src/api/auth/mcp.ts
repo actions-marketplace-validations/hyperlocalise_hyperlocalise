@@ -19,11 +19,13 @@ import {
   timingSafeEqual,
 } from "node:crypto";
 
-import { and, eq, gt, isNotNull, isNull, lt, ne } from "drizzle-orm";
+import { and, eq, gt, isNotNull, isNull, lt } from "drizzle-orm";
 import { createMiddleware } from "hono/factory";
 import type { EvlogVariables } from "evlog/hono";
 
 import { forbiddenResponse } from "@/api/response.schema";
+import { canonicalMcpResource } from "@/api/auth/mcp-resource";
+import { authenticateMcpAgentBearer } from "@/api/auth/workos-agent";
 import {
   isMembershipReconcileFresh,
   reconcileWorkosMembershipsForUser,
@@ -31,7 +33,9 @@ import {
 import { db, schema } from "@/lib/database/client";
 import type { OrganizationMembershipRole } from "@/lib/database/types";
 import { env } from "@/lib/env";
-import { REPLACING_WORKOS_MEMBERSHIP_ID } from "@/lib/workos/constants";
+import { excludeReplacingWorkosMembershipSql } from "@/lib/workos/constants";
+import { isCompactJwt } from "@/lib/workos/agent-access-token";
+import { vendorTeamMemberSql } from "@/lib/workos/vendor-membership";
 
 export type McpAuthVariables = EvlogVariables["Variables"] & {
   mcpAuth: {
@@ -62,6 +66,8 @@ type AuthorizationCodePayload = {
   codeChallenge: string;
   codeChallengeMethod: "S256";
   scope: string;
+  /** Missing only on codes issued before resources were stored. */
+  resource?: string;
   state?: string;
   userId: string;
   organizationId: string;
@@ -137,6 +143,8 @@ export type McpAuthorizationRequestPayload = {
   codeChallenge: string;
   codeChallengeMethod: "S256";
   scope: string;
+  /** Missing only on requests started before resources were stored. */
+  resource?: string;
   state?: string;
   organizationSlug?: string;
   expiresAt: number;
@@ -357,6 +365,10 @@ export async function resolveAuthoritativeMcpSessionAuth(
     .select({
       workosMembershipId: schema.organizationMemberships.workosMembershipId,
       role: schema.organizationMemberships.role,
+      inVendorTeam: vendorTeamMemberSql(
+        schema.organizationMemberships.userId,
+        schema.organizationMemberships.organizationId,
+      ),
     })
     .from(schema.organizationMemberships)
     .where(
@@ -364,13 +376,18 @@ export async function resolveAuthoritativeMcpSessionAuth(
         eq(schema.organizationMemberships.userId, session.userId),
         eq(schema.organizationMemberships.organizationId, session.organizationId),
         isNotNull(schema.organizationMemberships.workosMembershipId),
-        ne(schema.organizationMemberships.workosMembershipId, REPLACING_WORKOS_MEMBERSHIP_ID),
+        excludeReplacingWorkosMembershipSql(schema.organizationMemberships.workosMembershipId),
       ),
     )
     .limit(1);
 
   if (!membership) {
     await revokeMcpSession(session.id);
+    return { status: "unauthorized" };
+  }
+
+  // MCP never acts for a vendor. The session is kept: it works again once they leave the team.
+  if (membership.inVendorTeam) {
     return { status: "unauthorized" };
   }
 
@@ -399,8 +416,8 @@ export async function resolveAuthoritativeMcpSessionAuth(
   };
 }
 
-export const mcpBearerAuthMiddleware = createMiddleware<{ Variables: McpAuthVariables }>(
-  async (c, next) => {
+export const createMcpBearerAuthMiddleware = (apiBasePath: string) =>
+  createMiddleware<{ Variables: McpAuthVariables }>(async (c, next) => {
     if (!env.MCP_AUTH_ENABLED) {
       return c.json({ error: "mcp_auth_disabled" }, 503);
     }
@@ -422,9 +439,38 @@ export const mcpBearerAuthMiddleware = createMiddleware<{ Variables: McpAuthVari
       return unauthorizedResponse();
     }
 
+    if (isCompactJwt(token)) {
+      const agentAuth = await authenticateMcpAgentBearer(token);
+
+      if (agentAuth.status === "workspace_archived") {
+        return forbiddenResponse(c, "workspace_archived", "This workspace has been archived");
+      }
+
+      if (agentAuth.status === "forbidden") {
+        return forbiddenResponse(c, "forbidden", "Missing required permission: mcp");
+      }
+
+      if (agentAuth.status !== "authorized") {
+        return unauthorizedResponse();
+      }
+
+      c.set("mcpAuth", agentAuth.auth);
+      c.get("log").set({
+        auth: {
+          agentRegistrationId: agentAuth.auth.session.id,
+          localUserId: agentAuth.auth.user.localUserId,
+          localOrganizationId: agentAuth.auth.organization.localOrganizationId,
+        },
+      });
+
+      await next();
+      return;
+    }
+
     const [session] = await db
       .select({
         id: schema.mcpSessions.id,
+        resource: schema.mcpSessions.resource,
         userId: schema.users.id,
         workosUserId: schema.users.workosUserId,
         email: schema.users.email,
@@ -453,6 +499,12 @@ export const mcpBearerAuthMiddleware = createMiddleware<{ Variables: McpAuthVari
       return unauthorizedResponse();
     }
 
+    // A session without a resource predates the column. Its access token soon expires, and the
+    // refresh stores one.
+    if (session.resource && session.resource !== canonicalMcpResource(c.req.url, apiBasePath)) {
+      return unauthorizedResponse();
+    }
+
     const authResult = await resolveAuthoritativeMcpSessionAuth(session);
 
     if (authResult.status === "unauthorized") {
@@ -473,5 +525,4 @@ export const mcpBearerAuthMiddleware = createMiddleware<{ Variables: McpAuthVari
     });
 
     await next();
-  },
-);
+  });

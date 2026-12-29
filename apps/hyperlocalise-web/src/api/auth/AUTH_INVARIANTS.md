@@ -27,7 +27,9 @@ full WorkOS identity model.
    and cannot receive `workos_authoritative` session context.
 6. **Reconcile runs before membership load.** Every
    `resolveApiAuthContextFromSession` call reconciles (subject to TTL) before
-   querying active memberships.
+   querying active memberships. Layouts and the page of one server render share
+   that result (React `cache`); it never outlives the render, and API routes
+   do not share it.
 7. **Fail closed on stale WorkOS.** If membership lookup fails and
    `users.workos_memberships_reconciled_at` is older than five minutes, deny
    with `workos_membership_lookup_failed`.
@@ -40,34 +42,30 @@ full WorkOS identity model.
 9. **WorkOS session cookie is the primary API auth channel for org routes.**
    Forged `x-hyperlocalise-auth` headers or other client-supplied identity must
    not bypass `workosAuthMiddleware`.
-   9a. **Crowdin App embed session is an explicit alternate channel.** Only an
-   explicit `X-Hyperlocalise-Crowdin-Embed` header or
-   `Authorization: Bearer hlce_…` may authenticate org-scoped routes after
-   Crowdin JWT bootstrap. The `hl_crowdin_embed` cookie must not be treated as
-   API auth (it is shared across the origin and would hijack WorkOS sessions).
-   The token only carries opaque Hyperlocalise ids; `workosAuthMiddleware`
-   still loads WorkOS-authoritative membership and capabilities for that
-   user/org. Crowdin JWTs and Crowdin user OAuth tokens must never be accepted
-   as org API auth by themselves.
-   9b. **Native Mac clients use the same WorkOS sealed session.** The Mac app
-   obtains a sealed `wos-session` via `/api/auth/native/*` (AuthKit PKCE) and
-   presents it as a `Cookie` header. Do not mint a separate native identity
-   channel that bypasses WorkOS session verification.
-   9c. **Figma plugin clients use a personal access token.** The plugin sends
-   the PAT as `x-api-key` only. Protected `/api/integrations/figma/*` routes
-   authenticate through `apiKeyAuthMiddleware` and authorize with
-   `requireApiKeyPermission`. Compound routes require every scope they
-   exercise: session and job-status reads need `files:read` (job status also
-   needs `jobs:read`); creating a job needs `jobs:write` and `files:write`.
-   Effective access is the token scopes ∩ the owner's current membership,
-   role, team access, and capabilities. Do not accept WorkOS sealed sessions,
-   `X-Hyperlocalise-Figma-Session`, or `Authorization: Bearer` as Figma
-   integration auth. Do not mint a Figma-specific identity token.
+   9a. **Figma plugin clients use workspace connection credentials.** Protected
+   `/api/integrations/figma/*` routes authenticate through
+   `figmaConnectionAuthMiddleware` with `X-Hyperlocalise-Connection-Token`
+   (localhost development) or `X-Hyperlocalise-Access-Token` (OAuth PKCE from
+   `/api/oauth/figma/*`). Each connection stores the backing personal access
+   token; effective access is that PAT's scopes ∩ the owner's current
+   membership, role, team access, and capabilities. Do not accept WorkOS
+   sealed sessions, `x-api-key`, `X-Hyperlocalise-Figma-Session`, or
+   `Authorization: Bearer` as Figma integration auth. Do not mint a
+   Figma-specific identity token.
+   9b. **WorkOS agent JWTs are an explicit alternate channel for MCP and
+   `/api/v1` only.** Agents register through AuthKit (`service_auth`), complete
+   the hosted claim ceremony, and present a short-lived access token as
+   `Authorization: Bearer`. The JWT must carry `act.sub` (claimed user) and
+   `org_id`. Access is the token `scope` ∩ the claimed user's live WorkOS
+   membership, role, team access, and capabilities. Tokens without a claim,
+   unknown users/orgs, and unauthoritative memberships fail closed. Do not
+   accept these JWTs on Figma or org-scoped session routes.
+   Keep first-party MCP OAuth (`hl_mcp_*`) and
+   PATs (`x-api-key`) as separate channels.
 10. **Org slug must match an active membership.** Requested
     `organizationSlug` must resolve to a membership returned after the access
     gate; otherwise return `organization_access_denied` or picker/unresolvable
-    errors — never silently fall back to another org. Crowdin embed sessions
-    must also match the token’s `hlOrganizationSlug`.
+    errors — never silently fall back to another org.
 11. **Archived organizations are excluded.** Only organizations with
     `lifecycle_status = active` participate in session membership queries.
 
@@ -95,6 +93,32 @@ full WorkOS identity model.
     a membership role, are skipped during reconcile/webhook sync, and resolve to
     no capabilities. See [`LOCALIZATION_ROLES.md`](./LOCALIZATION_ROLES.md).
 
+## Vendors (`vendor-access.ts`)
+
+A vendor is a person in a vendor team (`teams.is_vendor`), whatever their
+role, and may reach only the open tasks they own. Regression coverage lives in
+`vendor-access.test.ts`, `vendor-session.test.ts`, `vendor-task-routes.test.ts`,
+and go-svc `vendor-access_test.go`.
+
+18a. **Closed by default.** A session whose person is in a vendor team of the
+active workspace is refused by `resolveApiAuthContextFromSession` unless the
+caller passes `allowVendor`. Only routes in `VENDOR_API_ROUTES` and pages that
+opt in do. go-svc refuses them in `resolveOrganizationActor` the same way.
+18b. **A route opened to vendors limits them itself.** Passing `allowVendor`
+only lets the request in. The handler must hold a vendor to an open task
+they own, and to that task's file and languages.
+18c. **Never the team rule, and in no other team.** `getVisibleTeamIds`
+returns nothing for a vendor. Joining a vendor team removes the person from
+their other teams, a vendor cannot join another team, and a vendor team holds
+no projects.
+18d. **No tokens, agents, MCP or plugins.** `resolveApiKeyTeamAccessContext`,
+the MCP session check and `publicauth.ResolveActorByID` fail closed for a
+vendor; a credential made before the person joined a vendor team works again
+once they leave it. Code that looks a member up without the web session must
+add `membershipIsNotVendor` (`lib/workos/vendor-membership.ts`).
+18e. **An admin outside vendor teams.** The last-admin rule counts only admins
+outside vendor teams, and refuses adding the last such admin to one.
+
 ## Personal access tokens (`api-key.ts`)
 
 PATs reuse `organization_api_keys`. They act as the owner, never as a snapshot
@@ -117,8 +141,10 @@ of the owner's role at creation. Regression coverage lives in
     `forbidden`. Fresh reconcile fallback stays allowed inside the TTL.
 23. **Membership removal revokes the owner's tokens.**
     `revokeOrganizationMembershipAccess` sets `revoked_at` on every unrevoked
-    PAT owned by that user in that organization, in the same transaction as
-    membership deletion.
+    PAT and Figma/Canva plugin OAuth token owned by that user in that
+    organization, in the same transaction as membership deletion. go-svc
+    `DELETE /members` must revoke the same plugin token tables. If the
+    membership row is already gone, resolve the target from WorkOS org+user.
 24. **`lastUsedAt` is non-blocking telemetry.** Write it only after
     authentication succeeds. Never fail the request if the write fails.
 

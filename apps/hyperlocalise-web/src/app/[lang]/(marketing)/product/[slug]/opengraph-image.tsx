@@ -17,11 +17,22 @@ import {
   marketingOgImageContentType,
   marketingOgImageSize,
   toMarketingOgHeading,
+  type OgIllustration,
+  type OgMesh,
 } from "@/lib/og/create-marketing-og-image";
 
 import { getProductRouteMetadata } from "./product-route-metadata";
 
 export const alt = "Hyperlocalise";
+
+/** Each product page's mesh and abstract screen. */
+const productOgArt = {
+  "agents-automation": { mesh: "lavender", illustration: "agents" },
+  "multilingual-content-studio": { mesh: "blush", illustration: "studio" },
+  guidelines: { mesh: "rose", illustration: "glossary" },
+  domains: { mesh: "seafoam", illustration: "editor" },
+  hyperlab: { mesh: "sage", illustration: "qa" },
+} satisfies Record<string, { mesh: OgMesh; illustration: OgIllustration }>;
 export const size = marketingOgImageSize;
 export const contentType = marketingOgImageContentType;
 
@@ -60,9 +71,14 @@ export default async function Image({ params }: ProductOgImageProps) {
     });
   }
 
+  const art = productOgArt[slug as keyof typeof productOgArt] ?? productOgArt.domains;
+
   return createMarketingOgImage({
     heading: toMarketingOgHeading(metadata.title),
     description: metadata.description,
     locale: lang,
+    variant: "feature",
+    eyebrow: metadata.eyebrow,
+    ...art,
   });
 }

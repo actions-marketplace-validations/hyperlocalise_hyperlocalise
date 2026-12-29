@@ -24,14 +24,25 @@ vi.mock("@/lib/log", () => ({
     error: vi.fn(),
     child: vi.fn(),
   })),
+  serializeErrorForLog: vi.fn((error: Error) => ({ error })),
 }));
 
 import {
   CrowdinApiClient,
   CrowdinApiError,
-  CROWDIN_SOURCE_STRING_BATCH_PATCH_LIMIT,
+  crowdinSourceStringKey,
+  crowdinTmSegmentRemoveRecordOperation,
+  crowdinTmSegmentReplaceTextOperation,
   extractCrowdinApiErrorSummary,
 } from "./crowdin-api";
+
+describe("crowdinSourceStringKey", () => {
+  it("falls back to the numeric string id when Crowdin omits an identifier", () => {
+    expect(crowdinSourceStringKey({ id: 1001, identifier: null })).toBe("1001");
+    expect(crowdinSourceStringKey({ id: 1001, identifier: "   " })).toBe("1001");
+    expect(crowdinSourceStringKey({ id: 1001, identifier: "hero.title" })).toBe("hero.title");
+  });
+});
 
 describe("CrowdinApiClient", () => {
   beforeEach(() => {
@@ -314,13 +325,12 @@ describe("CrowdinApiClient", () => {
 
     const client = createClient(fetchMock);
     expect((await client.listGlossaryConcepts(7))[0]?.id).toBe(8);
-    expect((await client.getGlossaryConcept(7, 8)).figure).toBe("");
     await client.updateGlossaryConcept(7, 8, {
       figure: "https://example.com/figure.png",
     });
     await client.deleteGlossaryConcept(7, 8);
 
-    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
   it("lists branches with pagination", async () => {
@@ -632,6 +642,147 @@ describe("CrowdinApiClient", () => {
     );
   });
 
+  it("lists directories with pagination across offset pages", async () => {
+    const fetchMock = vi.fn(async (url) => {
+      const path = String(url);
+      if (path.includes("offset=0")) {
+        return new Response(
+          JSON.stringify({
+            data: Array.from({ length: 500 }, (_, index) => ({
+              data: {
+                id: index + 1,
+                branchId: 10,
+                directoryId: null,
+                name: `dir-${index + 1}`,
+                title: null,
+                exportPattern: null,
+                path: `/dir-${index + 1}`,
+              },
+            })),
+            pagination: { offset: 0, limit: 500 },
+          }),
+          { status: 200 },
+        );
+      }
+
+      if (path.includes("offset=500")) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                data: {
+                  id: 501,
+                  branchId: 10,
+                  directoryId: null,
+                  name: "page-two",
+                  title: "Page Two",
+                  exportPattern: null,
+                  path: "/page-two",
+                },
+              },
+            ],
+            pagination: { offset: 500, limit: 500 },
+          }),
+          { status: 200 },
+        );
+      }
+
+      throw new Error(`unexpected directories url ${path}`);
+    }) as unknown as typeof fetch;
+
+    const client = createClient(fetchMock);
+    const directories = await client.listDirectories(1, 10);
+
+    expect(directories).toHaveLength(501);
+    expect(directories[500]).toMatchObject({ id: 501, name: "page-two", path: "/page-two" });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      "https://api.crowdin.test/api/v2/projects/1/directories?limit=500&offset=0&branchId=10",
+      expect.anything(),
+    );
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      "https://api.crowdin.test/api/v2/projects/1/directories?limit=500&offset=500&branchId=10",
+      expect.anything(),
+    );
+  });
+
+  it("lists files with pagination across offset pages", async () => {
+    const fetchMock = vi.fn(async (url) => {
+      const path = String(url);
+      if (path.includes("offset=0")) {
+        return new Response(
+          JSON.stringify({
+            data: Array.from({ length: 500 }, (_, index) => ({
+              data: {
+                id: index + 1,
+                branchId: 10,
+                directoryId: 2,
+                name: `file-${index + 1}.json`,
+                title: null,
+                type: "json",
+                path: `/locales/en/file-${index + 1}.json`,
+                status: "active",
+                revisionId: 1,
+              },
+            })),
+            pagination: { offset: 0, limit: 500 },
+          }),
+          { status: 200 },
+        );
+      }
+
+      if (path.includes("offset=500")) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                data: {
+                  id: 501,
+                  branchId: 10,
+                  directoryId: 2,
+                  name: "page-two.json",
+                  title: "Page Two",
+                  type: "json",
+                  path: "/locales/en/page-two.json",
+                  status: "active",
+                  revisionId: 2,
+                },
+              },
+            ],
+            pagination: { offset: 500, limit: 500 },
+          }),
+          { status: 200 },
+        );
+      }
+
+      throw new Error(`unexpected files url ${path}`);
+    }) as unknown as typeof fetch;
+
+    const client = createClient(fetchMock);
+    const files = await client.listFiles(1, 10, 2);
+
+    expect(files).toHaveLength(501);
+    expect(files[500]).toMatchObject({
+      id: 501,
+      name: "page-two.json",
+      path: "/locales/en/page-two.json",
+      revisionId: 2,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      expect.stringMatching(/\/projects\/1\/files\?.*offset=0.*branchId=10.*directoryId=2/),
+      expect.anything(),
+    );
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      expect.stringMatching(/\/projects\/1\/files\?.*offset=500/),
+      expect.anything(),
+    );
+  });
+
   it("lists file revisions", async () => {
     const fetchMock = vi.fn(async () => {
       return new Response(
@@ -730,78 +881,6 @@ describe("CrowdinApiClient", () => {
     });
   });
 
-  it("batch-hides source strings with JSON Patch replace on isHidden", async () => {
-    const fetchMock = vi.fn(async (url, init) => {
-      expect(String(url)).toBe("https://api.crowdin.test/api/v2/projects/1/strings");
-      expect(init?.method).toBe("PATCH");
-      expect(JSON.parse(String(init?.body))).toEqual([
-        { op: "replace", path: "/1001/isHidden", value: true },
-        { op: "replace", path: "/1002/isHidden", value: true },
-      ]);
-      return new Response(
-        JSON.stringify({
-          data: [
-            {
-              data: {
-                id: 1001,
-                projectId: 1,
-                fileId: 101,
-                identifier: "hello",
-                text: "Hello",
-                type: "text",
-                context: null,
-                isHidden: true,
-                labelIds: null,
-              },
-            },
-            {
-              data: {
-                id: 1002,
-                projectId: 1,
-                fileId: 101,
-                identifier: "bye",
-                text: "Bye",
-                type: "text",
-                context: null,
-                isHidden: true,
-                labelIds: null,
-              },
-            },
-          ],
-        }),
-        { status: 200 },
-      );
-    }) as unknown as typeof fetch;
-
-    const client = createClient(fetchMock);
-    const strings = await client.batchSetSourceStringsHidden(1, [1001, 1002, 1001], true);
-
-    expect(strings).toHaveLength(2);
-    expect(strings.map((string) => string.isHidden)).toEqual([true, true]);
-  });
-
-  it("chunks source-string batch patches at the Crowdin limit", async () => {
-    const patchBodies: unknown[] = [];
-    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
-      if (typeof init?.body === "string") {
-        patchBodies.push(JSON.parse(init.body));
-      }
-      return new Response(JSON.stringify({ data: [] }), { status: 200 });
-    });
-
-    const client = createClient(fetchMock as unknown as typeof fetch);
-    const stringIds = Array.from(
-      { length: CROWDIN_SOURCE_STRING_BATCH_PATCH_LIMIT + 1 },
-      (_, index) => index + 1,
-    );
-
-    await client.batchSetSourceStringsHidden(1, stringIds, false);
-
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(patchBodies[0]).toHaveLength(CROWDIN_SOURCE_STRING_BATCH_PATCH_LIMIT);
-    expect(patchBodies[1]).toEqual([{ op: "replace", path: "/501/isHidden", value: false }]);
-  });
-
   it("lists source strings by taskId", async () => {
     const fetchMock = vi.fn(async (url) => {
       expect(String(url)).toContain("/projects/1/strings?");
@@ -853,57 +932,6 @@ describe("CrowdinApiClient", () => {
     await expect(client.getSourceString(1, 9999)).resolves.toBeNull();
   });
 
-  it("gets multiple source strings by numeric id", async () => {
-    const fetchMock = vi.fn(async (url) => {
-      const path = String(url);
-      if (path.endsWith("/strings/1001")) {
-        return new Response(
-          JSON.stringify({
-            data: {
-              id: 1001,
-              projectId: 1,
-              fileId: 101,
-              branchId: null,
-              directoryId: null,
-              identifier: "hello",
-              text: "Hello",
-              type: "text",
-              context: null,
-              labelIds: null,
-            },
-          }),
-          { status: 200 },
-        );
-      }
-      if (path.endsWith("/strings/1002")) {
-        return new Response(
-          JSON.stringify({
-            data: {
-              id: 1002,
-              projectId: 1,
-              fileId: 101,
-              branchId: null,
-              directoryId: null,
-              identifier: "world",
-              text: "World",
-              type: "text",
-              context: null,
-              labelIds: null,
-            },
-          }),
-          { status: 200 },
-        );
-      }
-      return new Response(JSON.stringify({ errors: [] }), { status: 404 });
-    }) as unknown as typeof fetch;
-
-    const client = createClient(fetchMock);
-    const strings = await client.getSourceStringsByIds(1, [1001, 1002, 9999]);
-
-    expect(strings.map((entry) => entry.id)).toEqual([1001, 1002]);
-    expect(fetchMock).toHaveBeenCalledTimes(3);
-  });
-
   it("lists source strings by croql", async () => {
     const fetchMock = vi.fn(async (url) => {
       expect(String(url)).toContain("croql=identifier+%3D+%22hello%22");
@@ -937,37 +965,6 @@ describe("CrowdinApiClient", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it("lists string comments for strings without languageId", async () => {
-    const fetchMock = vi.fn(async (url) => {
-      const path = String(url);
-      expect(path).toContain("/projects/1/comments?stringId=1001&type=comment");
-      expect(path).not.toContain("languageId=");
-      return new Response(JSON.stringify({ data: [] }), { status: 200 });
-    }) as unknown as typeof fetch;
-
-    const client = createClient(fetchMock);
-    await client.listStringCommentsForStrings(1, [1001], { type: "comment" });
-  });
-
-  it("lists string comments scoped to targetLanguageId", async () => {
-    const fetchMock = vi.fn(async (url) => {
-      const path = String(url);
-      expect(path).toContain("/projects/1/comments?");
-      expect(path).toContain("stringId=1001");
-      expect(path).toContain("type=issue");
-      expect(path).toContain("targetLanguageId=fr");
-      return new Response(JSON.stringify({ data: [] }), { status: 200 });
-    }) as unknown as typeof fetch;
-
-    const client = createClient(fetchMock);
-    await client.listStringComments(1, {
-      stringId: 1001,
-      type: "issue",
-      issueStatus: "unresolved",
-      targetLanguageId: "fr",
-    });
-  });
-
   it("lists translation approvals with fileId and languageId", async () => {
     const fetchMock = vi.fn(async (url) => {
       const path = String(url);
@@ -980,40 +977,6 @@ describe("CrowdinApiClient", () => {
 
     const client = createClient(fetchMock);
     await client.listTranslationApprovals(1, "fr", { fileId: 101 });
-  });
-
-  it("scopes translation approvals to source string files", async () => {
-    const fetchMock = vi.fn(async (url) => {
-      const path = String(url);
-      expect(path).toContain("languageId=fr");
-      expect(path).toContain("fileId=101");
-      return new Response(
-        JSON.stringify({
-          data: [{ data: { id: 1, translationId: 9001, stringId: 1001, languageId: "fr" } }],
-        }),
-        { status: 200 },
-      );
-    }) as unknown as typeof fetch;
-
-    const client = createClient(fetchMock);
-    const approvals = await client.listTranslationApprovalsForSourceStrings(1, "fr", [
-      { id: 1001, fileId: 101 },
-    ]);
-
-    expect(approvals).toHaveLength(1);
-    expect(approvals[0]?.translationId).toBe(9001);
-  });
-
-  it("skips translation approvals when there are no source strings", async () => {
-    const fetchMock = vi.fn(async () => {
-      return new Response(JSON.stringify({ data: [] }), { status: 200 });
-    }) as unknown as typeof fetch;
-
-    const client = createClient(fetchMock);
-    const approvals = await client.listTranslationApprovalsForSourceStrings(1, "fr", []);
-
-    expect(approvals).toEqual([]);
-    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("lists tasks with live list defaults", async () => {
@@ -1089,367 +1052,29 @@ describe("CrowdinApiClient", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it("lists user tasks with live list defaults", async () => {
-    const fetchMock = vi.fn(async (url) => {
-      const path = String(url);
-      expect(path).toContain("/user/tasks?");
-      expect(path).toContain("projectId=1");
-      expect(path).toContain("limit=50");
-      expect(path).toContain("orderBy=createdAt%20desc");
-
-      return new Response(
-        JSON.stringify({
-          data: [
-            {
-              data: {
-                id: 3001,
-                projectId: 1,
-                type: 0,
-                status: "todo",
-                title: "Assigned task",
-                description: null,
-                languageId: "de",
-                fileIds: [],
-                assignees: [{ id: 2, username: "me" }],
-                deadline: null,
-                webUrl: "https://crowdin.com/project/1/tasks/3001",
-              },
-            },
-          ],
-        }),
-        { status: 200 },
-      );
-    }) as unknown as typeof fetch;
-
-    const client = createClient(fetchMock);
-    const tasks = await client.listUserTasks({ projectId: 1 });
-
-    expect(tasks).toHaveLength(1);
-    expect(tasks[0]).toMatchObject({
-      id: 3001,
-      projectId: 1,
-      title: "Assigned task",
-    });
-  });
-
-  it("paginates user tasks when fetchAll is true", async () => {
+  it("supports ordering project tasks by updatedAt", async () => {
     const fetchMock = vi.fn(async (url) => {
       const requestUrl = new URL(String(url));
-      const offset = requestUrl.searchParams.get("offset");
-
-      expect(requestUrl.pathname).toBe("/api/v2/user/tasks");
-      expect(requestUrl.searchParams.get("projectId")).toBe("1");
-      expect(requestUrl.searchParams.get("limit")).toBe("500");
-      expect(requestUrl.searchParams.get("orderBy")).toBeNull();
-
-      if (offset === "0") {
-        return new Response(
-          JSON.stringify({
-            data: Array.from({ length: 500 }, (_, index) => createTaskPayload(index + 1)),
-          }),
-          { status: 200 },
-        );
-      }
-
-      expect(offset).toBe("500");
-      return new Response(JSON.stringify({ data: [createTaskPayload(501)] }), { status: 200 });
-    }) as unknown as typeof fetch;
-
-    const client = createClient(fetchMock);
-    const tasks = await client.listUserTasks({ projectId: 1, fetchAll: true });
-
-    expect(tasks).toHaveLength(501);
-    expect(tasks[0]?.id).toBe(1);
-    expect(tasks.at(-1)?.id).toBe(501);
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-  });
-
-  it("gets a task and uploads translations through storage", async () => {
-    const fetchMock = vi.fn(async (url, init) => {
-      const path = String(url);
-
-      if (path.endsWith("/projects/1/tasks/9")) {
-        return new Response(
-          JSON.stringify({
-            data: {
-              id: 9,
-              projectId: 1,
-              type: 0,
-              status: "todo",
-              title: "Task",
-              description: null,
-              targetLanguageId: "fr",
-              languageId: "fr",
-              fileIds: [101],
-              webUrl: "https://crowdin.com/project/1/tasks/9",
-            },
-          }),
-          { status: 200 },
-        );
-      }
-
-      if (path.endsWith("/storages")) {
-        return new Response(JSON.stringify({ data: { id: 12, fileName: "fr.json" } }), {
-          status: 201,
-        });
-      }
-
-      if (path.endsWith("/projects/1/translations/fr") && init?.method === "POST") {
-        return new Response(
-          JSON.stringify({
-            data: { projectId: 1, storageId: 12, languageId: "fr", fileId: 101 },
-          }),
-          { status: 200 },
-        );
-      }
+      expect(requestUrl.pathname).toBe("/api/v2/projects/1/tasks");
+      expect(requestUrl.searchParams.get("orderBy")).toBe("updatedAt desc");
 
       return new Response(JSON.stringify({ data: [] }), { status: 200 });
     }) as unknown as typeof fetch;
 
     const client = createClient(fetchMock);
-    const task = await client.getTask(1, 9);
-    expect(task.targetLanguageId).toBe("fr");
-
-    const storage = await client.addStorage({
-      fileName: "fr.json",
-      content: new TextEncoder().encode('{"hello":"Bonjour"}'),
-      contentType: "application/json",
-    });
-    expect(storage.id).toBe(12);
-
-    const upload = await client.uploadTranslations(1, "fr", {
-      storageId: storage.id,
-      fileId: 101,
-    });
-    expect(upload.fileId).toBe(101);
+    await client.listTasks(1, { orderBy: "updatedAt desc" });
   });
 
-  it("adds and replaces approved string translations", async () => {
-    const fetchMock = vi.fn(async (url, init) => {
-      const path = String(url);
-
-      if (path.endsWith("/projects/1/translations") && init?.method === "POST") {
-        expect(JSON.parse(String(init.body))).toEqual({
-          stringId: 1001,
-          languageId: "fr",
-          text: "Bonjour",
-        });
-        return new Response(
-          JSON.stringify({
-            data: {
-              id: 9001,
-              stringId: 1001,
-              languageId: "fr",
-              text: "Bonjour",
-              createdAt: "2026-06-08T00:00:00Z",
-            },
-          }),
-          { status: 200 },
-        );
-      }
-
-      if (path.endsWith("/projects/1/translations") && init?.method === "PATCH") {
-        expect(JSON.parse(String(init.body))).toEqual([
-          { op: "remove", path: "/9001" },
-          {
-            op: "add",
-            path: "/-",
-            value: {
-              stringId: 1001,
-              languageId: "fr",
-              text: "Salut",
-            },
-          },
-        ]);
-        return new Response(
-          JSON.stringify({
-            data: [
-              {
-                data: {
-                  id: 9001,
-                  stringId: 1001,
-                  languageId: "fr",
-                  text: "Salut",
-                  createdAt: "2026-06-08T00:01:00Z",
-                },
-              },
-            ],
-          }),
-          { status: 200 },
-        );
-      }
+  it("filters project tasks by status", async () => {
+    const fetchMock = vi.fn(async (url) => {
+      const requestUrl = new URL(String(url));
+      expect(requestUrl.searchParams.get("status")).toBe("todo,in_progress");
 
       return new Response(JSON.stringify({ data: [] }), { status: 200 });
     }) as unknown as typeof fetch;
 
     const client = createClient(fetchMock);
-    const added = await client.addTranslation(1, {
-      stringId: 1001,
-      languageId: "fr",
-      text: "Bonjour",
-    });
-    const replaced = await client.replaceApprovedTranslation(1, {
-      translationId: 9001,
-      stringId: 1001,
-      languageId: "fr",
-      text: "Salut",
-    });
-
-    expect(added).toMatchObject({ id: 9001, text: "Bonjour" });
-    expect(replaced).toMatchObject({ id: 9001, text: "Salut" });
-  });
-
-  it("fails approved translation replacements when Crowdin returns no added item", async () => {
-    const fetchMock = vi.fn(
-      async () => new Response(JSON.stringify({ data: [] }), { status: 200 }),
-    );
-    const client = createClient(fetchMock as unknown as typeof fetch);
-
-    await expect(
-      client.replaceApprovedTranslation(1, {
-        translationId: 9001,
-        stringId: 1001,
-        languageId: "fr",
-        text: "Salut",
-      }),
-    ).rejects.toMatchObject({
-      name: "CrowdinApiError",
-      status: 502,
-    });
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("updates unapproved string translations", async () => {
-    const fetchMock = vi.fn(async (url, init) => {
-      const path = String(url);
-
-      if (path.endsWith("/projects/1/translations") && init?.method === "POST") {
-        return new Response(
-          JSON.stringify({
-            data: {
-              id: 9001,
-              stringId: 1001,
-              languageId: "fr",
-              text: "Bonjour",
-              createdAt: "2026-06-08T00:00:00Z",
-            },
-          }),
-          { status: 200 },
-        );
-      }
-
-      if (path.endsWith("/projects/1/translations") && init?.method === "PATCH") {
-        expect(JSON.parse(String(init.body))).toEqual([
-          { op: "replace", path: "/9001", value: { text: "Salut" } },
-        ]);
-        return new Response(
-          JSON.stringify({
-            data: [
-              {
-                data: {
-                  id: 9001,
-                  stringId: 1001,
-                  languageId: "fr",
-                  text: "Salut",
-                  createdAt: "2026-06-08T00:01:00Z",
-                },
-              },
-            ],
-          }),
-          { status: 200 },
-        );
-      }
-
-      return new Response(JSON.stringify({ data: [] }), { status: 200 });
-    }) as unknown as typeof fetch;
-
-    const client = createClient(fetchMock);
-    const added = await client.addTranslation(1, {
-      stringId: 1001,
-      languageId: "fr",
-      text: "Bonjour",
-    });
-    const updated = await client.updateTranslation(1, 9001, "Salut");
-
-    expect(added).toMatchObject({ id: 9001, text: "Bonjour" });
-    expect(updated).toMatchObject({ id: 9001, text: "Salut" });
-  });
-
-  it("fails translation updates when Crowdin returns no updated item", async () => {
-    const fetchMock = vi.fn(
-      async () => new Response(JSON.stringify({ data: [] }), { status: 200 }),
-    );
-    const client = createClient(fetchMock as unknown as typeof fetch);
-
-    await expect(client.updateTranslation(1, 9001, "Salut")).rejects.toMatchObject({
-      name: "CrowdinApiError",
-      status: 502,
-    });
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("removes translations with DELETE", async () => {
-    const fetchMock = vi.fn(
-      async () => new Response(null, { status: 204 }),
-    ) as unknown as typeof fetch;
-    const client = createClient(fetchMock);
-
-    await client.removeTranslation(1, 9001);
-
-    expect(fetchMock).toHaveBeenCalledWith(
-      "https://api.crowdin.test/api/v2/projects/1/translations/9001",
-      expect.objectContaining({ method: "DELETE" }),
-    );
-  });
-
-  it("removes translation approvals with DELETE", async () => {
-    const fetchMock = vi.fn(
-      async () => new Response(null, { status: 204 }),
-    ) as unknown as typeof fetch;
-    const client = createClient(fetchMock);
-
-    await client.removeTranslationApproval(1, 7001);
-
-    expect(fetchMock).toHaveBeenCalledWith(
-      "https://api.crowdin.test/api/v2/projects/1/approvals/7001",
-      expect.objectContaining({ method: "DELETE" }),
-    );
-  });
-
-  it("fails approved translation replacements when response text does not match", async () => {
-    const fetchMock = vi.fn(
-      async () =>
-        new Response(
-          JSON.stringify({
-            data: [
-              {
-                data: {
-                  id: 9001,
-                  stringId: 1001,
-                  languageId: "fr",
-                  text: "Different text",
-                  createdAt: "2026-06-08T00:01:00Z",
-                },
-              },
-            ],
-          }),
-          { status: 200 },
-        ),
-    );
-    const client = createClient(fetchMock as unknown as typeof fetch);
-
-    await expect(
-      client.replaceApprovedTranslation(1, {
-        translationId: 9001,
-        stringId: 1001,
-        languageId: "fr",
-        text: "Salut",
-      }),
-    ).rejects.toMatchObject({
-      name: "CrowdinApiError",
-      status: 502,
-    });
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await client.listTasks(1, { statuses: ["todo", "in_progress"] });
   });
 
   it("lists glossaries and translation memories with pagination", async () => {
@@ -1515,29 +1140,74 @@ describe("CrowdinApiClient", () => {
     expect(memories[0]?.segmentsCount).toBe(100);
   });
 
-  it("passes glossary pagination, ordering, user, and filter parameters", async () => {
-    let requestedUrl = "";
-    const fetchMock = vi.fn(async (url) => {
-      requestedUrl = String(url);
-      return new Response(JSON.stringify({ data: [] }), { status: 200 });
+  it("loads a translation memory and patches a segment with RFC 6902 operations", async () => {
+    const fetchMock = vi.fn(async (url, init) => {
+      const path = String(url);
+      if (path.endsWith("/tms/9") && (!init || init.method === "GET")) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              id: 9,
+              name: "Product TM",
+              description: null,
+              languageId: "en",
+              languageIds: ["en", "fr"],
+              segmentsCount: 100,
+              projectIds: [42],
+              defaultProjectIds: [],
+              webUrl: "https://crowdin.com/tm/9",
+            },
+          }),
+          { status: 200 },
+        );
+      }
+
+      if (path.endsWith("/tms/9/segments/4") && init?.method === "PATCH") {
+        expect(JSON.parse(String(init.body))).toEqual([
+          { op: "replace", path: "/records/12/text", value: "Bonjour !" },
+          { op: "remove", path: "/records/13" },
+        ]);
+        return new Response(
+          JSON.stringify({
+            data: {
+              id: 4,
+              records: [{ id: 12, languageId: "fr", text: "Bonjour !" }],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+
+      return new Response(null, { status: 204 });
     }) as unknown as typeof fetch;
 
     const client = createClient(fetchMock);
-    const page = await client.listGlossariesPage({
-      limit: 25,
-      offset: 50,
-      orderBy: "createdAt desc,name",
-      userId: 9920,
-      filter: "string",
+    await expect(client.getTranslationMemory(9)).resolves.toMatchObject({
+      id: 9,
+      projectIds: [42],
     });
+    await expect(
+      client.updateTranslationMemorySegment(9, 4, [
+        { op: "replace", path: "/records/12/text", value: "Bonjour !" },
+        { op: "remove", path: "/records/13" },
+      ]),
+    ).resolves.toMatchObject({
+      id: 4,
+      records: [{ id: 12, languageId: "fr", text: "Bonjour !" }],
+    });
+    await expect(client.deleteTranslationMemorySegment(9, 4)).resolves.toBeUndefined();
+  });
 
-    const query = new URL(requestedUrl).searchParams;
-    expect(query.get("limit")).toBe("25");
-    expect(query.get("offset")).toBe("50");
-    expect(query.get("orderBy")).toBe("createdAt desc,name");
-    expect(query.get("userId")).toBe("9920");
-    expect(query.get("filter")).toBe("string");
-    expect(page).toMatchObject({ offset: 50, limit: 25, hasMore: false, glossaries: [] });
+  it("builds Crowdin TM segment JSON Patch operations", () => {
+    expect(crowdinTmSegmentReplaceTextOperation(12, "Bonjour !")).toEqual({
+      op: "replace",
+      path: "/records/12/text",
+      value: "Bonjour !",
+    });
+    expect(crowdinTmSegmentRemoveRecordOperation(13)).toEqual({
+      op: "remove",
+      path: "/records/13",
+    });
   });
 
   it("lists project language progress", async () => {
@@ -1601,45 +1271,28 @@ describe("CrowdinApiClient", () => {
     expect(progress[0]?.translationProgress).toBe(50);
   });
 
-  it("editTaskFields rejects non-canonical Crowdin assignee ids", async () => {
-    const fetchMock = vi.fn(async () => {
-      return new Response(JSON.stringify(createTaskPayload(9)), { status: 200 });
+  it("lists per-file progress for one language and drops non-file rows", async () => {
+    const counts = {
+      words: { total: 20, translated: 10, approved: 5 },
+      phrases: { total: 10, translated: 5, approved: 2 },
+      translationProgress: 50,
+      approvalProgress: 25,
+    };
+    const fetchMock = vi.fn(async (url: string) => {
+      expect(url).toContain("/projects/1/languages/es-ES/progress");
+
+      return new Response(
+        JSON.stringify({
+          data: [{ data: { fileId: 9, ...counts } }, { data: { branchId: 3, ...counts } }],
+        }),
+        { status: 200 },
+      );
     }) as unknown as typeof fetch;
+
     const client = createClient(fetchMock);
+    const progress = await client.listLanguageFileProgress(1, "es-ES");
 
-    await expect(client.editTaskFields(1, 9, { assigneeExternalUserIds: ["abc"] })).rejects.toThrow(
-      "invalid_crowdin_assignee_id",
-    );
-    await expect(client.editTaskFields(1, 9, { assigneeExternalUserIds: ["01"] })).rejects.toThrow(
-      "invalid_crowdin_assignee_id",
-    );
-    await expect(client.editTaskFields(1, 9, { assigneeExternalUserIds: ["0"] })).rejects.toThrow(
-      "invalid_crowdin_assignee_id",
-    );
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-
-  it("editTaskFields patches canonical Crowdin assignee ids", async () => {
-    const fetchMock = vi.fn(async () => {
-      return new Response(JSON.stringify(createTaskPayload(9)), { status: 200 });
-    }) as unknown as typeof fetch;
-    const client = createClient(fetchMock);
-
-    await client.editTaskFields(1, 9, { assigneeExternalUserIds: ["12", "34"] });
-
-    expect(fetchMock).toHaveBeenCalledWith(
-      "https://api.crowdin.test/api/v2/projects/1/tasks/9",
-      expect.objectContaining({
-        method: "PATCH",
-        body: JSON.stringify([
-          {
-            op: "replace",
-            path: "/assignees",
-            value: [{ id: 12 }, { id: 34 }],
-          },
-        ]),
-      }),
-    );
+    expect(progress).toEqual([{ fileId: 9, ...counts }]);
   });
 
   it("logs each API request with method and endpoint", async () => {

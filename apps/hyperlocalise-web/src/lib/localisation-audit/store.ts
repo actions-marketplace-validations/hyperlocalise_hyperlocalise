@@ -21,19 +21,19 @@ import {
 } from "./daily-quota";
 
 import { hashLocalisationAuditReportToken, mintLocalisationAuditReportToken } from "./email-unlock";
-import type {
-  LocalisationAuditCompanyProfile,
-  LocalisationAuditLeadDeliveryStatus,
-  LocalisationAuditProgressStage,
-  LocalisationAuditReport,
-  LocalisationAuditRunSource,
-  LocalisationAuditStatus,
-  LocalisationAuditTeaser,
-} from "./types";
 import {
   LOCALISATION_AUDIT_EMAIL_RESEND_COOLDOWN_MS,
+  LOCALISATION_AUDIT_LEADERBOARD_LIMIT,
   LOCALISATION_AUDIT_RERUN_MS,
   LOCALISATION_AUDIT_STALE_MS,
+  type LocalisationAuditCompanyProfile,
+  type LocalisationAuditLeadDeliveryStatus,
+  type LocalisationAuditProgressSnapshot,
+  type LocalisationAuditProgressStage,
+  type LocalisationAuditReport,
+  type LocalisationAuditRunSource,
+  type LocalisationAuditStatus,
+  type LocalisationAuditTeaser,
 } from "./types";
 
 export type LocalisationAuditRow = typeof schema.localisationAudits.$inferSelect;
@@ -44,6 +44,8 @@ export type ClaimLocalisationAuditOutcome =
   | "reused_active"
   | "reclaimed"
   | "created";
+
+const SCHEDULED_QUOTA_WINDOW_GRACE_MS = 60 * 60 * 1000;
 
 function now() {
   return new Date();
@@ -93,6 +95,15 @@ export function isLocalisationAuditRerunnable(audit: LocalisationAuditRow) {
   return availableAt != null && Date.now() >= availableAt.getTime();
 }
 
+/** True when `claimOrReuseLocalisationAudit` would start a new attempt instead of reusing this row. */
+export function isLocalisationAuditClaimable(audit: LocalisationAuditRow) {
+  if (isActiveAudit(audit)) return false;
+  if (audit.status === "succeeded" && audit.report) {
+    return isLocalisationAuditRerunnable(audit);
+  }
+  return true;
+}
+
 export function isLocalisationAuditRetryable(audit: LocalisationAuditRow) {
   if (audit.status === "failed") return true;
   if (audit.status === "succeeded") return audit.report == null;
@@ -123,6 +134,14 @@ export async function findLocalisationAuditByDomainKey(
   return row ?? null;
 }
 
+export async function listLocalisationAuditsByDomainKeys(domainKeys: string[]) {
+  if (domainKeys.length === 0) return [];
+  return db
+    .select()
+    .from(schema.localisationAudits)
+    .where(inArray(schema.localisationAudits.domainKey, domainKeys));
+}
+
 export async function findLocalisationAuditById(auditId: string) {
   const [row] = await db
     .select()
@@ -131,6 +150,14 @@ export async function findLocalisationAuditById(auditId: string) {
     .limit(1);
   return row ?? null;
 }
+
+/** Mirrors `hasLocalisationAuditSuccessfulPage` so legacy scores built from blocked pages stay unpublished. */
+const reportHasSuccessfulPage = sql<boolean>`exists (
+  select 1
+  from jsonb_array_elements(coalesce(${schema.localisationAudits.report}->'pages', '[]'::jsonb)) as page
+  where (page->>'status') ~ '^[0-9]+$'
+    and (page->>'status')::int between 200 and 299
+)`;
 
 export async function listCompletedLocalisationAuditSlugs(limit = 200) {
   const rows = await db
@@ -143,6 +170,7 @@ export async function listCompletedLocalisationAuditSlugs(limit = 200) {
       and(
         eq(schema.localisationAudits.status, "succeeded"),
         isNotNull(schema.localisationAudits.completedAt),
+        reportHasSuccessfulPage,
       ),
     )
     .orderBy(desc(schema.localisationAudits.completedAt))
@@ -158,13 +186,21 @@ export type LocalisationAuditLeaderboardEntry = {
   completedAt: Date | null;
   companyName: string | null;
   logoUrl: string | null;
+  /** Scoring rules the score was produced under. Rank is by score only. */
+  methodologyVersion: number;
 };
+
+/** Teasers stored before versioning were scored under methodology 1. */
+const teaserMethodologyVersion = sql<number>`coalesce((${schema.localisationAudits.teaser}->>'methodologyVersion')::int, 1)`;
 
 /**
  * Public leaderboard of succeeded teaser scores (highest first).
+ * Methodology version is stored but does not affect rank.
  * Only exposes domain identity, logo, and score — never emails or full reports.
  */
-export async function listLocalisationAuditLeaderboard(limit = 25) {
+export async function listLocalisationAuditLeaderboard(
+  limit = LOCALISATION_AUDIT_LEADERBOARD_LIMIT,
+) {
   const rows = await db
     .select({
       domainKey: schema.localisationAudits.domainKey,
@@ -177,6 +213,7 @@ export async function listLocalisationAuditLeaderboard(limit = 25) {
       logoUrl: sql<
         string | null
       >`nullif(${schema.localisationAudits.teaser}->'companyProfile'->>'logoUrl', '')`,
+      methodologyVersion: teaserMethodologyVersion,
     })
     .from(schema.localisationAudits)
     .where(
@@ -184,6 +221,7 @@ export async function listLocalisationAuditLeaderboard(limit = 25) {
         eq(schema.localisationAudits.status, "succeeded"),
         isNotNull(schema.localisationAudits.score),
         isNotNull(schema.localisationAudits.teaser),
+        reportHasSuccessfulPage,
       ),
     )
     .orderBy(
@@ -204,6 +242,7 @@ export async function listLocalisationAuditLeaderboard(limit = 25) {
         completedAt: row.completedAt,
         companyName: jsonText(row.companyName),
         logoUrl: httpUrl(row.logoUrl),
+        methodologyVersion: Number(row.methodologyVersion),
       } satisfies LocalisationAuditLeaderboardEntry,
     ];
   });
@@ -213,20 +252,25 @@ export type LocalisationAuditStanding = {
   rank: number;
   total: number;
   score: number;
-  percentile: number;
+  /** Public audits with a strictly lower score. */
+  ahead: number;
   averageScore: number | null;
 };
 
-/** Rank/percentile for a succeeded audit among all public teaser scores. */
-export async function getLocalisationAuditStanding(input: {
-  domainSlug: string;
+export type LocalisationAuditScoreCount = {
+  methodologyVersion: number;
   score: number;
-}): Promise<LocalisationAuditStanding | null> {
-  const [stats] = await db
+  /** Public audits with this score under this methodology. */
+  audits: number;
+};
+
+/** How many publishable teaser scores there are of each value, per methodology. */
+export async function listLocalisationAuditScoreCounts(): Promise<LocalisationAuditScoreCount[]> {
+  const rows = await db
     .select({
-      total: sql<number>`count(*)::int`,
-      averageScore: sql<number | null>`avg(${schema.localisationAudits.score})`,
-      betterOrEqual: sql<number>`count(*) filter (where ${schema.localisationAudits.score} > ${input.score})::int`,
+      methodologyVersion: teaserMethodologyVersion,
+      score: schema.localisationAudits.score,
+      audits: sql<number>`count(*)::int`,
     })
     .from(schema.localisationAudits)
     .where(
@@ -234,22 +278,42 @@ export async function getLocalisationAuditStanding(input: {
         eq(schema.localisationAudits.status, "succeeded"),
         isNotNull(schema.localisationAudits.score),
         isNotNull(schema.localisationAudits.teaser),
+        reportHasSuccessfulPage,
       ),
-    );
+    )
+    .groupBy(teaserMethodologyVersion, schema.localisationAudits.score);
 
-  const total = stats?.total ?? 0;
+  return rows.flatMap(({ methodologyVersion, score, audits }) =>
+    score == null ? [] : [{ methodologyVersion: Number(methodologyVersion), score, audits }],
+  );
+}
+
+/** Rank among publishable teaser scores produced under the same methodology. */
+export function localisationAuditStandingFromCounts(
+  counts: readonly LocalisationAuditScoreCount[],
+  input: { score: number; methodologyVersion: number },
+): LocalisationAuditStanding | null {
+  let total = 0;
+  let sum = 0;
+  let better = 0;
+  let ahead = 0;
+  for (const { methodologyVersion, score, audits } of counts) {
+    if (methodologyVersion !== input.methodologyVersion) continue;
+    total += audits;
+    sum += score * audits;
+    if (score > input.score) better += audits;
+    if (score < input.score) ahead += audits;
+  }
   if (total === 0) return null;
 
-  const rank = (stats?.betterOrEqual ?? 0) + 1;
-  const percentile = Math.max(1, Math.min(99, Math.round(((total - rank + 1) / total) * 100)));
-  const averageScore = stats?.averageScore == null ? null : Math.round(Number(stats.averageScore));
-
+  const rank = better + 1;
   return {
     rank,
-    total,
+    // Cached counts may not include an audit that has just finished, so never show "314 of 313".
+    total: Math.max(total, rank),
     score: input.score,
-    percentile,
-    averageScore,
+    ahead,
+    averageScore: Math.round(sum / total),
   };
 }
 
@@ -267,7 +331,13 @@ async function assertLocalisationAuditDailyQuotaAvailable(
   if (!localisationAuditRunConsumesDailyQuota(lastAttemptAt)) {
     return;
   }
-  const cutoff = new Date(Date.now() - LOCALISATION_AUDIT_RERUN_MS);
+  // The daily cron can fire a little earlier than the day before. The grace keeps
+  // yesterday's scheduled runs out of today's window.
+  const windowMs =
+    runSource === "scheduled"
+      ? LOCALISATION_AUDIT_RERUN_MS - SCHEDULED_QUOTA_WINDOW_GRACE_MS
+      : LOCALISATION_AUDIT_RERUN_MS;
+  const cutoff = new Date(Date.now() - windowMs);
   const [row] = await client
     .select({ count: sql<number>`count(*)`.mapWith(Number) })
     .from(schema.localisationAudits)
@@ -373,6 +443,7 @@ export async function claimOrReuseLocalisationAudit(input: {
           status: "queued" satisfies LocalisationAuditStatus,
           attemptNumber: sql`${schema.localisationAudits.attemptNumber} + 1`,
           progressStage: "queued" satisfies LocalisationAuditProgressStage,
+          progressSnapshot: null,
           statusUpdatedAt: timestamp,
           lastAttemptAt: timestamp,
           // Same-day retries do not take a new slot; keep the prior bucket attribution.
@@ -452,6 +523,7 @@ export async function markLocalisationAuditProgress(input: {
   auditId: string;
   attemptNumber: number;
   progressStage: LocalisationAuditProgressStage;
+  progressSnapshot?: LocalisationAuditProgressSnapshot;
   status?: LocalisationAuditStatus;
 }) {
   const timestamp = now();
@@ -459,6 +531,7 @@ export async function markLocalisationAuditProgress(input: {
     .update(schema.localisationAudits)
     .set({
       progressStage: input.progressStage,
+      ...(input.progressSnapshot ? { progressSnapshot: input.progressSnapshot } : {}),
       ...(input.status
         ? {
             status: input.status,

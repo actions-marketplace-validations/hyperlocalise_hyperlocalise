@@ -11,31 +11,14 @@
  * Version 2.0 or later.
  */
 
-import type { IntercomRestEndpoint } from "./constants";
-
-export type IntercomConnectionSummary = {
-  id: string;
-  organizationId: string;
-  displayName: string;
-  restEndpoint: IntercomRestEndpoint;
-  enabled: boolean;
-  validationStatus: string;
-  validationMessage: string | null;
-  lastValidatedAt: string | null;
-  maskedAccessTokenSuffix: string;
-  createdAt: string;
-  updatedAt: string;
+export type IntercomPipesConnectionStatus = {
+  connected: boolean;
+  needsReauthorization: boolean;
 };
 
-export type IntercomConnectionWithAccessToken = {
-  connection: IntercomConnectionSummary;
-  accessToken: string;
-};
+export type IntercomPipesError =
+  | { code: "intercom_pipes_unavailable"; message: string }
+  | { code: "intercom_not_connected"; message: string }
+  | { code: "intercom_pipes_needs_reauthorization"; message: string };
 
-export type IntercomConnectionError =
-  | { code: "intercom_access_token_required"; message: string }
-  | { code: "intercom_rest_endpoint_invalid"; message: string }
-  | { code: "intercom_connection_not_found"; message: string }
-  | { code: "intercom_connection_decrypt_failed"; message: string }
-  | { code: "intercom_connection_validation_failed"; message: string }
-  | { code: "intercom_validation_timeout"; message: string };
+export type IntercomArticleSyncStatus = "active" | "archived" | "import_failed" | "push_failed";

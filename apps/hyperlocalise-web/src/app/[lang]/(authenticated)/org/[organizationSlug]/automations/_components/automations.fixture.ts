@@ -15,6 +15,10 @@ import {
   type WorkspaceAutomationTemplate,
 } from "@/lib/agents/workspace-automation-templates";
 import type { WorkspaceAutomationRecord } from "@/lib/agents/workspace-automation-types";
+import { parseVisualWorkflowV3Definition } from "@/lib/visual-workflows/schema/definition-migration";
+import { createEmptyVisualWorkflowDefinition } from "@/lib/visual-workflows/schema/serializers";
+import type { VisualWorkflowV3Definition } from "@/lib/visual-workflows/schema/types";
+import type { VisualWorkflowRecord } from "@/lib/visual-workflows/visual-workflow-types";
 
 /** Client-safe template data for Storybook and component tests. */
 export const automationTemplatesFixture: WorkspaceAutomationTemplate[] =
@@ -42,9 +46,10 @@ export function createAutomationSummary(
     authorUserId: "user_001",
     authorName: "Ada Lovelace",
     status: "active",
+    kind: "agent",
     name: "Validate localisation on push",
     instructions: "Validate source and translation changes on every push.",
-    model: "openai/gpt-5.6-luna",
+    model: "openai/gpt-6-luna",
     projectId: "project-1",
     triggerConfig: {
       mode: "github",
@@ -68,9 +73,11 @@ export function createAutomationSummary(
       },
       email: {
         enabled: false,
+        provider: "resend",
       },
       contentful: disabledContentfulToolConfig,
     },
+    syncConfig: null,
     configVersion: 1,
     nextRunAt: null,
     createdAt: fixedNow,
@@ -107,6 +114,8 @@ export const automationsFixture: WorkspaceAutomationRecord[] = [
       },
       email: {
         enabled: true,
+        provider: "resend",
+        from: "team@example.com",
         recipients: ["team@example.com"],
       },
       contentful: disabledContentfulToolConfig,
@@ -133,10 +142,71 @@ export const automationsFixture: WorkspaceAutomationRecord[] = [
       },
       email: {
         enabled: false,
+        provider: "resend",
       },
       contentful: disabledContentfulToolConfig,
     },
     authorName: null,
     createdAt: "2026-05-20T14:30:00.000Z",
   }),
+  createAutomationSummary({
+    id: "55555555-5555-4555-8555-555555555555",
+    name: "Publish Contentful locales",
+    status: "active",
+    triggerConfig: { mode: "contentful" },
+    repositoryTarget: { kind: "none" },
+    toolConfig: {
+      github: {
+        enabled: false,
+        mode: "sync",
+        pushSource: false,
+        pullTranslations: false,
+        validation: false,
+      },
+      slack: {
+        enabled: false,
+      },
+      email: {
+        enabled: false,
+        provider: "resend",
+      },
+      contentful: {
+        ...disabledContentfulToolConfig,
+        enabled: true,
+      },
+    },
+    createdAt: "2026-05-18T10:00:00.000Z",
+    authorName: "Ada Lovelace",
+  }),
 ];
+
+/** A workflow whose canvas is a manual trigger followed by two steps. */
+export function createVisualWorkflowSummary(
+  overrides: Partial<VisualWorkflowRecord> = {},
+): VisualWorkflowRecord {
+  const name = overrides.name ?? "Release localisation check";
+  const definition = parseVisualWorkflowV3Definition(createEmptyVisualWorkflowDefinition(name));
+  const steps = [
+    { id: "notify", type: "action.notify_slack", config: { kind: "action.notify_slack" } },
+    { id: "stop", type: "flow.stop", config: { kind: "flow.stop" } },
+  ] as unknown as VisualWorkflowV3Definition["nodes"];
+
+  return {
+    id: "33333333-3333-4333-8333-333333333333",
+    organizationId: "org_001",
+    authorUserId: "user_001",
+    projectId: null,
+    status: "draft",
+    name,
+    definition: { ...definition, nodes: [...definition.nodes, ...steps] },
+    definitionVersion: 1,
+    revision: 1,
+    publishedVersion: null,
+    publishedDefinition: null,
+    triggerFingerprint: null,
+    nextRunAt: null,
+    createdAt: fixedNow,
+    updatedAt: fixedNow,
+    ...overrides,
+  };
+}

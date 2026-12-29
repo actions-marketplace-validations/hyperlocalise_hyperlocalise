@@ -1,7 +1,7 @@
 ---
 title: Should You Build Your Own Localisation Agent?
 date: 2026-07-25T00:00:00.000Z
-excerpt: An impressive AI translation demo is easy to build. A dependable localisation agent that understands context, protects product integrity, and improves through human feedback is a much larger undertaking. Here is how to decide whether to build or buy.
+excerpt: An AI translation demo is easy. A dependable localisation agent with context, safeguards, and human feedback is not. How to decide whether to build or buy.
 category: Product
 tags:
   - localisation agent
@@ -239,6 +239,8 @@ For most product and localisation teams, the better path is to adopt an agentic 
 That is the philosophy behind Hyperlocalise. We are building an AI workforce for localisation teams: agents that gather context, apply market knowledge, assist with translation and quality assurance, and help teams keep pace with product development without replacing the tools or people they already trust.
 
 The future of localisation will not be defined by who can send text to a language model. It will be defined by who can turn organisational knowledge and local expertise into a reliable, scalable way of working.
+
+If you are comparing an internal build with vendor platforms, [How to Choose a Continuous Localisation Workflow](/blog/how-to-choose-a-continuous-localisation-workflow) maps the other classes in the market — legacy TMS, developer-first platforms, and agentic layers — without a ranked list.
 
 ## See Hyperlocalise’s localisation agents in action
 

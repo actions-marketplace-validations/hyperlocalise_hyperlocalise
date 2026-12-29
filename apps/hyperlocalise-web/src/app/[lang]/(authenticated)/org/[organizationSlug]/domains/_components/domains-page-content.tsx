@@ -12,148 +12,119 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import Link from "next/link";
-import { Globe02Icon } from "@hugeicons/core-free-icons";
-import { useQuery } from "@tanstack/react-query";
-import { FormattedMessage, useIntl } from "react-intl";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useRef, useState } from "react";
 
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { TypographyP } from "@/components/ui/typography";
+import { OrgNavLink } from "@/components/app-shell/org-nav-link";
+import { buildDomainPath } from "@/components/app-shell/navigation-config";
+import { PageShell } from "@/components/ui/page-shell";
+import { linkedDomainToResearchDomain } from "@/lib/domains/research-prototype";
 import type { LinkedDomainPublic } from "@/lib/linked-domains/types";
+import { goSvcErrorMessage } from "@/lib/go-svc/go-svc-error";
+import { useGoSvcClient } from "@/lib/go-svc/use-go-svc-client";
+import { useOrgRouter } from "@/lib/navigation/use-org-router";
+import { DomainList } from "@/packages/domains/tracking-domains/domain-list";
 
-import { PageHeader, WorkspacePageShell } from "../../_components/workspace-resource-shared";
+import { linkedDomainsQueryKey, useLinkedDomains } from "./use-linked-domains";
+import { WorkspaceAddDomainDialog } from "./workspace-add-domain-dialog";
 
-import { domainsPageContentMessages as messages } from "./domains-page-content.messages";
+export function DomainsPageContent({
+  organizationSlug,
+  allowLinkDomains,
+  initialDomainSlug,
+}: {
+  organizationSlug: string;
+  allowLinkDomains: boolean;
+  initialDomainSlug?: string;
+}) {
+  const router = useOrgRouter();
+  const queryClient = useQueryClient();
+  const { client: goSvcClient } = useGoSvcClient();
+  const linkedDomainsQuery = useLinkedDomains(organizationSlug);
+  const linkedDomains = linkedDomainsQuery.data;
+  const domains = (linkedDomains ?? []).map((domain) => linkedDomainToResearchDomain(domain));
+  const [dialogOpen, setDialogOpen] = useState(false);
+  /** The domain whose locales are edited; null adds a new domain. Kept while the dialog closes. */
+  const [editing, setEditing] = useState<LinkedDomainPublic | null>(null);
+  const openedClaimRef = useRef(false);
 
-function statusLabel(
-  status: LinkedDomainPublic["status"],
-  intl: ReturnType<typeof useIntl>,
-): string {
-  switch (status) {
-    case "pending_verification":
-      return intl.formatMessage(messages.statusPending);
-    case "verified":
-      return intl.formatMessage(messages.statusVerified);
-    case "failed":
-      return intl.formatMessage(messages.statusFailed);
-    case "revoked":
-      return intl.formatMessage(messages.statusRevoked);
-    default:
-      return status;
-  }
-}
-
-export function DomainsPageContent({ organizationSlug }: { organizationSlug: string }) {
-  const intl = useIntl();
-  const domainsQuery = useQuery({
-    queryKey: ["linked-domains", organizationSlug],
+  useEffect(() => {
+    if (!allowLinkDomains || !initialDomainSlug || openedClaimRef.current) return;
+    openedClaimRef.current = true;
+    setDialogOpen(true);
+    router.replace(`/org/${organizationSlug}/domains`, { scroll: false });
+  }, [allowLinkDomains, initialDomainSlug, organizationSlug, router]);
+  const projectsQuery = useQuery({
+    queryKey: ["translation-projects", organizationSlug, "domain-link"],
+    enabled: allowLinkDomains && dialogOpen,
     queryFn: async () => {
-      const response = await fetch(
-        `/api/orgs/${encodeURIComponent(organizationSlug)}/linked-domains`,
-      );
-      const body = (await response.json().catch(() => ({}))) as {
-        linkedDomains?: LinkedDomainPublic[];
-        message?: string;
-        error?: string;
-      };
-      if (!response.ok) {
-        throw new Error(body.message || body.error || intl.formatMessage(messages.loadError));
+      try {
+        const body = await goSvcClient.project.list(organizationSlug);
+        return body.projects.map((project) => ({
+          id: project.id,
+          name: project.name,
+          icon: project.icon,
+        }));
+      } catch (error) {
+        throw new Error(goSvcErrorMessage(error, "Couldn't load projects"), { cause: error });
       }
-      return body.linkedDomains ?? [];
     },
   });
 
-  const linkedDomains = domainsQuery.data ?? [];
+  function openDialog(domain: LinkedDomainPublic | null) {
+    setEditing(domain);
+    setDialogOpen(true);
+  }
+
+  function reloadDomains() {
+    void queryClient.invalidateQueries({ queryKey: linkedDomainsQueryKey(organizationSlug) });
+  }
 
   return (
-    <WorkspacePageShell>
-      <PageHeader
-        icon={Globe02Icon}
-        label="Workspace"
-        title="Domains"
-        description={intl.formatMessage(messages.pageDescription)}
+    <PageShell data-testid="page-domains">
+      <DomainList
+        domains={linkedDomains ? domains : null}
+        isLoading={linkedDomainsQuery.isPending}
+        onAddDomain={allowLinkDomains ? () => openDialog(null) : undefined}
+        onEditLocales={
+          allowLinkDomains
+            ? (domainId) => {
+                const linkedDomain = linkedDomains?.find((item) => item.id === domainId);
+                if (linkedDomain) openDialog(linkedDomain);
+              }
+            : undefined
+        }
+        renderLink={({ domainId, ...link }) => (
+          <OrgNavLink href={buildDomainPath(organizationSlug, domainId, "overview")} {...link} />
+        )}
       />
 
-      {domainsQuery.isError ? (
-        <TypographyP className="text-sm text-destructive">
-          {domainsQuery.error instanceof Error
-            ? domainsQuery.error.message
-            : intl.formatMessage(messages.loadError)}
-        </TypographyP>
+      {allowLinkDomains ? (
+        <WorkspaceAddDomainDialog
+          open={dialogOpen}
+          onOpenChange={setDialogOpen}
+          organizationSlug={organizationSlug}
+          mode={editing ? "edit" : "create"}
+          initialStep={editing ? "markets" : "details"}
+          initialLinkedDomain={editing ?? undefined}
+          initialSelectedMarketIds={editing?.marketIds ?? []}
+          initialDomainSlug={editing ? undefined : initialDomainSlug}
+          existingDomains={domains}
+          projects={projectsQuery.data ?? []}
+          projectsLoading={projectsQuery.isPending}
+          projectsFailed={projectsQuery.isLoadingError}
+          onComplete={() => {
+            reloadDomains();
+            if (!editing) {
+              router.push(`/org/${organizationSlug}/domains`);
+            }
+          }}
+          onVerified={(domain) => {
+            reloadDomains();
+            router.push(buildDomainPath(organizationSlug, domain.id, "overview"));
+          }}
+        />
       ) : null}
-
-      {domainsQuery.isLoading ? (
-        <TypographyP className="text-sm text-muted-foreground">
-          <FormattedMessage {...messages.loading} />
-        </TypographyP>
-      ) : null}
-
-      {!domainsQuery.isLoading && !domainsQuery.isError && linkedDomains.length === 0 ? (
-        <TypographyP className="text-sm text-muted-foreground">
-          <FormattedMessage {...messages.empty} />
-        </TypographyP>
-      ) : null}
-
-      {linkedDomains.length > 0 ? (
-        <ul className="divide-y divide-border rounded-lg border border-border">
-          {linkedDomains.map((domain) => (
-            <li
-              key={domain.id}
-              className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
-            >
-              <div className="min-w-0 space-y-1">
-                <Link
-                  href={`/org/${organizationSlug}/domains/${domain.id}`}
-                  className="font-medium text-foreground underline-offset-4 hover:underline"
-                >
-                  {domain.domainKey}
-                </Link>
-                <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
-                  <Badge variant="outline">{statusLabel(domain.status, intl)}</Badge>
-                  <span>
-                    {domain.auditScore != null
-                      ? intl.formatMessage(messages.scoreLabel, { score: domain.auditScore })
-                      : intl.formatMessage(messages.scoreUnavailable)}
-                  </span>
-                  {domain.verifiedMethod ? <span>· {domain.verifiedMethod}</span> : null}
-                </div>
-              </div>
-              <div className="flex flex-wrap gap-2">
-                <Button
-                  size="sm"
-                  variant="outline"
-                  nativeButton={false}
-                  render={<Link href={`/org/${organizationSlug}/domains/${domain.id}`} />}
-                >
-                  <FormattedMessage {...messages.viewReport} />
-                </Button>
-                {domain.status !== "verified" ? (
-                  <Button
-                    size="sm"
-                    nativeButton={false}
-                    render={
-                      <Link href={`/org/${organizationSlug}/link-domain/${domain.domainSlug}`} />
-                    }
-                  >
-                    <FormattedMessage {...messages.continueVerification} />
-                  </Button>
-                ) : null}
-                {domain.projectId ? (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    nativeButton={false}
-                    render={<Link href={`/org/${organizationSlug}/projects/${domain.projectId}`} />}
-                  >
-                    <FormattedMessage {...messages.openProject} />
-                  </Button>
-                ) : null}
-              </div>
-            </li>
-          ))}
-        </ul>
-      ) : null}
-    </WorkspacePageShell>
+    </PageShell>
   );
 }

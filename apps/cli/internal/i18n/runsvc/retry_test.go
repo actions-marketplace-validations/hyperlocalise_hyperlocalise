@@ -5,12 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/hyperlocalise/hyperlocalise/internal/i18n/translator"
+	"github.com/openai/openai-go/v4"
+	"github.com/openai/openai-go/v4/option"
 )
 
 type timeoutNetError struct{}
@@ -531,6 +535,43 @@ func TestIsRetryableTranslateError(t *testing.T) {
 	}
 }
 
+// The client the providers use writes "OpenAI API error: 502 Bad Gateway", so the answers here come
+// from it and not from invented texts.
+func TestIsRetryableTranslateErrorReadsTheProvidersAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+		want   bool
+	}{
+		{http.StatusTooManyRequests, `{"error":{"message":"slow down"}}`, true},
+		{http.StatusInternalServerError, `{"error":{"message":"oops"}}`, true},
+		{http.StatusBadGateway, `not json`, true},
+		{http.StatusServiceUnavailable, `{}`, true},
+		{http.StatusGatewayTimeout, `{}`, true},
+		{529, `{"error":{"message":"overloaded"}}`, true},
+		{http.StatusBadRequest, `{"error":{"message":"no timeout allowed here"}}`, false},
+		{http.StatusUnauthorized, `{"error":{"message":"bad key"}}`, false},
+		{http.StatusTooManyRequests, `{"error":{"message":"pay up","code":"insufficient_quota"}}`, false},
+	} {
+		t.Run(fmt.Sprintf("%d %s", tc.status, tc.body), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+			client := openai.NewClient(option.WithBaseURL(server.URL), option.WithAPIKey("k"), option.WithMaxRetries(0), option.WithUnsafeAllowHTTP())
+			_, err := client.Chat.Completions.New(t.Context(), openai.ChatCompletionNewParams{Model: "m"})
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			if got := isRetryableTranslateError(fmt.Errorf("openai chat completion: %w", err)); got != tc.want {
+				t.Fatalf("isRetryableTranslateError(%v) = %t, want %t", err, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestTranslationRetryDelay(t *testing.T) {
 	tests := []struct {
 		attempt int
@@ -741,15 +782,15 @@ func TestSanitizePromptContext(t *testing.T) {
 func BenchmarkSanitizePromptContext(b *testing.B) {
 	b.Run("Multiline", func(b *testing.B) {
 		input := "  Header title for button \r\n\r\n Line 2 description of UI element \n  Line 3 extra details here  \n"
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
+		b.ReportAllocs()
+		for b.Loop() {
 			_ = sanitizePromptContext(input, 800)
 		}
 	})
 	b.Run("SingleLine", func(b *testing.B) {
 		input := "Header title for button description"
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
+		b.ReportAllocs()
+		for b.Loop() {
 			_ = sanitizePromptContext(input, 800)
 		}
 	})

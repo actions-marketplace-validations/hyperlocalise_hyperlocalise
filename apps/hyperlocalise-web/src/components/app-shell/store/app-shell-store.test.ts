@@ -12,7 +12,7 @@
  */
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import { Chat01Icon } from "@hugeicons/core-free-icons";
+import { ChatCircleIcon } from "@phosphor-icons/react/ssr";
 
 import { createAppShellStore } from "./app-shell-store";
 import type { SidebarApi } from "./sidebar-store";
@@ -23,7 +23,7 @@ const sampleGroups = [
       {
         label: "Inbox",
         href: "/org/acme/inbox",
-        icon: Chat01Icon,
+        icon: ChatCircleIcon,
       },
     ],
   },
@@ -147,16 +147,18 @@ describe("AppShellStore", () => {
           {
             label: "Wizard",
             href: "/org/acme/wizard",
-            icon: Chat01Icon,
+            icon: ChatCircleIcon,
           },
         ],
       },
     ] as const;
 
     store.navigation.setCustomNavigation(customGroups, {
-      organizationSlug: "acme",
-      projectId: "proj_1",
-      projectName: "Checkout",
+      projectContext: {
+        organizationSlug: "acme",
+        projectId: "proj_1",
+        projectName: "Checkout",
+      },
     });
 
     expect(store.navigation.mode).toBe("custom");
@@ -173,24 +175,28 @@ describe("AppShellStore", () => {
     const firstGroups = [
       {
         label: "First",
-        items: [{ label: "One", href: "/one", icon: Chat01Icon }],
+        items: [{ label: "One", href: "/one", icon: ChatCircleIcon }],
       },
     ] as const;
     const nextGroups = [
       {
         label: "Next",
-        items: [{ label: "Two", href: "/two", icon: Chat01Icon }],
+        items: [{ label: "Two", href: "/two", icon: ChatCircleIcon }],
       },
     ] as const;
 
     store.navigation.setCustomNavigation(firstGroups, {
-      organizationSlug: "acme",
-      projectId: "proj_1",
+      projectContext: {
+        organizationSlug: "acme",
+        projectId: "proj_1",
+      },
     });
     store.navigation.setCustomNavigation(nextGroups, {
-      organizationSlug: "acme",
-      projectId: "proj_2",
-      projectName: "Checkout v2",
+      projectContext: {
+        organizationSlug: "acme",
+        projectId: "proj_2",
+        projectName: "Checkout v2",
+      },
     });
 
     expect(store.navigation.activeGroups).toEqual(nextGroups);
@@ -353,35 +359,62 @@ describe("NavigationStore", () => {
     expect(store.navigation.defaultNavigationGroups).toEqual(sampleGroups);
     expect(store.navigation.activeGroups).toEqual(sampleGroups);
     expect(store.navigation.activeProjectContext).toBeNull();
+    expect(store.navigation.activeDomainContext).toBeNull();
   });
 
   it("returns default groups after clearing custom mode", () => {
     const store = createAppShellStore(sampleGroups);
     const customGroups = [
-      { label: "Custom", items: [{ label: "Wizard", href: "/w", icon: Chat01Icon }] },
+      { label: "Custom", items: [{ label: "Wizard", href: "/w", icon: ChatCircleIcon }] },
     ] as const;
 
     store.navigation.setCustomNavigation(customGroups, {
-      organizationSlug: "acme",
-      projectId: "proj_1",
+      projectContext: {
+        organizationSlug: "acme",
+        projectId: "proj_1",
+      },
     });
     store.navigation.clearCustomMode();
 
     expect(store.navigation.mode).toBe("route");
     expect(store.navigation.activeGroups).toEqual(sampleGroups);
     expect(store.navigation.activeProjectContext).toBeNull();
+    expect(store.navigation.activeDomainContext).toBeNull();
   });
 
   it("enters custom mode without a project context", () => {
     const store = createAppShellStore(sampleGroups);
     const customGroups = [
-      { label: "Custom", items: [{ label: "Wizard", href: "/w", icon: Chat01Icon }] },
+      { label: "Custom", items: [{ label: "Wizard", href: "/w", icon: ChatCircleIcon }] },
     ] as const;
 
     store.navigation.setCustomNavigation(customGroups);
 
     expect(store.navigation.mode).toBe("custom");
     expect(store.navigation.activeGroups).toEqual(customGroups);
+    expect(store.navigation.activeProjectContext).toBeNull();
+    expect(store.navigation.activeDomainContext).toBeNull();
+  });
+
+  it("stores domain context for custom domain navigation", () => {
+    const store = createAppShellStore(sampleGroups);
+    const customGroups = [
+      { label: "Domain", items: [{ label: "Overview", href: "/d", icon: ChatCircleIcon }] },
+    ] as const;
+
+    store.navigation.setCustomNavigation(customGroups, {
+      domainContext: {
+        organizationSlug: "acme",
+        linkedDomainId: "ld_1",
+        domainName: "example.com",
+      },
+    });
+
+    expect(store.navigation.activeDomainContext).toEqual({
+      organizationSlug: "acme",
+      linkedDomainId: "ld_1",
+      domainName: "example.com",
+    });
     expect(store.navigation.activeProjectContext).toBeNull();
   });
 });

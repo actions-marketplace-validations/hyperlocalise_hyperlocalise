@@ -12,25 +12,54 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import type { ReactNode } from "react";
+import {
+  fetchProjectFileProgress,
+  projectFileProgressQueryKey,
+} from "@/lib/projects/project-file-progress";
+import type { ComponentProps, ReactNode } from "react";
 import { useEffect, useMemo, useState } from "react";
 import type { QueryClient } from "@tanstack/react-query";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { FormattedMessage, useIntl } from "react-intl";
+import { useIntl } from "react-intl";
 
 import type { ProjectFileRecord } from "@/api/routes/project/project.schema";
-import { Button } from "@/components/ui/button";
-import { Spinner } from "@/components/ui/spinner";
-import { TypographyP } from "@/components/ui/typography";
+import { buildProjectPath } from "@/components/app-shell/navigation-config";
+import { filesListIn } from "@/packages/files/browsing-files/files-list-mark";
+import { OrgNavLink } from "@/components/app-shell/org-nav-link";
+import { apiClient } from "@/lib/api-client-instance";
 import { readApiResponseError } from "@/lib/api-error";
+import type { GoSvcClient } from "@/lib/go-svc/go-svc-client";
+import { goSvcErrorMessage } from "@/lib/go-svc/go-svc-error";
+import { useGoSvcClient } from "@/lib/go-svc/use-go-svc-client";
+import { loadingError } from "@/lib/loading-error";
+import { useLoadingRows } from "@/lib/primitives/last-visit/use-last-visit";
+import { Rows } from "@/components/ui/layout/rows";
+import { livePollInterval, useProjectStatusChanges } from "@/lib/harmonia/use-project-status";
+import { parseProviderProjectId } from "@/lib/providers/jobs/tms-provider-resource-id";
 import { getProjectWorkspaceCapabilities } from "@/lib/projects/workspace-resource-capabilities";
+import {
+  isSourceFileIngestInProgress,
+  sourceFileIngestPollIntervalMs,
+} from "@/lib/projects/files/source-file-ingest-state";
 
-import { ProjectSectionTitle } from "../../_components/project-page-shell";
 import { ProjectFilesErrorBoundary } from "./project-files-error-boundary";
-import { ProjectFilesTree } from "./project-files-tree";
-import type { ProjectFileTreeActionsConfig } from "./project-file-tree-context-menu";
+import type { FileActions } from "@/packages/files/browsing-files/file-actions";
+import { ProjectFilesHeader } from "@/packages/files/browsing-files/project-files-header";
+import { ProjectFilesList } from "@/packages/files/browsing-files/project-files-list";
+import { ProjectFilesTableLoading } from "@/packages/files/browsing-files/project-files-table";
+import { addUpFilesWork } from "@/packages/files/browsing-files/files-work";
 import { projectFilesTreePanelMessages as messages } from "./project-files-tree-panel.messages";
-import { dedupeProjectFilesBySourcePath } from "./project-files-shared";
+import { keepOneFilePerPath } from "@/packages/files/browsing-files/files-by-path";
+import {
+  fetchTranslationAsSourceReceipts,
+  fetchTranslationAsSourceSends,
+  showsTranslationSourceMarks,
+  translationAsSourceReceiptsQueryKey,
+  translationAsSourceSendsQueryKey,
+} from "./translation-as-source-sent-mark";
+
+const hasImportInProgress = (files: readonly ProjectFileRecord[] | undefined) =>
+  files?.some((file) => isSourceFileIngestInProgress(file.ingestState)) ?? false;
 
 export const PROJECT_FILES_PAGE_SIZE = 500;
 export const PROJECT_FILES_MAX_LIMIT = 1_000;
@@ -59,57 +88,94 @@ export function findCachedProjectFiles(
   projectId: string,
   branch?: string | null,
 ): ProjectFileRecord[] | undefined {
-  const exactKey = projectFilesQueryKey(organizationSlug, projectId, undefined, branch ?? null);
-  const exact = queryClient.getQueryData<ProjectFileRecord[]>(exactKey);
-  if (exact?.length) {
-    return exact;
-  }
-
-  // Never reuse another branch's cached file list while the branch query loads.
-  if (branch?.trim()) {
-    return undefined;
-  }
-
+  const branchKey = branch?.trim() || null;
   const prefix = ["project-files", organizationSlug, projectId] as const;
-  const entries = queryClient.getQueriesData<ProjectFileRecord[]>({ queryKey: prefix });
   let best: ProjectFileRecord[] | undefined;
 
-  for (const [, data] of entries) {
-    if (!data?.length) {
-      continue;
-    }
-
-    if (!best || data.length > best.length) {
-      best = data;
-    }
+  for (const [key, data] of queryClient.getQueriesData<ProjectFileRecord[]>({ queryKey: prefix })) {
+    // After the project comes the branch, except for the default one, and then how many files.
+    const [cachedBranch] = key.slice(prefix.length);
+    // Never the list of another branch.
+    if ((typeof cachedBranch === "string" ? cachedBranch : null) !== branchKey) continue;
+    if (data?.length && data.length > (best?.length ?? 0)) best = data;
   }
 
   return best;
 }
 
 export async function fetchProjectFiles(
+  goSvcClient: GoSvcClient,
   organizationSlug: string,
   projectId: string,
   limit: number = PROJECT_FILES_PAGE_SIZE,
   branch?: string | null,
-  loadFailedMessage = "Failed to load project files",
+  loadFailedMessage = "Couldn't load project files",
 ) {
-  const params = new URLSearchParams({ limit: String(limit) });
   const trimmedBranch = branch?.trim();
-  if (trimmedBranch) {
-    params.set("branch", trimmedBranch);
+  if (parseProviderProjectId(projectId)) {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (trimmedBranch) {
+      params.set("branch", trimmedBranch);
+    }
+
+    const response = await fetch(`${apiPath(organizationSlug, projectId)}?${params.toString()}`, {
+      method: "GET",
+    });
+
+    if (!response.ok) {
+      throw await readApiResponseError(response, loadFailedMessage);
+    }
+
+    const body = (await response.json()) as { files: ProjectFileRecord[] };
+    return body.files;
   }
 
-  const response = await fetch(`${apiPath(organizationSlug, projectId)}?${params.toString()}`, {
-    method: "GET",
+  try {
+    const body = await goSvcClient.project.files(organizationSlug, projectId, {
+      limit,
+      ...(trimmedBranch ? { branch: trimmedBranch } : {}),
+    });
+    return body.files as ProjectFileRecord[];
+  } catch (error) {
+    throw new Error(goSvcErrorMessage(error, loadFailedMessage), { cause: error });
+  }
+}
+
+export function projectHiddenFilesQueryKey(organizationSlug: string, projectId: string) {
+  return ["project-hidden-files", organizationSlug, projectId] as const;
+}
+
+/** Provider file ids whose strings are all hidden. Native files already carry `isHidden`. */
+export async function fetchProjectHiddenFileIds(
+  organizationSlug: string,
+  projectId: string,
+): Promise<Set<string>> {
+  const response = await apiClient.api.orgs[":organizationSlug"].projects[":projectId"][
+    "hidden-files"
+  ].$get({
+    param: { organizationSlug, projectId },
   });
-
   if (!response.ok) {
-    throw await readApiResponseError(response, loadFailedMessage);
+    throw await readApiResponseError(response, "Couldn't load hidden files");
   }
+  const body = await response.json();
+  return new Set("files" in body ? body.files.map((file) => file.externalResourceId) : []);
+}
 
-  const body = (await response.json()) as { files: ProjectFileRecord[] };
-  return body.files;
+/** Flags provider files listed in `hiddenFileIds` as hidden. */
+export function markHiddenProjectFiles(
+  files: ProjectFileRecord[],
+  hiddenFileIds: ReadonlySet<string> | undefined,
+): ProjectFileRecord[] {
+  if (!hiddenFileIds?.size) {
+    return files;
+  }
+  return files.map((file) => {
+    const externalResourceId = file.provider?.externalResourceId;
+    return externalResourceId && hiddenFileIds.has(externalResourceId)
+      ? { ...file, isHidden: true }
+      : file;
+  });
 }
 
 function apiPath(organizationSlug: string, projectId: string) {
@@ -117,106 +183,23 @@ function apiPath(organizationSlug: string, projectId: string) {
 }
 
 export function sortFilesByPath(files: ProjectFileRecord[]) {
-  return dedupeProjectFilesBySourcePath(files).toSorted((a, b) =>
+  return keepOneFilePerPath(files).toSorted((a, b) =>
     a.sourcePath.localeCompare(b.sourcePath, undefined, { sensitivity: "base" }),
   );
 }
 
-function ProjectFilesTreeBody({
-  projectId,
-  files,
-  selectedSourcePath,
-  onSelectSourcePath,
-  onActivateFile,
-  contentEditorOpenHint,
-  fileActions,
-}: {
-  projectId: string;
-  files: ProjectFileRecord[];
-  selectedSourcePath: string | null;
-  onSelectSourcePath: (sourcePath: string | null) => void;
-  onActivateFile?: (sourcePath: string) => void;
-  contentEditorOpenHint?: string | null;
-  fileActions?: ProjectFileTreeActionsConfig;
-}) {
-  const projectCapabilities = getProjectWorkspaceCapabilities({ projectId });
-  const isProviderProject = projectCapabilities.isProviderProject;
-
-  if (files.length === 0) {
-    return (
-      <div className="flex flex-col gap-2 p-4">
-        <TypographyP className="text-sm font-medium text-foreground">
-          <FormattedMessage {...messages.noFilesYet} />
-        </TypographyP>
-        <TypographyP className="text-sm text-muted-foreground">
-          {isProviderProject ? (
-            <FormattedMessage {...messages.noProviderFiles} />
-          ) : (
-            <FormattedMessage {...messages.noNativeFiles} />
-          )}
-        </TypographyP>
-      </div>
-    );
-  }
-
-  return (
-    <div className="flex min-h-0 flex-1 flex-col gap-2 p-2">
-      {onActivateFile && selectedSourcePath && contentEditorOpenHint ? (
-        <div className="rounded-lg border border-border bg-background px-4 py-3">
-          <TypographyP className="truncate font-mono text-xs text-foreground">
-            {selectedSourcePath}
-          </TypographyP>
-          <TypographyP className="text-xs text-muted-foreground">
-            {contentEditorOpenHint}
-          </TypographyP>
-        </div>
-      ) : null}
-      <div className="min-h-0 flex-1">
-        <ProjectFilesTree
-          files={files}
-          selectedSourcePath={selectedSourcePath}
-          onSelectFile={onSelectSourcePath}
-          onActivateFile={onActivateFile}
-          fileActions={fileActions}
-        />
-      </div>
-    </div>
-  );
-}
-
-function ProjectFilesTreeQueryResult({
+/** Throws a failed load to the error boundary, which says why and offers to try again. */
+function LoadedProjectFiles({
   error,
-  projectId,
-  files,
-  selectedSourcePath,
-  onSelectSourcePath,
-  onActivateFile,
-  contentEditorOpenHint,
-  fileActions,
-}: {
-  error: unknown;
-  projectId: string;
-  files: ProjectFileRecord[];
-  selectedSourcePath: string | null;
-  onSelectSourcePath: (sourcePath: string | null) => void;
-  onActivateFile?: (sourcePath: string) => void;
-  contentEditorOpenHint?: string | null;
-  fileActions?: ProjectFileTreeActionsConfig;
-}) {
+  ...list
+}: ComponentProps<typeof ProjectFilesList<ProjectFileRecord>> & { error: unknown }) {
   if (error) {
     throw error;
   }
-
   return (
-    <ProjectFilesTreeBody
-      projectId={projectId}
-      files={files}
-      selectedSourcePath={selectedSourcePath}
-      onSelectSourcePath={onSelectSourcePath}
-      onActivateFile={onActivateFile}
-      contentEditorOpenHint={contentEditorOpenHint}
-      fileActions={fileActions}
-    />
+    <Rows spacing="0" {...filesListIn("page")}>
+      <ProjectFilesList {...list} />
+    </Rows>
   );
 }
 
@@ -224,50 +207,128 @@ export function ProjectFilesTreePanel({
   organizationSlug,
   projectId,
   selectedSourcePath,
-  onSelectSourcePath,
+  searchQuery,
+  onClearSearch,
   onLoadedFilesChange,
-  onActivateFile,
-  contentEditorOpenHint = null,
-  headerActions,
+  onOpenFile,
+  onNearFile,
+  openFailure,
   fileActions,
   branch = null,
+  locale = null,
+  isLocaleLoading = false,
+  canUploadSources = true,
+  uploadedMark,
+  doneLabelAt,
+  deletedFile = null,
 }: {
   organizationSlug: string;
   projectId: string;
   selectedSourcePath: string | null;
-  onSelectSourcePath: (sourcePath: string | null) => void;
+  /** From the field at the top of the page. */
+  searchQuery: string;
+  onClearSearch: () => void;
   onLoadedFilesChange?: (files: ProjectFileRecord[]) => void;
-  onActivateFile?: (sourcePath: string) => void;
-  contentEditorOpenHint?: string | null;
-  headerActions?: ReactNode;
-  fileActions?: ProjectFileTreeActionsConfig;
+  onOpenFile: ComponentProps<typeof ProjectFilesList>["onOpenFile"];
+  onNearFile?: (sourcePath: string) => void;
+  /** Why the file someone just pressed did not open. */
+  openFailure?: ReactNode;
+  fileActions?: FileActions<ProjectFileRecord>;
   branch?: string | null;
+  /** The target language whose work the files show, or `ALL_LANGUAGES`. */
+  locale?: string | null;
+  /** The languages of the project are not known yet, so `locale` can still come. */
+  isLocaleLoading?: boolean;
+  /** Whether the person's role may upload source files, so an empty list says how. */
+  canUploadSources?: boolean;
+  /** Says that files were just uploaded, beside the title of the list they are now in. */
+  uploadedMark?: ReactNode;
+  /** What was just done to a file, shown on its row: `labelAt` of `useDoneMark`. */
+  doneLabelAt?: (sourcePath: string) => string | null;
+  /** Stays listed while it is set, so its row can say that it was deleted. */
+  deletedFile?: ProjectFileRecord | null;
 }) {
   const intl = useIntl();
   const queryClient = useQueryClient();
+  const { client: goSvcClient } = useGoSvcClient();
   const [fileLimit, setFileLimit] = useState(PROJECT_FILES_PAGE_SIZE);
   const [autoAdvanceExhausted, setAutoAdvanceExhausted] = useState(false);
   const fetchLimit = Math.min(fileLimit + 1, PROJECT_FILES_MAX_LIMIT);
   const queryKey = projectFilesQueryKey(organizationSlug, projectId, fetchLimit, branch);
   const loadFailedMessage = intl.formatMessage(messages.loadFailed);
+  const [isLive, setIsLive] = useState(false);
   const filesQuery = useQuery({
     queryKey,
     queryFn: () =>
-      fetchProjectFiles(organizationSlug, projectId, fetchLimit, branch, loadFailedMessage),
+      fetchProjectFiles(
+        goSvcClient,
+        organizationSlug,
+        projectId,
+        fetchLimit,
+        branch,
+        loadFailedMessage,
+      ),
     placeholderData: () => findCachedProjectFiles(queryClient, organizationSlug, projectId, branch),
+    refetchInterval: (query) =>
+      hasImportInProgress(query.state.data)
+        ? livePollInterval(isLive, query, sourceFileIngestPollIntervalMs)
+        : false,
+  });
+  useProjectStatusChanges({
+    projectId,
+    kind: "imports",
+    enabled: hasImportInProgress(filesQuery.data),
+    onChange: () => void queryClient.invalidateQueries({ queryKey }),
+    onLive: setIsLive,
+    // The list is long to read, and a repository's files are imported one after another.
+    minIntervalMs: sourceFileIngestPollIntervalMs,
   });
 
-  const fetchedFiles = filesQuery.data ?? [];
+  const showsMarks = showsTranslationSourceMarks(projectId, branch);
+  // Files sent to another project as its source; a failure only leaves them unmarked.
+  const sendsQuery = useQuery({
+    queryKey: translationAsSourceSendsQueryKey(organizationSlug, projectId),
+    enabled: showsMarks,
+    queryFn: () => fetchTranslationAsSourceSends(organizationSlug, projectId),
+    // Read again each time the page opens, so an approval made in the editor is seen.
+    staleTime: 0,
+  });
+  // Files sent here from another project; a failure only leaves them unmarked.
+  const receiptsQuery = useQuery({
+    queryKey: translationAsSourceReceiptsQueryKey(organizationSlug, projectId),
+    enabled: showsMarks,
+    queryFn: () => fetchTranslationAsSourceReceipts(organizationSlug, projectId),
+    staleTime: 0,
+  });
+
+  const progressQuery = useQuery({
+    queryKey: projectFileProgressQueryKey(organizationSlug, projectId, locale ?? "", branch),
+    enabled: locale !== null,
+    queryFn: () =>
+      fetchProjectFileProgress(goSvcClient, organizationSlug, projectId, locale ?? "", branch),
+    // Read again each time the page opens, so work done in the editor is seen.
+    staleTime: 0,
+  });
+
+  const fetchedFiles = useMemo(() => filesQuery.data ?? [], [filesQuery.data]);
   const hasMoreFiles = fetchedFiles.length > fileLimit && fileLimit < PROJECT_FILES_MAX_LIMIT;
   const files = useMemo(
     () => sortFilesByPath(fetchedFiles.slice(0, fileLimit)),
     [fetchedFiles, fileLimit],
   );
+  const shownFiles = useMemo(
+    () => (deletedFile ? sortFilesByPath([...files, deletedFile]) : files),
+    [deletedFile, files],
+  );
 
   useEffect(() => {
     setAutoAdvanceExhausted(false);
     setFileLimit(PROJECT_FILES_PAGE_SIZE);
-  }, [branch, selectedSourcePath]);
+  }, [organizationSlug, projectId, branch]);
+
+  useEffect(() => {
+    setAutoAdvanceExhausted(false);
+  }, [selectedSourcePath]);
 
   useEffect(() => {
     onLoadedFilesChange?.(files);
@@ -312,83 +373,74 @@ export function ProjectFilesTreePanel({
     });
   };
 
-  return (
-    <>
-      <header className="flex shrink-0 items-center justify-between gap-3 border-b border-border px-4 py-2.5">
-        <div className="min-w-0">
-          <ProjectSectionTitle>
-            <FormattedMessage {...messages.projectFilesTitle} />
-          </ProjectSectionTitle>
-          <TypographyP className="mt-0.5 text-sm text-muted-foreground">
-            {filesQuery.isLoading ? (
-              <FormattedMessage {...messages.loading} />
-            ) : filesQuery.isError ? (
-              <FormattedMessage {...messages.couldNotLoad} />
-            ) : hasMoreFiles ? (
-              <FormattedMessage {...messages.fileCountMore} values={{ count: files.length }} />
-            ) : (
-              <FormattedMessage {...messages.fileCount} values={{ count: files.length }} />
-            )}
-          </TypographyP>
-        </div>
-        {headerActions ? (
-          <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
-            {headerActions}
-          </div>
-        ) : filesQuery.isFetching && !filesQuery.isLoading ? (
-          <Spinner />
-        ) : null}
-      </header>
+  const loadMoreFiles = () =>
+    setFileLimit((currentLimit) =>
+      Math.min(currentLimit + PROJECT_FILES_PAGE_SIZE, PROJECT_FILES_MAX_LIMIT),
+    );
 
+  const loadingRows = useLoadingRows(
+    `project-files:${organizationSlug}:${projectId}`,
+    filesQuery.isLoading ? null : files.length,
+  );
+  const isProgressLoading = locale === null ? isLocaleLoading : progressQuery.isLoading;
+  const work = useMemo(
+    () => addUpFilesWork(files, progressQuery.data ?? []),
+    [files, progressQuery.data],
+  );
+
+  return (
+    <Rows spacing="2u">
+      {/* The list says itself that it is empty, or did not load. */}
+      {filesQuery.isLoading || files.length > 0 || uploadedMark ? (
+        <ProjectFilesHeader
+          isLoading={filesQuery.isLoading}
+          count={files.length}
+          hasMore={hasMoreFiles}
+          mark={uploadedMark}
+          work={filesQuery.isLoading || (isProgressLoading && files.length > 0) ? "loading" : work}
+        />
+      ) : null}
       {filesQuery.isLoading ? (
-        <TypographyP className="p-4 text-sm text-muted-foreground">
-          <FormattedMessage {...messages.loadingFiles} />
-        </TypographyP>
+        <ProjectFilesTableLoading rows={loadingRows} />
       ) : (
         <ProjectFilesErrorBoundary
           organizationSlug={organizationSlug}
-          scope="tree"
           resetKeys={queryKey}
           onReset={invalidateFiles}
           className="flex min-h-0 flex-1 flex-col"
         >
-          <ProjectFilesTreeQueryResult
-            error={filesQuery.isError ? filesQuery.error : null}
-            projectId={projectId}
-            files={files}
+          <LoadedProjectFiles
+            error={loadingError(filesQuery)}
+            isProviderProject={getProjectWorkspaceCapabilities({ projectId }).isProviderProject}
+            canUpload={canUploadSources}
+            syncLink={<OrgNavLink href={buildProjectPath(organizationSlug, projectId, "sync")} />}
+            files={shownFiles}
             selectedSourcePath={selectedSourcePath}
-            onSelectSourcePath={onSelectSourcePath}
-            onActivateFile={onActivateFile}
-            contentEditorOpenHint={contentEditorOpenHint}
+            searchQuery={searchQuery}
+            onClearSearch={onClearSearch}
+            onOpenFile={onOpenFile}
+            onNearFile={onNearFile}
+            openFailure={openFailure}
             fileActions={fileActions}
+            fileSends={showsMarks ? sendsQuery.data : undefined}
+            fileReceipts={showsMarks ? receiptsQuery.data : undefined}
+            fileProgress={progressQuery.data}
+            isProgressLoading={isProgressLoading}
+            doneLabelAt={doneLabelAt}
+            progressFailure={
+              progressQuery.isLoadingError && files.length > 0
+                ? {
+                    retrying: progressQuery.isFetching,
+                    onRetry: () => void progressQuery.refetch(),
+                  }
+                : undefined
+            }
+            more={
+              hasMoreFiles ? { loading: filesQuery.isFetching, onLoad: loadMoreFiles } : undefined
+            }
           />
-          {hasMoreFiles ? (
-            <div className="shrink-0 border-t border-border p-2">
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                className="w-full"
-                disabled={filesQuery.isFetching}
-                onClick={() => {
-                  setFileLimit((currentLimit) =>
-                    Math.min(currentLimit + PROJECT_FILES_PAGE_SIZE, PROJECT_FILES_MAX_LIMIT),
-                  );
-                }}
-              >
-                {filesQuery.isFetching ? (
-                  <>
-                    <Spinner />
-                    <FormattedMessage {...messages.loadingMore} />
-                  </>
-                ) : (
-                  <FormattedMessage {...messages.loadMore} />
-                )}
-              </Button>
-            </div>
-          ) : null}
         </ProjectFilesErrorBoundary>
       )}
-    </>
+    </Rows>
   );
 }

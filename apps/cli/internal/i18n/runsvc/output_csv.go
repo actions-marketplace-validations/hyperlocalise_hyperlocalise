@@ -3,8 +3,6 @@ package runsvc
 // CSV helpers handle locale-column detection and marshal/parser selection.
 
 import (
-	"strings"
-
 	"github.com/hyperlocalise/hyperlocalise/internal/i18n/translationfileparser"
 )
 
@@ -13,15 +11,14 @@ func parseCSVForTargetLocale(content []byte, targetLocale string) (map[string]st
 }
 
 func marshalCSVTarget(template []byte, values map[string]string, targetLocale string) ([]byte, error) {
-	locale := strings.TrimSpace(targetLocale)
-	if locale != "" {
-		hasColumn, err := translationfileparser.CSVHasLocaleColumn(template, locale)
-		if err != nil {
-			return nil, err
-		}
-		if hasColumn {
-			return translationfileparser.MarshalCSV(template, values, translationfileparser.CSVParser{ValueColumn: locale})
-		}
-	}
-	return translationfileparser.MarshalCSV(template, values, translationfileparser.CSVParser{})
+	return marshalDelimitedTarget(template, values, targetLocale, 0)
+}
+
+func marshalTSVTarget(template []byte, values map[string]string, targetLocale string) ([]byte, error) {
+	return marshalDelimitedTarget(template, values, targetLocale, '\t')
+}
+
+func marshalDelimitedTarget(template []byte, values map[string]string, targetLocale string, delimiter rune) ([]byte, error) {
+	// Shared with server exports, so the CLI and the web app pick the same column.
+	return translationfileparser.MarshalCSVForLocale(template, values, targetLocale, delimiter)
 }

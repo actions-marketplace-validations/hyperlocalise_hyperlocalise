@@ -13,21 +13,51 @@
 import type {
   ProjectFileContentEditorQueueFilter,
   ProjectFileContentEditorQueueSort,
-} from "@/api/routes/project/project.schema";
+} from "@/lib/projects/content-editor/queue-filter-schema";
 import {
   projectFileCatQueueFilterSchema,
   projectFileCatQueueSortSchema,
-} from "@/api/routes/project/project.schema";
+} from "@/lib/projects/content-editor/queue-filter-schema";
 import type {
   ContentEditorQueueFilter,
   ContentEditorQueueSort,
-} from "@/components/content-editor/queue/content-editor-queue-filter";
-import { isServerQueueFilter } from "@/components/content-editor/queue/content-editor-queue-filter";
+} from "@/packages/content-editor/filtering-strings/queue-filter";
+import {
+  CONTENT_EDITOR_SEARCH_MAX_LENGTH,
+  isServerQueueFilter,
+} from "@/packages/content-editor/filtering-strings/queue-filter";
+import {
+  contentEditorWorkspaceQueueAdvancedParam,
+  contentEditorWorkspaceQueueFilterQualifierParam,
+  parseAdvancedQueueFilter,
+  parseQueueFilterQualifier,
+  serializeAdvancedQueueFilter,
+  type ContentEditorAdvancedQueueFilter,
+} from "@/lib/projects/content-editor/content-editor-advanced-queue-filter";
 
 /** Shared CAT workspace query keys for filter + sort + segment search. */
 export const contentEditorWorkspaceQueueFilterParam = "queueFilter";
 export const contentEditorWorkspaceQueueSortParam = "queueSort";
 export const contentEditorWorkspaceSearchParam = "search";
+
+/**
+ * Trims a search and shortens it to {@link CONTENT_EDITOR_SEARCH_MAX_LENGTH} units, without
+ * splitting an emoji or another character written as two units. A search from a link or a paste
+ * that is longer than the box allows is then read instead of failing.
+ */
+export function clampContentEditorSearch(value: string | undefined | null): string {
+  const trimmed = value?.trim() ?? "";
+  if (trimmed.length <= CONTENT_EDITOR_SEARCH_MAX_LENGTH) {
+    return trimmed;
+  }
+  let end = CONTENT_EDITOR_SEARCH_MAX_LENGTH;
+  const last = trimmed.charCodeAt(end - 1);
+  // A high surrogate at the cut would leave half a character.
+  if (last >= 0xd800 && last <= 0xdbff) {
+    end -= 1;
+  }
+  return trimmed.slice(0, end).trim();
+}
 
 export function parseCatWorkspaceQueueFilterParam(
   value: string | undefined | null,
@@ -52,7 +82,15 @@ export function parseCatWorkspaceQueueSortParam(
 }
 
 export function parseCatWorkspaceSearchParam(value: string | undefined | null): string {
-  return value?.trim() ? value.trim() : "";
+  return clampContentEditorSearch(value);
+}
+
+export function parseCatWorkspaceQueueFilterQualifierParam(value: string | undefined | null) {
+  return parseQueueFilterQualifier(value);
+}
+
+export function parseCatWorkspaceQueueAdvancedParam(value: string | undefined | null) {
+  return parseAdvancedQueueFilter(value);
 }
 
 export function applyCatWorkspaceQueryParams(
@@ -61,6 +99,8 @@ export function applyCatWorkspaceQueryParams(
     queueFilter?: ContentEditorQueueFilter | null;
     queueSort?: ContentEditorQueueSort | null;
     search?: string | null;
+    queueFilterQualifier?: string | null;
+    queueAdvanced?: ContentEditorAdvancedQueueFilter | null;
   },
 ) {
   const next = new URLSearchParams(params);
@@ -82,11 +122,29 @@ export function applyCatWorkspaceQueryParams(
   }
 
   if (input.search !== undefined) {
-    const trimmed = input.search?.trim() ?? "";
+    const trimmed = clampContentEditorSearch(input.search);
     if (!trimmed) {
       next.delete(contentEditorWorkspaceSearchParam);
     } else {
       next.set(contentEditorWorkspaceSearchParam, trimmed);
+    }
+  }
+
+  if (input.queueFilterQualifier !== undefined) {
+    const qualifier = parseQueueFilterQualifier(input.queueFilterQualifier);
+    if (!qualifier) {
+      next.delete(contentEditorWorkspaceQueueFilterQualifierParam);
+    } else {
+      next.set(contentEditorWorkspaceQueueFilterQualifierParam, qualifier);
+    }
+  }
+
+  if (input.queueAdvanced !== undefined) {
+    const serialized = serializeAdvancedQueueFilter(input.queueAdvanced);
+    if (!serialized) {
+      next.delete(contentEditorWorkspaceQueueAdvancedParam);
+    } else {
+      next.set(contentEditorWorkspaceQueueAdvancedParam, serialized);
     }
   }
 

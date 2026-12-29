@@ -57,7 +57,7 @@ Store CSV as a build artifact for trend tracking.
 
 ### 3. Sync preview gate
 
-`sync pull` and `sync push` apply changes by default. Add `--dry-run` for non-mutating CI preview jobs.
+`sync pull` and `sync push` apply changes by default. Add `--dry-run` for non-mutating CI preview jobs. On the Hyperlocalise API path a dry run is offline and needs no API key. TMS adapters still need their credentials.
 
 ```bash
 hyperlocalise sync pull --output json --dry-run
@@ -136,3 +136,7 @@ hyperlocalise sync push --output json --dry-run
 ```
 
 For write-enabled jobs, prefer protected environments, approval gates, and least-privilege service credentials.
+
+## Related guides
+
+- [Validate translations in pull requests](/cli/workflows/github-action-drift-check).

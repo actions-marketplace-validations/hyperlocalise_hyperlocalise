@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -13,16 +14,22 @@ import (
 	"github.com/hyperlocalise/hyperlocalise/apps/cli/internal/i18n/pathresolver"
 	"github.com/hyperlocalise/hyperlocalise/apps/cli/internal/i18n/syncsvc"
 	"github.com/hyperlocalise/hyperlocalise/internal/i18n/storage"
+	"github.com/hyperlocalise/hyperlocalise/internal/pathguard"
 	"github.com/hyperlocalise/hyperlocalise/pkg/i18nconfig"
 )
 
 type JSONStore struct {
 	cfg           *config.I18NConfig
+	root          string
 	localePattern string
 	namespace     string
 }
 
 func NewJSONStore(cfg *config.I18NConfig) (*JSONStore, error) {
+	return NewJSONStoreInRoot(cfg, "")
+}
+
+func NewJSONStoreInRoot(cfg *config.I18NConfig, root string) (*JSONStore, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("new json store: config is nil")
 	}
@@ -32,7 +39,12 @@ func NewJSONStore(cfg *config.I18NConfig) (*JSONStore, error) {
 		return nil, err
 	}
 
-	return &JSONStore{cfg: cfg, localePattern: localePattern, namespace: namespace}, nil
+	return &JSONStore{
+		cfg:           cfg,
+		root:          strings.TrimSpace(root),
+		localePattern: localePattern,
+		namespace:     namespace,
+	}, nil
 }
 
 func (s *JSONStore) ReadSnapshot(ctx context.Context, req syncsvc.LocalReadRequest) (storage.CatalogSnapshot, error) {
@@ -49,9 +61,13 @@ func (s *JSONStore) readSnapshot(_ context.Context, req syncsvc.LocalReadRequest
 		locales = append([]string(nil), s.cfg.Locales.Targets...)
 	}
 
+	sources := s.sourceTexts()
 	var entries []storage.Entry
 	for _, locale := range locales {
-		path := s.localePath(locale)
+		path, err := s.localePath(locale)
+		if err != nil {
+			return storage.CatalogSnapshot{}, fmt.Errorf("resolve locale path for %q: %w", locale, err)
+		}
 		valueMap, err := readLocaleValues(path)
 		if err != nil {
 			return storage.CatalogSnapshot{}, fmt.Errorf("read locale file %q: %w", path, err)
@@ -71,10 +87,12 @@ func (s *JSONStore) readSnapshot(_ context.Context, req syncsvc.LocalReadRequest
 				Locale:    locale,
 				Value:     value,
 				Namespace: s.namespace,
+				Source:    sources[key],
 			}
 			if meta, ok := metaMap[entryMetaID(key, "")]; ok {
 				entry.Provenance = meta.Provenance
 				entry.Remote = meta.Remote
+				entry.SyncedHash = meta.SyncedHash
 			}
 			if strings.TrimSpace(entry.Provenance.Origin) == "" {
 				entry.Provenance.Origin = storage.OriginUnknown
@@ -84,6 +102,26 @@ func (s *JSONStore) readSnapshot(_ context.Context, req syncsvc.LocalReadRequest
 	}
 
 	return storage.CatalogSnapshot{Entries: entries}, nil
+}
+
+// sourceTexts reads the source locale file. Most TMSs only need keys and translations, so a source
+// file that is missing or isn't flat JSON is no error here.
+func (s *JSONStore) sourceTexts() map[string]string {
+	path := pathresolver.ResolveSourcePath(strings.TrimSpace(s.namespace), s.cfg.Locales.Source)
+	if path == "" {
+		return nil
+	}
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(s.root, path)
+	}
+	if s.root != "" && pathguard.EnsureUnderRoot(s.root, path) != nil {
+		return nil
+	}
+	values, err := readLocaleValues(path)
+	if err != nil {
+		return nil
+	}
+	return values
 }
 
 func matchesKeyPrefix(key string, prefixes []string) bool {
@@ -103,6 +141,10 @@ func matchesKeyPrefix(key string, prefixes []string) bool {
 }
 
 func (s *JSONStore) ApplyPull(_ context.Context, plan syncsvc.ApplyPullPlan) (syncsvc.ApplyResult, error) {
+	if err := validateFlatJSONPlan(plan); err != nil {
+		return syncsvc.ApplyResult{}, err
+	}
+
 	byLocale := make(map[string][]storage.Entry)
 	for _, entry := range plan.Creates {
 		if err := s.validateWritableLocale(entry.Locale); err != nil {
@@ -120,7 +162,10 @@ func (s *JSONStore) ApplyPull(_ context.Context, plan syncsvc.ApplyPullPlan) (sy
 	applied := make([]storage.EntryID, 0)
 
 	for locale, entries := range byLocale {
-		path := s.localePath(locale)
+		path, err := s.localePath(locale)
+		if err != nil {
+			return syncsvc.ApplyResult{}, fmt.Errorf("resolve locale path for %q: %w", locale, err)
+		}
 		values, err := readLocaleValues(path)
 		if err != nil {
 			return syncsvc.ApplyResult{}, fmt.Errorf("read locale file %q before apply: %w", path, err)
@@ -136,6 +181,7 @@ func (s *JSONStore) ApplyPull(_ context.Context, plan syncsvc.ApplyPullPlan) (sy
 			metaMap[entryMetaID(entry.Key, entry.Context)] = entryMeta{
 				Provenance: entry.Provenance,
 				Remote:     entry.Remote,
+				SyncedHash: syncedHash(entry),
 			}
 			applied = append(applied, entry.ID())
 		}
@@ -151,18 +197,82 @@ func (s *JSONStore) ApplyPull(_ context.Context, plan syncsvc.ApplyPullPlan) (sy
 	return syncsvc.ApplyResult{Applied: applied}, nil
 }
 
-func (s *JSONStore) localePath(locale string) string {
-	return pathresolver.ResolveTargetPath(s.localePattern, s.cfg.Locales.Source, locale)
+// RecordSynced notes in the sidecar that the TMS has these entries. It leaves the locale files alone,
+// and writes no sidecar that already says so.
+func (s *JSONStore) RecordSynced(_ context.Context, entries []storage.Entry) error {
+	byLocale := make(map[string][]storage.Entry)
+	for _, entry := range entries {
+		byLocale[entry.Locale] = append(byLocale[entry.Locale], entry)
+	}
+
+	for locale, entries := range byLocale {
+		path, err := s.localePath(locale)
+		if err != nil {
+			return fmt.Errorf("resolve locale path for %q: %w", locale, err)
+		}
+		metaPath := metaPathFor(path)
+		metaMap, err := readLocaleMeta(metaPath)
+		if err != nil {
+			return fmt.Errorf("read locale metadata %q: %w", metaPath, err)
+		}
+
+		changed := false
+		for _, entry := range entries {
+			id := entryMetaID(entry.Key, entry.Context)
+			meta := metaMap[id]
+			hash := syncedHash(entry)
+			if meta.SyncedHash == hash {
+				continue
+			}
+			meta.SyncedHash = hash
+			metaMap[id] = meta
+			changed = true
+		}
+		if !changed {
+			continue
+		}
+		if err := writeJSONAtomic(metaPath, metaMap); err != nil {
+			return fmt.Errorf("write locale metadata %q: %w", metaPath, err)
+		}
+	}
+	return nil
+}
+
+// syncedHash is the hash that sync computed, or the one of the text when the caller gave none.
+func syncedHash(entry storage.Entry) string {
+	if entry.SyncedHash != "" {
+		return entry.SyncedHash
+	}
+	return syncsvc.SyncedHash(entry.Value)
+}
+
+func (s *JSONStore) localePath(locale string) (string, error) {
+	resolved := pathresolver.ResolveTargetPathMapped(s.localePattern, s.cfg.Locales.Source, locale, s.cfg.Locales.Mapping)
+	trimmed := strings.TrimSpace(resolved)
+	if trimmed == "" {
+		return "", fmt.Errorf("locale path is empty")
+	}
+	candidate := trimmed
+	if !filepath.IsAbs(candidate) {
+		if s.root == "" {
+			return "", fmt.Errorf("config root is required for relative path %q", trimmed)
+		}
+		candidate = filepath.Join(s.root, candidate)
+	}
+	if s.root != "" {
+		if err := pathguard.EnsureUnderRoot(s.root, candidate); err != nil {
+			return "", err
+		}
+	}
+	return candidate, nil
 }
 
 func (s *JSONStore) validateWritableLocale(locale string) error {
 	if locale == s.cfg.Locales.Source {
 		return nil
 	}
-	for _, target := range s.cfg.Locales.Targets {
-		if locale == target {
-			return nil
-		}
+	if slices.Contains(s.cfg.Locales.Targets, locale) {
+		return nil
 	}
 	return fmt.Errorf("apply pull: remote locale %q is not configured", locale)
 }
@@ -181,18 +291,56 @@ func resolveLocalePattern(buckets map[string]config.BucketConfig) (string, strin
 	for _, name := range names {
 		bucket := buckets[name]
 		for _, file := range bucket.Files {
-			if strings.TrimSpace(file.To) != "" {
-				return file.To, file.From, nil
+			pattern := strings.TrimSpace(file.To)
+			if pattern == "" {
+				continue
 			}
+			if err := validateJSONLocalePattern(pattern); err != nil {
+				return "", "", err
+			}
+			return pattern, file.From, nil
 		}
 	}
 
 	return "", "", fmt.Errorf("new json store: buckets.*.files[].to is required")
 }
 
+func validateJSONLocalePattern(pattern string) error {
+	if strings.ContainsAny(pattern, "*?") {
+		return fmt.Errorf("new json store: files[].to %q uses a glob; TMS sync requires one concrete JSON locale file", pattern)
+	}
+	if strings.ToLower(filepath.Ext(pattern)) != ".json" {
+		return fmt.Errorf("new json store: files[].to %q is not a JSON locale file; TMS sync currently supports flat JSON only", pattern)
+	}
+	return nil
+}
+
+func validateFlatJSONPlan(plan syncsvc.ApplyPullPlan) error {
+	seen := make(map[string]struct{})
+	check := func(entries []storage.Entry) error {
+		for _, entry := range entries {
+			if strings.TrimSpace(entry.Context) != "" {
+				return fmt.Errorf("json store cannot represent contextual entries (key %q locale %q context %q)", entry.Key, entry.Locale, entry.Context)
+			}
+			dup := entry.Locale + "\x1f" + entry.Key
+			if _, ok := seen[dup]; ok {
+				return fmt.Errorf("json store cannot represent duplicate key %q in locale %q", entry.Key, entry.Locale)
+			}
+			seen[dup] = struct{}{}
+		}
+		return nil
+	}
+	if err := check(plan.Creates); err != nil {
+		return err
+	}
+	return check(plan.Updates)
+}
+
 type entryMeta struct {
-	Provenance storage.EntryProvenance `json:"provenance,omitempty"`
-	Remote     storage.RemoteMeta      `json:"remote,omitempty"`
+	Provenance storage.EntryProvenance `json:"provenance,omitzero"`
+	Remote     storage.RemoteMeta      `json:"remote,omitzero"`
+	// SyncedHash tells a later sync which side changed a text since then.
+	SyncedHash string `json:"synced_hash,omitempty"`
 }
 
 func readLocaleValues(path string) (map[string]string, error) {

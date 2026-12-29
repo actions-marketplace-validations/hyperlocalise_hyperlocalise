@@ -49,7 +49,6 @@ export const connectors = pgTable(
   },
   (table) => [
     uniqueIndex("connectors_org_kind_key").on(table.organizationId, table.kind),
-    index("idx_connectors_org").on(table.organizationId),
     index("idx_connectors_slack_team_id")
       .on(sql`(config->>'teamId')`)
       .where(sql`${table.kind} = 'slack'`),
@@ -80,10 +79,7 @@ export const tmsLinks = pgTable(
       .defaultNow()
       .$onUpdateFn(() => new Date()),
   },
-  (table) => [
-    index("idx_tms_links_org").on(table.organizationId),
-    index("idx_tms_links_org_provider").on(table.organizationId, table.provider),
-  ],
+  (table) => [index("idx_tms_links_org_provider").on(table.organizationId, table.provider)],
 );
 
 /**
@@ -104,7 +100,8 @@ export const organizationApiKeys = pgTable(
     keyHash: text("key_hash").notNull(),
     // First 8 characters of the key shown in UI lists.
     keyPrefix: text("key_prefix").notNull(),
-    // Permissions granted to this key, e.g. ["jobs:read", "jobs:write", "files:read", "files:write"].
+    // Permissions granted to this key. Creation writes the owner's grantable
+    // PAT scopes; this default only applies if an insert omits the column.
     permissions: jsonb("permissions")
       .$type<string[]>()
       .notNull()
@@ -128,7 +125,6 @@ export const organizationApiKeys = pgTable(
   },
   (table) => [
     uniqueIndex("organization_api_keys_key_hash_key").on(table.keyHash),
-    index("idx_organization_api_keys_org").on(table.organizationId),
     index("idx_organization_api_keys_created_at").on(table.createdAt),
     // Backs owner-scoped listing and revocation predicates.
     index("idx_organization_api_keys_org_owner").on(table.organizationId, table.createdByUserId),
@@ -149,6 +145,10 @@ export const mcpSessions = pgTable(
       .notNull()
       .references(() => organizations.id, { onDelete: "cascade" }),
     scope: text("scope").notNull().default("mcp"),
+    /** Address the tokens work for. Null on sessions from before it was stored, until they refresh. */
+    resource: text("resource"),
+    /** OAuth client the tokens were issued to. Null on sessions from before it was stored, until they refresh. */
+    clientId: text("client_id"),
     accessTokenHash: text("access_token_hash").notNull(),
     refreshTokenHash: text("refresh_token_hash").notNull(),
     workosAccessTokenEncrypted: text("workos_access_token_encrypted"),

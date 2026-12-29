@@ -10,11 +10,21 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { FeatureTeaserPage } from "@/components/feature-teaser/feature-teaser-page";
-import { getWorkspaceFeatureFlagEnabled, workspaceDomainsFlag } from "@/lib/flags/workspace-flags";
+import { generateAuthenticatedPageMetadata } from "@/lib/seo/authenticated-page-metadata";
+import { hasCapability } from "@/api/auth/policy";
+import {
+  getWorkspaceFeatureFlagEnabled,
+  workspaceDomainSearchDataFlag,
+} from "@/lib/flags/workspace-flags";
 import { requireAppCapability } from "@/lib/workos/app-auth";
 
-import { DomainDetailPageContent } from "./_components/domain-detail-page-content";
+import { DomainOverviewView } from "../_components/domain-overview-view";
+import { DomainResearchShell } from "../_components/domain-research-shell";
+import { DomainSearchDataOff } from "../_components/domain-search-data-off";
+
+export async function generateMetadata({ params }: { params: Promise<{ lang: string }> }) {
+  return generateAuthenticatedPageMetadata(params, "domainOverview");
+}
 
 export default async function DomainDetailPage({
   params,
@@ -23,13 +33,24 @@ export default async function DomainDetailPage({
 }) {
   const { organizationSlug, linkedDomainId } = await params;
   const auth = await requireAppCapability("projects:read", { organizationSlug });
-  const domainsEnabled = await getWorkspaceFeatureFlagEnabled(workspaceDomainsFlag, auth);
-
-  if (!domainsEnabled) {
-    return <FeatureTeaserPage feature="domains" scope="workspace" />;
-  }
+  const searchDataOn = await getWorkspaceFeatureFlagEnabled(workspaceDomainSearchDataFlag, auth);
 
   return (
-    <DomainDetailPageContent organizationSlug={organizationSlug} linkedDomainId={linkedDomainId} />
+    <DomainResearchShell
+      organizationSlug={organizationSlug}
+      linkedDomainId={linkedDomainId}
+      surface="overview"
+      canEditLocales={hasCapability(auth.membership.role, "projects:create")}
+    >
+      {searchDataOn ? (
+        <DomainOverviewView
+          linkedDomainId={linkedDomainId}
+          organizationSlug={organizationSlug}
+          canRefresh={hasCapability(auth.membership.role, "projects:write")}
+        />
+      ) : (
+        <DomainSearchDataOff />
+      )}
+    </DomainResearchShell>
   );
 }

@@ -1,8 +1,8 @@
 ---
-title: "Hyperlocalise im Startmate-Feature: Die Sprache aller sprechen"
+title: "Hyperlocalise bei Startmate vorgestellt: Die Sprache aller sprechen"
 date: 2026-07-17T00:00:00.000Z
-excerpt: Startmate hat sich mit dem Hyperlocalise-Gründer Minh Cung zu einem Gespräch über kulturelle Feinheiten, KI-Lokalisierung und darüber zusammengesetzt, warum eine Wort-für-Wort-Übersetzung nie ausreicht.
-category: Company
+excerpt: Startmate sprach mit dem Hyperlocalise-Gründer Minh Cung über kulturelle Nuancen, KI-Lokalisierung und darüber, warum eine wortwörtliche Übersetzung nie ausreicht.
+category: Unternehmen
 coverImage: /images/blog/startmate-speaking-everyones-language-minh-cung.png
 tags:
   - Startmate
@@ -18,32 +18,32 @@ tags:
   - product localisation
 ---
 
-We are excited to share that Hyperlocalise has been featured by [Startmate](https://startmate.com/) in _[Speaking everyone's language: In Conversation with Minh Cung, Hyperlocalise](https://startmate.com/writing/speaking-everyones-language-in-conversation-with-minh-cung-hyperlocalise)_ — an interview with our founder, [Minh Cung](https://www.linkedin.com/in/minhcung/).
+Wir freuen uns, mitteilen zu können, dass Hyperlocalise von [Startmate](https://startmate.com/) in _[Die Sprache aller sprechen: Im Gespräch mit Minh Cung, Hyperlocalise](https://startmate.com/writing/speaking-everyones-language-in-conversation-with-minh-cung-hyperlocalise)_ vorgestellt wurde – einem Interview mit unserem Gründer, [Minh Cung](https://www.linkedin.com/in/minhcung/).
 
-Das von Taylor Jackson verfasste Stück bringt das Problem, das wir jeden Tag beobachten, auf den Punkt: Unternehmen expandieren in neue Märkte, und ihre Botschaften kommen nicht mehr an. Eine Formulierung, die in Australien funktioniert, kann in Asien völlig danebengehen. Eine Übersetzung, die kulturelle Aspekte ignoriert, klingt nicht nur unpassend – sie kann die Bedeutung auf eine Weise verändern, die von den Teams nie beabsichtigt war.
+Der von Taylor Jackson verfasste Beitrag bringt das Problem auf den Punkt, das wir täglich beobachten: Unternehmen expandieren in neue Märkte, und ihre Botschaften kommen nicht mehr an. Eine Formulierung, die in Australien funktioniert, kann in Asien völlig danebenliegen. Eine Übersetzung, die kulturelle Unterschiede ignoriert, klingt nicht nur unpassend – sie kann die Bedeutung auf eine Weise verändern, die von den Teams nie beabsichtigt war.
 
 ## Die von Startmate hervorgehobene Lücke
 
-Startmates Interview konzentriert sich auf eine Herausforderung, die Lokalisierungsteams gut kennen. In jedem Markt lokal einzustellen, ist teuer und zeitaufwendig. Die Arbeit bereits überlasteten Teams zu überlassen, die sich durch Tabellenkalkulationen kämpfen, ist kaum besser.
+Das Interview von Startmate beleuchtet eine Lücke, die Lokalisierungsteams nur zu gut kennen. In jedem Markt vor Ort Personal einzustellen, ist teuer und zeitaufwendig. Die Arbeit bereits überlasteten Teams zu überlassen, die in Tabellen versinken, ist kaum besser.
 
-Wie Minh es im Gespräch formulierte: Lokalisierungsteams haben oft nicht die Kapazität, zu wachsen. Sie leben in Excel. Hyperlocalise schafft diese Kapazität – damit die Menschen weniger Zeit mit mechanischer Arbeit verbringen und mehr Zeit für kreative, kulturelle Entscheidungen haben.
+Wie Minh es im Gespräch formulierte: Lokalisierungsteams haben oft nicht die Kapazität, zu wachsen. Sie leben in Excel. Hyperlocalise gibt es, um diese Kapazität freizusetzen – damit Menschen weniger Zeit mit mechanischer Arbeit und mehr Zeit mit kreativem, kulturellem Urteilsvermögen verbringen können.
 
-That is the heart of what we are building. Our AI agents take marketing, product, and business content in one language and adapt it for another while preserving cultural nuance, brand consistency, and the constraints of the tools teams already use — including Canva, PDF, and Photoshop.
+Das ist der Kern dessen, was wir entwickeln. Unsere KI-Agenten passen Marketing-, Produkt- und Geschäftsinhalte aus einer Sprache für eine andere an und bewahren dabei kulturelle Nuancen und die Markenkonsistenz. Außerdem berücksichtigen sie die Einschränkungen der Tools, die Teams bereits verwenden – darunter Canva, PDF und Photoshop.
 
 ## Warum die Geschichte Anklang findet
 
-Das Interview berührt auch etwas Persönliches. Minhs eigene Erfahrung, sich in Australien durch Sprache und Kultur zu bewegen, hat seine Sichtweise auf das Problem geprägt. Bedeutung lässt sich nicht ohne Weiteres über Grenzen hinweg übertragen. Die Tools, die Teams dabei helfen, diese Bedeutung zu bewahren, wirken noch immer unvollständig.
+Das Interview berührt auch etwas Persönliches. Minhs eigene Erfahrung damit, sich in Australien zwischen verschiedenen Sprachen und Kulturen zurechtzufinden, hat seine Sicht auf das Problem geprägt. Bedeutung lässt sich nicht ohne Weiteres über Grenzen hinweg vermitteln. Die Tools, die Teams dabei helfen, diese Bedeutung zu bewahren, fühlen sich immer noch unvollständig an.
 
-Minh joined [Startmate's Launch Club](https://startmate.com/) program, which gave early structure, pacing, and investor readiness while that idea took shape. The article also notes where we are now: running pilots, building waitlist interest across the US, Israel, and Europe, and working toward a longer-term vision of globalisation business intelligence — helping companies understand language alongside legal, cultural, and market context for every new market they enter.
+Minh nahm am [Startmate's Launch Club](https://startmate.com/)-Programm teil, das frühzeitig Struktur und ein passendes Tempo sowie die Vorbereitung auf Investorengespräche bot, während sich diese Idee entwickelte. Der Artikel beschreibt auch, wo wir heute stehen: Wir führen Pilotprojekte durch, bauen Interesse an unserer Warteliste in den USA, Israel und Europa auf und arbeiten an einer langfristigen Vision für Business Intelligence zur globalen Expansion – damit Unternehmen neben rechtlichen, kulturellen und marktbezogenen Rahmenbedingungen auch die Sprache jedes neuen Marktes verstehen, den sie erschließen.
 
-Ein Beispiel aus dem Interview ist uns besonders im Gedächtnis geblieben: Schülerinnen und Schüler übersetzen ihre Hausaufgaben, damit ihre Eltern mit Migrationshintergrund ihnen beim Lernen helfen können. Sprachliche und kulturelle Barrieren zu überwinden, ist nicht nur ein Problem von Unternehmen. Es geht um Chancengleichheit.
+Ein Beispiel aus dem Interview ist uns besonders im Gedächtnis geblieben: Schülerinnen und Schüler, die ihre Hausaufgaben übersetzen, damit ihre Eltern mit Migrationshintergrund ihnen beim Lernen helfen können. Sprachliche und kulturelle Barrieren zu überwinden, ist nicht nur ein Thema für Unternehmen. Es geht um Chancengleichheit.
 
-## Read the full conversation
+## Lesen Sie die gesamte Unterhaltung.
 
-Das vollständige Interview mit Startmate können Sie hier lesen:
+Das vollständige Startmate-Interview kannst du hier lesen:
 
-[Speaking everyone's language: In Conversation with Minh Cung, Hyperlocalise](https://startmate.com/writing/speaking-everyones-language-in-conversation-with-minh-cung-hyperlocalise)
+[Die Sprache aller sprechen: Im Gespräch mit Minh Cung, Hyperlocalise](https://startmate.com/writing/speaking-everyones-language-in-conversation-with-minh-cung-hyperlocalise)
 
-Thank you to [Startmate](https://startmate.com/) and Taylor Jackson for the conversation, and to everyone supporting Hyperlocalise as we build localisation that understands culture, not just words.
+Vielen Dank an [Startmate](https://startmate.com/) und Taylor Jackson für das Gespräch und an alle, die Hyperlocalise unterstützen, während wir eine Lokalisierung entwickeln, die Kultur versteht, nicht nur Worte.
 
-If you are exploring how to adapt product and brand content for global markets without losing meaning, [join the waitlist](/) or [read more about translation intelligence](/blog/what-is-translation-intelligence).
+Wenn Sie herausfinden möchten, wie Sie Produkt- und Markeninhalte für globale Märkte anpassen können, ohne ihre Bedeutung zu verlieren, [setzen Sie sich auf die Warteliste](/) oder [erfahren Sie mehr über Translation Intelligence](/blog/what-is-translation-intelligence).

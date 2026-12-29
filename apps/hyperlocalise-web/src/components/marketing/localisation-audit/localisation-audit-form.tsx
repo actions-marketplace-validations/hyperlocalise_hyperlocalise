@@ -12,30 +12,40 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
+import { PlusIcon } from "@phosphor-icons/react";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { useRouter } from "next/navigation";
 import { useState, type FormEvent } from "react";
 
+import { ForwardIcon } from "@/components/ui/app-icons";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { LOCALISATION_AUDIT_DAILY_RUN_LIMIT } from "@/lib/localisation-audit/types";
-import { cn } from "@/lib/primitives/cn";
+import { Box } from "@/components/ui/layout/box";
+import { Text } from "@/components/ui/typography";
 
 import { getLocalisationAuditPageCopy } from "./localisation-audit-page-content";
 
-const MESH_INPUT_CLASS =
-  "h-11 border-white/25 bg-white/15 text-white placeholder:text-white/55 focus-visible:border-white/60 focus-visible:ring-white/30";
+const MAX_FOCUS_LOCALES = 2;
+
+const DEFAULT_ID_PREFIX = "localisation-audit";
 
 type LocalisationAuditFormProps = {
   locale: string;
-  tone?: "default" | "mesh";
+  idPrefix?: string;
 };
 
-export function LocalisationAuditForm({ locale, tone = "default" }: LocalisationAuditFormProps) {
+export function LocalisationAuditForm({
+  locale,
+  idPrefix = DEFAULT_ID_PREFIX,
+}: LocalisationAuditFormProps) {
   const copy = getLocalisationAuditPageCopy(locale);
   const router = useRouter();
+  const reduceMotion = useReducedMotion();
   const [url, setUrl] = useState("");
   const [focusLocales, setFocusLocales] = useState("");
+  const [showFocus, setShowFocus] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
 
@@ -46,10 +56,10 @@ export function LocalisationAuditForm({ locale, tone = "default" }: Localisation
 
     try {
       const locales = focusLocales
-        .split(/[,\s]+/)
+        .split(/[,;\n]+/)
         .map((value) => value.trim())
         .filter(Boolean)
-        .slice(0, 2);
+        .slice(0, MAX_FOCUS_LOCALES);
 
       const response = await fetch("/api/localisation-audit", {
         method: "POST",
@@ -80,16 +90,14 @@ export function LocalisationAuditForm({ locale, tone = "default" }: Localisation
     }
   }
 
-  const onMesh = tone === "mesh";
-
   return (
-    <form onSubmit={onSubmit} className="max-w-xl space-y-6">
-      <div className="space-y-2">
-        <Label htmlFor="localisation-audit-url" className={onMesh ? "text-white" : undefined}>
-          {copy.urlLabel}
-        </Label>
+    <form onSubmit={onSubmit} className="w-full max-w-xl">
+      <Label htmlFor={`${idPrefix}-url`} visuallyHidden>
+        {copy.urlLabel}
+      </Label>
+      <div className="flex flex-col gap-2 rounded-2xl border border-border bg-background p-2 shadow-resting transition-shadow focus-within:shadow-raised focus-within:ring-2 focus-within:ring-ring/30 sm:flex-row">
         <Input
-          id="localisation-audit-url"
+          id={`${idPrefix}-url`}
           name="url"
           type="url"
           inputMode="url"
@@ -98,43 +106,69 @@ export function LocalisationAuditForm({ locale, tone = "default" }: Localisation
           placeholder={copy.urlPlaceholder}
           value={url}
           onChange={(event) => setUrl(event.target.value)}
-          className={onMesh ? MESH_INPUT_CLASS : undefined}
-        />
-      </div>
-      <div className="space-y-2">
-        <Label htmlFor="localisation-audit-focus" className={onMesh ? "text-white" : undefined}>
-          {copy.focusLabel}
-        </Label>
-        <Input
-          id="localisation-audit-focus"
-          name="focusLocales"
-          placeholder={copy.focusPlaceholder}
-          value={focusLocales}
-          onChange={(event) => setFocusLocales(event.target.value)}
-          className={onMesh ? MESH_INPUT_CLASS : undefined}
-        />
-        <p className={cn("text-sm", onMesh ? "text-white/70" : "text-muted-foreground")}>
-          {copy.focusHint}
-        </p>
-      </div>
-      {error ? (
-        <p className={cn("text-sm", onMesh ? "text-red-200" : "text-destructive")}>{error}</p>
-      ) : null}
-      <div className="flex flex-col gap-3">
-        <Button
-          type="submit"
+          variant="bare"
           size="lg"
-          disabled={pending}
-          className={
-            onMesh ? "bg-white text-neutral-950 hover:bg-white/90 disabled:bg-white/70" : undefined
-          }
-        >
-          {pending ? copy.submitting : copy.submit}
+        />
+        <Button type="submit" size="lg" pending={pending} pendingLabel={copy.submitting}>
+          {copy.submit}
+          {pending ? null : <ForwardIcon className="size-4" aria-hidden />}
         </Button>
-        <p className={cn("text-sm", onMesh ? "text-white/70" : "text-muted-foreground")}>
-          {copy.onePerDomain({ limit: LOCALISATION_AUDIT_DAILY_RUN_LIMIT })}
-        </p>
       </div>
+
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+        {showFocus ? null : (
+          <Button
+            type="button"
+            variant="link"
+            onClick={() => setShowFocus(true)}
+            tone="muted"
+            weight="regular"
+          >
+            <PlusIcon className="size-3.5" aria-hidden />
+            {copy.focusToggle}
+          </Button>
+        )}
+        <Text size="xsmall" tone="subtle">
+          {copy.onePerDomain({ limit: LOCALISATION_AUDIT_DAILY_RUN_LIMIT })}
+        </Text>
+      </div>
+
+      <AnimatePresence initial={false}>
+        {showFocus ? (
+          <motion.div
+            initial={reduceMotion ? false : { height: 0, opacity: 0 }}
+            animate={{ height: "auto", opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={{ duration: reduceMotion ? 0 : 0.25 }}
+            className="overflow-hidden"
+          >
+            <Box paddingTop="2u" display="flex" flexDirection="column" spacing="1u">
+              <Label htmlFor={`${idPrefix}-focus`} optional>
+                {copy.focusLabel}
+              </Label>
+              <Input
+                id={`${idPrefix}-focus`}
+                name="focusLocales"
+                placeholder={copy.focusPlaceholder}
+                value={focusLocales}
+                aria-describedby={`${idPrefix}-focus-hint`}
+                onChange={(event) => setFocusLocales(event.target.value)}
+                size="lg"
+                autoFocus
+              />
+              <Text id={`${idPrefix}-focus-hint`} size="small" tone="subtle">
+                {copy.focusHint}
+              </Text>
+            </Box>
+          </motion.div>
+        ) : null}
+      </AnimatePresence>
+
+      {error ? (
+        <p className="mt-3 text-sm text-destructive" role="alert">
+          {error}
+        </p>
+      ) : null}
     </form>
   );
 }

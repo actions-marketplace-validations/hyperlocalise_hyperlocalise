@@ -11,22 +11,33 @@
  * Version 2.0 or later.
  */
 import type { Metadata } from "next";
-import { notFound } from "next/navigation";
+import { notFound, permanentRedirect } from "next/navigation";
 
+import {
+  getAgentsAutomationFaqItems,
+  getAgentsAutomationFaqSectionCopy,
+} from "@/components/marketing/product/agents-automation-faq-content";
 import { ProductPage } from "@/components/marketing/product/product-page";
+import { DomainsPage } from "@/components/marketing/product/domains-page";
+import { GuidelinesPage } from "@/components/marketing/product/guidelines-page";
+import { HyperlabPage } from "@/components/marketing/product/hyperlab-page";
+import { MultilingualContentStudioPage } from "@/components/marketing/product/multilingual-content-studio-page";
 import {
   productPagesBySlug,
   productSlugs,
+  type ProductPageSlug,
 } from "@/components/marketing/product/product-page-content";
 import { getIntlShape } from "@/lib/app-i18n/intl";
-import {
-  DEFAULT_APP_LOCALE,
-  normalizeAppLocale,
-  SUPPORTED_APP_LOCALES,
-} from "@/lib/app-i18n/locales";
-import { getLocalizedAlternates } from "@/lib/seo/localized-alternates";
+import { DEFAULT_APP_LOCALE, normalizeAppLocale } from "@/lib/app-i18n/locales";
+import { JsonLd } from "@/components/seo/json-ld";
+import { getLocalizedAlternates, localizedOpenGraph } from "@/lib/seo/localized-alternates";
 
+import { buildProductJsonLd } from "./build-product-json-ld";
+import { buildProductBreadcrumbJsonLd } from "./build-product-breadcrumb-json-ld";
 import { getProductRouteMetadata } from "./product-route-metadata";
+import { marketingPrerenderLocales } from "../../prerender-locales";
+
+const productJsonLdSlugs = new Set<string>(productSlugs);
 
 type ProductRouteParams = {
   lang: string;
@@ -38,11 +49,15 @@ type ProductRouteProps = {
 };
 
 export function generateStaticParams() {
-  return SUPPORTED_APP_LOCALES.flatMap((lang) => productSlugs.map((slug) => ({ lang, slug })));
+  const slugs = [...productSlugs, "next-gen-cat-tool", "self-evolving-knowledge"];
+  return marketingPrerenderLocales().flatMap((lang) => slugs.map((slug) => ({ lang, slug })));
 }
 
 export async function generateMetadata({ params }: ProductRouteProps): Promise<Metadata> {
   const { lang, slug } = await params;
+  if (slug === "next-gen-cat-tool" || slug === "self-evolving-knowledge") {
+    return {};
+  }
   const content = productPagesBySlug[slug as keyof typeof productPagesBySlug];
 
   if (!content) {
@@ -64,21 +79,77 @@ export async function generateMetadata({ params }: ProductRouteProps): Promise<M
     description,
     keywords: content.metadata.keywords,
     alternates: getLocalizedAlternates({ locale, path: `/product/${slug}` }),
-    openGraph: {
+    openGraph: localizedOpenGraph(locale, `/product/${slug}`, {
       title,
       description,
       type: "website",
-    },
+    }),
   };
 }
 
-export default async function ProductRoutePage({ params }: ProductRouteProps) {
-  const { slug } = await params;
+function renderProductPage(slug: string, locale: string) {
+  if (slug === "multilingual-content-studio") {
+    return <MultilingualContentStudioPage />;
+  }
+
+  if (slug === "guidelines") {
+    return <GuidelinesPage />;
+  }
+
+  if (slug === "domains") {
+    return <DomainsPage />;
+  }
+
+  if (slug === "hyperlab") {
+    return <HyperlabPage />;
+  }
+
   const content = productPagesBySlug[slug as keyof typeof productPagesBySlug];
 
   if (!content) {
     notFound();
   }
 
+  if (slug === "agents-automation") {
+    const faqCopy = getAgentsAutomationFaqSectionCopy(locale);
+    return (
+      <ProductPage
+        content={content}
+        faqItems={getAgentsAutomationFaqItems(locale)}
+        faqHeading={faqCopy.heading}
+        faqSubheading={faqCopy.subheading}
+      />
+    );
+  }
+
   return <ProductPage content={content} />;
+}
+
+export default async function ProductRoutePage({ params }: ProductRouteProps) {
+  const { lang, slug } = await params;
+
+  if (slug === "next-gen-cat-tool") {
+    permanentRedirect(`/${lang}/product/multilingual-content-studio`);
+  }
+
+  if (slug === "self-evolving-knowledge") {
+    permanentRedirect(`/${lang}/product/guidelines`);
+  }
+
+  const locale = normalizeAppLocale(lang) ?? DEFAULT_APP_LOCALE;
+  const page = renderProductPage(slug, locale);
+  const jsonLd = productJsonLdSlugs.has(slug)
+    ? buildProductJsonLd(slug as ProductPageSlug, locale)
+    : null;
+  const breadcrumbJsonLd = productJsonLdSlugs.has(slug)
+    ? buildProductBreadcrumbJsonLd(slug as ProductPageSlug, locale)
+    : null;
+
+  return (
+    <>
+      {jsonLd ? <JsonLd data={jsonLd} /> : null}
+      {breadcrumbJsonLd ? <JsonLd data={breadcrumbJsonLd} /> : null}
+      {page}
+    </>
+  );
 }

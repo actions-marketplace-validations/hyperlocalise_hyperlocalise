@@ -13,9 +13,10 @@
 import type { Bash } from "just-bash";
 import type { ToolSet } from "ai";
 
-import { hasCapability } from "@/api/auth/policy";
 import { getAgentManifest, type AgentSkillDocument } from "@/agents/_runtime/loader";
 import { createCheckCrowdinProgressTool } from "@/agents/_runtime/shared-tools/check_crowdin_progress";
+import { createReactTool } from "@/agents/_runtime/shared-tools/react";
+import { createSuggestPictureWordsTool } from "@/agents/_runtime/shared-tools/suggest-picture-words";
 import { createSearchCrowdinGlossaryTool } from "@/agents/_runtime/shared-tools/search_crowdin_glossary";
 import { createSearchNativeGlossaryTool } from "@/agents/_runtime/shared-tools/search_native_glossary";
 import { createTranslateStringTool } from "@/agents/_runtime/shared-tools/translate_string";
@@ -28,10 +29,9 @@ import { buildWorkspaceTools, createTranslationJobTool } from "@/lib/agent-runti
 import { createFetchTool } from "@/lib/agent-runtime/tools/workspace/fetch";
 import { createTodoWriteTool } from "@/lib/agent-runtime/tools/workspace/todo";
 import { workspaceSessionToolNames } from "@/lib/agent-runtime/tools/workspace/tool-names";
-import {
-  createGetKnowledgeMemoryTool,
-  createUpdateKnowledgeMemoryTool,
-} from "@/lib/agent-runtime/tools/knowledge-memory-tools";
+import { createFindProjectStringsTool } from "@/lib/agent-runtime/tools/find-project-strings-tool";
+import { createGetKnowledgeMemoryTool } from "@/lib/agent-runtime/tools/knowledge-memory-tools";
+import { createRaiseQueryTool } from "@/lib/agent-runtime/tools/raise-query-tool";
 import {
   createGetProjectContextTool,
   createListProjectsTool,
@@ -62,6 +62,8 @@ export type ConversationSkillMetadata = {
   requiresVisualMockSkill: boolean;
   requiresKnowledgeMemory: boolean;
   requiresGlossarySearch: boolean;
+  requiresSlackThread: boolean;
+  requiresWebChat: boolean;
   tools: string[];
   sharedSkills: string[];
 };
@@ -80,6 +82,8 @@ export type ConversationSkillActivationContext = {
   hasVisualMockSkill: boolean;
   knowledgeMemoryEnabled: boolean;
   glossarySearchEnabled: boolean;
+  hasSlackThread: boolean;
+  isWebChat: boolean;
 };
 
 type ConversationSkillToolFactory = (toolContext: ToolContext) => ToolSet[string];
@@ -92,7 +96,10 @@ const conversationSkillToolFactories: Record<string, ConversationSkillToolFactor
   search_crowdin_glossary: (toolContext) => createSearchCrowdinGlossaryTool(toolContext),
   search_native_glossary: (toolContext) => createSearchNativeGlossaryTool(toolContext),
   get_knowledge_memory: (toolContext) => createGetKnowledgeMemoryTool(toolContext),
-  update_knowledge_memory: (toolContext) => createUpdateKnowledgeMemoryTool(toolContext),
+  find_project_strings: (toolContext) => createFindProjectStringsTool(toolContext),
+  raise_query: (toolContext) => createRaiseQueryTool(toolContext),
+  react: () => createReactTool(),
+  suggest_picture_words: () => createSuggestPictureWordsTool(),
 };
 
 function parseCommaSeparated(value: string | undefined): string[] {
@@ -134,6 +141,8 @@ export function parseConversationSkillMetadata(
     requiresVisualMockSkill: frontmatter.requiresVisualMockSkill === "true",
     requiresKnowledgeMemory: frontmatter.requiresKnowledgeMemory === "true",
     requiresGlossarySearch: frontmatter.requiresGlossarySearch === "true",
+    requiresSlackThread: frontmatter.requiresSlackThread === "true",
+    requiresWebChat: frontmatter.requiresWebChat === "true",
     tools: parseCommaSeparated(frontmatter.tools),
     sharedSkills: parseCommaSeparated(frontmatter.sharedSkills),
   };
@@ -148,7 +157,8 @@ export function toConversationSkillActivationContext(
   runtime: Pick<
     HyperlocaliseAgentRuntimeContext,
     "hasFileAttachments" | "hasTmsIntegration" | "hasVisualMockSkill" | "toolContext"
-  >,
+  > &
+    Partial<Pick<HyperlocaliseAgentRuntimeContext, "surface">>,
 ): ConversationSkillActivationContext {
   return {
     hasFileAttachments: runtime.hasFileAttachments,
@@ -158,6 +168,8 @@ export function toConversationSkillActivationContext(
     hasVisualMockSkill: runtime.hasVisualMockSkill ?? false,
     knowledgeMemoryEnabled: runtime.toolContext.knowledgeMemoryEnabled === true,
     glossarySearchEnabled: runtime.toolContext.glossarySearchEnabled === true,
+    hasSlackThread: Boolean(runtime.toolContext.slackThreadId),
+    isWebChat: runtime.surface === "web",
   };
 }
 
@@ -205,6 +217,14 @@ export function isConversationSkillActivated(
     return false;
   }
 
+  if (skill.requiresSlackThread && !context.hasSlackThread) {
+    return false;
+  }
+
+  if (skill.requiresWebChat && !context.isWebChat) {
+    return false;
+  }
+
   const hasActivationRule =
     skill.requiresSandbox ||
     skill.requiresTmsIntegration ||
@@ -213,7 +233,9 @@ export function isConversationSkillActivated(
     skill.requiresProjectOrAttachments ||
     skill.requiresVisualMockSkill ||
     skill.requiresKnowledgeMemory ||
-    skill.requiresGlossarySearch;
+    skill.requiresGlossarySearch ||
+    skill.requiresSlackThread ||
+    skill.requiresWebChat;
 
   return hasActivationRule;
 }
@@ -222,7 +244,8 @@ export function buildConversationSkillPlan(
   runtime: Pick<
     HyperlocaliseAgentRuntimeContext,
     "hasFileAttachments" | "hasTmsIntegration" | "hasVisualMockSkill" | "toolContext"
-  >,
+  > &
+    Partial<Pick<HyperlocaliseAgentRuntimeContext, "surface">>,
 ): ConversationSkillPlan {
   const context = toConversationSkillActivationContext(runtime);
   const activeSkills = listConversationSkills().filter((skill) =>
@@ -246,13 +269,6 @@ export function filterAvailableConversationToolNames(
       if (!gate.allowed) {
         return false;
       }
-    }
-
-    if (
-      toolName === "update_knowledge_memory" &&
-      !hasCapability(runtime.toolContext.membershipRole, "workspace:update")
-    ) {
-      return false;
     }
 
     if (

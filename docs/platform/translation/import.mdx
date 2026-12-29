@@ -1,0 +1,68 @@
+---
+title: "Import existing translations"
+description: "Upload translated files for a native source file and verify the imported target language."
+---
+
+Use **Import translations** when you already have a translated file for content stored in a native project. The importer matches translation keys to the selected source file.
+
+## Before you start
+
+- Upload the matching [source file](/platform/projects/files) first.
+- Add the [target locale](/platform/projects/languages) to the project.
+- Prepare a supported translation file with the same keys and compatible structure as the source.
+- Confirm your role can import. Admins, localization managers, developers and reviewers can; [translators cannot](/platform/workspace/roles#choose-roles-for-a-translation-team). Your project access must also cover the language.
+
+<Note>
+An import keeps approved translations unless you tick **Replace approved translations**. By default, rows whose text changed go to review and rows that match the current translation keep their status. If your role cannot approve, every changed row goes to review whatever you choose.
+</Note>
+
+A translation-file import is different from [importing a translation memory](/platform/translation-memory-import-export). A memory supplies reusable suggestions; this import writes translations for a particular source file and locale.
+
+## Supported file shapes
+
+| What you upload | How it matches |
+| --- | --- |
+| A file in the **same format** as the source (for example `.json` beside `.json`) | Keys in the translation file map to the source file's keys. In a Rails YAML file, the locale at the top (`fr:`) stands for the source's (`en:`), and plurals can hold the forms the target language needs, such as `few` and `many` for Polish. |
+| A **bilingual XLIFF** file (`.xlf`, `.xliff`, `.xlif`) | Source and target units are read together. Hyperlocalise matches units by `id`, `resname`, or `name`, including when the XLIFF `id` is a tool-specific identifier. Pick the source file the XLIFF belongs to. |
+| A **Trados** or **memoQ** file (`.sdlxliff`, `.mqxliff`, `.mqxlz`) | The source file must be from the same tool. Only segments confirmed in the file can be approved. Drafts go to review, and locked segments are locked for the language. See [Trados Studio and memoQ files](/platform/file-formats#trados-studio-and-memoq-files). |
+| An **Apple String Catalog** (`.xcstrings`) with translations | Each string's locale variants import into the project. You can upload one catalog per locale or a multilingual catalog. |
+
+For each row, the dialog shows how many strings or units already carry a translation and which target locale the file names. When the locale is not in the project yet, choose one from the list before importing.
+
+## Import the target file
+
+1. Open **Projects**, select the native project, and open **Files**.
+2. Open a source file's context menu and select **Import translations**, or use the action in the file detail panel. You can also start from **Import translations** on the files toolbar when you have several files to load at once.
+3. Drop one or more translated files, or choose them with the file picker.
+4. For each file, confirm **Source file** and **Target locale**. The dialog suggests a source path when the file name matches a project file, and a target locale when the file or its name carries one, as in `fr-FR.json` or `checkout.fr-FR.json`. For files named the same in every language, such as `values-fr/strings.xml` or `fr.lproj/Localizable.strings`, drop the folder or select **Choose folder**, and the dialog suggests the locale from the folder's name. A file you pick on its own carries no folder, so choose its locale yourself. Change either one if the suggestion is wrong.
+5. Under **Approve**, choose which rows are approved. Only reviewers, managers and admins see this choice.
+   - **Changed rows** approves rows whose text differs from the current translation. Rows the file did not change keep their status and whether they were machine or human translated.
+   - **All rows** approves every imported row, including unchanged machine translations.
+   - **None** (default) puts changed rows in review in the [Content Editor](/platform/cat) and approves nothing.
+6. To change approved translations too, tick **Replace approved translations**. Leave it off to keep their text. Only people who can approve see this option; for everyone else approved translations always keep their text.
+7. Select **Import**.
+
+The confirmation says the import has started. Translations appear after processing completes; you can close the dialog and a notice appears when a background import finishes. The confirmation alone does not prove the target content is ready.
+
+Keys that do not match the source and empty or whitespace-only target values are skipped. An import does not add new source keys.
+
+## Verify the result
+
+Open the source file with the imported target locale in the [Content Editor](/platform/cat). Compare representative keys and translations with the file you supplied. Check untranslated strings separately, then [download the target file](/platform/translation/download) and test it in its destination application.
+
+Repeat for each source file and target locale you need to import.
+
+## Resolve import problems
+
+| Symptom | What to check |
+| --- | --- |
+| No target locales are available | Add the target language in project settings, then reopen the import dialog. |
+| The file format is unsupported | Check the source path and [Platform format capabilities](/platform/file-formats). Upload support alone does not guarantee translation-import support. For a bilingual XLIFF, confirm you selected the correct source file. |
+| Expected translations are missing | Wait for processing, then confirm the source file, selected locale, and matching keys. For XLIFF, check that unit ids align with the source file's keys. |
+| The action fails or is unavailable | Check [access](/platform/help/access). For provider-owned files, use the connected TMS's import workflow. |
+
+If the same failure returns, [contact support](/platform/help/contact-support) with the source path, locale, timestamp, and error message.
+
+## Next
+
+[Review translations](/platform/cat) or continue the [migration checklist](/platform/getting-started/moving-to-hyperlocalise).

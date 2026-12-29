@@ -26,7 +26,6 @@ import {
   hyperlocaliseAgentMaxOutputTokens,
   hyperlocaliseAgentStepLimit,
 } from "@/lib/agent-runtime/loops/hyperlocalise-agent";
-import { getHyperlocaliseAgentModel } from "@/lib/agent-runtime/loops/model";
 import { listWorkspaceAutomationKnowledgeFileContents } from "@/lib/agents/workspace-automation-knowledge-files";
 import { listRecentWebChatMessages } from "@/lib/agents/workspace-automation-web-chat";
 import {
@@ -34,13 +33,17 @@ import {
   type WorkspaceAutomationRecord,
 } from "@/lib/agents/workspace-automation-types";
 import {
+  credentialSourceForLanguageModel,
+  extractStreamResultTokenUsage,
   reserveAgentRuntimeUsage,
+  trackMeterOnlyAiCall,
   trackSucceededAgentRuntimeUsage,
 } from "@/lib/billing/agent-runtime-usage";
 import { addInteractionMessage } from "@/lib/conversations/interactions";
 import { db, schema } from "@/lib/database/client";
-import { getFileStorageAdapter } from "@/lib/file-storage/get-file-storage-adapter";
+import { getStoredFileStore } from "@/lib/file-storage/stored-file-store";
 import { bufferFromStream } from "@/lib/primitives/streams";
+import { resolveHyperlocaliseAgentLanguageModel } from "@/lib/providers/organization-language-model";
 import { eq } from "drizzle-orm";
 
 import { createRecallKnowledgeFilesTool } from "../tools/recall_knowledge_files";
@@ -77,7 +80,7 @@ async function loadWebChatModelMessages(input: {
 }): Promise<ModelMessage[]> {
   const rows = await listRecentWebChatMessages(input.conversationId);
 
-  const adapter = getFileStorageAdapter();
+  const files = getStoredFileStore();
   const messages: ModelMessage[] = [];
 
   for (const row of rows) {
@@ -98,6 +101,8 @@ async function loadWebChatModelMessages(input: {
     for (const attachment of imageAttachments) {
       const [file] = await db
         .select({
+          id: schema.storedFiles.id,
+          organizationId: schema.storedFiles.organizationId,
           storageKey: schema.storedFiles.storageKey,
           contentType: schema.storedFiles.contentType,
         })
@@ -107,7 +112,7 @@ async function loadWebChatModelMessages(input: {
       if (!file) {
         continue;
       }
-      const stored = await adapter.get({ keyOrUrl: file.storageKey });
+      const stored = await files.read(file);
       if (!stored) {
         continue;
       }
@@ -172,6 +177,7 @@ export function createWebChatAgentUIStreamResponse(input: {
   let persistedDuringExecute = false;
   const usageOperationKey = `web-chat-agent-turn:${input.lastUserMessageId}:agent_runs`;
   let shouldTrackUsage = false;
+  let meterTokens: (() => Promise<void>) | null = null;
 
   const stream = createUIMessageStream<InboxChatUIMessage>({
     execute: async ({ writer }) => {
@@ -199,6 +205,11 @@ export function createWebChatAgentUIStreamResponse(input: {
               }),
             }
           : undefined;
+
+      const languageModel = await resolveHyperlocaliseAgentLanguageModel({
+        organizationId: input.automation.organizationId,
+        projectId: input.automation.projectId,
+      });
 
       await reserveAgentRuntimeUsage({
         organizationId: input.automation.organizationId,
@@ -234,7 +245,7 @@ export function createWebChatAgentUIStreamResponse(input: {
       }
 
       const agent = new ToolLoopAgent({
-        model: getHyperlocaliseAgentModel(),
+        model: languageModel.model,
         instructions,
         tools,
         maxOutputTokens: hyperlocaliseAgentMaxOutputTokens,
@@ -245,6 +256,19 @@ export function createWebChatAgentUIStreamResponse(input: {
         messages,
         abortSignal: input.abortSignal,
       });
+
+      const tokenUsagePromise = extractStreamResultTokenUsage(result).catch(() => null);
+      meterTokens = async () =>
+        trackMeterOnlyAiCall({
+          organizationId: input.automation.organizationId,
+          operationKey: usageOperationKey,
+          source: "web_chat_agent_turn",
+          lineItemId: "ai.chat.tokens",
+          tokenUsage: await tokenUsagePromise,
+          modelId: languageModel.modelId,
+          credentialSource: credentialSourceForLanguageModel(languageModel),
+          interactionId: input.conversationId,
+        });
 
       writer.merge(
         result.toUIMessageStream({
@@ -270,6 +294,7 @@ export function createWebChatAgentUIStreamResponse(input: {
 
         if (shouldTrackUsage && !isAborted) {
           await trackSucceededAgentRuntimeUsage({
+            meter: { lineItemId: "ai.chat.tokens" },
             organizationId: input.automation.organizationId,
             operationKey: usageOperationKey,
             dimensions: {
@@ -277,6 +302,7 @@ export function createWebChatAgentUIStreamResponse(input: {
               agent_surface: "web_chat",
             },
           });
+          await meterTokens?.();
         }
       } catch {
         // Persistence failures should not crash the already-streamed response.

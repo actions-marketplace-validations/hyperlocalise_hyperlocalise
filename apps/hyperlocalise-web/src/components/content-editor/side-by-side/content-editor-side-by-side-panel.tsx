@@ -12,183 +12,281 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
+import type { AiMarkState } from "@/packages/content-editor/explaining-translations/ai-mark";
+import type { UploadMediaFile } from "@/packages/content-editor/translating-media/upload-media-file";
+import { ContentEditorWorkspaceQueueEmptyState } from "@/components/content-editor/queue/content-editor-workspace-queue-filters";
+import { Skeleton } from "@/components/ui/skeleton";
 import { observer } from "mobx-react-lite";
-import { useCallback, useMemo } from "react";
+import { useCallback, useMemo, type ComponentProps } from "react";
 import { FormattedMessage } from "react-intl";
 
 import { Button } from "@/components/ui/button";
-import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/primitives/cn";
 
-import { ContentEditorQueueSkeletonList } from "@/components/content-editor/queue/content-editor-queue-skeleton-list";
-import type { ContentEditorQueueFilter } from "@/components/content-editor/queue/content-editor-queue-filter";
-import type { ContentEditorQueuePagination } from "@/components/content-editor/queue/content-editor-queue-panel";
+import type { ContentEditorSegmentCheckHandler } from "@/packages/content-editor/changing-strings/string-checkbox";
+import { resolveContentEditorQueueEmptyCopy } from "@/packages/content-editor/browsing-strings/no-strings-reason";
+import { isContentEditorQueueFiltered } from "@/packages/content-editor/filtering-strings/no-strings";
+import { ContentEditorQueueSkeletonList } from "@/packages/content-editor/browsing-strings/string-list-skeleton";
 import {
-  contentEditorQueuePanelMessages,
-  contentEditorSideBySidePanelMessages,
-  contentEditorWorkspaceMessages,
-} from "@/components/content-editor/shared/content-editor.messages";
+  isQueueTagSearchEnabled,
+  type ContentEditorQueueFilter,
+} from "@/packages/content-editor/filtering-strings/queue-filter";
+import type { ContentEditorAdvancedQueueFilter } from "@/lib/projects/content-editor/content-editor-advanced-queue-filter";
+import { selectFilteredWordCount } from "@/components/content-editor/workspace/views/content-editor-workspace-view-model";
+import { StringSearchMatches } from "@/packages/content-editor/filtering-strings/string-search-matches";
+import type { ContentEditorQueuePagination } from "@/packages/content-editor/browsing-strings/string-list-panel";
+import { stringListMessages } from "@/packages/content-editor/browsing-strings/string-list.messages";
+import { isSourceFileIngestInProgress } from "@/lib/projects/files/source-file-ingest-state";
 import type {
   ContentEditorFormatCheck,
   ContentEditorSegment,
-  ContentEditorSegmentCommentInput,
   ContentEditorSegmentIntelligence,
   ContentEditorTranslationMemoryMatch,
-} from "@/components/content-editor/shared/types";
+} from "@/packages/strings/describing-strings/string-types";
+import type { NearbyStrings } from "@/packages/content-editor/browsing-strings/nearby-strings";
+import type { StringScreenshot } from "@/packages/content-editor/previewing-strings/string-screenshot-thumbnail";
+import { isNativeContentEditorProviderKind } from "@/components/content-editor/shared/content-editor-native-project";
+import { ContentEditorWorkspaceNewStringsNotice } from "@/components/content-editor/queue/content-editor-new-strings-notice";
+import { ContentEditorDensityPrompt } from "@/components/content-editor/workspace/content-editor-density-prompt";
+import { ContentEditorPanelErrorBoundary } from "@/components/content-editor/workspace/content-editor-panel-error-boundary";
+import { ContentEditorRowSizeMenu } from "@/components/content-editor/workspace/content-editor-row-size-menu";
 import { useContentEditorWorkspace } from "@/components/content-editor/workspace/content-editor-workspace-context";
-import { ContentEditorSideBySideResizableLayout } from "@/components/content-editor/workspace/content-editor-workspace-resizable-layout";
+import { Text } from "@/components/ui/typography";
+import { Box } from "@/components/ui/layout/box";
 
-import { ContentEditorSideBySideIntelligencePanel } from "./content-editor-side-by-side-intelligence-panel";
-import { ContentEditorSideBySideVirtualList } from "./content-editor-side-by-side-virtual-list";
+import { ContentEditorSideBySideVirtualList } from "@/packages/content-editor/editing-side-by-side/row-list";
+import {
+  ContentEditorSideBySideColumnHeader,
+  ContentEditorSideBySideToolbar,
+} from "@/packages/content-editor/editing-side-by-side/side-by-side-header";
+import { ContentEditorSectionErrorBoundary } from "@/components/content-editor/workspace/content-editor-section-error-boundary";
+
+import { ContentEditorWorkspaceSideBySideRow } from "./content-editor-workspace-side-by-side-row";
+
+/** One row that fails says so in its place, and the others stay. */
+const renderRow = (props: ComponentProps<typeof ContentEditorWorkspaceSideBySideRow>) => (
+  <ContentEditorSectionErrorBoundary
+    section="sideBySide.row"
+    className="mx-4 my-2"
+    resetKeys={[props.segment.id, props.segment.targetText]}
+  >
+    <ContentEditorWorkspaceSideBySideRow {...props} />
+  </ContentEditorSectionErrorBoundary>
+);
+
+export const ContentEditorSideBySidePanelSkeleton = observer(
+  function ContentEditorSideBySidePanelSkeleton() {
+    const { fileContext, ui } = useContentEditorWorkspace();
+    return (
+      <div className="@container flex h-full min-h-0 min-w-0 flex-col overflow-hidden">
+        <Box
+          display="flex"
+          flexSize="fixed"
+          alignY="center"
+          border="bottom"
+          paddingX="2u"
+          paddingY="1u"
+        >
+          <Skeleton shape="tile" height={7} width={32} />
+        </Box>
+        <ContentEditorSideBySideColumnHeader
+          sourceLocale={fileContext.sourceLocale}
+          targetLocale={fileContext.targetLocale}
+          compact={ui.density === "compact"}
+          showSegmentNumbers={ui.showSegmentNumbers}
+          showTmMatch={ui.showTmMatchColumn}
+          showScreenshots={
+            ui.showScreenshotColumn && isNativeContentEditorProviderKind(fileContext.providerKind)
+          }
+        />
+        <Box display="flex" minHeight="0" flexSize="grow" flexDirection="column">
+          <ContentEditorQueueSkeletonList className="px-4 py-3" />
+        </Box>
+      </div>
+    );
+  },
+);
 
 export const ContentEditorSideBySidePanel = observer(function ContentEditorSideBySidePanel({
   segments,
+  nearbyStrings,
   focusedSegmentId,
-  intelligenceSegment,
-  intelligence,
   dirtySegmentIds,
   loadingSegmentIds,
   canEditTranslations,
-  canAddComment,
-  supportsIssueComments,
-  isCommentsLoading,
+  focusedNeedsReviewer,
   isPostingComment,
-  isResolvingComment,
-  resolvingCommentId,
-  commentPostError,
   isLookingUpContext,
   isApproving = false,
   isSavingDraft = false,
   isAiSuggestionLoading = false,
   isFormatChecksLoading = false,
   isImageBusy = false,
+  isImageGenerating = false,
+  generatingImageSegmentId,
   canUseAiRecommendation = false,
   focusedIntelligence = null,
   aiRecommendationError,
+  aiRecommendationCreditExhausted = false,
   formatChecks = [],
   segmentFormatChecks,
   formatCheckLoadingSegmentIds,
-  isConcordanceLoading,
-  isVisualContextLoading,
-  showAgentContext,
-  showVisualContext,
-  canLookupFreshContext,
   search = "",
   queueFilter = "all",
+  queueFilterQualifier,
+  queueAdvanced,
+  onClearSearch,
+  onClearFilters,
+  onSearchComments,
+  organizationSlug,
+  projectId,
   isFetchingPage = false,
-  isQueueLoading = false,
+  isTranslationViewLoading = false,
   pagination = null,
   hasMoreQueue = false,
   onLoadMoreQueue,
+  checkedSegmentIds,
+  onToggleSegmentChecked,
+  onRowSelectGesture,
+  showSelection = false,
+  hasPreviousSegment,
+  hasNextSegment,
+  onPreviousSegment,
+  onNextSegment,
   onFocusSegment,
   onTargetChange,
   onApprove,
   onSaveDraft,
   onAddToIssueSheet,
   onUseAiSuggestion,
+  onExplainGuideline,
+  explainingGuidelineCheckId = null,
   onGenerateAiRecommendation,
   onTreatAsImage,
   onTreatAsVideo,
   onRegenerateImage,
   onUploadImage,
-  onAskQuestion,
-  onRefreshContext,
+  onToggleLocked,
   onUseTmMatch,
-  onAddComment,
-  onResolveComment,
-  showMaxLengthEditor = false,
-  isMaxLengthSaving = false,
-  onSetMaxLength,
+  showTmMatchColumn,
+  tmMatchPercentBySegmentId,
+  aiMarkBySegmentId,
+  onShowHowTranslated,
+  screenshotBySegmentId,
   primaryActionLabel,
   segmentShareUrl = null,
   className,
-  organizationSlug,
-  projectId,
-  onGlossaryTermAdded,
 }: {
   segments: ContentEditorSegment[];
+  /** The strings of the file around those that the filters keep. */
+  nearbyStrings?: NearbyStrings;
   focusedSegmentId: string;
-  intelligenceSegment: ContentEditorSegment | null;
-  intelligence: ContentEditorSegmentIntelligence | null;
   dirtySegmentIds?: ReadonlySet<string>;
   loadingSegmentIds?: ReadonlySet<string>;
   canEditTranslations: boolean;
-  canAddComment: boolean;
-  supportsIssueComments: boolean;
-  isCommentsLoading: boolean;
+  focusedNeedsReviewer?: boolean;
   isPostingComment: boolean;
-  isResolvingComment: boolean;
-  resolvingCommentId: string | null;
-  commentPostError?: string;
   isLookingUpContext: boolean;
   isApproving?: boolean;
   isSavingDraft?: boolean;
   isAiSuggestionLoading?: boolean;
   isFormatChecksLoading?: boolean;
   isImageBusy?: boolean;
+  isImageGenerating?: boolean;
+  generatingImageSegmentId?: string;
   canUseAiRecommendation?: boolean;
   focusedIntelligence?: ContentEditorSegmentIntelligence | null;
   aiRecommendationError?: string;
+  /** The suggestion was refused for used-up AI credit; its QA check already says so. */
+  aiRecommendationCreditExhausted?: boolean;
   formatChecks?: ContentEditorFormatCheck[];
   segmentFormatChecks?: Record<string, ContentEditorFormatCheck[]>;
   formatCheckLoadingSegmentIds?: ReadonlySet<string>;
-  isConcordanceLoading: boolean;
-  isVisualContextLoading: boolean;
-  showAgentContext: boolean;
-  showVisualContext: boolean;
-  canLookupFreshContext: boolean;
   search?: string;
   queueFilter?: ContentEditorQueueFilter;
+  queueFilterQualifier?: string;
+  queueAdvanced?: ContentEditorAdvancedQueueFilter;
+  /** Empties the search, from the empty state. */
+  onClearSearch?: () => void;
+  /** Turns off the filters and tags and keeps the search, from the empty state. */
+  onClearFilters?: () => void;
+  /** Looks for the search in comments instead, from the empty state. */
+  onSearchComments?: () => void;
+  /** Name the member or job of a "Translated by" filter in the empty state. */
+  organizationSlug?: string;
+  projectId?: string;
   isFetchingPage?: boolean;
-  isQueueLoading?: boolean;
+  isTranslationViewLoading?: boolean;
   pagination?: ContentEditorQueuePagination | null;
   hasMoreQueue?: boolean;
-  onLoadMoreQueue?: () => void;
+  onLoadMoreQueue?: () => boolean | void;
+  checkedSegmentIds?: ReadonlySet<string>;
+  onToggleSegmentChecked?: ContentEditorSegmentCheckHandler;
+  onRowSelectGesture?: ComponentProps<
+    typeof ContentEditorSideBySideVirtualList
+  >["onRowSelectGesture"];
+  showSelection?: boolean;
+  hasPreviousSegment?: boolean;
+  hasNextSegment?: boolean;
+  onPreviousSegment?: () => void;
+  onNextSegment?: () => void;
   onFocusSegment: (segmentId: string) => void;
   onTargetChange: (segmentId: string, value: string) => void;
   onApprove?: (segmentId: string) => void;
   onSaveDraft?: (segmentId: string) => void;
   onAddToIssueSheet?: (segmentId: string) => void;
   onUseAiSuggestion?: (segmentId: string) => void;
+  onExplainGuideline?: (segmentId: string, check: ContentEditorFormatCheck) => void;
+  explainingGuidelineCheckId?: string | null;
   onGenerateAiRecommendation?: (segmentId: string) => void;
   onTreatAsImage?: (segmentId: string, treatAsImage: boolean) => void;
   onTreatAsVideo?: (segmentId: string, treatAsVideo: boolean) => void;
   onRegenerateImage?: (segmentId: string) => void;
-  onUploadImage?: (segmentId: string, file: File) => void;
-  onAskQuestion?: () => void;
-  onRefreshContext?: () => void;
-  onUseTmMatch?: (segmentId: string, match: ContentEditorTranslationMemoryMatch) => void;
-  onAddComment?: (
+  onUploadImage?: (
     segmentId: string,
-    input: ContentEditorSegmentCommentInput,
-  ) => void | Promise<void>;
-  onResolveComment?: (segmentId: string, commentId: string) => void | Promise<void>;
-  showMaxLengthEditor?: boolean;
-  isMaxLengthSaving?: boolean;
-  onSetMaxLength?: (maxLength: number | null) => void | Promise<void>;
+    ...upload: Parameters<UploadMediaFile>
+  ) => ReturnType<UploadMediaFile>;
+  onToggleLocked?: (segmentId: string) => void | Promise<void>;
+  onUseTmMatch?: (segmentId: string, match: ContentEditorTranslationMemoryMatch) => void;
+  showTmMatchColumn?: boolean;
+  tmMatchPercentBySegmentId?: ReadonlyMap<string, number>;
+  /** The strings AI translated, marked under their match %. */
+  aiMarkBySegmentId?: ReadonlyMap<string, AiMarkState>;
+  /** Opens the panel that says how a string was translated. */
+  onShowHowTranslated?: (segmentId: string) => void;
+  /** Shows the screenshot column when set. */
+  screenshotBySegmentId?: ReadonlyMap<string, StringScreenshot>;
   primaryActionLabel?: string;
   segmentShareUrl?: string | null;
   className?: string;
-  organizationSlug?: string;
-  projectId?: string;
-  onGlossaryTermAdded?: () => void;
 }) {
   const store = useContentEditorWorkspace();
-  const hoveredSegmentId = store.ui.hoveredSegmentId;
-  const intelligenceSegmentId = store.intelligenceSegmentId;
-  const handleVisibleSegmentIdsChange = useCallback(
-    (segmentIds: string[]) => store.ui.setVisibleSideBySideSegmentIds(segmentIds),
+  const handleVisibleRangeChange = useCallback(
+    (range: { visibleSegmentIds: string[]; loadSegmentIds: string[] }) =>
+      store.ui.setSideBySideViewport(range),
     [store],
   );
 
   const loadedCount = segments.length;
-  const hasActiveFilter = queueFilter !== "all";
+  const fileContext = store.fileContext;
+  const activeFilters = {
+    queueFilter,
+    search,
+    queueFilterQualifier,
+    queueAdvanced,
+    tagsShown: isQueueTagSearchEnabled(fileContext.providerKind),
+  };
   const hasSearch = search.trim().length > 0;
-  const emptyMessage = hasSearch
-    ? contentEditorQueuePanelMessages.emptySearchResults
-    : hasActiveFilter
-      ? contentEditorQueuePanelMessages.emptyFilterResults
-      : contentEditorWorkspaceMessages.emptyQueue;
+  const hasActiveFilter = isContentEditorQueueFiltered({ ...activeFilters, search: "" });
+  const emptyCopy = resolveContentEditorQueueEmptyCopy({
+    ingestState: fileContext.ingestState,
+    ingestError: fileContext.ingestError,
+  });
+  const showExtractingSpinner =
+    segments.length === 0 &&
+    !hasSearch &&
+    !hasActiveFilter &&
+    isSourceFileIngestInProgress(fileContext.ingestState);
 
   const focusedIndex = useMemo(
     () => segments.findIndex((segment) => segment.id === focusedSegmentId),
@@ -198,38 +296,59 @@ export const ContentEditorSideBySidePanel = observer(function ContentEditorSideB
     focusedIndex >= 0
       ? (segments[focusedIndex]?.index ?? focusedIndex + 1)
       : (pagination?.offset ?? 0) + 1;
-  const totalSegments = hasMoreQueue ? null : (pagination?.totalCount ?? segments.length);
+  const totalSegments = pagination?.totalCount ?? (hasMoreQueue ? null : segments.length);
+  const showTmMatch = showTmMatchColumn ?? store.ui.showTmMatchColumn;
+  const editor = (
+    <div className="@container flex h-full min-h-0 min-w-0 flex-col overflow-hidden">
+      <ContentEditorSideBySideToolbar
+        rowSizeMenu={<ContentEditorRowSizeMenu />}
+        filename={fileContext.filename || fileContext.sourcePath}
+        totalCount={totalSegments}
+        filteredWordCount={selectFilteredWordCount(store)}
+        position={segmentPosition}
+        onPrevious={hasPreviousSegment ? onPreviousSegment : undefined}
+        onNext={hasNextSegment ? onNextSegment : undefined}
+      />
+      <ContentEditorDensityPrompt />
+      <ContentEditorWorkspaceNewStringsNotice />
+      <ContentEditorSideBySideColumnHeader
+        sourceLocale={fileContext.sourceLocale}
+        targetLocale={fileContext.targetLocale}
+        showSelection={showSelection && Boolean(onToggleSegmentChecked)}
+        compact={store.ui.density === "compact"}
+        showSegmentNumbers={store.ui.showSegmentNumbers}
+        showTmMatch={showTmMatch}
+        showScreenshots={screenshotBySegmentId !== undefined}
+      />
 
-  return (
-    <ContentEditorSideBySideResizableLayout
-      className={cn("bg-background", className)}
-      editor={
-        <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden">
-          <div className="shrink-0 border-b border-border px-4 py-3">
-            <div className="grid grid-cols-2 gap-0 text-xs font-medium tracking-wide text-muted-foreground uppercase">
-              <p className="border-r border-border pr-4">
-                <FormattedMessage {...contentEditorSideBySidePanelMessages.sourceColumn} />
-              </p>
-              <p className="pl-4">
-                <FormattedMessage {...contentEditorSideBySidePanelMessages.translationColumn} />
-              </p>
-            </div>
-          </div>
-
-          <div className="flex min-h-0 flex-1 flex-col">
-            {isQueueLoading && segments.length === 0 ? (
-              <ContentEditorQueueSkeletonList className="px-4 py-3" />
-            ) : segments.length === 0 ? (
-              <div className="flex flex-1 items-center justify-center px-4 py-8 text-sm text-muted-foreground">
-                <FormattedMessage {...emptyMessage} />
-              </div>
-            ) : (
+      <Box display="flex" minHeight="0" flexSize="grow" flexDirection="column">
+        {isTranslationViewLoading && segments.length === 0 ? (
+          <ContentEditorQueueSkeletonList className="px-(--editor-cell-px) py-(--editor-row-py)" />
+        ) : segments.length === 0 ? (
+          <ContentEditorWorkspaceQueueEmptyState
+            className="py-8"
+            copy={emptyCopy}
+            showSpinner={showExtractingSpinner}
+            filters={activeFilters}
+            onClearSearch={onClearSearch}
+            onClearFilters={onClearFilters}
+            onSearchComments={onSearchComments}
+            organizationSlug={organizationSlug}
+            projectId={projectId}
+          />
+        ) : (
+          <ContentEditorPanelErrorBoundary
+            scope="editor"
+            resetKeys={[focusedSegmentId, segments.length]}
+          >
+            <StringSearchMatches search={search} options={queueAdvanced}>
               <ContentEditorSideBySideVirtualList
                 segments={segments}
+                nearbyStrings={nearbyStrings}
                 focusedSegmentId={focusedSegmentId}
-                hoveredSegmentId={hoveredSegmentId}
                 dirtySegmentIds={dirtySegmentIds}
                 canEdit={canEditTranslations}
+                focusedNeedsReviewer={focusedNeedsReviewer}
                 loadingSegmentIds={loadingSegmentIds}
                 isApproving={isApproving}
                 isSavingDraft={isSavingDraft}
@@ -238,125 +357,97 @@ export const ContentEditorSideBySidePanel = observer(function ContentEditorSideB
                 isAiSuggestionLoading={isAiSuggestionLoading}
                 isFormatChecksLoading={isFormatChecksLoading}
                 isImageBusy={isImageBusy}
+                isImageGenerating={isImageGenerating}
+                generatingImageSegmentId={generatingImageSegmentId}
                 canUseAiRecommendation={canUseAiRecommendation}
                 focusedIntelligence={focusedIntelligence}
                 aiRecommendationError={aiRecommendationError}
+                aiRecommendationCreditExhausted={aiRecommendationCreditExhausted}
                 formatChecks={formatChecks}
                 segmentFormatChecks={segmentFormatChecks}
                 formatCheckLoadingSegmentIds={formatCheckLoadingSegmentIds}
                 primaryActionLabel={primaryActionLabel}
                 segmentShareUrl={segmentShareUrl}
                 onFocusSegment={onFocusSegment}
-                onHoverSegment={(segmentId) => store.ui.setHoveredSegment(segmentId)}
-                onLeaveSegment={() => store.ui.clearHoveredSegment()}
-                onVisibleSegmentIdsChange={handleVisibleSegmentIdsChange}
+                onVisibleRangeChange={handleVisibleRangeChange}
                 onTargetChange={onTargetChange}
                 onApprove={onApprove}
                 onSaveDraft={onSaveDraft}
                 onAddToIssueSheet={onAddToIssueSheet}
                 onUseAiSuggestion={onUseAiSuggestion}
+                onUseTmMatch={onUseTmMatch}
+                onExplainGuideline={onExplainGuideline}
+                explainingGuidelineCheckId={explainingGuidelineCheckId}
                 onGenerateAiRecommendation={onGenerateAiRecommendation}
                 onTreatAsImage={onTreatAsImage}
                 onTreatAsVideo={onTreatAsVideo}
                 onRegenerateImage={onRegenerateImage}
                 onUploadImage={onUploadImage}
+                onToggleLocked={onToggleLocked}
+                checkedSegmentIds={checkedSegmentIds}
+                showSelection={showSelection}
+                onToggleSegmentChecked={onToggleSegmentChecked}
+                onRowSelectGesture={onRowSelectGesture}
                 hasMore={hasMoreQueue}
                 isLoadingMore={isFetchingPage}
                 onNearEnd={onLoadMoreQueue}
+                density={store.ui.density}
+                oneLine={store.ui.oneLine}
+                textSize={store.ui.textSize}
+                showSegmentNumbers={store.ui.showSegmentNumbers}
+                showTmMatchColumn={showTmMatch}
+                tmMatchPercentBySegmentId={tmMatchPercentBySegmentId}
+                aiMarkBySegmentId={aiMarkBySegmentId}
+                onShowHowTranslated={onShowHowTranslated}
+                showScreenshotColumn={screenshotBySegmentId !== undefined}
+                screenshotBySegmentId={screenshotBySegmentId}
+                showContextNotes={store.ui.showContextNotes}
+                renderRow={renderRow}
               />
-            )}
+            </StringSearchMatches>
+          </ContentEditorPanelErrorBoundary>
+        )}
 
-            <div className="flex shrink-0 items-center justify-between border-t border-border px-4 py-2 text-xs text-muted-foreground">
-              <p>
-                <FormattedMessage
-                  {...contentEditorQueuePanelMessages.paginationSummary}
-                  values={{
-                    count: loadedCount,
-                    more: hasMoreQueue ? "+" : "",
-                  }}
-                />
-              </p>
-              <p className="font-mono tabular-nums">
-                <FormattedMessage
-                  {...contentEditorSideBySidePanelMessages.segmentPosition}
-                  values={{
-                    position: segmentPosition,
-                    total: totalSegments ?? `${loadedCount}+`,
-                  }}
-                />
-              </p>
-              {hasMoreQueue && onLoadMoreQueue ? (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="h-7 px-2 text-xs"
-                  onClick={onLoadMoreQueue}
-                  disabled={isFetchingPage}
-                >
-                  {isFetchingPage ? <Spinner className="size-3.5" /> : null}
-                  <FormattedMessage {...contentEditorQueuePanelMessages.loadMore} />
-                </Button>
-              ) : (
-                <span />
-              )}
-            </div>
-          </div>
-        </div>
-      }
-      intelligence={
-        <ContentEditorSideBySideIntelligencePanel
-          segment={intelligenceSegment}
-          intelligence={intelligence}
-          isLookingUpContext={isLookingUpContext}
-          isApproving={isApproving}
-          isSavingDraft={isSavingDraft}
-          isAiSuggestionLoading={isAiSuggestionLoading}
-          isFormatChecksLoading={isFormatChecksLoading}
-          isConcordanceLoading={isConcordanceLoading}
-          isVisualContextLoading={isVisualContextLoading}
-          showAgentContext={showAgentContext}
-          showVisualContext={showVisualContext}
-          canEditTranslations={canEditTranslations}
-          canLookupFreshContext={canLookupFreshContext}
-          canAddComment={canAddComment}
-          supportsIssueComments={supportsIssueComments}
-          isCommentsLoading={isCommentsLoading}
-          isPostingComment={isPostingComment}
-          isResolvingComment={isResolvingComment}
-          resolvingCommentId={resolvingCommentId}
-          commentPostError={commentPostError}
-          onAskQuestion={onAskQuestion}
-          onRefreshContext={onRefreshContext}
-          onUseTmMatch={
-            onUseTmMatch && intelligenceSegment
-              ? (match) => onUseTmMatch(intelligenceSegmentId, match)
-              : undefined
-          }
-          onAddComment={
-            onAddComment && intelligenceSegment
-              ? (input) => onAddComment(intelligenceSegmentId, input)
-              : undefined
-          }
-          onResolveComment={
-            onResolveComment && intelligenceSegment
-              ? (commentId) => onResolveComment(intelligenceSegmentId, commentId)
-              : undefined
-          }
-          onOpenIssueSheet={
-            onAddToIssueSheet && intelligenceSegment
-              ? () => onAddToIssueSheet(intelligenceSegmentId)
-              : undefined
-          }
-          showMaxLengthEditor={showMaxLengthEditor}
-          isMaxLengthSaving={isMaxLengthSaving}
-          onSetMaxLength={onSetMaxLength}
-          placement="right"
-          organizationSlug={organizationSlug}
-          projectId={projectId}
-          onGlossaryTermAdded={onGlossaryTermAdded}
-          className="h-full"
-        />
-      }
-    />
+        <Box
+          display="flex"
+          flexSize="fixed"
+          alignY="center"
+          alignX="spaceBetween"
+          border="top"
+          paddingX="2u"
+          paddingY="1u"
+          textSize="xsmall"
+          textTone="subtle"
+        >
+          <Text size="inherit">
+            <FormattedMessage
+              {...stringListMessages.paginationSummary}
+              values={{
+                count: loadedCount,
+                more: hasMoreQueue ? "+" : "",
+              }}
+            />
+          </Text>
+          {hasMoreQueue && onLoadMoreQueue ? (
+            <Button
+              variant="ghost"
+              size="compact"
+              onClick={onLoadMoreQueue}
+              pending={isFetchingPage}
+            >
+              <FormattedMessage {...stringListMessages.loadMore} />
+            </Button>
+          ) : (
+            <Text tagName="span" size="inherit" />
+          )}
+        </Box>
+      </Box>
+    </div>
+  );
+
+  return (
+    <div className={cn("flex h-full min-h-0 min-w-0 flex-col bg-background", className)}>
+      {editor}
+    </div>
   );
 });

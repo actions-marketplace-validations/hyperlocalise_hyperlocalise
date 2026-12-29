@@ -10,79 +10,104 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { Resend } from "resend";
-
+import { loadEmailPipesApiKey } from "@/lib/email/pipes";
+import { sendTransactionalEmail } from "@/lib/email/send";
+import type { EmailProviderSlug } from "@/lib/email/constants";
+import type { EmailPipesError, EmailSendError } from "@/lib/email/types";
+import type { SlackButton } from "@/lib/agents/slack/slack-look";
+import { SlackNotConnectedError } from "@/lib/agents/slack/slack-not-connected-error";
 import { env } from "@/lib/env";
-import { err, ok, type Result } from "@/lib/primitives/result/results";
+import { err, isErr, ok, type Result } from "@/lib/primitives/result/results";
 
-export type WorkspaceAutomationNotificationError = {
-  code: "slack_send_failed" | "email_send_failed" | "notifications_not_configured";
-  message: string;
-};
+export type WorkspaceAutomationNotificationError =
+  | { code: "slack_send_failed"; message: string }
+  /** Slack never took the message, so nothing was posted and sending it again is safe. */
+  | { code: "slack_message_refused"; message: string }
+  | EmailSendError
+  | EmailPipesError
+  | { code: "notifications_not_configured"; message: string };
+
+/** Slack answers these when it broke down halfway, so the message may be out all the same. */
+const UNCERTAIN_SLACK_ERRORS = new Set([
+  "fatal_error",
+  "internal_error",
+  "request_timeout",
+  "service_unavailable",
+]);
+
+/** True when the message is surely not in Slack: nothing was asked of Slack, or Slack said no. */
+function wasRefusedBySlack(error: unknown): boolean {
+  if (error instanceof SlackNotConnectedError) return true;
+  if (typeof error !== "object" || error === null) return false;
+  const { code, data } = error as { code?: unknown; data?: { error?: unknown } };
+  return (
+    code === "slack_webapi_platform_error" &&
+    typeof data?.error === "string" &&
+    !UNCERTAIN_SLACK_ERRORS.has(data.error)
+  );
+}
 
 export async function runWorkspaceAutomationSlackNotificationTool(input: {
   organizationId: string;
   channelId: string;
   message: string;
-}): Promise<Result<void, WorkspaceAutomationNotificationError>> {
+  /** Post as a reply in the thread this message `ts` started. */
+  threadTs?: string;
+  button?: SlackButton;
+}): Promise<Result<{ ts: string | null }, WorkspaceAutomationNotificationError>> {
   if (!env.SLACK_CLIENT_ID || !env.SLACK_CLIENT_SECRET || !env.SLACK_SIGNING_SECRET) {
     return err({
-      code: "slack_send_failed",
+      code: "slack_message_refused",
       message: "Slack is not configured for this environment.",
     });
   }
 
   try {
     const { postSlackChannelMessage } = await import("@/lib/agents/slack/post-channel-message");
-    await postSlackChannelMessage({
+    const posted = await postSlackChannelMessage({
       organizationId: input.organizationId,
       channelId: input.channelId,
       text: input.message,
+      ...(input.threadTs ? { threadTs: input.threadTs } : {}),
+      ...(input.button ? { button: input.button } : {}),
     });
-    return ok(undefined);
+    // The `ts` of the posted message, when Slack reported one.
+    return ok({ ts: posted?.ts ?? null });
   } catch (error) {
     return err({
-      code: "slack_send_failed",
+      code: wasRefusedBySlack(error) ? "slack_message_refused" : "slack_send_failed",
       message: error instanceof Error ? error.message : "Slack notification failed.",
     });
   }
 }
 
 export async function runWorkspaceAutomationEmailNotificationTool(input: {
+  organizationId: string;
+  provider: EmailProviderSlug;
+  workosUserId: string;
+  from: string;
   recipients: string[];
   subject: string;
   message: string;
+  /** The same message in our look. Without it the email is plain text. */
+  html?: string;
 }): Promise<Result<void, WorkspaceAutomationNotificationError>> {
-  if (!env.RESEND_API_KEY || !env.RESEND_FROM_ADDRESS) {
-    return err({
-      code: "email_send_failed",
-      message: "Email delivery is not configured for this environment.",
-    });
+  const apiKeyResult = await loadEmailPipesApiKey({
+    provider: input.provider,
+    localOrganizationId: input.organizationId,
+    workosUserId: input.workosUserId,
+  });
+  if (isErr(apiKeyResult)) {
+    return apiKeyResult;
   }
 
-  try {
-    const resend = new Resend(env.RESEND_API_KEY);
-    const result = await resend.emails.send({
-      from: env.RESEND_FROM_NAME
-        ? `${env.RESEND_FROM_NAME} <${env.RESEND_FROM_ADDRESS}>`
-        : env.RESEND_FROM_ADDRESS,
-      to: input.recipients,
-      subject: input.subject,
-      text: input.message,
-    });
-
-    if (result.error) {
-      return err({
-        code: "email_send_failed",
-        message: result.error.message,
-      });
-    }
-
-    return ok(undefined);
-  } catch (error) {
-    return err({
-      code: "email_send_failed",
-      message: error instanceof Error ? error.message : "Email notification failed.",
-    });
-  }
+  return sendTransactionalEmail({
+    provider: input.provider,
+    apiKey: apiKeyResult.value,
+    from: input.from,
+    recipients: input.recipients,
+    subject: input.subject,
+    message: input.message,
+    ...(input.html ? { html: input.html } : {}),
+  });
 }

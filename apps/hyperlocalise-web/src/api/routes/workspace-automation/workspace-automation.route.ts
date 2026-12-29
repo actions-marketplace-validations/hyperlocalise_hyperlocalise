@@ -14,9 +14,14 @@ import { and, eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { validator } from "hono/validator";
 
+import { aiCostForRole } from "@/api/billing/ai-cost-for-role";
+import { readAiCreditLeft } from "@/lib/billing/ai-credit-left";
+import { readPastAutomationCost } from "@/lib/billing/past-automation-cost";
 import { isWorkspaceOperatorRole } from "@/api/auth/roles";
 import { workosAuthMiddleware, type AuthVariables } from "@/api/auth/workos";
+import { createAutumnBooleanFeatureMiddleware } from "@/api/middleware/autumn-boolean-feature";
 import { createRequestBodyLimitMiddleware } from "@/api/middleware/request-body-limit";
+import { autumnFeatureIds } from "@/lib/billing/autumn-ids";
 import {
   badRequestResponse,
   conflictResponse,
@@ -44,11 +49,14 @@ import {
   listWorkspaceAutomations,
   updateWorkspaceAutomation,
 } from "@/lib/agents/workspace-automations";
+import { resolveContentSyncRepositoryTarget } from "@/lib/agents/content-sync/content-sync-config";
 import {
-  type WorkspaceAutomationConfigValidationError,
+  type UpdateWorkspaceAutomationError,
+  type WorkspaceAutomationKind,
   type WorkspaceAutomationRepositoryTarget,
   type WorkspaceAutomationToolConfig,
 } from "@/lib/agents/workspace-automation-types";
+import { buildWorkspaceAutomationPushSummaries } from "@/lib/agents/workspace-automation-push-summaries";
 import {
   createWorkspaceAutomationKnowledgeFile,
   deleteWorkspaceAutomationKnowledgeFile,
@@ -62,13 +70,18 @@ import {
 } from "@/lib/agents/github/github-auto-review-settings";
 import { db, schema } from "@/lib/database/client";
 import type { FileStorageAdapter } from "@/lib/file-storage/types";
-import { getFileStorageAdapter } from "@/lib/file-storage/get-file-storage-adapter";
 import { getLatestRepositorySourceFileVersion } from "@/lib/file-storage/records";
 import { isErr } from "@/lib/primitives/result/results";
+import {
+  enqueueAutomationCreatedActivity,
+  enqueueAutomationDeletedActivity,
+  enqueueAutomationStatusActivity,
+} from "@/lib/activity-log/job-automation-events";
 
 import {
   createWorkspaceAutomationBodySchema,
   createWorkspaceAutomationRunBodySchema,
+  getWorkspaceAutomationQuerySchema,
   listWorkspaceAutomationRunsQuerySchema,
   listWorkspaceAutomationsQuerySchema,
   updateWorkspaceAutomationBodySchema,
@@ -98,6 +111,23 @@ const validateAutomationParams = validator("param", (value, c) => {
   }
   return parsed.data;
 });
+
+const validateGetAutomationQuery = validator("query", (value, c) => {
+  const parsed = getWorkspaceAutomationQuerySchema.safeParse(value);
+  if (!parsed.success) {
+    return badRequestResponse(
+      c,
+      "invalid_query_params",
+      "Query parameters are invalid.",
+      parsed.error.flatten(),
+    );
+  }
+  return parsed.data;
+});
+
+function readIncludePushArticlesQuery(value: string | undefined) {
+  return value === "true" || value === "1";
+}
 
 const validateCreateBody = validator("json", (value, c) => {
   const parsed = createWorkspaceAutomationBodySchema.safeParse(value);
@@ -283,6 +313,7 @@ async function validateAutomationReferences(input: {
   projectId?: string | null;
   repositoryTarget: WorkspaceAutomationRepositoryTarget;
   toolConfig: WorkspaceAutomationToolConfig;
+  contentfulConnectionId?: string;
 }): Promise<
   | "ok"
   | "github_repository_not_found"
@@ -322,7 +353,8 @@ async function validateAutomationReferences(input: {
     }
   }
 
-  const contentfulConnectionId = input.toolConfig.contentful?.connectionId;
+  const contentfulConnectionId =
+    input.toolConfig.contentful?.connectionId ?? input.contentfulConnectionId;
   if (contentfulConnectionId) {
     const foundConnection = await contentfulConnectionExists({
       organizationId: input.organizationId,
@@ -352,8 +384,11 @@ function mapAutomationError(c: Parameters<typeof badRequestResponse>[0], error: 
 
 function mapAutomationConfigValidationError(
   c: Parameters<typeof badRequestResponse>[0],
-  error: WorkspaceAutomationConfigValidationError,
+  error: UpdateWorkspaceAutomationError,
 ) {
+  if (error.code === "version_conflict") {
+    return conflictResponse(c, error.code, error.message);
+  }
   return badRequestResponse(c, error.code, error.message);
 }
 
@@ -404,6 +439,11 @@ export function createWorkspaceAutomationRoutes(
     fileStorageAdapter?: FileStorageAdapter;
   } = {},
 ) {
+  const requireAutomations = createAutumnBooleanFeatureMiddleware(
+    autumnFeatureIds.automations,
+    "Automations are not included in your current plan.",
+  );
+
   return new Hono<{ Variables: AuthVariables }>()
     .use("*", workosAuthMiddleware)
     .use("*", async (c, next) => {
@@ -412,6 +452,7 @@ export function createWorkspaceAutomationRoutes(
       }
       return next();
     })
+    .use("*", requireAutomations)
     .get("/github-auto-review", async (c) => {
       const autoReview = await getGithubAutoReviewSettings(
         c.var.auth.organization.localOrganizationId,
@@ -462,12 +503,22 @@ export function createWorkspaceAutomationRoutes(
     .post("/", validateCreateBody, async (c) => {
       const payload = c.req.valid("json");
       const organizationId = c.var.auth.organization.localOrganizationId;
+      const kind: WorkspaceAutomationKind =
+        payload.kind === "content_sync" ? "content_sync" : "agent";
+      const repositoryTarget =
+        kind === "content_sync" && payload.syncConfig
+          ? resolveContentSyncRepositoryTarget(payload.syncConfig)
+          : (payload.repositoryTarget ?? { kind: "none" });
 
       const referenceError = await validateAutomationReferences({
         organizationId,
         projectId: payload.projectId,
-        repositoryTarget: payload.repositoryTarget,
-        toolConfig: payload.toolConfig,
+        repositoryTarget,
+        toolConfig: payload.toolConfig ?? {},
+        contentfulConnectionId:
+          payload.syncConfig?.provider === "contentful"
+            ? payload.syncConfig.connectionId
+            : undefined,
       });
       if (referenceError !== "ok") {
         return mapReferenceError(c, referenceError);
@@ -477,14 +528,18 @@ export function createWorkspaceAutomationRoutes(
         const createInput = {
           organizationId,
           authorUserId: c.var.auth.user.localUserId,
+          actorWorkosUserId: c.var.auth.user.workosUserId,
           status: payload.status,
+          kind,
           name: payload.name,
-          instructions: payload.instructions,
+          instructions: payload.instructions ?? "",
           model: payload.model,
           projectId: payload.projectId ?? null,
           triggerConfig: payload.triggerConfig,
-          repositoryTarget: payload.repositoryTarget,
+          repositoryTarget,
           toolConfig: payload.toolConfig,
+          skillIds: "skillIds" in payload ? payload.skillIds : undefined,
+          syncConfig: payload.syncConfig,
           nextRunAt: parseNextRunAt(payload.nextRunAt),
         };
 
@@ -509,13 +564,26 @@ export function createWorkspaceAutomationRoutes(
           return mapAutomationConfigValidationError(c, result.error);
         }
 
+        await enqueueAutomationCreatedActivity({
+          actorCredentialId: null,
+          actorKind: "user",
+          actorUserId: c.var.auth.user.localUserId,
+          automationId: result.value.id,
+          name: result.value.name,
+          organizationId,
+          status: result.value.status,
+        });
+
         return c.json({ automation: result.value, recentRuns: [] }, 201);
       } catch (error) {
         return mapAutomationError(c, error);
       }
     })
-    .get("/:automationId", validateAutomationParams, async (c) => {
+    .get("/:automationId", validateAutomationParams, validateGetAutomationQuery, async (c) => {
       const params = c.req.valid("param");
+      const includePushArticles = readIncludePushArticlesQuery(
+        c.req.valid("query").includePushArticles,
+      );
       const organizationId = c.var.auth.organization.localOrganizationId;
       const automation = await getWorkspaceAutomationById({
         automationId: params.automationId,
@@ -532,7 +600,38 @@ export function createWorkspaceAutomationRoutes(
         limit: 10,
       });
 
-      return c.json({ automation, recentRuns }, 200);
+      const pushSummaries = await buildWorkspaceAutomationPushSummaries({
+        organizationId,
+        automation,
+        recentRuns,
+        includePushArticles,
+      });
+
+      return c.json(
+        {
+          automation,
+          recentRuns,
+          ...pushSummaries,
+        },
+        200,
+      );
+    })
+    .get("/:automationId/ai-cost", validateAutomationParams, async (c) => {
+      const organizationId = c.var.auth.organization.localOrganizationId;
+      const automation = await getWorkspaceAutomationById({
+        automationId: c.req.valid("param").automationId,
+        organizationId,
+      });
+      if (!automation) {
+        return notFoundResponse(c, "workspace_automation_not_found");
+      }
+
+      const [{ runUsd, runs, runsPerMonth }, credit] = await Promise.all([
+        readPastAutomationCost({ organizationId, automationId: automation.id }),
+        readAiCreditLeft(organizationId),
+      ]);
+      const estimate = aiCostForRole({ costUsd: runUsd, credit }, c.var.auth.membership.role);
+      return c.json({ estimate, runs, runsPerMonth }, 200);
     })
     .get("/:automationId/knowledge-files", validateAutomationParams, async (c) => {
       const params = c.req.valid("param");
@@ -575,7 +674,7 @@ export function createWorkspaceAutomationRoutes(
           return badRequestResponse(c, "file_required", "A knowledge file is required.");
         }
 
-        const adapter = options.fileStorageAdapter ?? getFileStorageAdapter();
+        const adapter = options.fileStorageAdapter;
         const result = await createWorkspaceAutomationKnowledgeFile({
           organizationId,
           automationId: automation.id,
@@ -608,7 +707,7 @@ export function createWorkspaceAutomationRoutes(
           return notFoundResponse(c, "workspace_automation_not_found");
         }
 
-        const adapter = options.fileStorageAdapter ?? getFileStorageAdapter();
+        const adapter = options.fileStorageAdapter;
         const deleted = await deleteWorkspaceAutomationKnowledgeFile({
           organizationId,
           automationId: automation.id,
@@ -650,6 +749,7 @@ export function createWorkspaceAutomationRoutes(
         const updateInput = {
           automationId: params.automationId,
           organizationId,
+          actorWorkosUserId: c.var.auth.user.workosUserId,
           status: payload.status,
           name: payload.name,
           instructions: payload.instructions,
@@ -658,7 +758,11 @@ export function createWorkspaceAutomationRoutes(
           triggerConfig: payload.triggerConfig,
           repositoryTarget: payload.repositoryTarget,
           toolConfig: payload.toolConfig,
+          skillIds: payload.skillIds,
+          syncConfig: payload.syncConfig,
           nextRunAt: parseNextRunAt(payload.nextRunAt),
+          authorUserId: payload.authorUserId,
+          expectedConfigVersion: payload.expectedConfigVersion,
         };
         const shouldEnforceAutomationLimit =
           existing.status === "archived" && payload.status && payload.status !== "archived";
@@ -683,17 +787,47 @@ export function createWorkspaceAutomationRoutes(
           return mapAutomationConfigValidationError(c, result.error);
         }
 
-        if (!result.value) {
-          return notFoundResponse(c, "workspace_automation_not_found");
+        let automation = result.value;
+        let statusTransitionApplied = Boolean(automation);
+        if (!automation) {
+          const current = await getWorkspaceAutomationById({
+            automationId: params.automationId,
+            organizationId,
+          });
+          if (!current) {
+            return notFoundResponse(c, "workspace_automation_not_found");
+          }
+          statusTransitionApplied = false;
+          automation = current;
+        }
+
+        if (
+          payload.status !== undefined &&
+          payload.status !== existing.status &&
+          statusTransitionApplied &&
+          (payload.status === "active" ||
+            existing.status === "active" ||
+            payload.status === "paused" ||
+            existing.status === "paused")
+        ) {
+          await enqueueAutomationStatusActivity({
+            actorCredentialId: null,
+            actorKind: "user",
+            actorUserId: c.var.auth.user.localUserId,
+            automationId: existing.id,
+            name: automation.name,
+            organizationId,
+            status: automation.status,
+          });
         }
 
         const recentRuns = await listWorkspaceAutomationRuns({
-          automationId: result.value.id,
+          automationId: automation.id,
           organizationId,
           limit: 10,
         });
 
-        return c.json({ automation: result.value, recentRuns }, 200);
+        return c.json({ automation, recentRuns }, 200);
       } catch (error) {
         return mapAutomationError(c, error);
       }
@@ -701,6 +835,13 @@ export function createWorkspaceAutomationRoutes(
     .delete("/:automationId", validateAutomationParams, async (c) => {
       const params = c.req.valid("param");
       const organizationId = c.var.auth.organization.localOrganizationId;
+      const existing = await getWorkspaceAutomationById({
+        automationId: params.automationId,
+        organizationId,
+      });
+      if (!existing) {
+        return notFoundResponse(c, "workspace_automation_not_found");
+      }
       const result = await updateWorkspaceAutomation({
         automationId: params.automationId,
         organizationId,
@@ -714,6 +855,17 @@ export function createWorkspaceAutomationRoutes(
 
       if (!result.value) {
         return notFoundResponse(c, "workspace_automation_not_found");
+      }
+
+      if (existing.status !== "archived") {
+        await enqueueAutomationDeletedActivity({
+          actorCredentialId: null,
+          actorKind: "user",
+          actorUserId: c.var.auth.user.localUserId,
+          automationId: existing.id,
+          name: result.value.name,
+          organizationId,
+        });
       }
 
       return c.body(null, 204);
@@ -880,6 +1032,8 @@ export function createWorkspaceAutomationRoutes(
           automation,
           idempotencyKey: payload.idempotencyKey,
           inputSnapshot: payload.inputSnapshot,
+          actorKind: "user",
+          actorUserId: c.var.auth.user.localUserId,
         });
 
         if (!result) {

@@ -15,118 +15,75 @@
 import { defineMessages } from "react-intl";
 
 export const projectFilesPageContentMessages = defineMessages({
+  progressLanguage: {
+    defaultMessage: "Language of the work left",
+    id: "3HyGtfz05q",
+    description: "Name of the menu with the language whose translation progress the files show",
+  },
+  allLanguages: {
+    defaultMessage: "All languages",
+    id: "oQ+WXg2Dtc",
+    description:
+      "First choice in the menu of the project's files: shows the work left in every target language added up",
+  },
   sectionTitle: {
     defaultMessage: "Files",
     id: "kvA8//3BBl",
     description: "Section title for the project files page",
   },
-  descriptionProvider: {
-    defaultMessage:
-      "Browse source files from the connected TMS provider, then open one in the Content Editor when it is supported.",
-    id: "ElqTdiMapl",
-    description: "Project files page description for provider-backed projects",
-  },
-  descriptionNative: {
-    defaultMessage:
-      "Upload source files, then open one in the Content Editor to review and edit translations.",
-    id: "uhtYKc3fnS",
-    description: "Project files page description for native Hyperlocalise projects",
-  },
-  addFiles: {
-    defaultMessage: "Add files",
-    id: "Zh1+GZ3Hje",
-    description: "Button to choose source files for upload",
-  },
-  readyToUpload: {
-    defaultMessage: "Ready to upload",
-    id: "DPeiBFpfQD",
-    description: "Title of the pending file upload section",
-  },
-  filesSelected: {
-    defaultMessage:
-      "{count, plural, one {# file selected (max {max}).} other {# files selected (max {max}).}}",
-    id: "eETDpPUyD4",
-    description: "Count of files staged for upload with the maximum allowed",
-  },
-  uploading: {
-    defaultMessage: "Uploading…",
-    id: "q3g6c65hVD",
-    description: "Upload button label while files are uploading",
-  },
-  upload: {
-    defaultMessage: "Upload",
-    id: "0K98KjAVAs",
-    description: "Button to upload the staged source files",
-  },
-  remove: {
-    defaultMessage: "Remove",
-    id: "pMpF//U8ui",
-    description: "Button to remove a staged file from the upload list",
-  },
-  projectFilesTitle: {
-    defaultMessage: "Project files",
-    id: "gXiv06K7yv",
-    description: "Title of the project files list section",
-  },
-  loading: {
-    defaultMessage: "Loading…",
-    id: "fmoDfLltk/",
-    description: "Short loading status under the project files list title",
-  },
-  couldNotLoad: {
-    defaultMessage: "Could not load files",
-    id: "Ti9Gb8n4Gh",
-    description: "Status under the project files list title when loading fails",
-  },
-  fileCount: {
-    defaultMessage: "{count, plural, one {# file} other {# files}}",
-    id: "RjFpl2Iinv",
-    description: "Count of project files in the list header",
-  },
-  loadingFiles: {
-    defaultMessage: "Loading files…",
-    id: "e8ygO/tdr3",
-    description: "Loading state body while project files are fetched",
-  },
-  noFilesYet: {
-    defaultMessage: "No files yet",
-    id: "0DSwLmDrDB",
-    description: "Empty-state title when the project has no files",
-  },
-  noProviderFiles: {
-    defaultMessage: "No provider files were found for this project.",
-    id: "rh4QHX9qYb",
-    description: "Empty-state description for provider projects with no files",
-  },
-  noNativeFiles: {
-    defaultMessage:
-      "Use Add files above to upload JSON, YAML, XLIFF, PO, images, Office files, and other supported formats.",
-    id: "GpqbnnE7vn",
-    description: "Empty-state description for native projects with no uploaded files",
-  },
-  filesFailedToLoad: {
-    defaultMessage: "Files failed to load.",
-    id: "fsj2SHFeSt",
-    description: "Error title when the project files list fails to load",
-  },
-  loadFailedFallback: {
-    defaultMessage: "Failed to load files.",
-    id: "9crjwN89e0",
-    description: "Fallback error when project files fail without a detailed message",
+  importTranslations: {
+    defaultMessage: "Import translations",
+    id: "vEbPV7+gns",
+    description: "Toolbar button that opens the dialog for importing translated files",
   },
   uploadFileFailed: {
-    defaultMessage: "Failed to upload {sourcePath}",
-    id: "jW4nG0Rt7y",
+    defaultMessage: "Couldn't upload {sourcePath}",
+    id: "JRe8xKtZnD",
     description: "Fallback API error when a specific source file upload fails",
+  },
+  uploadFileFailedWithReason: {
+    defaultMessage: "Couldn't upload {sourcePath}: {reason}",
+    id: "L5m7OewQDl",
+    description:
+      "Error toast when the server refuses a file. {sourcePath} is the file, {reason} is why, such as Unsupported source file",
   },
   uploadSuccess: {
     defaultMessage: "{count, plural, one {File uploaded} other {# files uploaded}}",
     id: "eJpbr2p2dc",
     description: "Toast after source files upload successfully",
   },
+  uploadNone: {
+    defaultMessage: "Couldn't upload {count, plural, one {# file} other {# files}}",
+    id: "rSw7TTBUoK",
+    description:
+      "Above the list of files to upload when some of them did not upload. The next line names the first one and why",
+  },
+  uploadLimit: {
+    defaultMessage: "Couldn't add {count, plural, one {# file} other {# files}}",
+    id: "MLyGEQ/ebI",
+    description: "Above the list of files to upload, when more were picked than one upload takes",
+  },
+  uploadLimitHelp: {
+    defaultMessage:
+      "One upload takes up to {max, number} files. Upload these first, then add {names}.",
+    id: "tgjDVxvHWT",
+    description:
+      "Under Couldn't add 3 files. {names} lists the files that were left out, such as home.json, menu.json and 4 more",
+  },
+  uploadLimitMore: {
+    defaultMessage: "{count, plural, one {# more} other {# more}}",
+    id: "UsF6XaiiI7",
+    description: "Ends a list of file names that is too long to show, such as home.json and 4 more",
+  },
+  uploadStopped: {
+    defaultMessage:
+      "Upload stopped. {count, plural, one {# file is still in the list.} other {# files are still in the list.}}",
+    id: "HqMHcnia/O",
+    description: "After the person stops an upload of several files part way",
+  },
   uploadFailed: {
-    defaultMessage: "Failed to upload files",
-    id: "VXMF06lvLo",
+    defaultMessage: "Couldn't upload files",
+    id: "NO4ulKlDxo",
     description: "Fallback toast when source file upload fails",
   },
   cannotOpenContentEditor: {
@@ -135,25 +92,20 @@ export const projectFilesPageContentMessages = defineMessages({
     description: "Toast when a selected file cannot open in the Content Editor",
   },
   noTargetLocale: {
-    defaultMessage: "No target locale is available for this file.",
-    id: "zVQz/HoyEL",
-    description: "Toast or hint when a file has no usable target locale for CAT",
+    defaultMessage: "No target language is available for this file.",
+    id: "BZBsH/dIkY",
+    description: "Why a file did not open: the project has no language to translate it into",
   },
   localeFallbackToast: {
     defaultMessage:
-      "{requestedLocale} is not a target locale for this file. Opening {targetLocale} instead.",
-    id: "G2WzhHiN3d",
+      "{requestedLocale} is not a target language for this file. Opening {targetLocale} instead.",
+    id: "WEK0CieAbS",
     description: "Warning toast when CAT opens a fallback target locale",
   },
-  localeFallbackHint: {
-    defaultMessage:
-      "{requestedLocale} is not a target locale for this file. Double-click a file or use Open Editor to edit {targetLocale}.",
-    id: "pWLMdEuyPH",
-    description: "Hint when the requested locale is unavailable and a fallback will be used",
-  },
-  openContentEditorHint: {
-    defaultMessage: "Double-click a file or use Open Editor to edit {targetLocale}.",
-    id: "Ik3lLiqJti",
-    description: "Hint explaining how to open the selected file in the Content Editor",
+  openFileFailed: {
+    defaultMessage: "Couldn't open {filename}",
+    id: "+9SAFskm7+",
+    description:
+      "Title of the message when a file cannot be opened in the Content Editor. The reason follows it.",
   },
 });

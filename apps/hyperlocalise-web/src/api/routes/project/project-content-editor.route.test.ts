@@ -20,31 +20,34 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import { and, eq } from "drizzle-orm";
 
 import { app } from "@/api/app";
+import type { AppType } from "@/api/typed-app";
 import { PRODUCT_USAGE_ANALYTICS_EVENTS } from "@/lib/analytics/events";
 import { serverAnalytics } from "@/lib/analytics/server";
 import { db, schema } from "@/lib/database/client";
+import { createMemoryFileStorageAdapter } from "@/lib/file-storage/memory";
 import { ensureRepositorySourceFile } from "@/lib/file-storage/records";
 import { ensureImageVariantsForSourceFile } from "@/lib/projects/files/image-variant-service";
 import { upsertProjectTranslationKeysFromEntries } from "@/lib/projects/translations/project-translation-service";
+import { err, ok } from "@/lib/primitives/result/results";
 import { TmsProviderLiveError } from "@/lib/providers/jobs/tms-provider-live";
 import { DEFAULT_WORKSPACE_TEAM_NAME } from "@/lib/teams/default-workspace-team";
 
 import { createProjectTestFixture } from "./project.fixture";
-import { createTeamTestFixture } from "../team/team.fixture";
-import type { TeamResponse } from "../team/team.schema";
-import { ok } from "@/lib/primitives/result/results";
+import { createTeamTestFixture } from "@/lib/teams/team.fixture";
+import type { TeamResponse } from "@/lib/teams/team.schema";
 import type {
   ProjectFileContentEditorConcordanceResponse,
   ProjectFileContentEditorCommentResponse,
   ProjectFileContentEditorQueueResponse,
   ProjectFileContentEditorRecommendationResponse,
-  ProjectFileContentEditorResponse,
   ProjectFileContentEditorSegmentCommentsResponse,
   ProjectFileContentEditorSegmentTargetResponse,
   ProjectFileContentEditorTranslationResponse,
 } from "./project.schema";
 
 const {
+  enqueueActivityLogEventMock,
+  enqueueActivityLogEventsMock,
   getTmsProviderConnectionMock,
   getTmsProviderLiveCatFileMock,
   getTmsProviderLiveContentEditorAllFilesMock,
@@ -59,7 +62,17 @@ const {
   createStoredFileMock,
   deleteStoredFileMock,
   isReleaseContentEditorAllFilesEnabledMock,
+  enqueueStringSegmentApprovedActivityMock,
+  enqueueStringSegmentCommentedActivityMock,
+  enqueueStringSegmentHiddenActivityMock,
+  enqueueStringSegmentLockedActivityMock,
+  enqueueStringSegmentStatusChangedActivityMock,
 } = vi.hoisted(() => ({
+  enqueueActivityLogEventMock: vi.fn().mockResolvedValue({
+    ok: true,
+    value: { createdAt: new Date(), id: "activity-event-1" },
+  }),
+  enqueueActivityLogEventsMock: vi.fn().mockResolvedValue([]),
   getTmsProviderConnectionMock: vi.fn(),
   getTmsProviderLiveCatFileMock: vi.fn(),
   getTmsProviderLiveContentEditorAllFilesMock: vi.fn(),
@@ -74,7 +87,29 @@ const {
   createStoredFileMock: vi.fn(),
   deleteStoredFileMock: vi.fn(),
   isReleaseContentEditorAllFilesEnabledMock: vi.fn(async () => false),
+  enqueueStringSegmentApprovedActivityMock: vi.fn(),
+  enqueueStringSegmentCommentedActivityMock: vi.fn(),
+  enqueueStringSegmentHiddenActivityMock: vi.fn(),
+  enqueueStringSegmentLockedActivityMock: vi.fn(),
+  enqueueStringSegmentStatusChangedActivityMock: vi.fn(),
 }));
+
+vi.mock("@/lib/activity-log/activity-log-writer", () => ({
+  enqueueActivityLogEvent: enqueueActivityLogEventMock,
+  enqueueActivityLogEvents: enqueueActivityLogEventsMock,
+}));
+
+vi.mock("@/lib/activity-log/file-segment-events", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/activity-log/file-segment-events")>();
+  return {
+    ...actual,
+    enqueueStringSegmentApprovedActivity: enqueueStringSegmentApprovedActivityMock,
+    enqueueStringSegmentCommentedActivity: enqueueStringSegmentCommentedActivityMock,
+    enqueueStringSegmentHiddenActivity: enqueueStringSegmentHiddenActivityMock,
+    enqueueStringSegmentLockedActivity: enqueueStringSegmentLockedActivityMock,
+    enqueueStringSegmentStatusChangedActivity: enqueueStringSegmentStatusChangedActivityMock,
+  };
+});
 
 vi.mock("@/lib/flags/release-flags", () => ({
   isReleaseContentEditorAllFilesEnabled: isReleaseContentEditorAllFilesEnabledMock,
@@ -109,19 +144,23 @@ vi.mock("@/lib/providers/jobs/tms-provider-live", async (importOriginal) => {
   return {
     ...actual,
     getTmsProviderConnection: (...args: unknown[]) => getTmsProviderConnectionMock(...args),
-    getTmsProviderLiveCatFile: (...args: unknown[]) => getTmsProviderLiveCatFileMock(...args),
-    getTmsProviderLiveContentEditorAllFiles: (...args: unknown[]) =>
-      getTmsProviderLiveContentEditorAllFilesMock(...args),
-    saveTmsProviderLiveCatTranslation: (...args: unknown[]) =>
-      saveTmsProviderLiveCatTranslationMock(...args),
-    setTmsProviderLiveCatStringsHidden: (...args: unknown[]) =>
-      setTmsProviderLiveCatStringsHiddenMock(...args),
-    saveTmsProviderLiveCatComment: (...args: unknown[]) =>
-      saveTmsProviderLiveCatCommentMock(...args),
-    resolveTmsProviderLiveCatComment: (...args: unknown[]) =>
-      resolveTmsProviderLiveCatCommentMock(...args),
   };
 });
+
+vi.mock("@/lib/providers/jobs/tms-provider-live-strings", () => ({
+  getTmsProviderLiveCatFile: (...args: unknown[]) => getTmsProviderLiveCatFileMock(...args),
+  getTmsProviderLiveContentEditorAllFiles: (...args: unknown[]) =>
+    getTmsProviderLiveContentEditorAllFilesMock(...args),
+  getTmsProviderLiveCatSegmentTarget: vi.fn(),
+  getTmsProviderLiveCatSegmentComments: vi.fn(),
+  saveTmsProviderLiveCatTranslation: (...args: unknown[]) =>
+    saveTmsProviderLiveCatTranslationMock(...args),
+  setTmsProviderLiveCatStringsHidden: (...args: unknown[]) =>
+    setTmsProviderLiveCatStringsHiddenMock(...args),
+  saveTmsProviderLiveCatComment: (...args: unknown[]) => saveTmsProviderLiveCatCommentMock(...args),
+  resolveTmsProviderLiveCatComment: (...args: unknown[]) =>
+    resolveTmsProviderLiveCatCommentMock(...args),
+}));
 
 const { resolveApiAuthContextFromSessionMock } = vi.hoisted(() => ({
   resolveApiAuthContextFromSessionMock: vi.fn(
@@ -140,9 +179,9 @@ vi.mock("@/api/auth/workos-session", async (importOriginal) => {
   };
 });
 
-const client = testClient(app);
-const projectFixture = createProjectTestFixture(client);
-const teamFixture = createTeamTestFixture(client);
+const client = testClient<AppType>(app);
+const projectFixture = createProjectTestFixture();
+const teamFixture = createTeamTestFixture();
 
 beforeAll(async () => {
   await db.$client.query("select 1");
@@ -195,46 +234,48 @@ describe("project file CAT routes", () => {
       validationMessage: null,
     });
     isReleaseContentEditorAllFilesEnabledMock.mockResolvedValue(true);
-    getTmsProviderLiveContentEditorAllFilesMock.mockResolvedValue({
-      sourcePath: "*",
-      filename: "All Files",
-      provider: {
-        kind: "crowdin",
-        resourceType: "file",
-        externalProjectId: "42",
-        externalResourceId: "101",
-        externalUrl: null,
-        syncState: "synced",
-        sourceLocale: "en",
-        targetLocales: ["fr"],
-        localeReadiness: {},
-        revision: "1",
-        format: "json",
-        lastSyncedAt: null,
-      },
-      targetLocale: "fr",
-      canEditTranslations: true,
-      truncated: false,
-      pagination: {
-        offset: 0,
-        limit: 50,
-        returnedCount: 1,
-        totalCount: 1,
-        hasMore: false,
-      },
-      segments: [
-        {
-          externalStringId: "1001",
-          key: "hello",
-          sourceText: "Hello",
-          context: null,
-          type: "text",
-          sourcePath: "crowdin/home.json",
-          externalResourceId: "101",
+    getTmsProviderLiveContentEditorAllFilesMock.mockResolvedValue(
+      ok({
+        sourcePath: "*",
+        filename: "All Files",
+        provider: {
+          kind: "crowdin",
           resourceType: "file",
+          externalProjectId: "42",
+          externalResourceId: "101",
+          externalUrl: null,
+          syncState: "synced",
+          sourceLocale: "en",
+          targetLocales: ["fr"],
+          localeReadiness: {},
+          revision: "1",
+          format: "json",
+          lastSyncedAt: null,
         },
-      ],
-    });
+        targetLocale: "fr",
+        canEditTranslations: true,
+        truncated: false,
+        pagination: {
+          offset: 0,
+          limit: 50,
+          returnedCount: 1,
+          totalCount: 1,
+          hasMore: false,
+        },
+        segments: [
+          {
+            externalStringId: "1001",
+            key: "hello",
+            sourceText: "Hello",
+            context: null,
+            type: "text",
+            sourcePath: "crowdin/home.json",
+            externalResourceId: "101",
+            resourceType: "file",
+          },
+        ],
+      }),
+    );
 
     const response = await client.api.orgs[":organizationSlug"].projects[
       ":projectId"
@@ -313,10 +354,12 @@ describe("project file CAT routes", () => {
       validationMessage: null,
     });
     isReleaseContentEditorAllFilesEnabledMock.mockResolvedValue(true);
-    getTmsProviderLiveContentEditorAllFilesMock.mockRejectedValue(
-      new TmsProviderLiveError(
-        "provider_cat_all_files_unsupported",
-        "All Files CAT is not available for this provider yet.",
+    getTmsProviderLiveContentEditorAllFilesMock.mockResolvedValue(
+      err(
+        new TmsProviderLiveError(
+          "provider_cat_all_files_unsupported",
+          "All Files CAT is not available for this provider yet.",
+        ),
       ),
     );
 
@@ -353,10 +396,12 @@ describe("project file CAT routes", () => {
       validationMessage: null,
     });
     isReleaseContentEditorAllFilesEnabledMock.mockResolvedValue(true);
-    getTmsProviderLiveContentEditorAllFilesMock.mockRejectedValue(
-      new TmsProviderLiveError(
-        "crowdin_cat_all_files_query_too_large",
-        "This Crowdin project has too many files to open All Files at once. Select a single file to view strings instead.",
+    getTmsProviderLiveContentEditorAllFilesMock.mockResolvedValue(
+      err(
+        new TmsProviderLiveError(
+          "crowdin_cat_all_files_query_too_large",
+          "This Crowdin project has too many files to open All Files at once. Select a single file to view strings instead.",
+        ),
       ),
     );
 
@@ -417,6 +462,7 @@ describe("project file CAT routes", () => {
           key: "hello",
           sourceText: "Hello",
           targetText: "Bonjour",
+          acceptsMachineTranslation: true,
           glossaryTerms: [],
           translationMemoryMatches: [],
         },
@@ -447,7 +493,10 @@ describe("project file CAT routes", () => {
         key: "hello",
         sourceText: "Hello",
         displayLocale: "de-DE",
+        acceptsMachineTranslation: true,
+        actorUserId: expect.any(String),
       }),
+      { deferBilling: undefined },
     );
   });
 
@@ -652,7 +701,7 @@ describe("project file CAT routes", () => {
 
     const response = await client.api.orgs[":organizationSlug"].projects[
       ":projectId"
-    ].files.detail.cat.$get(
+    ].files.detail.cat.queue.$get(
       {
         param: {
           organizationSlug: identity.organization.slug ?? "missing-slug",
@@ -664,8 +713,8 @@ describe("project file CAT routes", () => {
     );
 
     expect(response.status).toBe(200);
-    const body = (await response.json()) as ProjectFileContentEditorResponse;
-    expect(body.contentEditorFile.segments[0]).not.toHaveProperty("comments");
+    const body = (await response.json()) as ProjectFileContentEditorQueueResponse;
+    expect(body.contentEditorQueue.segments[0]).not.toHaveProperty("comments");
 
     const targetResponse = await client.api.orgs[":organizationSlug"].projects[
       ":projectId"
@@ -712,6 +761,214 @@ describe("project file CAT routes", () => {
     ]);
     expect(commentsBody.comments[0]?.externalCommentId).toBeTruthy();
   });
+
+  it.each(["translator", "developer", "reviewer"] as const)(
+    "holds a %s's native save to the editor's approval rule",
+    async (role) => {
+      const { identity, project, organization } = await projectFixture.createStoredProjectFixture();
+      const member = projectFixture.createWorkosIdentityForOrganization(
+        identity.organization,
+        role,
+      );
+      const headers = await projectFixture.authHeadersFor(member);
+      const userId = globalThis.__testApiAuthContext!.user.localUserId;
+      await db
+        .insert(schema.teamMemberships)
+        .values({ teamId: project.teamId!, userId, role: "member" })
+        .onConflictDoNothing();
+      const sourcePath = "locales/en.json";
+      const sourceFile = await ensureRepositorySourceFile({
+        organizationId: organization.id,
+        projectId: project.id,
+        sourcePath,
+      });
+      await upsertProjectTranslationKeysFromEntries({
+        organizationId: organization.id,
+        projectId: project.id,
+        repositorySourceFileId: sourceFile.id,
+        entries: [{ key: "greeting", text: "Hello", context: null }],
+      });
+      const [key] = await db
+        .select({ id: schema.projectTranslationKeys.id })
+        .from(schema.projectTranslationKeys)
+        .where(eq(schema.projectTranslationKeys.repositorySourceFileId, sourceFile.id));
+      await db.insert(schema.projectTranslations).values({
+        organizationId: organization.id,
+        projectId: project.id,
+        translationKeyId: key!.id,
+        targetLocale: "fr-FR",
+        text: "Bonjour",
+        status: "approved",
+        provenance: "manual",
+      });
+      const save = async (text: string, approve: boolean) => {
+        const response = await client.api.orgs[":organizationSlug"].projects[
+          ":projectId"
+        ].files.detail.cat.translations.$post(
+          {
+            param: {
+              organizationSlug: identity.organization.slug ?? "missing-slug",
+              projectId: project.id,
+            },
+            json: {
+              sourcePath,
+              targetLocale: "fr-FR",
+              externalStringId: key!.id,
+              text,
+              approve,
+            },
+          },
+          { headers },
+        );
+        const body = (await response.json()) as { error?: string };
+        return [response.status, body.error];
+      };
+      const stored = async () => {
+        const [row] = await db
+          .select({
+            text: schema.projectTranslations.text,
+            status: schema.projectTranslations.status,
+          })
+          .from(schema.projectTranslations)
+          .where(eq(schema.projectTranslations.translationKeyId, key!.id));
+        return row;
+      };
+
+      if (role === "reviewer") {
+        expect(await save("Salut", false)).toEqual([200, undefined]);
+        expect(await stored()).toEqual({ text: "Salut", status: "draft" });
+        expect(await save("Salut", true)).toEqual([200, undefined]);
+        expect(await stored()).toEqual({ text: "Salut", status: "approved" });
+        return;
+      }
+      expect(await save("Salut", true)).toEqual([403, "forbidden"]);
+      // A translator also needs an open job on the string.
+      expect(await save("Salut", false)).toEqual(
+        role === "translator" ? [403, "outside_assigned_task"] : [409, "cat_translation_approved"],
+      );
+      expect(await stored()).toEqual({ text: "Bonjour", status: "approved" });
+    },
+  );
+
+  it.each(["translator", "developer"] as const)(
+    "holds a %s's image upload for a string to the editor's job rule",
+    async (role) => {
+      const { identity, project, organization } = await projectFixture.createStoredProjectFixture();
+      const member = projectFixture.createWorkosIdentityForOrganization(
+        identity.organization,
+        role,
+      );
+      const headers = await projectFixture.authHeadersFor(member);
+      const userId = globalThis.__testApiAuthContext!.user.localUserId;
+      await db
+        .insert(schema.teamMemberships)
+        .values({ teamId: project.teamId!, userId, role: "member" })
+        .onConflictDoNothing();
+      const sourcePath = "locales/en.json";
+      const sourceFile = await ensureRepositorySourceFile({
+        organizationId: organization.id,
+        projectId: project.id,
+        sourcePath,
+      });
+      await upsertProjectTranslationKeysFromEntries({
+        organizationId: organization.id,
+        projectId: project.id,
+        repositorySourceFileId: sourceFile.id,
+        entries: [{ key: "hero", text: "https://cdn.example/hero.png", context: null }],
+      });
+      const [key] = await db
+        .select({ id: schema.projectTranslationKeys.id })
+        .from(schema.projectTranslationKeys)
+        .where(eq(schema.projectTranslationKeys.repositorySourceFileId, sourceFile.id));
+      const form = new FormData();
+      form.set("sourcePath", sourcePath);
+      form.set("targetLocale", "fr-FR");
+      form.set("externalStringId", key!.id);
+      form.set(
+        "file",
+        new File([Uint8Array.from([137, 80, 78, 71])], "a.png", { type: "image/png" }),
+      );
+      const response = await app.request(
+        `/api/orgs/${encodeURIComponent(identity.organization.slug ?? "missing-slug")}/projects/${encodeURIComponent(project.id)}/files/detail/cat/images/upload`,
+        { method: "POST", headers, body: form },
+      );
+      const { error } = (await response.json()) as { error?: string };
+      if (role === "translator") {
+        expect([response.status, error]).toEqual([403, "outside_assigned_task"]);
+      } else {
+        expect(error).not.toBe("outside_assigned_task");
+        expect(response.status).not.toBe(403);
+      }
+    },
+  );
+
+  it.each(["developer", "reviewer"] as const)(
+    "holds a %s's change of an approved image to the editor's approval rule",
+    async (role) => {
+      const { identity, project, organization } = await projectFixture.createStoredProjectFixture();
+      const member = projectFixture.createWorkosIdentityForOrganization(
+        identity.organization,
+        role,
+      );
+      const headers = await projectFixture.authHeadersFor(member);
+      const userId = globalThis.__testApiAuthContext!.user.localUserId;
+      await db
+        .insert(schema.teamMemberships)
+        .values({ teamId: project.teamId!, userId, role: "member" })
+        .onConflictDoNothing();
+      const sourcePath = "assets/hero.png";
+      const sourceFile = await ensureRepositorySourceFile({
+        organizationId: organization.id,
+        projectId: project.id,
+        sourcePath,
+      });
+      await ensureImageVariantsForSourceFile({
+        organizationId: organization.id,
+        projectId: project.id,
+        sourcePath,
+        repositorySourceFileId: sourceFile.id,
+        targetLocales: ["fr-FR"],
+      });
+      const ofProject = eq(schema.projectImageVariants.projectId, project.id);
+      await db.update(schema.projectImageVariants).set({ status: "approved" }).where(ofProject);
+      const images = `/api/orgs/${encodeURIComponent(identity.organization.slug ?? "missing-slug")}/projects/${encodeURIComponent(project.id)}/files/detail/cat/images`;
+      const setStatus = async (status: string) => {
+        const response = await app.request(`${images}/status`, {
+          method: "PATCH",
+          headers: { ...headers, "content-type": "application/json" },
+          body: JSON.stringify({ sourcePath, targetLocale: "fr-FR", status }),
+        });
+        return [response.status, ((await response.json()) as { error?: string }).error];
+      };
+      const stored = async () => {
+        const [row] = await db
+          .select({ status: schema.projectImageVariants.status })
+          .from(schema.projectImageVariants)
+          .where(ofProject);
+        return row?.status;
+      };
+
+      if (role === "reviewer") {
+        expect(await setStatus("needs_review")).toEqual([200, undefined]);
+        expect(await setStatus("approved")).toEqual([200, undefined]);
+        return;
+      }
+      expect(await setStatus("needs_review")).toEqual([409, "cat_translation_approved"]);
+      expect(await setStatus("rejected")).toEqual([403, "forbidden"]);
+      const form = new FormData();
+      form.set("sourcePath", sourcePath);
+      form.set("targetLocale", "fr-FR");
+      form.set("force", "true");
+      form.set(
+        "file",
+        new File([Uint8Array.from([137, 80, 78, 71])], "a.png", { type: "image/png" }),
+      );
+      const upload = await app.request(`${images}/upload`, { method: "POST", headers, body: form });
+      expect(upload.status).toBe(400);
+      expect(await upload.json()).toMatchObject({ error: "approved_locked" });
+      expect(await stored()).toBe("approved");
+    },
+  );
 
   it("emits product usage analytics for native CAT draft, approve, and status updates", async () => {
     const { identity, project, organization } = await projectFixture.createStoredProjectFixture();
@@ -792,33 +1049,16 @@ describe("project file CAT routes", () => {
         status: "approved",
       },
     );
+    expect(enqueueStringSegmentApprovedActivityMock).toHaveBeenCalledTimes(1);
+    expect(enqueueStringSegmentApprovedActivityMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        projectId: project.id,
+        segmentId: translationKey!.id,
+        sourcePath,
+        targetLocale: "fr-FR",
+      }),
+    );
 
-    trackSpy.mockClear();
-    const statusResponse = await client.api.orgs[":organizationSlug"].projects[
-      ":projectId"
-    ].files.detail.cat.translations.status.$post(
-      {
-        param: {
-          organizationSlug: identity.organization.slug ?? "missing-slug",
-          projectId: project.id,
-        },
-        json: {
-          sourcePath,
-          targetLocale: "fr-FR",
-          externalStringId: translationKey!.id,
-          status: "approved",
-        },
-      },
-      { headers },
-    );
-    expect(statusResponse.status).toBe(200);
-    expect(trackSpy).toHaveBeenCalledWith(
-      PRODUCT_USAGE_ANALYTICS_EVENTS.contentEditorSegmentApproved,
-      {
-        source: "native",
-        status: "approved",
-      },
-    );
     trackSpy.mockRestore();
   });
 
@@ -979,7 +1219,7 @@ describe("project file CAT routes", () => {
 
     const contentEditorResponse = await client.api.orgs[":organizationSlug"].projects[
       ":projectId"
-    ].files.detail.cat.$get(
+    ].files.detail.cat.queue.$get(
       {
         param: {
           organizationSlug: identity.organization.slug ?? "missing-slug",
@@ -991,8 +1231,8 @@ describe("project file CAT routes", () => {
     );
     expect(contentEditorResponse.status).toBe(200);
     const contentEditorBody =
-      (await contentEditorResponse.json()) as ProjectFileContentEditorResponse;
-    expect(contentEditorBody.contentEditorFile.segments[0]).toMatchObject({
+      (await contentEditorResponse.json()) as ProjectFileContentEditorQueueResponse;
+    expect(contentEditorBody.contentEditorQueue.segments[0]).toMatchObject({
       contentKind: "image_url",
       looksLikeImageUrl: true,
     });
@@ -1063,7 +1303,7 @@ describe("project file CAT routes", () => {
 
     const contentEditorResponse = await client.api.orgs[":organizationSlug"].projects[
       ":projectId"
-    ].files.detail.cat.$get(
+    ].files.detail.cat.queue.$get(
       {
         param: {
           organizationSlug: identity.organization.slug ?? "missing-slug",
@@ -1075,8 +1315,8 @@ describe("project file CAT routes", () => {
     );
     expect(contentEditorResponse.status).toBe(200);
     const contentEditorBody =
-      (await contentEditorResponse.json()) as ProjectFileContentEditorResponse;
-    expect(contentEditorBody.contentEditorFile.segments[0]).toMatchObject({
+      (await contentEditorResponse.json()) as ProjectFileContentEditorQueueResponse;
+    expect(contentEditorBody.contentEditorQueue.segments[0]).toMatchObject({
       contentKind: "video_url",
       looksLikeVideoUrl: true,
     });
@@ -1122,44 +1362,46 @@ describe("project file CAT routes", () => {
       validationStatus: "valid",
       validationMessage: null,
     });
-    getTmsProviderLiveCatFileMock.mockResolvedValue({
-      sourcePath: "crowdin/home.json",
-      filename: "home.json",
-      provider: {
-        kind: "crowdin",
-        resourceType: "file",
-        externalProjectId: "42",
-        externalResourceId: "101",
-        externalUrl: null,
-        syncState: "synced",
-        sourceLocale: "en",
-        targetLocales: ["fr"],
-        localeReadiness: {},
-        revision: "1",
-        format: "json",
-        lastSyncedAt: null,
-      },
-      targetLocale: "fr",
-      canEditTranslations: true,
-      truncated: false,
-      pagination: {
-        offset: 0,
-        limit: 50,
-        returnedCount: 1,
-        totalCount: 1,
-        hasMore: false,
-      },
-      segments: [
-        {
-          externalStringId: "1001",
-          key: "banner.url",
-          sourceText: "https://cdn.example.com/banner.png",
-          context: null,
-          type: null,
+    getTmsProviderLiveCatFileMock.mockResolvedValue(
+      ok({
+        sourcePath: "crowdin/home.json",
+        filename: "home.json",
+        provider: {
+          kind: "crowdin",
+          resourceType: "file",
+          externalProjectId: "42",
+          externalResourceId: "101",
+          externalUrl: null,
+          syncState: "synced",
+          sourceLocale: "en",
+          targetLocales: ["fr"],
+          localeReadiness: {},
+          revision: "1",
+          format: "json",
+          lastSyncedAt: null,
         },
-      ],
-      targetsByExternalStringId: {},
-    });
+        targetLocale: "fr",
+        canEditTranslations: true,
+        truncated: false,
+        pagination: {
+          offset: 0,
+          limit: 50,
+          returnedCount: 1,
+          totalCount: 1,
+          hasMore: false,
+        },
+        segments: [
+          {
+            externalStringId: "1001",
+            key: "banner.url",
+            sourceText: "https://cdn.example.com/banner.png",
+            context: null,
+            type: null,
+          },
+        ],
+        targetsByExternalStringId: {},
+      }),
+    );
 
     const treatResponse = await client.api.orgs[":organizationSlug"].projects[
       ":projectId"
@@ -1192,7 +1434,7 @@ describe("project file CAT routes", () => {
 
     const contentEditorResponse = await client.api.orgs[":organizationSlug"].projects[
       ":projectId"
-    ].files.detail.cat.$get(
+    ].files.detail.cat.queue.$get(
       {
         param: {
           organizationSlug: translator.organization.slug ?? "missing-slug",
@@ -1205,8 +1447,8 @@ describe("project file CAT routes", () => {
 
     expect(contentEditorResponse.status).toBe(200);
     const contentEditorBody =
-      (await contentEditorResponse.json()) as ProjectFileContentEditorResponse;
-    expect(contentEditorBody.contentEditorFile.segments[0]).toMatchObject({
+      (await contentEditorResponse.json()) as ProjectFileContentEditorQueueResponse;
+    expect(contentEditorBody.contentEditorQueue.segments[0]).toMatchObject({
       externalStringId: "1001",
       contentKind: "image_url",
       sourceAssetUrl: "https://cdn.example.com/banner.png",
@@ -1237,11 +1479,12 @@ describe("project file CAT routes", () => {
         _externalProjectId: string,
         _sourcePath: string,
         input: { text: string },
-      ) => ({
-        text: input.text,
-        externalTranslationId: "9001",
-        isApproved: false,
-      }),
+      ) =>
+        ok({
+          text: input.text,
+          externalTranslationId: "9001",
+          isApproved: false,
+        }),
     );
 
     const formData = new FormData();
@@ -1336,8 +1579,8 @@ describe("project file CAT routes", () => {
       metadata: { publicMedia: true },
     });
     deleteStoredFileMock.mockResolvedValue(undefined);
-    saveTmsProviderLiveCatTranslationMock.mockRejectedValue(
-      new TmsProviderLiveError("provider_unauthorized", "Token expired"),
+    saveTmsProviderLiveCatTranslationMock.mockResolvedValue(
+      err(new TmsProviderLiveError("provider_unauthorized", "Token expired")),
     );
 
     const formData = new FormData();
@@ -1525,80 +1768,6 @@ describe("project file CAT routes", () => {
     expect(resolveTmsProviderLiveCatCommentMock).not.toHaveBeenCalled();
   });
 
-  it("returns Crowdin CAT content for an encoded provider project", async () => {
-    const translator = projectFixture.createWorkosIdentityWithRole("translator");
-    getTmsProviderConnectionMock.mockResolvedValue({
-      providerKind: "crowdin",
-      displayName: "Crowdin",
-      validationStatus: "valid",
-      validationMessage: null,
-    });
-    getTmsProviderLiveCatFileMock.mockResolvedValue({
-      sourcePath: "crowdin/home.json",
-      filename: "home.json",
-      provider: {
-        kind: "crowdin",
-        resourceType: "file",
-        externalProjectId: "42",
-        externalResourceId: "101",
-        externalUrl: null,
-        syncState: "synced",
-        sourceLocale: "en",
-        targetLocales: ["fr"],
-        localeReadiness: {},
-        revision: "1",
-        format: "json",
-        lastSyncedAt: null,
-      },
-      targetLocale: "fr",
-      canEditTranslations: true,
-      truncated: false,
-      segments: [
-        {
-          externalStringId: "1001",
-          key: "hello",
-          sourceText: "Hello",
-          context: null,
-          type: "text",
-        },
-      ],
-    });
-
-    const response = await client.api.orgs[":organizationSlug"].projects[
-      ":projectId"
-    ].files.detail.cat.$get(
-      {
-        param: {
-          organizationSlug: translator.organization.slug ?? "missing-slug",
-          projectId: "ext:crowdin:42",
-        },
-        query: { sourcePath: "crowdin/home.json", targetLocale: "fr" },
-      },
-      { headers: await projectFixture.authHeadersFor(translator) },
-    );
-
-    expect(response.status).toBe(200);
-    const body = (await response.json()) as ProjectFileContentEditorResponse;
-    expect(body.contentEditorFile.segments[0]).toMatchObject({ externalStringId: "1001" });
-    expect(body.contentEditorFile.segments[0]).not.toHaveProperty("target");
-    expect(body.contentEditorFile.segments[0]).not.toHaveProperty("comments");
-    expect(getTmsProviderLiveCatFileMock).toHaveBeenCalledWith(
-      expect.any(String),
-      "42",
-      "crowdin/home.json",
-      "fr",
-      expect.objectContaining({
-        canEditTranslations: true,
-        pagination: expect.objectContaining({
-          paginated: true,
-          offset: 0,
-          limit: 50,
-          queueFilter: "all",
-        }),
-      }),
-    );
-  });
-
   it("returns CAT queue content from the split queue endpoint", async () => {
     const translator = projectFixture.createWorkosIdentityWithRole("translator");
     getTmsProviderConnectionMock.mockResolvedValue({
@@ -1607,43 +1776,45 @@ describe("project file CAT routes", () => {
       validationStatus: "valid",
       validationMessage: null,
     });
-    getTmsProviderLiveCatFileMock.mockResolvedValue({
-      sourcePath: "crowdin/home.json",
-      filename: "home.json",
-      provider: {
-        kind: "crowdin",
-        resourceType: "file",
-        externalProjectId: "42",
-        externalResourceId: "101",
-        externalUrl: null,
-        syncState: "synced",
-        sourceLocale: "en",
-        targetLocales: ["fr"],
-        localeReadiness: {},
-        revision: "1",
-        format: "json",
-        lastSyncedAt: null,
-      },
-      targetLocale: "fr",
-      canEditTranslations: true,
-      truncated: false,
-      pagination: {
-        offset: 25,
-        limit: 25,
-        returnedCount: 1,
-        totalCount: 26,
-        hasMore: false,
-      },
-      segments: [
-        {
-          externalStringId: "1002",
-          key: "goodbye",
-          sourceText: "Goodbye",
-          context: null,
-          type: "text",
+    getTmsProviderLiveCatFileMock.mockResolvedValue(
+      ok({
+        sourcePath: "crowdin/home.json",
+        filename: "home.json",
+        provider: {
+          kind: "crowdin",
+          resourceType: "file",
+          externalProjectId: "42",
+          externalResourceId: "101",
+          externalUrl: null,
+          syncState: "synced",
+          sourceLocale: "en",
+          targetLocales: ["fr"],
+          localeReadiness: {},
+          revision: "1",
+          format: "json",
+          lastSyncedAt: null,
         },
-      ],
-    });
+        targetLocale: "fr",
+        canEditTranslations: true,
+        truncated: false,
+        pagination: {
+          offset: 25,
+          limit: 25,
+          returnedCount: 1,
+          totalCount: 26,
+          hasMore: false,
+        },
+        segments: [
+          {
+            externalStringId: "1002",
+            key: "goodbye",
+            sourceText: "Goodbye",
+            context: null,
+            type: "text",
+          },
+        ],
+      }),
+    );
 
     const response = await client.api.orgs[":organizationSlug"].projects[
       ":projectId"
@@ -1702,175 +1873,6 @@ describe("project file CAT routes", () => {
     );
   });
 
-  it("passes pagination params to the provider CAT loader", async () => {
-    const translator = projectFixture.createWorkosIdentityWithRole("translator");
-    getTmsProviderConnectionMock.mockResolvedValue({
-      providerKind: "crowdin",
-      displayName: "Crowdin",
-      validationStatus: "valid",
-      validationMessage: null,
-    });
-    getTmsProviderLiveCatFileMock.mockResolvedValue({
-      sourcePath: "crowdin/home.json",
-      filename: "home.json",
-      provider: {
-        kind: "crowdin",
-        resourceType: "file",
-        externalProjectId: "42",
-        externalResourceId: "101",
-        externalUrl: null,
-        syncState: "synced",
-        sourceLocale: "en",
-        targetLocales: ["fr"],
-        localeReadiness: {},
-        revision: "1",
-        format: "json",
-        lastSyncedAt: null,
-      },
-      targetLocale: "fr",
-      canEditTranslations: true,
-      truncated: false,
-      pagination: {
-        offset: 50,
-        limit: 25,
-        returnedCount: 1,
-        totalCount: 120,
-        hasMore: true,
-      },
-      segments: [
-        {
-          externalStringId: "1002",
-          key: "goodbye",
-          sourceText: "Goodbye",
-          context: null,
-          type: "text",
-        },
-      ],
-    });
-
-    const response = await client.api.orgs[":organizationSlug"].projects[
-      ":projectId"
-    ].files.detail.cat.$get(
-      {
-        param: {
-          organizationSlug: translator.organization.slug ?? "missing-slug",
-          projectId: "ext:crowdin:42",
-        },
-        query: {
-          sourcePath: "crowdin/home.json",
-          targetLocale: "fr",
-          offset: 50,
-          limit: 25,
-          search: "good",
-        },
-      },
-      { headers: await projectFixture.authHeadersFor(translator) },
-    );
-
-    expect(response.status).toBe(200);
-    const body = (await response.json()) as ProjectFileContentEditorResponse;
-    expect(body.contentEditorFile.pagination).toMatchObject({
-      offset: 50,
-      limit: 25,
-      hasMore: true,
-      totalCount: 120,
-    });
-    expect(getTmsProviderLiveCatFileMock).toHaveBeenCalledWith(
-      expect.any(String),
-      "42",
-      "crowdin/home.json",
-      "fr",
-      expect.objectContaining({
-        canEditTranslations: true,
-        pagination: expect.objectContaining({
-          paginated: true,
-          offset: 50,
-          limit: 25,
-          search: "good",
-        }),
-      }),
-    );
-  });
-
-  it("returns project_not_found when the provider file is missing", async () => {
-    const translator = projectFixture.createWorkosIdentityWithRole("translator");
-    getTmsProviderConnectionMock.mockResolvedValue({
-      providerKind: "crowdin",
-      displayName: "Crowdin",
-      validationStatus: "valid",
-      validationMessage: null,
-    });
-    getTmsProviderLiveCatFileMock.mockResolvedValue(null);
-
-    const response = await client.api.orgs[":organizationSlug"].projects[
-      ":projectId"
-    ].files.detail.cat.$get(
-      {
-        param: {
-          organizationSlug: translator.organization.slug ?? "missing-slug",
-          projectId: "ext:crowdin:42",
-        },
-        query: { sourcePath: "missing.json", targetLocale: "fr" },
-      },
-      { headers: await projectFixture.authHeadersFor(translator) },
-    );
-
-    expect(response.status).toBe(404);
-    expect(await response.json()).toMatchObject({ error: "project_not_found" });
-  });
-
-  it("returns provider_cat_unsupported for unsupported providers", async () => {
-    const translator = projectFixture.createWorkosIdentityWithRole("translator");
-    getTmsProviderConnectionMock.mockResolvedValue({
-      providerKind: "phrase",
-      displayName: "Phrase",
-      validationStatus: "valid",
-      validationMessage: null,
-    });
-    getTmsProviderLiveCatFileMock.mockRejectedValue(
-      new TmsProviderLiveError(
-        "provider_cat_unsupported",
-        "CAT editing is not available for this provider file yet.",
-      ),
-    );
-
-    const response = await client.api.orgs[":organizationSlug"].projects[
-      ":projectId"
-    ].files.detail.cat.$get(
-      {
-        param: {
-          organizationSlug: translator.organization.slug ?? "missing-slug",
-          projectId: "ext:phrase:42",
-        },
-        query: { sourcePath: "phrase/home.json", targetLocale: "fr" },
-      },
-      { headers: await projectFixture.authHeadersFor(translator) },
-    );
-
-    expect(response.status).toBe(501);
-    expect(await response.json()).toMatchObject({ error: "provider_cat_unsupported" });
-  });
-
-  it("rejects invalid CAT query payloads", async () => {
-    const translator = projectFixture.createWorkosIdentityWithRole("translator");
-
-    const response = await client.api.orgs[":organizationSlug"].projects[
-      ":projectId"
-    ].files.detail.cat.$get(
-      {
-        param: {
-          organizationSlug: translator.organization.slug ?? "missing-slug",
-          projectId: "ext:crowdin:42",
-        },
-        query: { sourcePath: "crowdin/home.json", targetLocale: "" },
-      },
-      { headers: await projectFixture.authHeadersFor(translator) },
-    );
-
-    expect(response.status).toBe(400);
-    expect(await response.json()).toMatchObject({ error: "invalid_project_payload" });
-  });
-
   it("saves Crowdin CAT translations for users with write-back permission", async () => {
     const translator = projectFixture.createWorkosIdentityWithRole("translator");
     getTmsProviderConnectionMock.mockResolvedValue({
@@ -1879,11 +1881,13 @@ describe("project file CAT routes", () => {
       validationStatus: "valid",
       validationMessage: null,
     });
-    saveTmsProviderLiveCatTranslationMock.mockResolvedValue({
-      text: "Bonjour",
-      externalTranslationId: "9001",
-      isApproved: false,
-    });
+    saveTmsProviderLiveCatTranslationMock.mockResolvedValue(
+      ok({
+        text: "Bonjour",
+        externalTranslationId: "9001",
+        isApproved: false,
+      }),
+    );
     const trackSpy = vi.spyOn(serverAnalytics, "track").mockImplementation(() => {});
 
     const response = await client.api.orgs[":organizationSlug"].projects[
@@ -1925,6 +1929,48 @@ describe("project file CAT routes", () => {
     trackSpy.mockRestore();
   });
 
+  it("answers a conflict when the translation changed in the TMS meanwhile", async () => {
+    const translator = projectFixture.createWorkosIdentityWithRole("translator");
+    getTmsProviderConnectionMock.mockResolvedValue({
+      providerKind: "crowdin",
+      displayName: "Crowdin",
+      validationStatus: "valid",
+      validationMessage: null,
+    });
+    saveTmsProviderLiveCatTranslationMock.mockResolvedValue(
+      err(new TmsProviderLiveError("stale_base", "This translation changed in Crowdin")),
+    );
+
+    const response = await client.api.orgs[":organizationSlug"].projects[
+      ":projectId"
+    ].files.detail.cat.translations.$post(
+      {
+        param: {
+          organizationSlug: translator.organization.slug ?? "missing-slug",
+          projectId: "ext:crowdin:42",
+        },
+        json: {
+          sourcePath: "crowdin/home.json",
+          targetLocale: "fr",
+          externalStringId: "1001",
+          text: "Salut",
+          baseText: "Bonjour",
+        },
+      },
+      { headers: await projectFixture.authHeadersFor(translator) },
+    );
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: "stale_base" });
+    expect(saveTmsProviderLiveCatTranslationMock).toHaveBeenCalledWith(
+      expect.any(String),
+      "42",
+      "crowdin/home.json",
+      expect.objectContaining({ text: "Salut", baseText: "Bonjour" }),
+      expect.anything(),
+    );
+  });
+
   it("denies CAT translation saves without write-back permission", async () => {
     const member = projectFixture.createWorkosIdentityWithRole("member");
 
@@ -1952,15 +1998,17 @@ describe("project file CAT routes", () => {
 
   it("posts Crowdin CAT comments for users with write-back permission", async () => {
     const translator = projectFixture.createWorkosIdentityWithRole("translator");
-    saveTmsProviderLiveCatCommentMock.mockResolvedValue({
-      externalCommentId: "5001",
-      type: "comment",
-      status: null,
-      text: "Please clarify tone.",
-      createdAt: "2026-06-19T00:00:00.000Z",
-      locale: "fr",
-      author: "Reviewer",
-    });
+    saveTmsProviderLiveCatCommentMock.mockResolvedValue(
+      ok({
+        externalCommentId: "5001",
+        type: "comment",
+        status: null,
+        text: "Please clarify tone.",
+        createdAt: "2026-06-19T00:00:00.000Z",
+        locale: "fr",
+        author: "Reviewer",
+      }),
+    );
     const trackSpy = vi.spyOn(serverAnalytics, "track").mockImplementation(() => {});
 
     const response = await client.api.orgs[":organizationSlug"].projects[
@@ -2014,15 +2062,17 @@ describe("project file CAT routes", () => {
 
   it("posts Crowdin CAT issues with issue type for users with write-back permission", async () => {
     const translator = projectFixture.createWorkosIdentityWithRole("translator");
-    saveTmsProviderLiveCatCommentMock.mockResolvedValue({
-      externalCommentId: "5002",
-      type: "issue",
-      status: "unresolved",
-      text: "Wrong tone.",
-      createdAt: "2026-06-19T00:00:00.000Z",
-      locale: "fr",
-      author: "Reviewer",
-    });
+    saveTmsProviderLiveCatCommentMock.mockResolvedValue(
+      ok({
+        externalCommentId: "5002",
+        type: "issue",
+        status: "unresolved",
+        text: "Wrong tone.",
+        createdAt: "2026-06-19T00:00:00.000Z",
+        locale: "fr",
+        author: "Reviewer",
+      }),
+    );
     const trackSpy = vi.spyOn(serverAnalytics, "track").mockImplementation(() => {});
 
     const response = await client.api.orgs[":organizationSlug"].projects[
@@ -2073,15 +2123,17 @@ describe("project file CAT routes", () => {
 
   it("resolves Crowdin CAT issues for users with write-back permission", async () => {
     const translator = projectFixture.createWorkosIdentityWithRole("translator");
-    resolveTmsProviderLiveCatCommentMock.mockResolvedValue({
-      externalCommentId: "5002",
-      type: "issue",
-      status: "resolved",
-      text: "Wrong tone.",
-      createdAt: "2026-06-19T00:00:00.000Z",
-      locale: "fr",
-      author: "Reviewer",
-    });
+    resolveTmsProviderLiveCatCommentMock.mockResolvedValue(
+      ok({
+        externalCommentId: "5002",
+        type: "issue",
+        status: "resolved",
+        text: "Wrong tone.",
+        createdAt: "2026-06-19T00:00:00.000Z",
+        locale: "fr",
+        author: "Reviewer",
+      }),
+    );
 
     const response = await client.api.orgs[":organizationSlug"].projects[
       ":projectId"
@@ -2104,11 +2156,7 @@ describe("project file CAT routes", () => {
     expect(resolveTmsProviderLiveCatCommentMock).toHaveBeenCalledWith(
       expect.any(String),
       "42",
-      "crowdin/home.json",
-      {
-        externalCommentId: "5002",
-        externalResourceId: "101",
-      },
+      "5002",
       expect.objectContaining({ actorUserId: expect.any(String) }),
     );
   });
@@ -2248,6 +2296,26 @@ describe("project file CAT routes", () => {
     expect(
       remainingBody.contentEditorQueue.segments.map((segment) => segment.externalStringId),
     ).toEqual([farewell!.id]);
+
+    const notHiddenQueue = await client.api.orgs[":organizationSlug"].projects[
+      ":projectId"
+    ].files.detail.cat.queue.$get(
+      {
+        param: {
+          organizationSlug: identity.organization.slug ?? "missing-slug",
+          projectId: project.id,
+        },
+        query: { sourcePath, targetLocale: "fr-FR", queueFilter: "not_hidden" },
+      },
+      { headers },
+    );
+    const notHiddenBody = (await notHiddenQueue.json()) as ProjectFileContentEditorQueueResponse;
+    expect(
+      notHiddenBody.contentEditorQueue.segments.map((segment) => segment.externalStringId),
+    ).toEqual([greeting!.id]);
+    expect(notHiddenBody.contentEditorQueue.segments.every((segment) => !segment.isHidden)).toBe(
+      true,
+    );
   });
 
   it("hides Crowdin CAT strings for users with write-back permission", async () => {
@@ -2258,10 +2326,12 @@ describe("project file CAT routes", () => {
       validationStatus: "valid",
       validationMessage: null,
     });
-    setTmsProviderLiveCatStringsHiddenMock.mockResolvedValue({
-      updatedCount: 2,
-      isHidden: true,
-    });
+    setTmsProviderLiveCatStringsHiddenMock.mockResolvedValue(
+      ok({
+        updatedCount: 2,
+        isHidden: true,
+      }),
+    );
 
     const response = await client.api.orgs[":organizationSlug"].projects[
       ":projectId"
@@ -2483,6 +2553,38 @@ describe("project file CAT routes", () => {
     );
     expect(greetingSegment?.isLocked).toBeUndefined();
     expect(farewellSegment?.isLocked).toBe(true);
+
+    enqueueStringSegmentLockedActivityMock.mockClear();
+    const mixedUnlock = await client.api.orgs[":organizationSlug"].projects[
+      ":projectId"
+    ].files.detail.cat.strings.locked.$post(
+      {
+        param: {
+          organizationSlug: identity.organization.slug ?? "missing-slug",
+          projectId: project.id,
+        },
+        json: {
+          sourcePath,
+          targetLocale: "fr-FR",
+          externalStringIds: [greeting!.id, farewell!.id],
+          isLocked: false,
+        },
+      },
+      { headers },
+    );
+    expect(mixedUnlock.status).toBe(200);
+    expect(await mixedUnlock.json()).toEqual({
+      contentEditorSegmentLock: { updatedCount: 1, isLocked: false },
+    });
+    expect(enqueueStringSegmentLockedActivityMock).toHaveBeenCalledTimes(1);
+    expect(enqueueStringSegmentLockedActivityMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        isLocked: false,
+        itemCount: 1,
+        segmentId: farewell!.id,
+        segmentIds: [farewell!.id],
+      }),
+    );
   });
 
   it("locks Crowdin CAT segments without calling the provider hide API", async () => {
@@ -2493,44 +2595,46 @@ describe("project file CAT routes", () => {
       validationStatus: "valid",
       validationMessage: null,
     });
-    getTmsProviderLiveCatFileMock.mockResolvedValue({
-      sourcePath: "crowdin/home.json",
-      filename: "home.json",
-      provider: {
-        kind: "crowdin",
-        resourceType: "file",
-        externalProjectId: "42",
-        externalResourceId: "101",
-        externalUrl: null,
-        syncState: "synced",
-        sourceLocale: "en",
-        targetLocales: ["fr"],
-        localeReadiness: {},
-        revision: "1",
-        format: "json",
-        lastSyncedAt: null,
-      },
-      targetLocale: "fr",
-      canEditTranslations: true,
-      truncated: false,
-      pagination: {
-        offset: 0,
-        limit: 50,
-        returnedCount: 1,
-        totalCount: 1,
-        hasMore: false,
-      },
-      segments: [
-        {
-          externalStringId: "1001",
-          key: "home.title",
-          sourceText: "Home",
-          context: null,
-          type: null,
+    getTmsProviderLiveCatFileMock.mockResolvedValue(
+      ok({
+        sourcePath: "crowdin/home.json",
+        filename: "home.json",
+        provider: {
+          kind: "crowdin",
+          resourceType: "file",
+          externalProjectId: "42",
+          externalResourceId: "101",
+          externalUrl: null,
+          syncState: "synced",
+          sourceLocale: "en",
+          targetLocales: ["fr"],
+          localeReadiness: {},
+          revision: "1",
+          format: "json",
+          lastSyncedAt: null,
         },
-      ],
-      targetsByExternalStringId: {},
-    });
+        targetLocale: "fr",
+        canEditTranslations: true,
+        truncated: false,
+        pagination: {
+          offset: 0,
+          limit: 50,
+          returnedCount: 1,
+          totalCount: 1,
+          hasMore: false,
+        },
+        segments: [
+          {
+            externalStringId: "1001",
+            key: "home.title",
+            sourceText: "Home",
+            context: null,
+            type: null,
+          },
+        ],
+        targetsByExternalStringId: {},
+      }),
+    );
 
     const lockResponse = await client.api.orgs[":organizationSlug"].projects[
       ":projectId"
@@ -2663,6 +2767,7 @@ describe("project file CAT routes", () => {
           organizationSlug: identity.organization.slug ?? "missing-slug",
           projectId: project.id,
         },
+        query: {},
         json: {
           sourcePath,
           targetLocale: "fr-FR",
@@ -2701,6 +2806,7 @@ describe("project file CAT routes", () => {
           organizationSlug: identity.organization.slug ?? "missing-slug",
           projectId: project.id,
         },
+        query: {},
         json: {
           sourcePath,
           targetLocale: "fr-FR",
@@ -2739,80 +2845,6 @@ describe("project file CAT routes", () => {
 
     expect(response.status).toBe(404);
     expect(await response.json()).toMatchObject({ error: "project_not_found" });
-  });
-
-  it("rejects native translation status updates when the segment is locked", async () => {
-    const { identity, project, organization } = await projectFixture.createStoredProjectFixture();
-    const headers = await projectFixture.authHeadersFor(identity);
-    const sourcePath = "locales/en.json";
-    const sourceFile = await ensureRepositorySourceFile({
-      organizationId: organization.id,
-      projectId: project.id,
-      sourcePath,
-    });
-
-    const { imported } = await upsertProjectTranslationKeysFromEntries({
-      organizationId: organization.id,
-      projectId: project.id,
-      repositorySourceFileId: sourceFile.id,
-      entries: [{ key: "greeting", text: "Hello", context: null }],
-    });
-    expect(imported).toBe(1);
-
-    const [translationKey] = await db
-      .select({ id: schema.projectTranslationKeys.id })
-      .from(schema.projectTranslationKeys)
-      .where(eq(schema.projectTranslationKeys.repositorySourceFileId, sourceFile.id))
-      .limit(1);
-    expect(translationKey).toBeDefined();
-
-    await db.insert(schema.projectTranslations).values({
-      organizationId: organization.id,
-      projectId: project.id,
-      translationKeyId: translationKey!.id,
-      targetLocale: "fr-FR",
-      text: "Bonjour",
-      status: "draft",
-    });
-
-    const lockResponse = await client.api.orgs[":organizationSlug"].projects[
-      ":projectId"
-    ].files.detail.cat.strings.locked.$post(
-      {
-        param: {
-          organizationSlug: identity.organization.slug ?? "missing-slug",
-          projectId: project.id,
-        },
-        json: {
-          sourcePath,
-          targetLocale: "fr-FR",
-          externalStringIds: [translationKey!.id],
-          isLocked: true,
-        },
-      },
-      { headers },
-    );
-    expect(lockResponse.status).toBe(200);
-
-    const statusResponse = await client.api.orgs[":organizationSlug"].projects[
-      ":projectId"
-    ].files.detail.cat.translations.status.$post(
-      {
-        param: {
-          organizationSlug: identity.organization.slug ?? "missing-slug",
-          projectId: project.id,
-        },
-        json: {
-          sourcePath,
-          targetLocale: "fr-FR",
-          externalStringId: translationKey!.id,
-          status: "approved",
-        },
-      },
-      { headers },
-    );
-    expect(statusResponse.status).toBe(409);
-    expect(await statusResponse.json()).toMatchObject({ error: "translation_locked" });
   });
 
   it("rejects image status updates when locked via the image: alias id", async () => {
@@ -2860,6 +2892,7 @@ describe("project file CAT routes", () => {
           organizationSlug: identity.organization.slug ?? "missing-slug",
           projectId: project.id,
         },
+        query: {},
         json: {
           sourcePath,
           targetLocale: "fr-FR",
@@ -2917,6 +2950,7 @@ describe("project file CAT routes", () => {
           organizationSlug: identity.organization.slug ?? "missing-slug",
           projectId: project.id,
         },
+        query: {},
         json: {
           sourcePath,
           targetLocale: "fr-FR",
@@ -2935,6 +2969,7 @@ describe("project file CAT routes", () => {
           organizationSlug: identity.organization.slug ?? "missing-slug",
           projectId: project.id,
         },
+        query: {},
         json: {
           sourcePath,
           targetLocale: "fr-FR",
@@ -3004,6 +3039,50 @@ describe("project file CAT routes", () => {
     expect(await response.json()).toMatchObject({ error: "translation_locked" });
   });
 
+  it("refuses a whole-file save made from an older version, and names the newer file", async () => {
+    // The versions are told apart by their stored files, so they are stored for real.
+    const { createStoredFile } = await vi.importActual<typeof import("@/lib/file-storage/records")>(
+      "@/lib/file-storage/records",
+    );
+    const adapter = createMemoryFileStorageAdapter();
+    createStoredFileMock.mockImplementation((input: Parameters<typeof createStoredFile>[0]) =>
+      createStoredFile({ ...input, adapter }),
+    );
+    const { identity, project, organization } = await projectFixture.createStoredProjectFixture();
+    const headers = await projectFixture.authHeadersFor(identity);
+    const sourcePath = "docs/guide.adoc";
+    await ensureRepositorySourceFile({
+      organizationId: organization.id,
+      projectId: project.id,
+      sourcePath,
+    });
+    const save = (content: string, baseFileId?: string) => {
+      const formData = new FormData();
+      formData.set("sourcePath", sourcePath);
+      formData.set("targetLocale", "fr-FR");
+      formData.set("file", new File([content], "guide.adoc", { type: "text/asciidoc" }));
+      if (baseFileId !== undefined) formData.set("baseFileId", baseFileId);
+      return app.request(
+        `/api/orgs/${encodeURIComponent(identity.organization.slug ?? "missing-slug")}/projects/${encodeURIComponent(project.id)}/files/detail/cat/images/upload`,
+        { method: "POST", headers, body: formData },
+      );
+    };
+
+    const first = await save("= Un", "");
+    expect(first.status).toBe(200);
+    const { imageVariant } = (await first.json()) as { imageVariant: { targetAssetUrl: string } };
+
+    const refused = await save("= Deux", "");
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toMatchObject({
+      error: "stale_base",
+      details: { targetAssetUrl: imageVariant.targetAssetUrl },
+    });
+
+    // Older clients do not say what they started from.
+    expect((await save("= Trois")).status).toBe(200);
+  });
+
   it("returns all organization teams in CAT contributorTeams for operators", async () => {
     const admin = projectFixture.createWorkosIdentityWithRole("admin");
     const translator = projectFixture.createWorkosIdentityForOrganization(
@@ -3039,18 +3118,12 @@ describe("project file CAT routes", () => {
         ),
       );
 
-    const projectResponse = await client.api.orgs[":organizationSlug"].projects.$post(
-      {
-        param: { organizationSlug },
-        json: {
-          name: "CAT Alpha Project",
-          teamId: alphaTeam.id,
-          sourceLocale: "en-US",
-          targetLocales: ["fr-FR"],
-        },
-      },
-      { headers: adminHeaders },
-    );
+    const projectResponse = await projectFixture.createProjectViaApi(admin, {
+      name: "CAT Alpha Project",
+      teamId: alphaTeam.id,
+      sourceLocale: "en-US",
+      targetLocales: ["fr-FR"],
+    });
     expect(projectResponse.status).toBe(201);
     const project = ((await projectResponse.json()) as { project: { id: string } }).project;
     const organizationId = globalThis.__testApiAuthContext!.organization.localOrganizationId;
@@ -3101,5 +3174,96 @@ describe("project file CAT routes", () => {
     expect(translatorBody.contentEditorQueue.contributorTeams).toEqual([
       expect.objectContaining({ id: alphaTeam.id, name: "CAT Alpha" }),
     ]);
+  });
+
+  it("wires attached team glossaries onto the native CAT queue", async () => {
+    const admin = projectFixture.createWorkosIdentityWithRole("admin");
+    const organizationSlug = admin.organization.slug ?? "missing-slug";
+    const adminHeaders = await projectFixture.authHeadersFor(admin);
+
+    const teamResponse = await teamFixture.createTeamViaApi(admin, { name: "Glossary Team" });
+    expect(teamResponse.status).toBe(201);
+    const team = ((await teamResponse.json()) as TeamResponse).team;
+
+    const projectResponse = await projectFixture.createProjectViaApi(admin, {
+      name: "CAT Glossary Project",
+      teamId: team.id,
+      sourceLocale: "en-US",
+      targetLocales: ["fr-FR"],
+    });
+    expect(projectResponse.status).toBe(201);
+    const project = ((await projectResponse.json()) as { project: { id: string } }).project;
+    const organizationId = globalThis.__testApiAuthContext!.organization.localOrganizationId;
+    const userId = globalThis.__testApiAuthContext!.user.localUserId;
+
+    const [glossary] = await db
+      .insert(schema.glossaries)
+      .values({
+        organizationId,
+        createdByUserId: userId,
+        name: "Product team terms",
+        description: "",
+        sourceLocale: "en-US",
+        targetLocale: null,
+        controlLevel: "team",
+        teamId: team.id,
+      })
+      .returning();
+    await db.insert(schema.projectGlossaries).values({
+      organizationId,
+      projectId: project.id,
+      glossaryId: glossary.id,
+      priority: 0,
+    });
+
+    // Org-controlled glossary must not appear in teamGlossaries.
+    const [orgGlossary] = await db
+      .insert(schema.glossaries)
+      .values({
+        organizationId,
+        createdByUserId: userId,
+        name: "Org terms",
+        description: "",
+        sourceLocale: "en-US",
+        targetLocale: null,
+        controlLevel: "org",
+      })
+      .returning();
+    await db.insert(schema.projectGlossaries).values({
+      organizationId,
+      projectId: project.id,
+      glossaryId: orgGlossary.id,
+      priority: 0,
+    });
+
+    const sourcePath = "locales/en.json";
+    const sourceFile = await ensureRepositorySourceFile({
+      organizationId,
+      projectId: project.id,
+      sourcePath,
+    });
+    await upsertProjectTranslationKeysFromEntries({
+      organizationId,
+      projectId: project.id,
+      repositorySourceFileId: sourceFile.id,
+      entries: [{ key: "greeting", text: "Hello", context: null }],
+    });
+
+    const queueResponse = await client.api.orgs[":organizationSlug"].projects[
+      ":projectId"
+    ].files.detail.cat.queue.$get(
+      {
+        param: { organizationSlug, projectId: project.id },
+        query: { sourcePath, targetLocale: "fr-FR" },
+      },
+      { headers: adminHeaders },
+    );
+    expect(queueResponse.status).toBe(200);
+    const body = (await queueResponse.json()) as ProjectFileContentEditorQueueResponse;
+    expect(body.contentEditorQueue.teamGlossaries).toEqual([
+      { id: glossary.id, name: "Product team terms", teamId: team.id },
+    ]);
+    expect(body.contentEditorQueue.projectTeamId).toBe(team.id);
+    expect(body.contentEditorQueue.canContributeTeamGlossary).toBe(true);
   });
 });

@@ -13,7 +13,11 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import type { WorkspaceOrchestratorSession } from "./context";
-import { buildOrchestratorRunSummaryMessage, resolveNotificationOutcome } from "./summary-message";
+import {
+  buildOrchestratorRunSummaryMessage,
+  describeRunError,
+  resolveNotificationOutcome,
+} from "./summary-message";
 
 function createSession(
   overrides: Partial<WorkspaceOrchestratorSession> = {},
@@ -31,7 +35,7 @@ function createSession(
       triggerConfig: { mode: "source_upload" },
       repositoryTarget: { kind: "none" },
       toolConfig: {},
-      model: "openai/gpt-5.6-luna",
+      model: "openai/gpt-6-luna",
       configVersion: 1,
       nextRunAt: null,
       createdAt: "2026-01-01T00:00:00.000Z",
@@ -91,44 +95,59 @@ describe("resolveNotificationOutcome", () => {
   });
 });
 
+describe("describeRunError", () => {
+  it.each([
+    ["customer_io_import_failed", "Couldn't import the content from Customer.io."],
+    ["google_drive_push_failed", "Couldn't send the translations to Google Drive."],
+    ["some_new_code", "Some new code."],
+    ["Slack said no.", "Slack said no."],
+  ])("puts %s in words", (error, words) => {
+    expect(describeRunError(error)).toBe(words);
+  });
+});
+
 describe("buildOrchestratorRunSummaryMessage", () => {
-  it("formats native TMS runs as scannable markdown while the run is still running", () => {
+  const job = {
+    jobId: "job_a8e92d25",
+    sourceFileId: "file_3b017712",
+    targetLocales: ["de-DE", "vi-VN"],
+  };
+  const context = {
+    workspaceName: "Acme",
+    automationUrl: "https://app.example.com/org/acme/automations/auto-1",
+    projectName: "Online shop",
+    sourceFilename: "notes.md",
+  };
+
+  it("says what happened, what is next and the facts, without ids", () => {
     const message = buildOrchestratorRunSummaryMessage(
       createSession({
         terminalStatus: null,
-        run: {
-          ...createSession().run,
-          status: "running",
-        },
+        run: { ...createSession().run, status: "running" },
         stepResults: {
-          create_native_tms_job: {
-            jobId: "job_a8e92d25-932f-49f8-b9e3-7143822fcc6e",
-            sourceFileId: "file_3b017712-ec57-448f-8015-ca282a5a103a",
-            sourceFileVersionId: "c349d33c-1605-4d2c-8498-c0468da388ce",
-            targetLocales: ["de-DE", "fr-FR", "vi-VN", "zh-CN"],
-          },
-          assign_translate_with_agent: {
-            jobId: "job_a8e92d25-932f-49f8-b9e3-7143822fcc6e",
-            enqueued: true,
-          },
+          create_native_tms_job: job,
+          assign_translate_with_agent: { jobId: job.jobId, enqueued: true },
         },
       }),
+      context,
     );
 
     expect(message).toBe(
       [
-        "**Translate on source upload** completed",
-        "",
-        "- **Job:** `job_a8e92d25-932f-49f8-b9e3-7143822fcc6e`",
-        "- **Source file:** `file_3b017712-ec57-448f-8015-ca282a5a103a`",
-        "- **Version:** `c349d33c-1605-4d2c-8498-c0468da388ce`",
-        "- **Locales:**",
-        "  - de-DE",
-        "  - fr-FR",
-        "  - vi-VN",
-        "  - zh-CN",
-        "- **Next:** Assigned to Translate with agent; localisation enqueued",
-      ].join("\n"),
+        "🟢 **Automation done:** Translate on source upload",
+        "The agent is translating it now.",
+        "`notes.md` · 🇩🇪 German (Germany) · 🇻🇳 Vietnamese (Vietnam) · Online shop",
+      ].join("\n\n"),
+    );
+  });
+
+  it("says why it failed, also when the names could not be loaded", () => {
+    const message = buildOrchestratorRunSummaryMessage(
+      createSession({ terminalStatus: "failed", terminalError: "native_tms_job_missing" }),
+    );
+
+    expect(message).toBe(
+      "🔴 **Automation failed:** Translate on source upload\n\nThe job it made can't be found any more.",
     );
   });
 
@@ -144,6 +163,37 @@ describe("buildOrchestratorRunSummaryMessage", () => {
     );
 
     expect(message).toBe("Daily digest: 3 PRs merged.");
+  });
+
+  it("prefers gitlab repository digests when GitHub is absent", () => {
+    const message = buildOrchestratorRunSummaryMessage(
+      createSession({
+        stepResults: {
+          use_gitlab_repository: {
+            digest: "GitLab digest: 2 MRs merged.",
+          },
+        },
+      }),
+    );
+
+    expect(message).toBe("GitLab digest: 2 MRs merged.");
+  });
+
+  it("prefers the github digest when both GitHub and GitLab ran", () => {
+    const message = buildOrchestratorRunSummaryMessage(
+      createSession({
+        stepResults: {
+          use_github_repository: {
+            digest: "GitHub digest wins.",
+          },
+          use_gitlab_repository: {
+            digest: "GitLab digest should lose.",
+          },
+        },
+      }),
+    );
+
+    expect(message).toBe("GitHub digest wins.");
   });
 
   it("prefers the github digest alone when Crowdin also ran", () => {

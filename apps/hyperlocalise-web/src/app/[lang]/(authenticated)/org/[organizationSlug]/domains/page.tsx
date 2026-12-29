@@ -10,24 +10,42 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { FeatureTeaserPage } from "@/components/feature-teaser/feature-teaser-page";
-import { getWorkspaceFeatureFlagEnabled, workspaceDomainsFlag } from "@/lib/flags/workspace-flags";
+import { hasCapability } from "@/api/auth/policy";
 import { requireAppCapability } from "@/lib/workos/app-auth";
+import { generateAuthenticatedPageMetadata } from "@/lib/seo/authenticated-page-metadata";
 
 import { DomainsPageContent } from "./_components/domains-page-content";
 
-export default async function DomainsPage({
+export async function generateMetadata({ params }: { params: Promise<{ lang: string }> }) {
+  return generateAuthenticatedPageMetadata(params, "domains");
+}
+
+export default function DomainsPage({
   params,
+  searchParams,
 }: {
   params: Promise<{ organizationSlug: string }>;
+  searchParams: Promise<{ claimDomainSlug?: string }>;
+}) {
+  return <DomainsPageLoader params={params} searchParams={searchParams} />;
+}
+
+async function DomainsPageLoader({
+  params,
+  searchParams,
+}: {
+  params: Promise<{ organizationSlug: string }>;
+  searchParams: Promise<{ claimDomainSlug?: string }>;
 }) {
   const { organizationSlug } = await params;
+  const { claimDomainSlug } = await searchParams;
   const auth = await requireAppCapability("projects:read", { organizationSlug });
-  const domainsEnabled = await getWorkspaceFeatureFlagEnabled(workspaceDomainsFlag, auth);
 
-  if (!domainsEnabled) {
-    return <FeatureTeaserPage feature="domains" scope="workspace" />;
-  }
-
-  return <DomainsPageContent organizationSlug={organizationSlug} />;
+  return (
+    <DomainsPageContent
+      organizationSlug={organizationSlug}
+      allowLinkDomains={hasCapability(auth.membership.role, "projects:create")}
+      initialDomainSlug={claimDomainSlug}
+    />
+  );
 }

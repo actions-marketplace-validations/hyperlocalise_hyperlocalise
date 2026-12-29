@@ -40,6 +40,13 @@ export function mergeContentEditorQueuePages(
   }
 
   const lastPagination = lastPage.pagination;
+  // A page read by its place does not count the list, so the size is the last one counted. At the
+  // end of the list, the rows shown are the count.
+  const counted = pages.findLast((page) => page.pagination && !page.pagination.isTotalPartial);
+  const totalCount =
+    lastPagination?.isTotalPartial && !lastPagination.hasMore
+      ? 0
+      : (counted?.pagination?.totalCount ?? 0);
 
   return {
     ...firstPage,
@@ -47,11 +54,15 @@ export function mergeContentEditorQueuePages(
     truncated: lastPagination?.hasMore ?? false,
     pagination: lastPagination
       ? {
-          offset: 0,
+          offset: firstPage.pagination?.offset ?? 0,
           limit: lastPagination.limit,
           returnedCount: segments.length,
-          totalCount: lastPagination.hasMore ? segments.length + 1 : segments.length,
+          totalCount: Math.max(
+            totalCount,
+            (firstPage.pagination?.offset ?? 0) + segments.length + Number(lastPagination.hasMore),
+          ),
           hasMore: lastPagination.hasMore,
+          wordCount: counted?.pagination?.wordCount,
         }
       : undefined,
   };

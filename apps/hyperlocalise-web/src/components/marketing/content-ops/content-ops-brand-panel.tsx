@@ -12,22 +12,27 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   BookOpenTextIcon,
-  Cancel01Icon,
-  Chat01Icon,
-  File01Icon,
-  RefreshIcon,
-  SentIcon,
-} from "@hugeicons/core-free-icons";
-import { HugeiconsIcon } from "@hugeicons/react";
+  XIcon,
+  ChatCircleIcon,
+  FileIcon,
+  FileMagnifyingGlassIcon,
+  ArrowClockwiseIcon,
+  PaperPlaneTiltIcon,
+} from "@phosphor-icons/react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { FormattedMessage, useIntl } from "react-intl";
 
-import { Tool, ToolHeader } from "@/components/ai-elements/tool";
+import { Tool, ToolHeader } from "@/packages/ai/chatting-with-ai/tool";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/primitives/cn";
+import { Rows } from "@/components/ui/layout/rows";
+import { Box } from "@/components/ui/layout/box";
+import { Column } from "@/components/ui/layout/column";
+import { Row } from "@/components/ui/layout/row";
+import { Text, Title } from "@/components/ui/typography";
 
 import { CONTENT_OPS_MOCK_INNER_CLASSNAME } from "./content-ops-mock-stage.constants";
 import { contentOpsMockStageMessages } from "./content-ops-mock-stage.messages";
@@ -41,13 +46,16 @@ const MENTION_GLYPH = "@";
 export type BrandPlaybackPhase = "idle" | "playing" | "done";
 
 export function ContentOpsBrandPanel({
+  autoStart = true,
   onPhaseChange,
 }: {
+  autoStart?: boolean;
   onPhaseChange?: (phase: BrandPlaybackPhase) => void;
 }) {
   const intl = useIntl();
   const shouldReduceMotion = useReducedMotion() ?? false;
   const hasAutoStartedRef = useRef(false);
+  const playingRef = useRef(false);
   const [phase, setPhase] = useState<BrandPlaybackPhase>("idle");
   const [showTool, setShowTool] = useState(false);
   const [toolResolved, setToolResolved] = useState(false);
@@ -78,17 +86,14 @@ export function ContentOpsBrandPanel({
     timersRef.current = [];
   };
 
-  const notifyPhaseChange = useEffectEvent((nextPhase: BrandPlaybackPhase) => {
-    onPhaseChange?.(nextPhase);
-  });
-
   const resetPlayback = () => {
     clearTimers();
+    playingRef.current = false;
     setPhase("idle");
     setShowTool(false);
     setToolResolved(false);
     setShowAnswer(false);
-    notifyPhaseChange("idle");
+    onPhaseChange?.("idle");
   };
 
   const schedule = (fn: () => void, delay: number) => {
@@ -97,12 +102,17 @@ export function ContentOpsBrandPanel({
   };
 
   const startPlayback = useCallback(() => {
+    if (playingRef.current) {
+      return;
+    }
+
+    playingRef.current = true;
     clearTimers();
     setPhase("playing");
     setShowTool(false);
     setToolResolved(false);
     setShowAnswer(false);
-    notifyPhaseChange("playing");
+    onPhaseChange?.("playing");
 
     let elapsed = shouldReduceMotion ? 0 : 180;
 
@@ -113,19 +123,30 @@ export function ContentOpsBrandPanel({
     schedule(() => {
       setShowAnswer(true);
       setPhase("done");
-      notifyPhaseChange("done");
+      playingRef.current = false;
+      onPhaseChange?.("done");
     }, elapsed);
-  }, [shouldReduceMotion]);
+  }, [onPhaseChange, shouldReduceMotion]);
 
   useEffect(() => {
-    if (shouldReduceMotion || hasAutoStartedRef.current) {
+    if (!autoStart) {
       return;
     }
 
-    hasAutoStartedRef.current = true;
-    const timer = setTimeout(() => startPlayback(), 400);
+    const timer = setTimeout(
+      () => {
+        if (hasAutoStartedRef.current) {
+          return;
+        }
+
+        hasAutoStartedRef.current = true;
+        startPlayback();
+      },
+      shouldReduceMotion ? 0 : 400,
+    );
+
     return () => clearTimeout(timer);
-  }, [shouldReduceMotion, startPlayback]);
+  }, [autoStart, shouldReduceMotion, startPlayback]);
 
   useEffect(() => () => clearTimers(), []);
 
@@ -136,94 +157,121 @@ export function ContentOpsBrandPanel({
     transcriptRef.current.scrollTop = transcriptRef.current.scrollHeight;
   }, [showTool, toolResolved, showAnswer]);
 
-  const showChatAnswer = showAnswer;
+  const isBusy = phase === "playing";
 
   return (
-    <div className={cn(CONTENT_OPS_MOCK_INNER_CLASSNAME, "grid lg:grid-cols-2")}>
-      <div className="flex flex-col border-b border-border/50 lg:border-b-0 lg:border-r">
-        <div className="border-b border-border/50 px-5 py-4">
+    <div className={cn(CONTENT_OPS_MOCK_INNER_CLASSNAME, "lg:grid lg:grid-cols-2")}>
+      <div className="flex min-h-0 max-h-56 flex-col overflow-y-auto border-b border-border-faint lg:max-h-none lg:border-b-0 lg:border-e">
+        <Box
+          display="flex"
+          flexDirection="column"
+          spacing="0.5u"
+          border="bottom"
+          borderTone="faint"
+          paddingX="2.5u"
+          paddingY="2u"
+        >
           <div className="text-base font-semibold text-foreground">
             <FormattedMessage {...contentOpsMockStageMessages.brandStyleTitle} />
           </div>
-          <p className="mt-1 text-xs text-muted-foreground">
+          <Text wrapStyle="pretty" size="xsmall" tone="subtle">
             <FormattedMessage {...contentOpsMockStageMessages.brandStyleSubtitle} />
-          </p>
-        </div>
+          </Text>
+        </Box>
 
-        <div className="space-y-4 overflow-y-auto p-4">
-          <div className="flex flex-wrap gap-2">
+        <div className="space-y-4 p-4">
+          <Row spacing="1u" wrap="wrap" constrainChildren={false}>
             {[
               contentOpsMockStageMessages.brandRuleTone,
               contentOpsMockStageMessages.brandRuleCta,
             ].map((rule) => (
               <span
                 key={rule.id}
-                className="rounded-full border border-primary/40 bg-primary/10 px-3 py-1 text-[11px] font-medium text-foreground"
+                className="rounded-full border border-primary-border bg-primary-muted px-3 py-1 text-[11px] font-medium text-foreground"
               >
                 <FormattedMessage {...rule} />
               </span>
             ))}
-          </div>
+          </Row>
 
-          <div className="space-y-4 rounded-xl border border-border/60 bg-muted/20 p-4">
+          <div className="space-y-4 rounded-xl border border-border-faint bg-muted-faint p-4">
             {guidelineSections.map((section) => (
-              <div key={section.title} className="space-y-1">
+              <Rows key={section.title} spacing="0.5u">
                 <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
                   {section.title}
                 </h4>
-                <p className="text-sm leading-relaxed text-foreground">{section.body}</p>
-              </div>
+                <Text wrapStyle="pretty" size="small" lineHeight="relaxed" tone="content">
+                  {section.body}
+                </Text>
+              </Rows>
             ))}
           </div>
 
-          <div className="overflow-hidden rounded-xl border border-border/60 bg-background">
-            <div className="flex items-center gap-2 border-b border-border/50 px-3 py-2.5">
-              <HugeiconsIcon
-                icon={File01Icon}
-                strokeWidth={1.8}
-                className="size-4 shrink-0 text-primary"
-              />
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-xs font-medium text-foreground">
+          <Box
+            overflow="hidden"
+            borderRadius="panel"
+            border="standard"
+            borderTone="faint"
+            background="canvas"
+          >
+            <Box
+              display="flex"
+              alignY="center"
+              spacing="1u"
+              border="bottom"
+              borderTone="faint"
+              paddingX="1.5u"
+              paddingY="1.25u"
+            >
+              <FileIcon className="size-4 shrink-0 text-primary" />
+              <Column alignY="center">
+                <Text lineClamp={1} size="xsmall" weight="medium" tone="content">
                   <FormattedMessage {...contentOpsMockStageMessages.brandUploadedGuideFilename} />
-                </p>
+                </Text>
                 <p className="text-[10px] text-muted-foreground">
                   <FormattedMessage {...contentOpsMockStageMessages.brandUploadedGuideSize} />
                 </p>
-              </div>
+              </Column>
               <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
                 PDF
               </span>
-            </div>
+            </Box>
 
-            <div className="space-y-2 bg-muted/25 p-4">
+            <div className="space-y-2 bg-muted-faint p-4">
               <p className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
                 <FormattedMessage {...contentOpsMockStageMessages.brandUploadedGuideLabel} />
               </p>
-              <div className="space-y-2 rounded-lg border border-border/50 bg-background p-3 shadow-sm">
+              <div className="space-y-2 rounded-lg border border-border-faint bg-background p-3 shadow-resting">
                 <div className="h-2 w-2/3 rounded bg-muted" />
                 <div className="h-2 w-full rounded bg-muted" />
                 <div className="h-2 w-5/6 rounded bg-muted" />
-                <p className="pt-1 text-xs leading-relaxed text-muted-foreground">
+                <p className="pt-1 text-pretty text-xs leading-relaxed text-muted-foreground">
                   <FormattedMessage {...contentOpsMockStageMessages.brandUploadedGuideExcerpt} />
                 </p>
                 <div className="h-2 w-4/5 rounded bg-muted" />
               </div>
             </div>
-          </div>
+          </Box>
         </div>
       </div>
 
-      <div className="flex min-h-[24rem] flex-col p-3 lg:min-h-0 lg:p-4">
+      <div className="flex min-h-96 min-w-0 flex-1 flex-col overflow-hidden p-3 lg:min-h-0 lg:p-4">
         <div
-          className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-border bg-background shadow-2xl shadow-black/15"
+          className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-border bg-background shadow-floating"
           role="region"
           aria-label={intl.formatMessage(contentOpsMockStageMessages.brandChatTitle)}
         >
           <header className="flex h-12 shrink-0 items-center gap-2 border-b border-border px-3">
-            <p className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">
+            <Text
+              minWidth="0"
+              flexSize="grow"
+              lineClamp={1}
+              size="small"
+              weight="medium"
+              tone="content"
+            >
               <FormattedMessage {...contentOpsMockStageMessages.brandChatTitle} />
-            </p>
+            </Text>
             <Button
               type="button"
               variant="ghost"
@@ -242,29 +290,57 @@ export function ContentOpsBrandPanel({
               tabIndex={-1}
               aria-label={intl.formatMessage(contentOpsMockStageMessages.brandCloseLabel)}
             >
-              <HugeiconsIcon icon={Cancel01Icon} strokeWidth={2} className="size-3.5" />
+              <XIcon className="size-3.5" />
             </Button>
           </header>
 
-          <div ref={transcriptRef} className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+          <Box
+            ref={transcriptRef}
+            display="flex"
+            minHeight="0"
+            flexSize="grow"
+            flexDirection="column"
+            overflow="scrollY"
+          >
             {phase === "idle" ? (
-              <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-5 px-5 py-8 text-center">
+              <Box
+                display="flex"
+                minHeight="0"
+                flexSize="grow"
+                flexDirection="column"
+                alignY="center"
+                alignX="center"
+                spacing="2.5u"
+                paddingX="2.5u"
+                paddingY="4u"
+                textAlign="center"
+              >
                 <div className="flex size-10 items-center justify-center rounded-lg bg-muted text-muted-foreground">
-                  <HugeiconsIcon icon={Chat01Icon} strokeWidth={1.8} className="size-5" />
+                  <ChatCircleIcon className="size-5" />
                 </div>
                 <div className="max-w-sm space-y-1">
-                  <h3 className="text-balance text-sm font-semibold text-foreground">
+                  <Title tagName="h3" wrapStyle="balance" size="xxsmall" tone="content">
                     <FormattedMessage {...contentOpsMockStageMessages.brandChatEmptyTitle} />
-                  </h3>
-                  <p className="text-pretty text-sm text-muted-foreground">{prompt}</p>
-                  <p className="text-pretty text-xs text-muted-foreground">
+                  </Title>
+                  <Text wrapStyle="pretty" size="small" tone="subtle">
                     <FormattedMessage {...contentOpsMockStageMessages.brandChatEmptySubtitle} />
-                  </p>
+                  </Text>
                 </div>
-              </div>
+                <Button
+                  type="button"
+                  variant="floating"
+                  size="compact"
+                  shape="pill"
+
+                  onClick={startPlayback}
+                >
+                  <FileMagnifyingGlassIcon className="size-3.5" />
+                  <FormattedMessage {...contentOpsMockStageMessages.brandSuggestionCta} />
+                </Button>
+              </Box>
             ) : (
-              <div className="flex flex-col gap-4 px-4 py-5">
-                <div className="ms-auto max-w-[90%] rounded-2xl bg-muted px-3.5 py-2.5 text-sm leading-6 text-foreground">
+              <Box display="flex" flexDirection="column" spacing="2u" paddingX="2u" paddingY="2.5u">
+                <div className="ms-auto max-w-[90%] rounded-2xl bg-muted px-3.5 py-2.5 text-pretty text-sm leading-6 text-foreground">
                   {prompt}
                 </div>
 
@@ -279,7 +355,7 @@ export function ContentOpsBrandPanel({
                           duration: shouldReduceMotion ? 0 : 0.28,
                           ease: EASE_OUT,
                         }}
-                        className="rounded-lg border border-border/70 bg-muted/20 px-3 py-2"
+                        className="rounded-lg border border-border-faint bg-muted-faint px-3 py-2"
                       >
                         <Tool defaultOpen={toolResolved}>
                           <ToolHeader
@@ -296,102 +372,101 @@ export function ContentOpsBrandPanel({
                     ) : null}
                   </AnimatePresence>
 
-                  {showChatAnswer ? (
+                  {showAnswer ? (
                     <motion.div
                       initial={shouldReduceMotion ? false : { opacity: 0, y: 12 }}
                       animate={{ opacity: 1, y: 0 }}
                       transition={{ duration: shouldReduceMotion ? 0 : 0.35, ease: EASE_OUT }}
                       className="space-y-4 text-sm leading-6 text-foreground"
                     >
-                      <div className="space-y-1">
-                        <p className="font-medium text-foreground">
+                      <Rows spacing="0.5u">
+                        <Text weight="medium" tone="content" size="inherit">
                           <FormattedMessage {...contentOpsMockStageMessages.brandVerdictLabel} />
-                        </p>
-                        <p className="text-muted-foreground">
+                        </Text>
+                        <Text wrapStyle="pretty" tone="subtle" size="inherit">
                           <FormattedMessage {...contentOpsMockStageMessages.brandVerdictBody} />
-                        </p>
-                      </div>
-                      <div className="space-y-1">
-                        <p className="font-medium text-foreground">
+                        </Text>
+                      </Rows>
+                      <Rows spacing="0.5u">
+                        <Text weight="medium" tone="content" size="inherit">
                           <FormattedMessage {...contentOpsMockStageMessages.brandGuidelineLabel} />
-                        </p>
-                        <p className="text-muted-foreground">
+                        </Text>
+                        <Text wrapStyle="pretty" tone="subtle" size="inherit">
                           <FormattedMessage {...contentOpsMockStageMessages.brandGuidelineBody} />
-                        </p>
-                      </div>
-                      <div className="space-y-1">
-                        <p className="font-medium text-foreground">
+                        </Text>
+                      </Rows>
+                      <Rows spacing="0.5u">
+                        <Text weight="medium" tone="content" size="inherit">
                           <FormattedMessage {...contentOpsMockStageMessages.brandSuggestLabel} />
-                        </p>
-                        <p className="text-muted-foreground">
+                        </Text>
+                        <Text wrapStyle="pretty" tone="subtle" size="inherit">
                           <FormattedMessage {...contentOpsMockStageMessages.brandSuggestBody} />
-                        </p>
-                      </div>
+                        </Text>
+                      </Rows>
                     </motion.div>
                   ) : null}
                 </div>
-              </div>
+              </Box>
             )}
-          </div>
+          </Box>
 
-          <div className="shrink-0 border-t border-border bg-background p-3">
-            <div className="overflow-hidden rounded-xl border border-border bg-muted/30 shadow-sm">
-              <div className="flex flex-wrap gap-1.5 px-3 pt-3">
+          <form
+            className="shrink-0 border-t border-border bg-background p-3"
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (phase === "done") {
+                resetPlayback();
+              }
+
+              startPlayback();
+            }}
+          >
+            <Box
+              overflow="hidden"
+              borderRadius="panel"
+              border="standard"
+              background="faint"
+              shadow="resting"
+            >
+              <Box display="flex" flexWrap="wrap" spacing="0.75u" paddingX="1.5u" paddingTop="1.5u">
                 <span className="inline-flex items-center gap-1 rounded-full border border-border bg-background px-2 py-0.5 text-[0.7rem] text-muted-foreground">
                   {MENTION_GLYPH}
                 </span>
                 <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-background px-2 py-0.5 text-[0.7rem] text-foreground">
-                  <HugeiconsIcon icon={BookOpenTextIcon} strokeWidth={1.8} className="size-3" />
+                  <BookOpenTextIcon className="size-3" />
                   <FormattedMessage {...contentOpsMockStageMessages.brandContextPill} />
                 </span>
-              </div>
-              <div className="flex items-end gap-2 px-3 py-3">
-                <p className="min-w-0 flex-1 text-sm leading-5 text-foreground">
+              </Box>
+              <Box display="flex" alignY="end" spacing="1u" paddingX="1.5u" paddingY="1.5u">
+                <Text minWidth="0" flexSize="grow" wrapStyle="pretty" size="small" tone="content">
                   {phase === "idle" ? (
                     prompt
                   ) : (
-                    <span className="text-muted-foreground">
+                    <Text tagName="span" tone="subtle" size="inherit">
                       <FormattedMessage {...contentOpsMockStageMessages.brandComposerPlaceholder} />
-                    </span>
+                    </Text>
                   )}
-                </p>
+                </Text>
                 {phase === "done" ? (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="secondary"
-                    className="h-8 rounded-full px-3"
-                    onClick={resetPlayback}
-                  >
-                    <HugeiconsIcon
-                      data-icon="inline-start"
-                      icon={RefreshIcon}
-                      strokeWidth={2}
-                      className="size-3.5"
-                    />
+                  <Button type="submit" size="sm" variant="secondary" shape="pill">
+                    <ArrowClockwiseIcon data-icon="inline-start" className="size-3.5" />
                     <FormattedMessage {...contentOpsMockStageMessages.brandReplay} />
                   </Button>
                 ) : (
                   <Button
-                    type="button"
+                    type="submit"
                     size="sm"
-                    className="h-8 rounded-full px-3"
-                    disabled={phase === "playing"}
+                    shape="pill"
+                    disabled={isBusy}
                     aria-label={intl.formatMessage(contentOpsMockStageMessages.brandSend)}
-                    onClick={startPlayback}
                   >
-                    <HugeiconsIcon
-                      data-icon="inline-start"
-                      icon={SentIcon}
-                      strokeWidth={2}
-                      className="size-3.5"
-                    />
+                    <PaperPlaneTiltIcon data-icon="inline-start" className="size-3.5" />
                     <FormattedMessage {...contentOpsMockStageMessages.brandSend} />
                   </Button>
                 )}
-              </div>
-            </div>
-          </div>
+              </Box>
+            </Box>
+          </form>
         </div>
       </div>
     </div>

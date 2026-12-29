@@ -1,6 +1,7 @@
 package segmentvalidate
 
 import (
+	"slices"
 	"testing"
 )
 
@@ -39,9 +40,7 @@ func TestQAModesEdgeCases(t *testing.T) {
 				SourcePath: "en.json",
 				Modes:      []string{QAModeWhitespaceOnly},
 			},
-			// Source "Hello" has no leading whitespace, but target " \u00a0\t" has.
-			// This causes a format-whitespace-profile mismatch FAIL check.
-			wantIDs: []string{"format-whitespace-profile", "qa-whitespace-only"},
+			wantIDs: []string{"qa-whitespace-only"},
 		},
 		{
 			name: "not_localized with both strictly empty",
@@ -51,7 +50,7 @@ func TestQAModesEdgeCases(t *testing.T) {
 				SourcePath: "en.json",
 				Modes:      []string{QAModeNotLocalized},
 			},
-			wantIDs: []string{"format-parity", "qa-not-localized"},
+			wantIDs: []string{"qa-not-localized"},
 			wantMsg: "Target value is empty while source is also empty.",
 		},
 		{
@@ -62,8 +61,41 @@ func TestQAModesEdgeCases(t *testing.T) {
 				SourcePath: "en.json",
 				Modes:      []string{QAModeNotLocalized},
 			},
-			wantIDs: []string{"format-parity", "qa-not-localized"},
+			wantIDs: []string{"qa-not-localized"},
 			wantMsg: "Target value is empty.",
+		},
+		{
+			name: "escaped_char_mismatch with leftover english after tab",
+			req: Request{
+				SourceText: "Included",
+				TargetText: "Inclus\\tgranted",
+				SourcePath: "en.json",
+				Modes:      []string{QAModeEscapedChar},
+			},
+			wantIDs: []string{"format-special-char-mismatch", "qa-escaped-char-mismatch"},
+			wantMsg: "Target introduces escaped characters (\\t) that are not in the source.",
+		},
+		{
+			name: "escaped_char_mismatch with decoded tab",
+			req: Request{
+				SourceText: "Created job",
+				TargetText: "已创建工作\tjob",
+				SourcePath: "en.json",
+				Modes:      []string{QAModeEscapedChar},
+			},
+			wantIDs: []string{"format-parity", "qa-escaped-char-mismatch"},
+			wantMsg: "Target introduces escaped characters (\\t) that are not in the source.",
+		},
+		{
+			name: "escaped_char_mismatch with decoded NUL",
+			req: Request{
+				SourceText: "Included",
+				TargetText: "Inclus\u0000granted",
+				SourcePath: "en.json",
+				Modes:      []string{QAModeEscapedChar},
+			},
+			wantIDs: []string{"format-parity", "qa-escaped-char-mismatch"},
+			wantMsg: "Target introduces escaped characters (\\u0000) that are not in the source.",
 		},
 		{
 			name: "modes trimming and deduplication",
@@ -84,22 +116,16 @@ func TestQAModesEdgeCases(t *testing.T) {
 			gotIDs := make([]string, 0, len(checks))
 			for _, c := range checks {
 				gotIDs = append(gotIDs, c.ID)
-				if tt.wantMsg != "" && c.ID == "qa-not-localized" {
+				if tt.wantMsg != "" && (c.ID == "qa-not-localized" || c.ID == "qa-escaped-char-mismatch") {
 					if c.Message != tt.wantMsg {
-						t.Errorf("qa-not-localized message = %q, want %q", c.Message, tt.wantMsg)
+						t.Errorf("%s message = %q, want %q", c.ID, c.Message, tt.wantMsg)
 					}
 				}
 			}
 
 			// Check if all expected IDs are present
 			for _, wantID := range tt.wantIDs {
-				found := false
-				for _, gotID := range gotIDs {
-					if gotID == wantID {
-						found = true
-						break
-					}
-				}
+				found := slices.Contains(gotIDs, wantID)
 				if !found {
 					t.Errorf("expected check ID %q, but not found in %v", wantID, gotIDs)
 				}
@@ -107,13 +133,7 @@ func TestQAModesEdgeCases(t *testing.T) {
 
 			// Check for unexpected IDs (excluding pass ID if not in wantIDs)
 			for _, gotID := range gotIDs {
-				expected := false
-				for _, wantID := range tt.wantIDs {
-					if gotID == wantID {
-						expected = true
-						break
-					}
-				}
+				expected := slices.Contains(tt.wantIDs, gotID)
 				if !expected {
 					t.Errorf("unexpected check ID %q in %v", gotID, gotIDs)
 				}
@@ -164,28 +184,20 @@ func TestQAModeSameAsSourceIgnoresPeripheralWhitespace(t *testing.T) {
 
 func TestQAModeInteraction(t *testing.T) {
 	// Verify that multiple modes can be active at once.
-	// Use matching whitespace to ensure format-parity PASSes.
-	req := Request{
-		SourceText: "  ",
-		TargetText: "  ",
-		SourcePath: "en.json",
-		Modes:      []string{QAModeNotLocalized, QAModeWhitespaceOnly},
-	}
+	checks := ValidateSegment(Request{
+		SourceText:   "Hello.",
+		TargetText:   "hello",
+		SourcePath:   "en.json",
+		TargetLocale: "fr-FR",
+		Modes:        []string{QAModePunctuation, QAModeCharacterCase},
+	})
 
-	checks := ValidateSegment(req)
-	// format-parity (pass), qa-not-localized (fail), qa-whitespace-only (warn)
-	if len(checks) != 3 {
-		t.Fatalf("expected 3 checks, got %d: %+v", len(checks), checks)
-	}
-
-	ids := map[string]bool{}
+	ids := make([]string, 0, len(checks))
 	for _, c := range checks {
-		ids[c.ID] = true
+		ids = append(ids, c.ID)
 	}
-
-	for _, id := range []string{"format-parity", "qa-not-localized", "qa-whitespace-only"} {
-		if !ids[id] {
-			t.Errorf("missing check ID %q", id)
-		}
+	want := []string{"format-parity", "qa-punctuation-mismatch", "qa-character-case-mismatch"}
+	if !slices.Equal(ids, want) {
+		t.Fatalf("checks = %v, want %v", ids, want)
 	}
 }

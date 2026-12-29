@@ -13,15 +13,16 @@
 // @vitest-environment happy-dom
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { IntlProvider } from "react-intl";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
-import type { AccessTokenSummary } from "./access-token-lifecycle";
+import type { ApiKey } from "@/packages/workspace/managing-api-keys/api-keys";
 
-const { getMock } = vi.hoisted(() => ({
-  getMock: vi.fn(),
+const { listMock, updateMock } = vi.hoisted(() => ({
+  updateMock: vi.fn(),
+  listMock: vi.fn(),
 }));
 
 vi.mock("sonner", () => ({
@@ -31,27 +32,23 @@ vi.mock("sonner", () => ({
   },
 }));
 
-vi.mock("@/lib/api-client-instance", () => ({
-  apiClient: {
-    api: {
-      orgs: {
-        ":organizationSlug": {
-          "api-keys": {
-            $get: (...args: unknown[]) => getMock(...args),
-            $post: vi.fn(),
-            ":apiKeyId": {
-              $delete: vi.fn(),
-            },
-          },
-        },
+vi.mock("@/lib/go-svc/use-go-svc-client", () => ({
+  useGoSvcClient: () => ({
+    client: {
+      apiKey: {
+        list: (...args: unknown[]) => listMock(...args),
+        create: vi.fn(),
+        update: (...args: unknown[]) => updateMock(...args),
+        revoke: vi.fn(),
       },
     },
-  },
+    loading: false,
+  }),
 }));
 
 import { ApiKeySettingsPageContent } from "./api-keys-page-content";
 
-function createKey(overrides: Partial<AccessTokenSummary> = {}): AccessTokenSummary {
+function createKey(overrides: Partial<ApiKey> = {}): ApiKey {
   return {
     id: "key_1",
     name: "Production CI",
@@ -93,19 +90,53 @@ afterEach(() => {
 });
 
 describe("ApiKeySettingsPageContent", () => {
-  it("shows creation time and a never-used state for organization API keys", async () => {
-    getMock.mockResolvedValue({
-      ok: true,
-      json: async () => ({
-        apiKeys: [
-          createKey(),
-          createKey({
-            id: "key_2",
-            name: "Used key",
-            lastUsedAt: "2026-08-02T09:00:00.000Z",
-          }),
-        ],
+  it("saves changed permissions for an existing key", async () => {
+    listMock.mockResolvedValue({
+      apiKeys: [createKey()],
+      grantablePermissions: ["jobs:read", "jobs:write", "files:read", "files:write"],
+    });
+    updateMock.mockResolvedValue(undefined);
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "files:write" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() =>
+      expect(updateMock).toHaveBeenCalledWith("acme", "key_1", [
+        "jobs:read",
+        "jobs:write",
+        "files:read",
+      ]),
+    );
+  });
+
+  it("opens a new key with every grantable permission, once they have loaded", async () => {
+    let resolveList: (value: unknown) => void = () => {};
+    listMock.mockReturnValue(
+      new Promise((resolve) => {
+        resolveList = resolve;
       }),
+    );
+    renderPage();
+    const createButton = screen.getByRole("button", { name: "Create key" });
+    expect(createButton).toBeDisabled();
+
+    resolveList({ apiKeys: [], grantablePermissions: ["jobs:read", "files:read"] });
+    await waitFor(() => expect(createButton).toBeEnabled());
+    fireEvent.click(createButton);
+    expect(await screen.findByRole("checkbox", { name: "jobs:read" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "files:read" })).toBeChecked();
+  });
+
+  it("shows last-used state for organization API keys", async () => {
+    listMock.mockResolvedValue({
+      apiKeys: [
+        createKey(),
+        createKey({
+          id: "key_2",
+          name: "Used key",
+          lastUsedAt: "2026-08-02T09:00:00.000Z",
+        }),
+      ],
     });
 
     renderPage();
@@ -113,23 +144,20 @@ describe("ApiKeySettingsPageContent", () => {
     await waitFor(() => {
       expect(screen.getByText("Production CI")).toBeInTheDocument();
     });
-    expect(screen.getAllByText(/Created Aug 1, 2026/)).toHaveLength(2);
-    expect(screen.getByText(/Last used Never/)).toBeInTheDocument();
-    expect(screen.getByText(/Last used Aug 2, 2026/)).toBeInTheDocument();
+    expect(screen.queryByText(/Created Aug 1, 2026/)).not.toBeInTheDocument();
+    expect(screen.getByText("Never")).toBeInTheDocument();
+    expect(screen.getByText(/Aug 2, 2026/)).toBeInTheDocument();
   });
 
   it("keeps revoked organization API keys out of the compatibility list", async () => {
-    getMock.mockResolvedValue({
-      ok: true,
-      json: async () => ({
-        apiKeys: [
-          createKey({
-            id: "key_revoked",
-            name: "Retired key",
-            revokedAt: "2026-08-03T12:00:00.000Z",
-          }),
-        ],
-      }),
+    listMock.mockResolvedValue({
+      apiKeys: [
+        createKey({
+          id: "key_revoked",
+          name: "Retired key",
+          revokedAt: "2026-08-03T12:00:00.000Z",
+        }),
+      ],
     });
 
     renderPage();

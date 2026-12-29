@@ -1,0 +1,374 @@
+---
+title: "Smartling CLI workflows with Hyperlocalise"
+sidebarTitle: "Smartling"
+description: "Upload Smartling files, check progress, and download published translations with Hyperlocalise CLI. Compare commands and credentials."
+---
+
+Use `hyperlocalise smartling` to upload source files, inspect translation status,
+and download published translations. Smartling file and resource operations share
+one executable with local AI translation and other TMS commands in the
+[all-in-one localization CLI](/cli).
+
+## Start with a Smartling upload and download
+
+[Install Hyperlocalise](/cli/getting-started/install). Set
+`SMARTLING_USER_IDENTIFIER` and `SMARTLING_USER_SECRET` in your shell or CI secret
+manager for a credential with project access. Prepare `locales/en.json`, then
+replace the project ID and use a target locale enabled in Smartling:
+
+```bash
+hyperlocalise smartling locales list --project-id your-project-id
+hyperlocalise smartling upload sources \
+    --project-id your-project-id --file ./locales/en.json \
+    --file-uri locales/en.json --file-type json --authorize=false
+```
+
+Authorize and complete the translation workflow in Smartling, then download the
+published French translation:
+
+```bash
+hyperlocalise smartling download translations \
+    --project-id your-project-id --file-uri locales/en.json \
+    --target-locale fr-FR --retrieval-type published --output ./locales/fr-FR.json
+```
+
+The explicit `--authorize=false` leaves authorization to your Smartling workflow;
+Hyperlocalise otherwise defaults to authorizing uploaded sources. Review the
+export before committing. See [download published Smartling translations](/cli/guides/smartling-published-translations)
+for status checks and multi-file downloads.
+
+## Hyperlocalise vs the official Smartling CLI
+
+Hyperlocalise is a Smartling CLI alternative for the documented file workflows.
+Command names, credential variables, and upload defaults differ from the
+[official Smartling CLI](https://github.com/Smartling/smartling-cli).
+
+| Task | Official smartling-cli | Hyperlocalise |
+| --- | --- | --- |
+| Upload sources | `files push` | `smartling upload sources` |
+| Download translations | `files pull` | `smartling download translations` |
+| Import existing translations | `files import` | `smartling upload translations` with `--published` or `--post-translation` |
+| Credentials | `SMARTLING_USER_ID` / `SMARTLING_SECRET` | `SMARTLING_USER_IDENTIFIER` / `SMARTLING_USER_SECRET` |
+| Upload authorization | Explicit authorization option | Defaults to true; use `--authorize=false` to defer |
+| Configuration | Vendor CLI configuration | Flags; `smartling.yml` is not read |
+
+Prefix commands in the last column with `hyperlocalise`. Check retrieval type,
+output paths, and authorization explicitly before replacing an existing script.
+
+
+## Command reference
+
+```bash
+hyperlocalise smartling status --project-id <id> [--uri-mask <substring>] [--target-locale <locale>] [--fail-if-incomplete] [--output text|json] [--user-id <id>] [--user-secret <secret>] [--user-secret-env <name>]
+hyperlocalise smartling strings list --project-id <id> --file-uri <uri> [--output text|json] [--user-id <id>] [--user-secret <secret>] [--user-secret-env <name>]
+hyperlocalise smartling locales list --project-id <id> [--output text|json] [--user-id <id>] [--user-secret <secret>] [--user-secret-env <name>]
+hyperlocalise smartling files list --project-id <id> [--uri-mask <substring>] [--output text|json] [--user-id <id>] [--user-secret <secret>] [--user-secret-env <name>]
+hyperlocalise smartling files status --project-id <id> --file-uri <uri> [--output text|json] [--user-id <id>] [--user-secret <secret>] [--user-secret-env <name>]
+hyperlocalise smartling files rename --project-id <id> --file-uri <uri> --new-file-uri <uri> [--dry-run] [--user-id <id>] [--user-secret <secret>] [--user-secret-env <name>]
+hyperlocalise smartling files delete --project-id <id> --file-uri <uri> [--dry-run] [--user-id <id>] [--user-secret <secret>] [--user-secret-env <name>]
+hyperlocalise smartling projects list --account-uid <id> [--output text|json] [--user-id <id>] [--user-secret <secret>] [--user-secret-env <name>]
+hyperlocalise smartling projects info --project-id <id> [--output text|json] [--user-id <id>] [--user-secret <secret>] [--user-secret-env <name>]
+hyperlocalise smartling upload sources --project-id <id> --file <path> [--file-uri <uri>] [--file-type <type>] [--authorize] [--directive key=value] [--user-id <id>] [--user-secret <secret>] [--user-secret-env <name>] [--dry-run]
+hyperlocalise smartling upload translations --project-id <id> --file-uri <uri> --target-locale <locale> --file <path> (--published | --post-translation) [--file-type <type>] [--overwrite] [--user-id <id>] [--user-secret <secret>] [--user-secret-env <name>] [--dry-run]
+hyperlocalise smartling download sources --project-id <id> (--file-uri <uri> | --all) [--uri-mask <substring>] [--output <path>] [--force] [--dry-run] [--user-id <id>] [--user-secret <secret>] [--user-secret-env <name>]
+hyperlocalise smartling download translations --project-id <id> (--file-uri <uri> | --all) [--target-locale <locale>] [--uri-mask <substring>] [--retrieval-type pending|published|pseudo] [--output <path>] [--force] [--dry-run] [--user-id <id>] [--user-secret <secret>] [--user-secret-env <name>]
+hyperlocalise smartling jobs list --project-id <id> [--name <name>] [--status <status>] [--output text|json] [--user-id <id>] [--user-secret <secret>] [--user-secret-env <name>]
+hyperlocalise smartling jobs create --project-id <id> --name <name> [--target-locale <locale>] [--description <text>] [--due-date <time>] [--reference-number <text>] [--user-id <id>] [--user-secret <secret>] [--user-secret-env <name>]
+hyperlocalise smartling jobs add-file --project-id <id> --job-uid <id> --file-uri <uri> [--target-locale <locale>] [--user-id <id>] [--user-secret <secret>] [--user-secret-env <name>]
+hyperlocalise smartling jobs authorize --project-id <id> --job-uid <id> [--user-id <id>] [--user-secret <secret>] [--user-secret-env <name>]
+hyperlocalise smartling jobs cancel --project-id <id> --job-uid <id> [--reason <text>] [--dry-run] [--user-id <id>] [--user-secret <secret>] [--user-secret-env <name>]
+hyperlocalise smartling issues list --project-id <id> [--hashcode <hashcode>] [--state OPENED|RESOLVED] [--output text|json] [--user-id <id>] [--user-secret <secret>] [--user-secret-env <name>]
+hyperlocalise smartling issues create --project-id <id> --hashcode <hashcode> --target-locale <locale> --text <text> [--type SOURCE|TRANSLATION] [--subtype <subtype>] [--severity LOW|MEDIUM|HIGH] [--user-id <id>] [--user-secret <secret>] [--user-secret-env <name>]
+hyperlocalise smartling issues comment --project-id <id> --issue-uid <id> --text <text> [--user-id <id>] [--user-secret <secret>] [--user-secret-env <name>]
+hyperlocalise smartling issues resolve --project-id <id> --issue-uid <id> [--user-id <id>] [--user-secret <secret>] [--user-secret-env <name>]
+hyperlocalise smartling issues reopen --project-id <id> --issue-uid <id> [--user-id <id>] [--user-secret <secret>] [--user-secret-env <name>]
+hyperlocalise smartling screenshots list --project-id <id> [--name <name>] [--output text|json] [--user-id <id>] [--user-secret <secret>] [--user-secret-env <name>]
+hyperlocalise smartling screenshots upload --project-id <id> --file <path> [--name <name>] [--match] [--file-uri <uri>] [--user-id <id>] [--user-secret <secret>] [--user-secret-env <name>]
+hyperlocalise smartling screenshots delete --project-id <id> --context-uid <id> [--dry-run] [--user-id <id>] [--user-secret <secret>] [--user-secret-env <name>]
+hyperlocalise smartling mt translate --account-uid <id> --source-locale <locale> --target-locale <locale> (--text <text> | --input <file.json>) [--output text|json] [--user-id <id>] [--user-secret <secret>] [--user-secret-env <name>]
+hyperlocalise smartling glossary download --account-uid <id> --glossary-uid <id> [--language <locale>] [--format csv|xlsx|tbx] [--official] [--tbx-version v2|v3] [--output <path>] [--user-id <id>] [--user-secret <secret>] [--user-secret-env <name>]
+hyperlocalise smartling glossary list --account-uid <id> [--name <query>] [--output text|json] [--user-id <id>] [--user-secret <secret>] [--user-secret-env <name>]
+hyperlocalise smartling glossary create --account-uid <id> --name <name> --locale <locale> [--description <text>] [--output text|json] [--user-id <id>] [--user-secret <secret>] [--user-secret-env <name>]
+hyperlocalise smartling glossary import --account-uid <id> --glossary-uid <id> --file <path> [--archive-mode] [--user-id <id>] [--user-secret <secret>] [--user-secret-env <name>]
+hyperlocalise smartling tm list --account-uid <id> [--name <query>] [--output text|json] [--user-id <id>] [--user-secret <secret>] [--user-secret-env <name>]
+hyperlocalise smartling tm create --account-uid <id> --name <name> --source-locale <locale> [--description <text>] [--output text|json] [--user-id <id>] [--user-secret <secret>] [--user-secret-env <name>]
+hyperlocalise smartling tm download --account-uid <id> --tm-uid <id> --source-language <code> [--target-language <code>] [--format csv|tmx] [--output <path>] [--user-id <id>] [--user-secret <secret>] [--user-secret-env <name>]
+hyperlocalise smartling tm import --account-uid <id> --tm-uid <id> --file <path.tmx> [--file-uri <uri>] [--timeout-seconds <n>] [--user-id <id>] [--user-secret <secret>] [--user-secret-env <name>]
+```
+
+`tm` also accepts the alias `translation-memory`.
+
+These commands are flag-only. Hyperlocalise does not read `smartling.yml` in this version.
+
+## What this command family does
+
+These commands talk to the Smartling Files, Strings, Projects, Accounts, Jobs, Issues, Context, MT Router, Glossary, and Translation Memory APIs.
+
+They are separate from Hyperlocalise native `i18n.yml` and `sync push` / `sync pull` workflows. Use shared TMS sync when you want Hyperlocalise-managed entry sync through the [Smartling adapter](/cli/storage/smartling). Use this surface when you want flag-driven file upload and download against a Smartling project.
+
+Use them for:
+
+- discovering locale IDs (`locales list`), file URIs (`files list`), and project IDs (`projects list` / `projects info`)
+- checking translation progress for the project, with a CI gate (`status`), or for one file (`files status`)
+- listing the source strings in one file (`strings list`)
+- translation jobs (`jobs`), and issues on strings (`issues`)
+- screenshots as visual context (`screenshots`), and machine translation of short text (`mt translate`)
+- renaming or deleting one exact file URI (`files rename`, `files delete`)
+- source-file upload (`upload sources`)
+- import of a pre-translated locale file (`upload translations`, equivalent to official `smartling-cli files import`)
+- source download (`download sources`)
+- translation download (`download translations`)
+- glossary list, create, official import (CSV/XLSX/TBX), Hyperlocalise CSV download, and official CSV/XLSX/TBX export
+- translation-memory list, create, TMX import, and Hyperlocalise-shaped CSV/TMX download
+
+Official [smartling-cli](https://github.com/Smartling/smartling-cli) uses `files push` / `files pull` (aliases `upload` / `download`) and `files import`. Hyperlocalise keeps the same command family shape as Crowdin and Phrase (`upload sources`, `download translations`) instead of renaming to `files push`.
+
+## Credentials
+
+Hyperlocalise reads:
+
+- `--user-id`, or `SMARTLING_USER_IDENTIFIER`
+- `--user-secret`, or `--user-secret-env` (default `SMARTLING_USER_SECRET`)
+
+Official `smartling-cli` commonly uses `SMARTLING_USER_ID` and `SMARTLING_SECRET`. Those names are **not** read here. Export Hyperlocalise names, or pass `--user-id` and `--user-secret` / `--user-secret-env`.
+
+Do not put the user secret in `i18n.yml`. Do not commit `smartling.yml` that contains a secret.
+
+## File types
+
+When `--file-type` is omitted, Hyperlocalise infers Smartling `fileType` from the path extension:
+
+| Extension | Smartling `fileType` |
+| --- | --- |
+| `.json` | `json` |
+| `.yaml`, `.yml` | `yaml` |
+| `.xml` | `xml` |
+| `.html`, `.htm` | `html` |
+| `.csv` | `csv` |
+| `.strings` | `ios` |
+| `.stringsdict` | `ios_stringsdict` |
+| `.properties` | `javaProperties` |
+| `.xliff`, `.xlf` | `xliff` |
+| `.md`, `.markdown` | `markdown` |
+| `.adoc`, `.asciidoc`, `.asc` | `asciidoc` |
+
+Unknown extensions require `--file-type`. Values such as `android` or `gettext` are valid when you pass them explicitly; they are not inferred from `.xml` or `.po`.
+
+## Command notes
+
+`locales list` prints source and target locales as `locale=... source=true/false` lines (`enabled=true/false` when Smartling sends it). Disabled locales stay in the list so you can see why a download failed.
+
+`files list` prints every file URI in the project. `--uri-mask` is Smartling's substring filter, not a glob: `en.json` matches `locales/en.json`. Do not pass `--file-uri` here; that flag means an exact URI on upload, download, status, rename, and delete. Empty projects print nothing in text mode (no output means no files) and `[]` with `--output json`. Both exit 0. `--output` is `text` or `json`.
+
+`files status` requires `--file-uri` for one file. It does not check whether a matching file exists on disk. `total_strings` and `total_words` are the file total minus excluded content. File-level `totalStringCount` from Smartling is often 0, so the file header omits it, and the locale total is then completed plus authorized content. `percent` is completed strings over `total_strings` (0 when there are none).
+
+`status` adds up `files status` for every file, or for the files that match `--uri-mask`. Smartling has no project-level endpoint for this, so the command sends one request for each file. `--target-locale` limits the output, and fails when no file has that locale. `--fail-if-incomplete` exits non-zero unless every listed locale is complete. When Smartling reports no file total, strings that wait for authorization are not counted.
+
+`strings list` needs an exact `--file-uri`, because Smartling returns no strings without one. Text output quotes the string so that each one stays on one line.
+
+`jobs create` makes an empty job. Add files with `jobs add-file`, then start the work with `jobs authorize`. Smartling adds files in the background, so the command returns when Smartling accepts the request. `jobs cancel --dry-run` checks that the job exists and does not cancel it.
+
+`issues` are how Smartling handles comments on a string. `strings list` prints the hashcodes. `screenshots upload --match` asks Smartling to link the image to the strings it finds; `--file-uri` limits the match to one file.
+
+`mt translate` returns translations and does not save them in a project. `--input` is a JSON file with one object of key and text pairs.
+
+`files rename` and `files delete` take one exact `--file-uri`. There is no mask or glob. `--dry-run` prints the planned request and does not call the network. Delete is asynchronous: success means Smartling accepted the request. Re-uploading the same URI may fail until that delete finishes. Hyperlocalise does not poll.
+
+`projects list` requires `--account-uid`. Use the same account id as `glossary download --account-uid`.
+
+`projects info` requires `--project-id`. Text output is `project_id`, `name`, `account_uid`, `source_locale`, and `archived=true|false`. Target locales stay on `locales list`.
+
+`upload sources` requires `--project-id` and at least one `--file`. `--file-uri` is optional for a single file (defaults to the path with `/` separators) and cannot be used with multiple `--file` values. `--authorize` defaults to **true** (official `files push` leaves jobs unauthorized unless `--authorize` is set, and often wraps uploads in a translation job). Repeat `--directive key=value` to send parser hints; Hyperlocalise prefixes the form field with `smartling.` unless the key already has that prefix. The same directive with and without the prefix is a duplicate and is rejected. `foo` with no `=` is an error before any network call. `--dry-run` prints the planned upload (including directives) and does not call the network.
+
+`upload translations` imports translations for an **existing** source file URI. Pass exactly one of `--published` or `--post-translation`. The source file must already exist in the project. JSON/XML imports may require Smartling `source_key_paths` on the **original source upload** (`upload sources --directive source_key_paths=...`). One `--target-locale` per invocation.
+
+`download sources` writes to stdout when `--output` is omitted or `-`. `--source-locale` is deprecated and ignored. `--force` overwrites an existing output file. `--dry-run` does not download.
+
+Pass exactly one of `--file-uri` or `--all`. `--all` lists files (same paging as `files list`, optional `--uri-mask`) then downloads each URI. `--uri-mask` is only valid with `--all`. `--output` is then a directory (default `.`). Local names match official smartling-cli default pull format: URI `locales/en.json` writes `locales/en.json` for sources and `locales/en_fr-FR.json` for `--target-locale fr-FR`. Do not pass `-` or `%locale%` with `--all`. An empty list is a non-zero error. `--all --dry-run` lists files (credentials required) and prints planned paths without downloading bytes. Downloads run sequentially and stop on the first error.
+
+`download translations` omits `--target-locale` to download every locale listed in file status for each URI. When you pass `--target-locale`, Hyperlocalise intersects your values with file status (case-insensitive) and uses Smartling's locale IDs from status. `--all` resolves locales per file URI, not once for the whole project. `--dry-run` still calls file status (credentials required). Use `%locale%` in `--output` when you download more than one locale for a single `--file-uri`. `--retrieval-type` is `pending`, `published`, or `pseudo`. If you omit it, Hyperlocalise does not send `retrievalType` and Smartling uses its default. Prefer `--retrieval-type published` when you only want published text.
+
+`glossary list` searches glossaries on an account (`--name` is an optional search query). `glossary create` needs `--name` and at least one `--locale`. `glossary import` uploads Smartling's official glossary file (`.csv`, `.xlsx`, or `.tbx`), confirms the import, and polls until Smartling finishes. `--archive-mode` archives entries that are missing from the file.
+
+`glossary download` defaults to Hyperlocalise-shaped CSV. Pass `--official` for Smartling's official CSV, or `--format xlsx` / `--format tbx` for official spreadsheet and TBX exports. Official TBX defaults to v3; use `--tbx-version v2` for TBX-Core v2. When `--language` is omitted on an official export, Hyperlocalise uses the glossary's locale list.
+
+`tm list` lists translation memories on an account (`--name` is an optional name filter). `tm create` needs `--name` and `--source-locale`. `tm import` uploads a `.tmx` file and reports the accepted job UID; Smartling processes the import asynchronously. `--file-uri` defaults to the file name. File uploads use a 30-minute timeout by default so large TMX files can finish; pass `--timeout-seconds` to raise that limit.
+
+`glossary download` and `tm download` have no `--force` or `--dry-run`. They write to stdout unless you pass `--output`.
+
+## smartling-cli gap inventory
+
+| Official smartling-cli | Hyperlocalise today |
+| --- | --- |
+| `smartling-cli init` / `smartling.yml` | Unsupported (flag-only) |
+| `files push` / `files upload` | `upload sources` (no YAML globs; for jobs use `jobs add-file`; no `--branch`; `--authorize` defaults true; `--directive` supported) |
+| `files pull` / `files download` | `download translations` (`--file-uri` or `--all`; optional `--target-locale` from file status; `--retrieval-type pending\|published\|pseudo`; no `--format` templates, zip bulk, `--threads`, or job pull) |
+| `files pull --source` | `download sources` (`--file-uri` or `--all`; official `name_locale.ext` paths for `--all`) |
+| `files import` | `upload translations` (`--published` or `--post-translation`; optional `--overwrite`) |
+| `files list` / `files status` | `files list` (`--uri-mask`) / `files status` (one `--file-uri`; no local-disk column) |
+| Project-wide progress | `status` (adds up all files) |
+| Source strings | `strings list` (one `--file-uri`) |
+| `files delete` / `files rename` | `files delete` / `files rename` (exact `--file-uri`; delete is async) |
+| `projects list` / `info` / `locales` | `projects list` / `projects info` / `locales list` |
+| Jobs | `jobs list` / `create` / `add-file` / `authorize` / `cancel` |
+| `mt translate` | `mt translate` (text or a JSON object, not files) |
+| `mt detect` | Out of scope |
+| `glossaries export` | `glossary download` (Hyperlocalise CSV by default; `--official`, `--format xlsx`, or `--format tbx` for official export) |
+| `glossaries list` / `glossaries create` | `glossary list` / `glossary create` |
+| `glossaries import` | `glossary import` (official CSV/XLSX/TBX; confirm + poll; `--archive-mode`) |
+| TM list / create | `tm list` / `tm create` |
+| TM export | `tm download` (Smartling's own TMX file, or Hyperlocalise CSV made from it) |
+| TM TMX import | `tm import` (official `tm-tmx-api`; async accept) |
+
+## Examples
+
+List locales, then files, then status for one URI:
+
+```bash
+export SMARTLING_USER_IDENTIFIER="your-user-identifier"
+export SMARTLING_USER_SECRET="your-user-secret"
+
+hyperlocalise smartling locales list --project-id your-project-id
+hyperlocalise smartling files list --project-id your-project-id --uri-mask en.json
+hyperlocalise smartling files status --project-id your-project-id --file-uri locales/en.json
+```
+
+Fail a CI job until French is complete in every file under `locales/`:
+
+```bash
+hyperlocalise smartling status \
+  --project-id your-project-id \
+  --uri-mask locales/ \
+  --target-locale fr-FR \
+  --fail-if-incomplete
+```
+
+Upload a source file. JSON/XML import later may need `source_key_paths` on this source upload:
+
+```bash
+hyperlocalise smartling upload sources \
+  --project-id your-project-id \
+  --file ./locales/en.json \
+  --file-uri locales/en.json \
+  --directive source_key_paths=/key \
+  --dry-run
+```
+
+Import a pre-translated locale file (source URI must already exist):
+
+```bash
+hyperlocalise smartling upload translations \
+  --project-id your-project-id \
+  --file-uri locales/en.json \
+  --target-locale fr-FR \
+  --file ./locales/fr.json \
+  --published \
+  --dry-run
+```
+
+Rename or delete one exact URI:
+
+```bash
+hyperlocalise smartling files rename \
+  --project-id your-project-id \
+  --file-uri locales/en.json \
+  --new-file-uri locales/app.json \
+  --dry-run
+
+hyperlocalise smartling files delete \
+  --project-id your-project-id \
+  --file-uri locales/en.json \
+  --dry-run
+```
+
+Inspect one project:
+
+```bash
+hyperlocalise smartling projects info --project-id your-project-id
+```
+
+Download one locale. Use `%locale%` when you pass more than one `--target-locale`:
+
+```bash
+hyperlocalise smartling download translations \
+  --project-id your-project-id \
+  --file-uri locales/en.json \
+  --target-locale fr-FR \
+  --retrieval-type published \
+  --output ./locales/%locale%.json \
+  --force
+```
+
+Download the source file:
+
+```bash
+hyperlocalise smartling download sources \
+  --project-id your-project-id \
+  --file-uri locales/en.json \
+  --output ./locales/en.json \
+  --force
+```
+
+Download every listed file into a directory. Omit `--target-locale` to pull every locale from each file's status:
+
+```bash
+hyperlocalise smartling download translations \
+  --project-id your-project-id \
+  --all \
+  --retrieval-type published \
+  --output ./pulled \
+  --force
+```
+
+List projects when you have an account id from glossary or TM download:
+
+```bash
+hyperlocalise smartling projects list --account-uid your-account-uid
+```
+
+List, create, and import a glossary. Official export uses `--official` or `--format xlsx` / `--format tbx`:
+
+```bash
+hyperlocalise smartling glossary list --account-uid your-account-uid --name brand
+hyperlocalise smartling glossary create \
+  --account-uid your-account-uid \
+  --name "Brand terms" \
+  --locale en-US \
+  --locale fr-FR
+hyperlocalise smartling glossary import \
+  --account-uid your-account-uid \
+  --glossary-uid your-glossary-uid \
+  --file ./brand-terms.tbx
+hyperlocalise smartling glossary download \
+  --account-uid your-account-uid \
+  --glossary-uid your-glossary-uid \
+  --format tbx \
+  --output ./brand-terms.tbx
+```
+
+List, create, and import a translation memory. `tm download` waits until Smartling has built a TMX file, and writes that file or a Hyperlocalise CSV made from it:
+
+```bash
+hyperlocalise smartling tm list --account-uid your-account-uid --name product
+hyperlocalise smartling tm create \
+  --account-uid your-account-uid \
+  --name "Product TM" \
+  --source-locale en-US
+hyperlocalise smartling tm import \
+  --account-uid your-account-uid \
+  --tm-uid your-tm-uid \
+  --file ./product.tmx
+hyperlocalise smartling tm download \
+  --account-uid your-account-uid \
+  --tm-uid your-tm-uid \
+  --source-language en-US \
+  --format tmx \
+  --output ./product.tmx
+```
+
+## Related workflows
+
+- [One CLI for your TMS workflows](/cli/storage/overview)
+- [Local AI translation](/cli/workflows/local-generation)
+- [Localization file formats](/cli/reference/formats/overview)
+- [Hyperlocalise Platform integration with Smartling](https://www.hyperlocalise.com/en/integrations/smartling)

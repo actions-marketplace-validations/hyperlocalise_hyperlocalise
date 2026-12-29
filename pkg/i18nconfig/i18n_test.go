@@ -212,6 +212,32 @@ func TestLoad(t *testing.T) {
 			}`,
 		},
 		{
+			name: "valid locale copies from sibling target",
+			content: `{
+			  "locales": {
+			    "source": "en-US",
+			    "targets": ["en-GB", "en-AU"],
+			    "copies": {"en-AU": "en-GB"}
+			  },
+			  "buckets": {"ui": {"files": [{"from": "a", "to": "b"}]}},
+			  "groups": {"g": {"targets": ["en-GB", "en-AU"], "buckets": ["ui"]}},
+			  "llm": {"profiles": {"default": {"provider": "openai", "model": "x", "prompt": "p"}}}
+			}`,
+		},
+		{
+			name: "valid locale copies from source",
+			content: `{
+			  "locales": {
+			    "source": "en-US",
+			    "targets": ["en-AU"],
+			    "copies": {"en-AU": "en-US"}
+			  },
+			  "buckets": {"ui": {"files": [{"from": "a", "to": "b"}]}},
+			  "groups": {"g": {"targets": ["en-AU"], "buckets": ["ui"]}},
+			  "llm": {"profiles": {"default": {"provider": "openai", "model": "x", "prompt": "p"}}}
+			}`,
+		},
+		{
 			name: "invalid unknown field rejected",
 			content: `{
 			  "locales": {"source": "en-US", "targets": ["es-ES"]},
@@ -272,6 +298,91 @@ func TestLoad(t *testing.T) {
 			  "llm": {"profiles": {"default": {"provider": "openai", "model": "x", "prompt": "p"}}}
 			}`,
 			errContains: "cycle detected",
+		},
+		{
+			name: "invalid copies key not in targets",
+			content: `{
+			  "locales": {
+			    "source": "en-US",
+			    "targets": ["en-GB"],
+			    "copies": {"en-AU": "en-GB"}
+			  },
+			  "buckets": {"ui": {"files": [{"from": "a", "to": "b"}]}},
+			  "groups": {"g": {"targets": ["en-GB"], "buckets": ["ui"]}},
+			  "llm": {"profiles": {"default": {"provider": "openai", "model": "x", "prompt": "p"}}}
+			}`,
+			errContains: "copy key must exist in locales.targets",
+		},
+		{
+			name: "invalid copies empty origin",
+			content: `{
+			  "locales": {
+			    "source": "en-US",
+			    "targets": ["en-AU"],
+			    "copies": {"en-AU": ""}
+			  },
+			  "buckets": {"ui": {"files": [{"from": "a", "to": "b"}]}},
+			  "groups": {"g": {"targets": ["en-AU"], "buckets": ["ui"]}},
+			  "llm": {"profiles": {"default": {"provider": "openai", "model": "x", "prompt": "p"}}}
+			}`,
+			errContains: "origin must not be empty",
+		},
+		{
+			name: "invalid copies self reference",
+			content: `{
+			  "locales": {
+			    "source": "en-US",
+			    "targets": ["en-AU"],
+			    "copies": {"en-AU": "en-AU"}
+			  },
+			  "buckets": {"ui": {"files": [{"from": "a", "to": "b"}]}},
+			  "groups": {"g": {"targets": ["en-AU"], "buckets": ["ui"]}},
+			  "llm": {"profiles": {"default": {"provider": "openai", "model": "x", "prompt": "p"}}}
+			}`,
+			errContains: "self-reference is not allowed",
+		},
+		{
+			name: "invalid copies origin not in targets or source",
+			content: `{
+			  "locales": {
+			    "source": "en-US",
+			    "targets": ["en-AU"],
+			    "copies": {"en-AU": "en-GB"}
+			  },
+			  "buckets": {"ui": {"files": [{"from": "a", "to": "b"}]}},
+			  "groups": {"g": {"targets": ["en-AU"], "buckets": ["ui"]}},
+			  "llm": {"profiles": {"default": {"provider": "openai", "model": "x", "prompt": "p"}}}
+			}`,
+			errContains: "must be in locales.targets or locales.source",
+		},
+		{
+			name: "invalid copies origin is itself a copy",
+			content: `{
+			  "locales": {
+			    "source": "en-US",
+			    "targets": ["en-GB", "en-AU", "en-NZ"],
+			    "copies": {"en-AU": "en-GB", "en-NZ": "en-AU"}
+			  },
+			  "buckets": {"ui": {"files": [{"from": "a", "to": "b"}]}},
+			  "groups": {"g": {"targets": ["en-GB"], "buckets": ["ui"]}},
+			  "llm": {"profiles": {"default": {"provider": "openai", "model": "x", "prompt": "p"}}}
+			}`,
+			errContains: "is itself a copy locale",
+		},
+		{
+			name: "invalid copies combined with fallbacks on same locale",
+			content: `{
+			  "locales": {
+			    "source": "en-US",
+			    "targets": ["en-GB", "en-AU"],
+			    "fallbacks": {"en-AU": ["en-GB"]},
+			    "copies": {"en-AU": "en-GB"}
+			  },
+			  "buckets": {"ui": {"files": [{"from": "a", "to": "b"}]}},
+			  "groups": {"g": {"targets": ["en-GB"], "buckets": ["ui"]}},
+			  "llm": {"profiles": {"default": {"provider": "openai", "model": "x", "prompt": "p"}}}
+			}`,
+			errContains: "must not also be set in locales.fallbacks",
 		},
 		{
 			name: "invalid empty buckets",
@@ -524,6 +635,16 @@ func TestLoad(t *testing.T) {
 			  }
 			}`,
 			errContains: "must be >= 0",
+		},
+		{
+			name: "invalid pinned cli version",
+			content: `{
+			  "version": "1.2.3",
+			  "locales": {"source": "en-US", "targets": ["es-ES"]},
+			  "buckets": {"ui": {"files": [{"from": "a", "to": "b"}]}},
+			  "llm": {"profiles": {"default": {"provider": "openai", "model": "x"}}}
+			}`,
+			errContains: "version:",
 		},
 	}
 
@@ -1170,6 +1291,43 @@ cache:
 	}
 }
 
+func TestLoadYAMLLocaleCopies(t *testing.T) {
+	path := writeConfigFileNamed(t, "config.yml", `
+locales:
+  source: en-US
+  targets:
+    - en-GB
+    - en-AU
+  copies:
+    en-AU: en-GB
+buckets:
+  ui:
+    files:
+      - from: lang/{{source}}.json
+        to: lang/{{target}}.json
+llm:
+  profiles:
+    default:
+      provider: openai
+      model: gpt-4.1-mini
+`)
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("load yaml config: %v", err)
+	}
+	if got := cfg.Locales.Copies["en-AU"]; got != "en-GB" {
+		t.Fatalf("copies[en-AU]=%q, want en-GB", got)
+	}
+	origin, ok := cfg.Locales.CopyOrigin("en-AU")
+	if !ok || origin != "en-GB" {
+		t.Fatalf("CopyOrigin(en-AU)=(%q, %t), want (en-GB, true)", origin, ok)
+	}
+	if _, ok := cfg.Locales.CopyOrigin("en-GB"); ok {
+		t.Fatalf("CopyOrigin(en-GB) should be unset")
+	}
+}
+
 func TestLoadDefaultsToYAMLBeforeJSONC(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
@@ -1290,6 +1448,195 @@ func TestLoadRejectsUnsafeLocaleForPathTemplates(t *testing.T) {
 	}
 }
 
+func TestLoadAcceptsNamedSRXTemplates(t *testing.T) {
+	path := writeConfigFile(t, `{
+	  "locales": {"source": "en-US", "targets": ["fr-FR"]},
+	  "buckets": {"docs": {"files": [
+	    {"from": "docs/{{source}}.md", "to": "docs/{{target}}.md", "srx": "markdown"},
+	    {"from": "emails/{{source}}.html", "to": "emails/{{target}}.html", "srx": "HTML"}
+	  ]}},
+	  "llm": {"profiles": {"default": {"provider": "openai", "model": "gpt-5.2"}}}
+	}`)
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("load named srx config: %v", err)
+	}
+	if got := cfg.Buckets["docs"].Files[0].SRX; got != "markdown" {
+		t.Fatalf("first srx = %q, want markdown", got)
+	}
+	if got := cfg.Buckets["docs"].Files[1].SRX; got != "HTML" {
+		t.Fatalf("second srx = %q, want HTML", got)
+	}
+}
+
+func TestLoadAcceptsSRXFileUnderConfigDirectory(t *testing.T) {
+	dir := t.TempDir()
+	srxPath := filepath.Join(dir, "rules", "custom.srx")
+	if err := os.MkdirAll(filepath.Dir(srxPath), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(srxPath, []byte(`<srx><body><languagerules><languagerule languagename="A"/></languagerules></body></srx>`), 0o600); err != nil {
+		t.Fatalf("write srx: %v", err)
+	}
+	configPath := filepath.Join(dir, "i18n.yml")
+	content := "locales:\n  source: en-US\n  targets: [fr-FR]\nbuckets:\n  ui:\n    files:\n      - from: lang/{{source}}.json\n        to: lang/{{target}}.json\n        srx: rules/custom.srx\nllm:\n  profiles:\n    default:\n      provider: openai\n      model: gpt-5.2\n"
+	if err := os.WriteFile(configPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("load srx file config: %v", err)
+	}
+	if got := cfg.Buckets["ui"].Files[0].SRX; got != "rules/custom.srx" {
+		t.Fatalf("srx = %q", got)
+	}
+}
+
+func TestLoadRejectsMissingSRXFile(t *testing.T) {
+	path := writeConfigFile(t, `{
+	  "locales": {"source": "en-US", "targets": ["fr-FR"]},
+	  "buckets": {"ui": {"files": [{"from": "a.json", "to": "b.json", "srx": "missing.srx"}]}},
+	  "llm": {"profiles": {"default": {"provider": "openai", "model": "gpt-5.2"}}}
+	}`)
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("expected missing srx file to fail")
+	}
+	if !strings.Contains(err.Error(), "srx") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestLoadRejectsSRXPathTraversal(t *testing.T) {
+	path := writeConfigFile(t, `{
+	  "locales": {"source": "en-US", "targets": ["fr-FR"]},
+	  "buckets": {"ui": {"files": [{"from": "a.json", "to": "b.json", "srx": "../secrets.srx"}]}},
+	  "llm": {"profiles": {"default": {"provider": "openai", "model": "gpt-5.2"}}}
+	}`)
+	if _, err := Load(path); err == nil {
+		t.Fatal("expected srx traversal to be rejected")
+	}
+}
+
+func TestValidateAcceptsNamedSRXTemplates(t *testing.T) {
+	for _, spec := range []string{"default", "HTML", "markdown"} {
+		cfg := I18NConfig{
+			Locales: LocaleConfig{Source: "en-US", Targets: []string{"fr-FR"}},
+			Buckets: map[string]BucketConfig{
+				"ui": {Files: []BucketFileMapping{{From: "a.json", To: "b.json", SRX: spec}}},
+			},
+			LLM: LLMConfig{Profiles: map[string]LLMProfile{"default": {Provider: "openai", Model: "x"}}},
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate(%q): %v", spec, err)
+		}
+	}
+}
+
+func TestLoadSpellcheckDictionaryDir(t *testing.T) {
+	path := writeConfigFileNamed(t, "i18n.yml", `
+locales:
+  source: en-US
+  targets:
+    - fr-FR
+buckets:
+  ui:
+    files:
+      - from: a.json
+        to: b.json
+llm:
+  profiles:
+    default:
+      provider: openai
+      model: x
+spellcheck:
+  dictionary_dir: .hyperlocalise/dictionaries
+`)
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Spellcheck == nil || cfg.Spellcheck.DictionaryDir != ".hyperlocalise/dictionaries" {
+		t.Fatalf("Spellcheck.DictionaryDir = %#v", cfg.Spellcheck)
+	}
+
+	configDir := filepath.Dir(path)
+	resolved := ResolveSpellcheckDictionaryDir(cfg, "", configDir)
+	if resolved != filepath.Join(configDir, ".hyperlocalise/dictionaries") {
+		t.Fatalf("resolved dir = %q", resolved)
+	}
+
+	flagDir := filepath.Join(t.TempDir(), "override")
+	if got := ResolveSpellcheckDictionaryDir(cfg, flagDir, configDir); got != flagDir {
+		t.Fatalf("flag override = %q, want %q", got, flagDir)
+	}
+}
+
+func TestValidateRejectsSpellcheckDictionaryTraversal(t *testing.T) {
+	cfg := I18NConfig{
+		Locales: LocaleConfig{Source: "en-US", Targets: []string{"fr-FR"}},
+		Buckets: map[string]BucketConfig{
+			"ui": {Files: []BucketFileMapping{{From: "a.json", To: "b.json"}}},
+		},
+		LLM:        LLMConfig{Profiles: map[string]LLMProfile{"default": {Provider: "openai", Model: "x"}}},
+		Spellcheck: &SpellcheckConfig{DictionaryDir: "../secrets"},
+	}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected spellcheck traversal to fail Validate")
+	}
+
+	path := writeConfigFileNamed(t, "i18n.yml", `
+locales:
+  source: en-US
+  targets:
+    - fr-FR
+buckets:
+  ui:
+    files:
+      - from: a.json
+        to: b.json
+llm:
+  profiles:
+    default:
+      provider: openai
+      model: x
+spellcheck:
+  dictionary_dir: ../outside
+`)
+	if _, err := Load(path); err == nil {
+		t.Fatal("expected Load to reject dictionary_dir traversal")
+	}
+}
+
+func TestValidateAcceptsMissingSpellcheckConfig(t *testing.T) {
+	cfg := I18NConfig{
+		Locales: LocaleConfig{Source: "en-US", Targets: []string{"fr-FR"}},
+		Buckets: map[string]BucketConfig{
+			"ui": {Files: []BucketFileMapping{{From: "a.json", To: "b.json"}}},
+		},
+		LLM: LLMConfig{Profiles: map[string]LLMProfile{"default": {Provider: "openai", Model: "x"}}},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate without spellcheck: %v", err)
+	}
+}
+
+func TestValidateRejectsUnknownNamedSRXWithoutFilesystem(t *testing.T) {
+	cfg := I18NConfig{
+		Locales: LocaleConfig{Source: "en-US", Targets: []string{"fr-FR"}},
+		Buckets: map[string]BucketConfig{
+			"ui": {Files: []BucketFileMapping{{From: "a.json", To: "b.json", SRX: "../x.srx"}}},
+		},
+		LLM: LLMConfig{Profiles: map[string]LLMProfile{"default": {Provider: "openai", Model: "x"}}},
+	}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected traversal spec to fail Validate")
+	}
+}
+
 func writeConfigFile(t *testing.T, content string) string {
 	t.Helper()
 
@@ -1307,4 +1654,179 @@ func writeConfigFileNamed(t *testing.T, name, content string) string {
 	}
 
 	return path
+}
+
+func TestCloudSourcePathLengthValidation(t *testing.T) {
+	short := strings.Repeat("a", MaxCloudSourcePathLength)
+	if err := ValidateCloudSourcePathLength(short); err != nil {
+		t.Fatal(err)
+	}
+	long := short + "b"
+	longErr := ValidateCloudSourcePathLength(long)
+	if longErr == nil {
+		t.Fatal("expected length error")
+	}
+	if !strings.Contains(longErr.Error(), "2048") {
+		t.Fatalf("unexpected error: %v", longErr)
+	}
+}
+
+func TestCloudPathMappingValidation(t *testing.T) {
+	for _, cloud := range []string{"../en.json", "/en.json", "C:/en.json", `lang\en.json`, "lang//en.json", "./en.json", "lang/{{target}}.json", "lang/[locale].json", "lang/{{unknown}}.json", "lang/en.md", "lang/*.json", " "} {
+		t.Run(cloud, func(t *testing.T) {
+			if err := ValidateCloudPathMapping(BucketFileMapping{From: "apps/web/en.json", CloudPath: cloud}); err == nil {
+				t.Fatalf("accepted invalid cloud path %q", cloud)
+			}
+		})
+	}
+	for _, mapping := range []BucketFileMapping{
+		{From: "apps/web/en.json"},
+		{From: "apps/web/en.json", CloudPath: "lang/{{source}}.json"},
+		{From: "apps/web/blog/**/*.md", CloudPath: "blog/**/*.md"},
+	} {
+		if err := ValidateCloudPathMapping(mapping); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestLoadCloudPathAlias(t *testing.T) {
+	root := t.TempDir()
+	configPath := filepath.Join(root, "i18n.yml")
+	content := `locales:
+  source: en
+  targets: [fr]
+buckets:
+  web:
+    files:
+      - from: apps/web/lang/en.json
+        to: apps/web/lang/{{target}}.json
+        cloud_path: lang/{{source}}.json
+llm:
+  profiles:
+    default:
+      provider: openai
+      model: test
+`
+	if err := os.WriteFile(configPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Buckets["web"].Files[0].CloudPath; got != "lang/{{source}}.json" {
+		t.Fatalf("cloud_path = %q", got)
+	}
+	schema, err := JSONSchema()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(schema), `"cloud_path"`) {
+		t.Fatal("schema missing cloud_path")
+	}
+}
+
+func TestLoadQAAICheckConfig(t *testing.T) {
+	path := writeConfigFileNamed(t, "i18n.yml", `
+locales:
+  source: en-US
+  targets:
+    - fr-FR
+buckets:
+  ui:
+    files:
+      - from: a.json
+        to: b.json
+llm:
+  profiles:
+    default:
+      provider: openai
+      model: x
+qa:
+  ai:
+    provider: gemini
+    model: google/gemini-decision-1
+    checks: [mistranslation, quality]
+    severity: error
+    thresholds:
+      mistranslation: 0.8
+      quality: 0.6
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	ai := cfg.QA.AI
+	if ai == nil || ai.Provider != "gemini" || ai.Severity != "error" || ai.Thresholds["quality"] != 0.6 || len(ai.Checks) != 2 {
+		t.Fatalf("qa.ai = %#v", ai)
+	}
+}
+
+func TestValidateRejectsInvalidQAAICheckConfig(t *testing.T) {
+	base := func(ai *AICheckConfig) I18NConfig {
+		return I18NConfig{
+			Locales: LocaleConfig{Source: "en-US", Targets: []string{"fr-FR"}},
+			Buckets: map[string]BucketConfig{
+				"ui": {Files: []BucketFileMapping{{From: "a.json", To: "b.json"}}},
+			},
+			LLM: LLMConfig{Profiles: map[string]LLMProfile{"default": {Provider: "openai", Model: "x"}}},
+			QA:  &QAConfig{AI: ai},
+		}
+	}
+	cases := map[string]*AICheckConfig{
+		"provider":          {Provider: "openai"},
+		"severity":          {Severity: "info"},
+		"check":             {Checks: []string{"grammar"}},
+		"threshold name":    {Thresholds: map[string]float64{"grammar": 0.5}},
+		"threshold range":   {Thresholds: map[string]float64{"omission": 1.5}},
+		"threshold not > 0": {Thresholds: map[string]float64{"omission": 0}},
+	}
+	for name, ai := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg := base(ai)
+			if err := cfg.Validate(); err == nil {
+				t.Fatal("expected Validate to fail")
+			}
+		})
+	}
+	cfg := base(&AICheckConfig{Provider: "auto", Thresholds: map[string]float64{"untranslated": 1}})
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid qa.ai: %v", err)
+	}
+}
+
+func TestHyperlocalisePublicAPIBaseURLDefaults(t *testing.T) {
+	tests := []struct {
+		name string
+		in   HyperlocaliseConfig
+		want string
+	}{
+		{name: "unset api base url", in: HyperlocaliseConfig{}, want: DefaultHyperlocalisePublicAPIBaseURL},
+		{name: "default api base url", in: HyperlocaliseConfig{APIBaseURL: "https://hyperlocalise.com/api/"}, want: DefaultHyperlocalisePublicAPIBaseURL},
+		{name: "other api host keeps uploading there", in: HyperlocaliseConfig{APIBaseURL: "http://localhost:3000/api"}, want: "http://localhost:3000/api"},
+		{name: "explicit public api base url", in: HyperlocaliseConfig{PublicAPIBaseURL: "https://staging-public-api.hyperlocalise.com"}, want: "https://staging-public-api.hyperlocalise.com"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := tt.in
+			cfg.applyDefaults()
+			if cfg.PublicAPIBaseURL != tt.want {
+				t.Fatalf("PublicAPIBaseURL = %q, want %q", cfg.PublicAPIBaseURL, tt.want)
+			}
+		})
+	}
+}
+
+func TestValidateLocaleMappingCodeRejectsDotSegments(t *testing.T) {
+	for _, code := range []string{".", "..", "a..b", "..pt", "pt.."} {
+		if err := ValidateLocaleMappingCode(code); err == nil {
+			t.Fatalf("ValidateLocaleMappingCode(%q) = nil, want error", code)
+		}
+	}
+	for _, code := range []string{"pt_BR", "pt.BR", "zh-Hans", "b+es+419", ".pt"} {
+		if err := ValidateLocaleMappingCode(code); err != nil {
+			t.Fatalf("ValidateLocaleMappingCode(%q) = %v, want nil", code, err)
+		}
+	}
 }

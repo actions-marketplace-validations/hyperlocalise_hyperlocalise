@@ -19,6 +19,7 @@ import {
   getSandboxInputFilename,
   getSandboxOutputFilename,
   getSandboxTranslationEnv,
+  userFacingFailureReason,
 } from "./email-translation";
 
 function withSandboxLlmEnv(
@@ -55,6 +56,17 @@ function withSandboxLlmEnv(
     }
   }
 }
+
+describe("email translation failure reason", () => {
+  it("names the provider that refused the workspace's key", () => {
+    const output =
+      'failure target=/app/fr.json key=welcome reason=translation failed after 1 attempts: translate with provider "anthropic": anthropic generate text: OpenAI API error: 401 Unauthorized: invalid x-api-key';
+
+    expect(userFacingFailureReason(new Error(`translation failed: ${output}`))).toBe(
+      "Anthropic refused this workspace's API key. Check or replace the key in AI engine, or pick another model, then run the job again.",
+    );
+  });
+});
 
 describe("email translation workflow filenames", () => {
   it("preserves the attachment extension for sandbox input and output files", () => {
@@ -97,6 +109,27 @@ describe("email translation workflow filenames", () => {
 });
 
 describe("email translation temporary config", () => {
+  it("translates with Lara, with neither its key nor a prompt in the config", () => {
+    const lara = { managed: true, provider: "lara", engineId: "lara" } as const;
+    const config = buildTempConfig("source.json", "target.json", null, "fr", "Keep it", lara);
+
+    expect(config).toContain("    type: mt\n    profile: lara");
+    expect(config).not.toContain("Keep it");
+    expect(config).toContain('source: "auto"');
+  });
+
+  it("says that AI is switched off", () => {
+    expect(userFacingFailureReason(new Error("AI is switched off for this workspace."))).toBe(
+      "AI is switched off for this workspace.",
+    );
+  });
+
+  it("says that the engine can't run the file", () => {
+    expect(userFacingFailureReason(new Error("machine_translation_not_supported"))).toBe(
+      "The translation engine can't run this translation. Choose another model.",
+    );
+  });
+
   it("includes user style instructions in the system prompt when present", () => {
     const config = buildTempConfig("source.json", "target.json", "en", "fr", "Keep it formal.");
 
@@ -118,7 +151,7 @@ describe("email translation temporary config", () => {
       const config = buildTempConfig("source.json", "target.json", "en", "fr", null);
 
       expect(config).toContain("provider: ai_gateway");
-      expect(config).toContain("model: openai/gpt-5.6-luna");
+      expect(config).toContain("model: openai/gpt-6-luna");
     });
   });
 
@@ -151,14 +184,12 @@ describe("translated file diagnostics", () => {
     );
 
     expect(diagnostics).toEqual({
-      filename: "vi.json",
       byteLength: 21,
       sha256: "c84a10b6c11b42e0e94cf12a7e0fb58fbee9640e8f1ff7b440b88d45a689ab86",
-      firstBytesHex: "7b2268656c6c6f223a2258696e206368",
+      firstBytesHex: "7b226865",
       contentType: "application/json; charset=utf-8",
       isUtf8: true,
       jsonParseOk: true,
-      jsonParseError: null,
     });
   });
 
@@ -166,7 +197,6 @@ describe("translated file diagnostics", () => {
     const diagnostics = await getTranslatedFileDiagnostics(Buffer.from('{"hello":'), "vi.json");
 
     expect(diagnostics.jsonParseOk).toBe(false);
-    expect(diagnostics.jsonParseError).toBeTruthy();
   });
 
   it("normalizes Uint8Array content before parsing or byte diagnostics", async () => {
@@ -175,9 +205,8 @@ describe("translated file diagnostics", () => {
       "en-US-vi.json",
     );
 
-    expect(diagnostics.firstBytesHex).toBe("7b0a202022617574682e7369676e496e");
+    expect(diagnostics.firstBytesHex).toBe("7b0a2020");
     expect(diagnostics.jsonParseOk).toBe(true);
-    expect(diagnostics.jsonParseError).toBeNull();
   });
 
   it("normalizes JSON-serialized Buffer content before parsing or byte diagnostics", async () => {
@@ -196,6 +225,5 @@ describe("translated file diagnostics", () => {
     const diagnostics = await getTranslatedFileDiagnostics(Buffer.from("translated"), "README");
 
     expect(diagnostics.jsonParseOk).toBeNull();
-    expect(diagnostics.jsonParseError).toBeNull();
   });
 });

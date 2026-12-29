@@ -12,9 +12,12 @@
  */
 import { and, eq, lte } from "drizzle-orm";
 
+import type { RepositoryAgentBitbucketContext } from "@/lib/agent-contracts/bitbucket-repository-task";
+import type { RepositoryAgentGitLabContext } from "@/lib/agent-contracts/gitlab-repository-task";
 import type { RepositoryAgentGitHubContext } from "@/lib/agent-contracts/repository-task";
 import { stopRepositorySandbox } from "@/lib/agent-runtime/workspaces/repository-sandbox";
 import { db, schema } from "@/lib/database/client";
+import type { RepositoryRef } from "@/lib/repositories/repository-ref";
 import { createLogger, serializeErrorForLog } from "@/lib/log";
 
 const logger = createLogger("conversation-repository-session");
@@ -24,11 +27,25 @@ export type ConversationRepositorySandboxSession = {
   repositoryContextKey: string;
   createdAt: string;
   lastUsedAt: string;
+  /**
+   * Whose credentials made the clone: a WorkOS user id, or `gitlab-connection:<server>:<saved at>`
+   * for a workspace's own GitLab server, or `bitbucket-connection:<WorkOS user id>` for the
+   * workspace's shared Bitbucket connection. The name predates the later forms.
+   */
+  credentialOwnerWorkosUserId?: string;
+  /** `provider:fullName` keys of the other repositories this sandbox has tried to clone. */
+  additionalRepositoryKeys?: string[];
+  /** The ones of those that could not be cloned. */
+  failedAdditionalRepositoryKeys?: string[];
 };
 
 export type ConversationRepositorySession = {
   repositoryGitHubContext?: RepositoryAgentGitHubContext;
+  repositoryGitLabContext?: RepositoryAgentGitLabContext;
+  repositoryBitbucketContext?: RepositoryAgentBitbucketContext;
   repositorySandboxSession?: ConversationRepositorySandboxSession;
+  /** Repositories the user selected besides the main one, cloned next to it in the sandbox. */
+  additionalRepositories?: RepositoryRef[];
 };
 
 export function getRepositoryContextKey(context: RepositoryAgentGitHubContext): string {
@@ -39,6 +56,27 @@ export function getRepositoryContextKey(context: RepositoryAgentGitHubContext): 
     branch: context.branch ?? null,
     commitSha: context.commitSha ?? null,
     commentId: context.commentId ?? null,
+  });
+}
+
+export function getGitlabRepositoryContextKey(context: RepositoryAgentGitLabContext): string {
+  return JSON.stringify({
+    provider: "gitlab",
+    projectId: context.projectId,
+    repositoryFullName: context.repositoryFullName,
+    mergeRequestIid: context.mergeRequestIid ?? null,
+    branch: context.branch ?? null,
+    commitSha: context.commitSha ?? null,
+  });
+}
+
+export function getBitbucketRepositoryContextKey(context: RepositoryAgentBitbucketContext): string {
+  return JSON.stringify({
+    provider: "bitbucket",
+    repositoryUuid: context.repositoryUuid,
+    repositoryFullName: context.repositoryFullName,
+    pullRequestId: context.pullRequestId ?? null,
+    branch: context.branch ?? null,
   });
 }
 

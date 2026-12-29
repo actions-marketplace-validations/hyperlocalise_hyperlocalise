@@ -1,9 +1,22 @@
 ---
 title: "Phrase adapter"
-description: "Configure Phrase for remote translation synchronization."
+description: "Configure the Phrase Strings storage adapter in Hyperlocalise CLI for native key sync or Phrase-compatible file mode."
 ---
 
-## Required config
+## Two Phrase workflows
+
+Hyperlocalise supports two Phrase integrations:
+
+1. Native sync mode with `i18n.yml` plus `sync push` / `sync pull`
+2. Phrase-compatible file mode with `.phrase.yml` plus `hyperlocalise phrase ...`
+
+Use native sync mode when you want Hyperlocalise-managed entry sync.
+
+Use file mode when you want a closer drop-in replacement for Phrase Strings CLI file workflows. See [phrase](/cli/commands/phrase) for commands, flags, and examples.
+
+## Native sync mode
+
+### Required config
 
 ```jsonc
 {
@@ -18,55 +31,49 @@ description: "Configure Phrase for remote translation synchronization."
 }
 ```
 
-## Optional config fields
+### US data center
 
-- `sourceLanguage`
+Set `apiBaseURL` when your Phrase account is in the US data center:
+
+```jsonc
+{
+  "storage": {
+    "adapter": "phrase",
+    "config": {
+      "projectID": "project-uuid",
+      "apiTokenEnv": "PHRASE_API_TOKEN",
+      "mode": "strings",
+      "apiBaseURL": "https://api.us.app.phrase.com/v2"
+    }
+  }
+}
+```
+
+### Optional config fields
+
+- `apiBaseURL` (defaults to the EU data center, `https://api.phrase.com/v2`)
 - `targetLanguages`
 - `timeoutSeconds`
-- `fileFormat` (required when `mode` is `files`)
+- `fileFormat`: `json` (default). Entry sync supports flat JSON only
 
-## Modes
+### Modes
 
-- `strings`: pull and push using Phrase key and translation APIs.
-- `files`: pull and push using Phrase export/import jobs.
+- `strings`: pull and push single translations. A push updates translations that exist and creates the missing keys and translations. The pull skips plural strings.
+- `files`: download and upload one flat JSON file for each locale (`simple_json` in Phrase). A push waits until Phrase has processed each upload.
+
+Phrase allows a limited number of requests in five minutes. When a large sync reaches the limit, Hyperlocalise waits until Phrase accepts requests again.
+
+Locales in `i18n.yml` can match the name, code, or ID of a Phrase locale.
+
+## Phrase-compatible file mode
+
+Use `.phrase.yml`. If `--config` is omitted, Hyperlocalise checks `PHRASEAPP_CONFIG`, then `.phrase.yml` in the current directory, then `$HOME/.phrase.yml`.
+
+See [phrase](/cli/commands/phrase) for the full command tree, supported config fields, and the gap list versus the official Strings CLI.
 
 ## Common issues
 
 - token not found: export `PHRASE_API_TOKEN`
+- token refused although it is correct: set `apiBaseURL` if the account is in the US data center
 - mode validation error: set `mode` to `strings` or `files`
-- file mode import failure: verify `fileFormat` matches your project settings
-
-## Phrase CLI config
-
-The file workflow commands can also read Phrase's `.phrase.yml` format:
-
-```yaml
-phrase:
-  access_token: $PHRASE_ACCESS_TOKEN
-  project_id: project-uuid
-  file_format: json
-  host: https://api.phrase.com/v2
-  locale_mapping:
-    fr-FR: fr
-  push:
-    sources:
-      - file: ./locales/en.json
-        params:
-          locale_id: en-US
-          tags: app,source
-          update_translations: true
-  pull:
-    targets:
-      - file: ./locales/<locale_name>.json
-        params:
-          locale_id: fr-FR
-          include_unverified_translations: false
-```
-
-Supported commands:
-
-- `hyperlocalise phrase config validate --config .phrase.yml`
-- `hyperlocalise phrase upload sources --config .phrase.yml`
-- `hyperlocalise phrase download translations --config .phrase.yml`
-
-If `--config` is omitted, Hyperlocalise checks `PHRASEAPP_CONFIG`, then `.phrase.yml` in the current directory, then `$HOME/.phrase.yml`.
+- `locale "..." not found`: use a locale name or code from `phrase locales list`

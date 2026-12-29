@@ -12,6 +12,8 @@
  */
 import { pgEnum } from "drizzle-orm/pg-core";
 
+import { translationOrigins } from "@/lib/projects/translations/translation-origin-rule";
+
 /**
  * Classifies the high-level work a job performs so workers, APIs, and UI views can route translation, review, sync, research, and asset-management workflows consistently.
  */
@@ -37,9 +39,22 @@ export const jobStatusEnum = pgEnum("job_status", [
 /** Distinguishes jobs owned by a workspace member from jobs assigned to the translation agent. */
 export const jobAssigneeTypeEnum = pgEnum("job_assignee_type", ["user", "agent"]);
 /**
+ * How a task for people finds its owner: `direct` (named owner), `claim` (anyone in its audience
+ * takes it) or `auto` (the platform picks someone in its audience when it opens).
+ */
+export const jobAssignmentModeEnum = pgEnum("job_assignment_mode", ["direct", "claim", "auto"]);
+/** How an `auto` task picks its owner; same meanings as the Pick assignee step. */
+export const jobAutoAssignStrategyEnum = pgEnum("job_auto_assign_strategy", [
+  "least_busy",
+  "round_robin",
+  "first",
+]);
+/** Whether a task audience entry names a person or a team. */
+export const jobAudienceEntryKindEnum = pgEnum("job_audience_entry_kind", ["user", "team"]);
+/**
  * Distinguishes string-based translation jobs from file-based translation jobs so job details can point at the right source inputs and outputs.
  */
-export const translationJobTypeEnum = pgEnum("translation_job_type", ["string", "file"]);
+export const translationJobTypeEnum = pgEnum("translation_job_type", ["string", "file", "keys"]);
 /**
  * Describes the terminal shape of a translation job result, allowing callers to branch between string output, file output, and error payloads.
  */
@@ -65,6 +80,16 @@ export const organizationMembershipRoleEnum = pgEnum("organization_membership_ro
  */
 export const teamMembershipRoleEnum = pgEnum("team_membership_role", ["manager", "member"]);
 /**
+ * Defines the role a project access grant gives on one project. A grant only narrows: the
+ * person's workspace role stays the ceiling (`lib/projects/access/project-grant-policy.ts`).
+ */
+export const projectGrantRoleEnum = pgEnum("project_grant_role", [
+  "viewer",
+  "translator",
+  "reviewer",
+  "manager",
+]);
+/**
  * Represents the lifecycle of reusable localization assets such as glossaries and translation memories, including draft, active, and archived states.
  */
 export const assetStatusEnum = pgEnum("asset_status", ["draft", "active", "archived"]);
@@ -77,6 +102,13 @@ export const llmProviderEnum = pgEnum("llm_provider", [
   "gemini",
   "groq",
   "mistral",
+]);
+/**
+ * Lists the machine translation engines a workspace can connect with its own API key.
+ */
+export const machineTranslationProviderEnum = pgEnum("machine_translation_provider", [
+  "deepl",
+  "google_translate",
 ]);
 /**
  * Lists supported external translation management systems that can back connected projects, files, memories, glossaries, jobs, and webhooks.
@@ -172,20 +204,6 @@ export const providerSyncIntentStatusEnum = pgEnum("provider_sync_intent_status"
   "cancelled",
 ]);
 /**
- * Represents the setup and health status of provider webhook subscriptions, including automatic setup failures and manual fallback states.
- */
-export const providerWebhookSubscriptionStatusEnum = pgEnum(
-  "provider_webhook_subscription_status",
-  ["pending", "active", "permission_error", "provider_error", "disabled", "manual_required"],
-);
-/**
- * Tracks provider webhook event processing so accepted deliveries can be retried, skipped, or marked complete without losing dedupe history.
- */
-export const providerWebhookEventProcessingStatusEnum = pgEnum(
-  "provider_webhook_event_processing_status",
-  ["pending", "processing", "succeeded", "failed", "skipped"],
-);
-/**
  * Classifies provider-facing agent work such as translation, review, QA fixes, glossary suggestions, or comment-only actions.
  */
 export const agentRunKindEnum = pgEnum("agent_run_kind", [
@@ -214,11 +232,18 @@ export const workspaceAutomationStatusEnum = pgEnum("workspace_automation_status
   "archived",
 ]);
 /**
+ * Distinguishes LLM playbooks from deterministic project content sync.
+ */
+export const workspaceAutomationKindEnum = pgEnum("workspace_automation_kind", [
+  "agent",
+  "content_sync",
+]);
+/**
  * Records why a persisted workspace automation run was created.
  */
 export const workspaceAutomationRunTriggerSourceEnum = pgEnum(
   "workspace_automation_run_trigger_source",
-  ["manual", "scheduled", "github", "contentful", "source_upload", "web_chat"],
+  ["manual", "scheduled", "github", "contentful", "source_upload", "web_chat", "google_drive"],
 );
 /**
  * Tracks persisted workspace automation run execution from queueing through active work and terminal outcomes.
@@ -230,6 +255,52 @@ export const workspaceAutomationRunStatusEnum = pgEnum("workspace_automation_run
   "failed",
   "cancelled",
   "skipped",
+]);
+/**
+ * Tracks persisted visual workflow definitions from draft authoring through active scheduling and archival.
+ */
+export const visualWorkflowStatusEnum = pgEnum("visual_workflow_status", [
+  "draft",
+  "active",
+  "paused",
+  "archived",
+]);
+/**
+ * Records why a persisted visual workflow run was created.
+ */
+export const visualWorkflowRunTriggerSourceEnum = pgEnum("visual_workflow_run_trigger_source", [
+  "manual",
+  "scheduled",
+  "github",
+  "source_upload",
+  "webhook",
+  "job_changed",
+]);
+/**
+ * Tracks persisted visual workflow run execution from queueing through terminal outcomes.
+ */
+export const visualWorkflowRunStatusEnum = pgEnum("visual_workflow_run_status", [
+  "queued",
+  "running",
+  "succeeded",
+  "failed",
+  "cancelled",
+  "skipped",
+  "needs_attention",
+]);
+/**
+ * Tracks per-node execution status within a visual workflow run.
+ */
+export const visualWorkflowNodeRunStatusEnum = pgEnum("visual_workflow_node_run_status", [
+  "queued",
+  "running",
+  "succeeded",
+  "failed",
+  "skipped",
+  "blocked",
+  "cancelled",
+  "handled_error",
+  "needs_attention",
 ]);
 /**
  * Defines where automated TMS agent settings apply: organization-wide, project-specific, or provider-credential-specific.
@@ -248,6 +319,7 @@ export const interactionSourceEnum = pgEnum("interaction_source", [
   "github_agent",
   "slack_agent",
   "web_chat",
+  "workflow_approval",
 ]);
 /**
  * Tracks whether an inbox item is still active for operators or has been archived from the active work queue.
@@ -307,6 +379,7 @@ export const usageEventStatusEnum = pgEnum("usage_event_status", [
   "tracking_pending",
   "tracking_succeeded",
   "tracking_failed",
+  "settlement_unknown",
 ]);
 /**
  * Tracks review lifecycle for native project translation segments.
@@ -327,6 +400,18 @@ export const projectTranslationProvenanceEnum = pgEnum("project_translation_prov
   "agent",
 ]);
 /**
+ * Whether a machine or a person wrote a native project translation's text. Unlike provenance,
+ * which names the last writer, origin survives a person saving machine text unchanged:
+ * `machine` (written by a job or agent, or kept as is), `machine_post_edited` (machine text a
+ * person changed), `human` (a person's own text), `unknown` (imported, author not recorded),
+ * `memory` (filled from the translation memory by a job, or kept as is).
+ * Rules: `lib/projects/translations/translation-origin-rule.ts` and `internal/translationorigin` (Go).
+ */
+export const projectTranslationOriginEnum = pgEnum(
+  "project_translation_origin",
+  translationOrigins,
+);
+/**
  * Distinguishes regular CAT comments from review issues on native project strings.
  */
 export const projectTranslationCommentTypeEnum = pgEnum("project_translation_comment_type", [
@@ -342,4 +427,52 @@ export const repositorySourceFileIngestStateEnum = pgEnum("repository_source_fil
   "ingested",
   "skipped",
   "failed",
+]);
+/**
+ * Distinguishes experiment flags (tied to a rollout) from static config flags.
+ */
+export const experimentFlagKindEnum = pgEnum("experiment_flag_kind", ["experiment", "config"]);
+/**
+ * Tracks whether an experiment is editable, live, or retired.
+ */
+export const experimentStatusEnum = pgEnum("experiment_status", ["draft", "active", "archived"]);
+/**
+ * Distinguishes a single-variant toggle from a multi-variant A/B experiment.
+ */
+export const experimentKindEnum = pgEnum("experiment_kind", ["toggle", "ab"]);
+/**
+ * Output format for an OTA distribution. V1 ships JSON (web), Android XML, and iOS Strings.
+ */
+export const otaDistributionFormatEnum = pgEnum("ota_distribution_format", [
+  "json",
+  "android_xml",
+  "ios_strings",
+]);
+/**
+ * Release pipeline for an OTA snapshot. A row stays `in_progress` until S3
+ * write finishes, then `success` or `failed`.
+ */
+export const otaReleaseStatusEnum = pgEnum("ota_release_status", [
+  "in_progress",
+  "success",
+  "failed",
+]);
+/**
+ * Identifies whether a Human Approval request targets one user or a team.
+ */
+export const visualWorkflowApprovalReviewerTypeEnum = pgEnum(
+  "visual_workflow_approval_reviewer_type",
+  ["user", "team"],
+);
+
+/**
+ * Tracks a Human Approval request from creation through its terminal decision.
+ */
+export const visualWorkflowApprovalStatusEnum = pgEnum("visual_workflow_approval_status", [
+  "pending",
+  "approved",
+  "rejected",
+  "changes_requested",
+  "timed_out",
+  "cancelled",
 ]);

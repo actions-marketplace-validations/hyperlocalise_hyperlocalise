@@ -12,27 +12,38 @@
  */
 import { sql } from "drizzle-orm";
 import {
+  type AnyPgColumn,
+  boolean,
+  check,
   index,
   integer,
   jsonb,
+  numeric,
   pgTable,
+  primaryKey,
   text,
   timestamp,
   uniqueIndex,
   uuid,
 } from "drizzle-orm/pg-core";
 
+import type { JobEventType } from "@/lib/job-events/job-events-contract";
+
 import {
   externalTmsProviderKindEnum,
   jobAssigneeTypeEnum,
+  jobAssignmentModeEnum,
+  jobAudienceEntryKindEnum,
+  jobAutoAssignStrategyEnum,
   jobKindEnum,
   jobStatusEnum,
   translationJobOutcomeKindEnum,
   translationJobTypeEnum,
   usageEventStatusEnum,
   usageFeatureIdEnum,
+  organizationMembershipRoleEnum,
 } from "./enums";
-import { organizations, users } from "./organizations";
+import { organizations, teams, users } from "./organizations";
 import { projects } from "./projects";
 import { organizationApiKeys } from "./integrations";
 import { interactions } from "./agents";
@@ -58,6 +69,9 @@ export const jobs = pgTable(
     }),
     // Owner assigned for review or human oversight.
     ownerUserId: uuid("owner_user_id").references(() => users.id, { onDelete: "set null" }),
+    // The vendor team a task was given to. Its managers hand it to a person in the team
+    // (ownerUserId) or back to the team (no person); see `team-task.ts`.
+    ownerTeamId: uuid("owner_team_id").references(() => teams.id, { onDelete: "set null" }),
     // Discriminator for the logical assignee. `user` uses ownerUserId; `agent` has no user row.
     assigneeType: jobAssigneeTypeEnum("assignee_type"),
     // High-level job category used by routing, workers, and workspace job lists.
@@ -84,6 +98,9 @@ export const jobs = pgTable(
     contextSnapshot: jsonb("context_snapshot")
       .$type<unknown>()
       .default(sql`'{}'::jsonb`),
+    // What the job gave the model (trigger, model, guideline versions, glossaries): ids and
+    // counts only. Shape is `GenerationProvenance` in `generation-provenance.ts`.
+    generationProvenance: jsonb("generation_provenance").$type<Record<string, unknown>>(),
     // When the job record was first created.
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     // When job state last changed.
@@ -93,18 +110,210 @@ export const jobs = pgTable(
       .$onUpdateFn(() => new Date()),
     // When the job entered a terminal state, if it has completed.
     completedAt: timestamp("completed_at", { withTimezone: true }),
+    // When and by whom the failure was dismissed for the whole workspace, so the job no longer asks
+    // for attention. The job stays failed; a retry clears both.
+    failureDismissedAt: timestamp("failure_dismissed_at", { withTimezone: true }),
+    failureDismissedByUserId: uuid("failure_dismissed_by_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    // When a native job is due. Provider-backed jobs keep the provider's date on externalJobDetails.
+    dueAt: timestamp("due_at", { withTimezone: true }),
+    // The job a task for people comes after. While that job is unfinished the task waits, as
+    // `queued`; see `waiting-task.ts`.
+    afterJobId: text("after_job_id").references((): AnyPgColumn => jobs.id, {
+      onDelete: "set null",
+    }),
+    // How a task for people finds its owner. With `claim`, anyone eligible in its audience
+    // (`jobAudienceEntries`) takes it; see `task-audience.ts`.
+    assignmentMode: jobAssignmentModeEnum("assignment_mode").notNull().default("direct"),
+    // With `auto`: how the platform picks the owner when the task opens.
+    autoStrategy: jobAutoAssignStrategyEnum("auto_strategy"),
+    // A different reviewer: the owner of the task this one comes after may not own this one.
+    excludeAfterJobOwner: boolean("exclude_after_job_owner").notNull().default(false),
+    // A different reviewer from every earlier step: whoever owns a job reached by following
+    // after_job_id back (at most 10 jobs) may not own this one. See `different-reviewer.ts`.
+    excludeAllEarlierOwners: boolean("exclude_all_earlier_owners").notNull().default(false),
+    // People who may never own this task, for example the person who edited it before review.
+    excludedUserIds: uuid("excluded_user_ids")
+      .array()
+      .notNull()
+      .default(sql`'{}'::uuid[]`),
+    // Tell the creator and project managers if nobody has claimed the task this long after it opened.
+    claimWithinHours: integer("claim_within_hours"),
+    // A manager marked the whole job as urgent.
+    isUrgent: boolean("is_urgent").notNull().default(false),
+    // The AI credit the job was estimated to use when someone made it, to compare with what it did.
+    estimatedAiCostUsd: numeric("estimated_ai_cost_usd", { precision: 20, scale: 9 }),
+    // Files of a job on chosen strings that a manager marked as urgent (repositorySourceFiles).
+    urgentSourceFileIds: uuid("urgent_source_file_ids")
+      .array()
+      .notNull()
+      .default(sql`'{}'::uuid[]`),
   },
   (table) => [
     index("idx_jobs_org_created_at").on(table.organizationId, table.createdAt),
+    index("idx_jobs_org_due_at").on(table.organizationId, table.dueAt),
     index("idx_jobs_project_created_at").on(table.projectId, table.createdAt),
+    // Job lists and the overview read newest-updated first.
+    index("idx_jobs_project_updated_at").on(
+      table.projectId,
+      table.updatedAt.desc(),
+      table.id.desc(),
+    ),
+    index("idx_jobs_org_updated_at").on(
+      table.organizationId,
+      table.updatedAt.desc(),
+      table.id.desc(),
+    ),
+    // Open and failed job counts per project and per workspace.
+    index("idx_jobs_project_status").on(table.projectId, table.status),
+    index("idx_jobs_org_status").on(table.organizationId, table.status),
     index("idx_jobs_created_by_user_id").on(table.createdByUserId),
     index("idx_jobs_owner_user_id").on(table.ownerUserId),
+    index("idx_jobs_owner_team_id")
+      .on(table.ownerTeamId)
+      .where(sql`${table.ownerTeamId} IS NOT NULL`),
     index("idx_jobs_assignee_type").on(table.assigneeType),
     index("idx_jobs_kind_status").on(table.kind, table.status),
     index("idx_jobs_workflow_run_id").on(table.workflowRunId),
     index("idx_jobs_status").on(table.status),
     index("idx_jobs_interaction").on(table.interactionId),
     index("idx_jobs_api_key_id").on(table.apiKeyId),
+    index("idx_jobs_after_job_id")
+      .on(table.afterJobId)
+      .where(sql`${table.afterJobId} IS NOT NULL`),
+    // Due-date reminders (`runJobDueReminderSweep`) read open, owned tasks by due date across
+    // every workspace; idx_jobs_org_due_at leads with the workspace and cannot serve that.
+    index("idx_jobs_open_owned_due_at")
+      .on(table.dueAt)
+      .where(
+        sql`${table.dueAt} IS NOT NULL AND ${table.ownerUserId} IS NOT NULL AND ${table.status} IN ('queued', 'running', 'waiting_for_review')`,
+      ),
+    // Unclaimed tasks: what the Available list and the unclaimed reminder read.
+    index("idx_jobs_unclaimed")
+      .on(table.organizationId, table.status)
+      .where(sql`${table.assignmentMode} <> 'direct' AND ${table.ownerUserId} IS NULL`),
+    // Tasks a visual workflow step created, looked up by the step key's prefix within a project.
+    index("idx_jobs_project_workflow_step_key")
+      .on(
+        table.projectId,
+        sql`(${table.inputPayload} -> 'metadata' ->> 'workflowStepKey') text_pattern_ops`,
+      )
+      .where(sql`(${table.inputPayload} -> 'metadata' ->> 'workflowStepKey') IS NOT NULL`),
+  ],
+);
+
+/**
+ * A note on a job that only managers read, such as the budget or the real deadline. It has a table
+ * of its own because everything that reads `jobs`, such as vendors' pages, webhooks, the public API
+ * and agents, must never carry it. Only go-svc's `project-job-manager-note.go` reads it.
+ */
+export const jobManagerNotes = pgTable(
+  "job_manager_notes",
+  {
+    jobId: text("job_id")
+      .primaryKey()
+      .references(() => jobs.id, { onDelete: "cascade" }),
+    organizationId: uuid("organization_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    // Empty once the note was removed. The row stays, so that `version` never starts again.
+    body: text("body").notNull(),
+    // Goes up with each save. A save names the version its writer read.
+    version: integer("version").notNull().default(1),
+    updatedByUserId: uuid("updated_by_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdateFn(() => new Date()),
+  },
+  (table) => [
+    index("idx_job_manager_notes_organization").on(table.organizationId),
+    index("idx_job_manager_notes_updated_by_user").on(table.updatedByUserId),
+  ],
+);
+
+/**
+ * Who may take a task for people (`jobs.assignment_mode` `claim`): any mix of people and teams,
+ * each optionally narrowed to some workspace roles. Team membership is read live, so someone who
+ * joins the team later can take the task. See `src/lib/projects/jobs/task-audience.ts` and
+ * docs/adr/2026-12-05-task-audiences-design.md.
+ */
+export const jobAudienceEntries = pgTable(
+  "job_audience_entries",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    organizationId: uuid("organization_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    jobId: text("job_id")
+      .notNull()
+      .references(() => jobs.id, { onDelete: "cascade" }),
+    kind: jobAudienceEntryKindEnum("kind").notNull(),
+    // Set when kind is `user`.
+    userId: uuid("user_id").references(() => users.id, { onDelete: "cascade" }),
+    // Set when kind is `team`.
+    teamId: uuid("team_id").references(() => teams.id, { onDelete: "cascade" }),
+    // Narrows the entry to people with one of these workspace roles. Null for any role.
+    roles: organizationMembershipRoleEnum("roles").array(),
+    // Where the entry is in the list, from 0. "First" auto-assignment follows it.
+    position: integer("position").notNull().default(0),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("job_audience_entries_job_user_key")
+      .on(table.jobId, table.userId)
+      .where(sql`${table.userId} IS NOT NULL`),
+    uniqueIndex("job_audience_entries_job_team_key")
+      .on(table.jobId, table.teamId)
+      .where(sql`${table.teamId} IS NOT NULL`),
+    // Audience reads, replacement and the cascade from jobs filter on job_id alone.
+    index("idx_job_audience_entries_job").on(table.jobId, table.position),
+    index("idx_job_audience_entries_user")
+      .on(table.userId)
+      .where(sql`${table.userId} IS NOT NULL`),
+    index("idx_job_audience_entries_team")
+      .on(table.teamId)
+      .where(sql`${table.teamId} IS NOT NULL`),
+    check(
+      "job_audience_entries_one_target",
+      sql`(${table.kind} = 'user' AND ${table.userId} IS NOT NULL AND ${table.teamId} IS NULL) OR (${table.kind} = 'team' AND ${table.teamId} IS NOT NULL AND ${table.userId} IS NULL)`,
+    ),
+  ],
+);
+
+/**
+ * What a person answered when a task for people was given or offered to them: they accepted it, or
+ * declined it, perhaps with a reason. One row per task and person, the latest answer. A task whose
+ * owner has no `accepted` row is an offer still waiting for an answer; the work is not blocked
+ * meanwhile. Someone who declined is not offered the task again until its audience changes or a
+ * manager gives it to them. See docs/adr/2026-12-24-accept-decline-tasks-design.md.
+ */
+export const jobTaskAnswers = pgTable(
+  "job_task_answers",
+  {
+    jobId: text("job_id")
+      .notNull()
+      .references(() => jobs.id, { onDelete: "cascade" }),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    organizationId: uuid("organization_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    answer: text("answer").$type<"accepted" | "declined">().notNull(),
+    // Why they declined, in their own words.
+    reason: text("reason"),
+    answeredAt: timestamp("answered_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.jobId, table.userId] }),
+    index("idx_job_task_answers_user").on(table.userId),
+    index("idx_job_task_answers_organization").on(table.organizationId),
+    check("job_task_answers_answer", sql`${table.answer} IN ('accepted', 'declined')`),
   ],
 );
 
@@ -135,6 +344,81 @@ export const translationJobDetails = pgTable(
 );
 
 /**
+ * Remembers the `Idempotency-Key` a public API client sent with `POST /api/v1/jobs`, so a retried request returns the job it already created instead of creating another.
+ */
+export const publicJobIdempotencyKeys = pgTable(
+  "public_job_idempotency_keys",
+  {
+    // Keys are unique per workspace, whichever API key or agent sent them.
+    organizationId: uuid("organization_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    // The client's key, as sent.
+    key: text("key").notNull(),
+    // SHA-256 of the validated request body, so a reused key with a different body is refused.
+    requestHash: text("request_hash").notNull(),
+    // The job the first request created.
+    jobId: text("job_id")
+      .notNull()
+      .references(() => jobs.id, { onDelete: "cascade" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.organizationId, table.key] }),
+    index("idx_public_job_idempotency_keys_job").on(table.jobId),
+  ],
+);
+
+/** Maps one durable visual-workflow step execution to the single translation job it created. */
+export const workflowTranslationJobIdempotencyKeys = pgTable(
+  "workflow_translation_job_idempotency_keys",
+  {
+    organizationId: uuid("organization_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    key: text("key").notNull(),
+    requestHash: text("request_hash").notNull(),
+    jobId: text("job_id")
+      .notNull()
+      .references(() => jobs.id, { onDelete: "cascade" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.organizationId, table.key] }),
+    index("idx_workflow_translation_job_idempotency_job").on(table.jobId),
+  ],
+);
+
+/**
+ * Append-only progress log for a job: workflow stages, per-locale progress, and user actions. Drives the job detail activity feed.
+ */
+export const jobEvents = pgTable(
+  "job_events",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    jobId: text("job_id")
+      .notNull()
+      .references(() => jobs.id, { onDelete: "cascade" }),
+    organizationId: uuid("organization_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    // Groups events into run attempts; null for user actions outside a run.
+    workflowRunId: text("workflow_run_id"),
+    actorUserId: uuid("actor_user_id").references(() => users.id, { onDelete: "set null" }),
+    type: text("type").$type<JobEventType>().notNull(),
+    locale: text("locale"),
+    payload: jsonb("payload")
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .default(sql`clock_timestamp()`),
+  },
+  (table) => [index("idx_job_events_job_created_at").on(table.jobId, table.createdAt)],
+);
+
+/**
  * Stores metered usage events tied to organizations, features, actors, API keys, jobs, and interactions so billing can reserve, accept, reject, and track usage.
  */
 export const usageEvents = pgTable(
@@ -148,6 +432,12 @@ export const usageEvents = pgTable(
     status: usageEventStatusEnum("status").notNull().default("reserved"),
     operationKey: text("operation_key").notNull(),
     quantity: integer("quantity").notNull().default(1),
+    estimatedAmountUsd: numeric("estimated_amount_usd", { precision: 20, scale: 9 }),
+    amountUsd: numeric("amount_usd", { precision: 20, scale: 9 }),
+    modelId: text("model_id"),
+    providerGenerationId: text("provider_generation_id"),
+    credentialSource: text("credential_source"),
+    reservationKey: text("reservation_key"),
     dimensions: jsonb("dimensions")
       .$type<Record<string, string | number | boolean | null>>()
       .notNull()

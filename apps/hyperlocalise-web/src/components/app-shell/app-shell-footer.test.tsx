@@ -12,7 +12,7 @@
  */
 // @vitest-environment happy-dom
 
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
@@ -20,11 +20,6 @@ import { IntlProvider } from "react-intl";
 
 import { AppShellFooter } from "@/components/app-shell/app-shell-footer";
 import { AppShellStoreProvider } from "@/components/app-shell/store/app-shell-store-context";
-import {
-  CAT_ISSUE_GUIDANCE_OPEN_EVENT,
-  EMPTY_CAT_ISSUE_GUIDANCE_STATUS,
-  setCatIssueGuidanceStatus,
-} from "@/components/content-editor/issues/content-editor-issue-guidance-event";
 import { planUsagePrimaryFeatureId } from "@/lib/billing/plan-usage";
 
 const autumnMocks = vi.hoisted(() => ({
@@ -41,7 +36,6 @@ vi.mock("next/navigation", () => ({
 afterEach(() => {
   autumnMocks.useCustomer.mockReset();
   autumnMocks.useListPlans.mockReset();
-  setCatIssueGuidanceStatus(EMPTY_CAT_ISSUE_GUIDANCE_STATUS);
 });
 
 function renderFooter(
@@ -49,14 +43,14 @@ function renderFooter(
     organizationSlug?: string;
     showPlan?: boolean;
     withChat?: boolean;
-    showIssueGuidance?: boolean;
+    isContentEditor?: boolean;
   } = {},
 ) {
   const {
     organizationSlug = "acme",
     showPlan = true,
     withChat = false,
-    showIssueGuidance = false,
+    isContentEditor = false,
   } = props;
 
   return render(
@@ -66,7 +60,7 @@ function renderFooter(
           <AppShellFooter
             organizationSlug={organizationSlug}
             showPlan={showPlan}
-            showIssueGuidance={showIssueGuidance}
+            isContentEditor={isContentEditor}
             currentUser={
               withChat
                 ? {
@@ -84,7 +78,7 @@ function renderFooter(
 }
 
 describe("AppShellFooter", () => {
-  it("opens plan usage from the fixed footer control", async () => {
+  it("opens the AI credit quick view from the fixed footer control", async () => {
     const user = userEvent.setup();
     autumnMocks.useCustomer.mockReturnValue({
       data: {
@@ -114,31 +108,77 @@ describe("AppShellFooter", () => {
 
     renderFooter({ showPlan: true });
 
-    await user.click(screen.getByRole("button", { name: "Open plan usage: Growth" }));
+    const trigger = screen.getByRole("button", {
+      name: /^AI credit.*\$25\.00 \/ \$100\.00/,
+    });
+    expect(trigger.textContent).toContain("AI credit");
+    await user.click(trigger);
 
     expect(screen.getByRole("dialog")).toBeTruthy();
-    expect(screen.getByText("Your workspace is on the Growth plan")).toBeTruthy();
-    expect(screen.getByText("25 / 100 AI credits used")).toBeTruthy();
+    expect(screen.getByText("AI credit this cycle")).toBeTruthy();
+    expect(screen.getByText("$25.00 of $100.00 used")).toBeTruthy();
+    expect(screen.getByText("$75.00 remaining")).toBeTruthy();
     expect(screen.getByRole("link", { name: "Open billing" }).getAttribute("href")).toBe(
       "/org/acme/settings/billing#plan-usage",
     );
   });
 
-  it("keeps support available without billing access", () => {
+  it("shows the near-limit and used-up states on the footer meter", () => {
+    autumnMocks.useCustomer.mockReturnValue({
+      data: {
+        subscriptions: [{ planId: "growth", status: "active", plan: { name: "Growth" } }],
+        balances: { [planUsagePrimaryFeatureId]: { usage: 100, granted: 100, remaining: 0 } },
+      },
+      isLoading: false,
+      error: null,
+    });
+    autumnMocks.useListPlans.mockReturnValue({ data: [], isLoading: false, error: null });
+
+    renderFooter({ showPlan: true });
+
+    expect(screen.getByText("$100.00 / $100.00").className).toContain("text-destructive");
+  });
+
+  it.each([
+    ["Open billing", { subscriptions: [{ planId: "growth", status: "active" }], balances: {} }],
+    ["See all plans", { subscriptions: [], balances: {} }],
+  ])("closes the AI credit quick view after following %s", async (linkName, customer) => {
+    const user = userEvent.setup();
+    autumnMocks.useCustomer.mockReturnValue({
+      data: customer,
+      isLoading: false,
+      error: null,
+    });
+    autumnMocks.useListPlans.mockReturnValue({ data: [], isLoading: false, error: null });
+
+    renderFooter({ showPlan: true });
+
+    await user.click(screen.getByRole("button", { name: /^AI credit/ }));
+    const link = screen.getByRole("link", { name: linkName });
+    link.addEventListener("click", (event) => event.preventDefault());
+    await user.click(link);
+
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("keeps support available without billing access", async () => {
+    const user = userEvent.setup();
     renderFooter({ showPlan: false });
 
     expect(screen.queryByText("Growth")).toBeNull();
-    expect(screen.getByRole("link", { name: "Email support" }).getAttribute("href")).toBe(
-      "mailto:minh@hyperlocalise.com",
-    );
+    await user.click(screen.getByRole("button", { name: /^Help/ }));
+    expect(
+      (await screen.findByRole("menuitem", { name: "Email support" })).getAttribute("href"),
+    ).toBe("mailto:minh@hyperlocalise.com");
   });
 
-  it("hosts chat tabs on the right of the footer status row with support", async () => {
+  it("hosts chat tabs on the right of the footer beside Help", async () => {
     const user = userEvent.setup();
     autumnMocks.useCustomer.mockReturnValue({
-      data: null,
+      data: { id: "cus_1" },
       isLoading: false,
       error: null,
+      check: () => ({ allowed: true }),
     });
     autumnMocks.useListPlans.mockReturnValue({
       data: [],
@@ -149,36 +189,35 @@ describe("AppShellFooter", () => {
     renderFooter({ showPlan: false, withChat: true });
 
     const newChat = screen.getByRole("button", { name: "New request" });
-    const support = screen.getByRole("link", { name: "Email support" });
+    const help = screen.getByRole("button", { name: /^Help/ });
     expect(newChat.closest("footer")).toBeTruthy();
-    expect(support.closest("footer")).toBeTruthy();
-    expect(
-      newChat.compareDocumentPosition(support) & Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
+    expect(help.closest("footer")).toBeTruthy();
+    expect(newChat.compareDocumentPosition(help) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
     await user.click(newChat);
-    const tablist = screen.getByRole("tablist", { name: "Chat conversations" });
+    const tablist = screen.getByRole("group", { name: "Chat conversations" });
     expect(tablist.closest("footer")).toBeTruthy();
-    expect(screen.getByRole("tab", { name: /New chat/i })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /New chat/i })).toBeTruthy();
   });
 
-  it("opens contextual issues from the footer and shows the open count", async () => {
-    const user = userEvent.setup();
-    const openListener = vi.fn();
-    window.addEventListener(CAT_ISSUE_GUIDANCE_OPEN_EVENT, openListener);
-    setCatIssueGuidanceStatus({ available: true, openIssueCount: 2 });
+  it("leaves the start of the bar to the open file in the content editor", () => {
+    autumnMocks.useCustomer.mockReturnValue({
+      data: {
+        subscriptions: [{ planId: "growth", status: "active", plan: { name: "Growth" } }],
+        balances: { [planUsagePrimaryFeatureId]: { usage: 25, granted: 100, remaining: 75 } },
+      },
+      isLoading: false,
+      error: null,
+    });
+    autumnMocks.useListPlans.mockReturnValue({ data: [], isLoading: false, error: null });
 
-    renderFooter({ showPlan: false, showIssueGuidance: true });
+    renderFooter({ isContentEditor: true });
 
-    const issues = screen.getByRole("button", { name: "Open issues, 2 open" });
-    expect(issues).toHaveTextContent("Issues");
-    expect(issues).toHaveTextContent("2");
-
-    try {
-      await user.click(issues);
-      expect(openListener).toHaveBeenCalledTimes(1);
-    } finally {
-      window.removeEventListener(CAT_ISSUE_GUIDANCE_OPEN_EVENT, openListener);
+    const credit = screen.getByRole("button", { name: /^AI credit/ });
+    expect(credit).toHaveTextContent("$25.00 / $100.00");
+    expect(credit.querySelector("[data-slot=meter]")).toBeNull();
+    for (const name of [/Queries/, /Glossary/, /guide/i]) {
+      expect(screen.queryByRole("button", { name })).toBeNull();
     }
   });
 });

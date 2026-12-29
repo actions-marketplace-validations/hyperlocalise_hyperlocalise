@@ -10,42 +10,58 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { Suspense } from "react";
-
-import { TypographyP } from "@/components/ui/typography";
-import { getIntlShape } from "@/lib/app-i18n/intl";
-import { getAppLocale } from "@/lib/app-i18n/server-locale";
-import { isWorkspaceOperatorRole } from "@/api/auth/policy";
+import { isProjectMutationAllowed } from "@/api/auth/capability-guards";
+import { hasCapability, isWorkspaceOperatorRole } from "@/api/auth/policy";
+import { redirect } from "next/navigation";
+import { buildProjectPath } from "@/components/app-shell/navigation-config";
 import { requireAppAuthContext } from "@/lib/workos/app-auth";
+import { generateAuthenticatedPageMetadata } from "@/lib/seo/authenticated-page-metadata";
 
 import { ProjectSettingsPageContent } from "./_components/project-settings-page-content";
 
-export default async function ProjectSettingsPage({
+export async function generateMetadata({ params }: { params: Promise<{ lang: string }> }) {
+  return generateAuthenticatedPageMetadata(params, "projectSettings");
+}
+
+/** Project CDN distributions moved from Settings to Releases; keep old deep links working. */
+const FORMER_CDN_SECTION = "cdn";
+/** Repository syncs moved from Settings to the Sync page. */
+const FORMER_SYNC_SECTION = "sync";
+
+export default function ProjectSettingsPage({
   params,
+  searchParams,
 }: {
   params: Promise<{ organizationSlug: string; projectId: string }>;
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}) {
+  return <ProjectSettingsPageLoader params={params} searchParams={searchParams} />;
+}
+
+async function ProjectSettingsPageLoader({
+  params,
+  searchParams,
+}: {
+  params: Promise<{ organizationSlug: string; projectId: string }>;
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
   const { organizationSlug, projectId } = await params;
+  const { section } = await searchParams;
+  if (section === FORMER_SYNC_SECTION) {
+    redirect(buildProjectPath(organizationSlug, projectId, "sync"));
+  }
+  if (section === FORMER_CDN_SECTION) {
+    redirect(`${buildProjectPath(organizationSlug, projectId, "releases")}?tab=distributions`);
+  }
   const auth = await requireAppAuthContext({ organizationSlug });
-  const intl = getIntlShape(await getAppLocale());
 
   return (
-    <Suspense
-      fallback={
-        <TypographyP className="text-sm text-muted-foreground">
-          {intl.formatMessage({
-            defaultMessage: "Loading settings...",
-            id: "M1rJJm5ext",
-            description: "Suspense fallback while project settings content loads",
-          })}
-        </TypographyP>
-      }
-    >
-      <ProjectSettingsPageContent
-        organizationSlug={organizationSlug}
-        projectId={projectId}
-        canManageCatBehavior={isWorkspaceOperatorRole(auth.membership.role)}
-      />
-    </Suspense>
+    <ProjectSettingsPageContent
+      organizationSlug={organizationSlug}
+      projectId={projectId}
+      canManageCatBehavior={isWorkspaceOperatorRole(auth.membership.role)}
+      canManageSync={isProjectMutationAllowed(auth.membership.role)}
+      canManageQueries={hasCapability(auth.membership.role, "projects:write")}
+    />
   );
 }

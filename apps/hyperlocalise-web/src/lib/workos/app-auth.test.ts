@@ -59,6 +59,35 @@ vi.mock("@/lib/workos/missing-organization-access", () => ({
   redirectForMissingOrganizationAccess: redirectForMissingOrganizationAccessMock,
 }));
 
+describe("getAppAuthContextAllowingNoWorkspace", () => {
+  afterEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it.each([
+    ["has no memberships", () => resolveApiAuthContextFromSessionMock.mockResolvedValue(null)],
+    [
+      "is refused access",
+      () =>
+        resolveApiAuthContextFromSessionMock.mockRejectedValue(
+          new Error("organization_access_denied"),
+        ),
+    ],
+  ])("returns no workspace instead of redirecting when the person %s", async (_case, arrange) => {
+    const user = { id: "user_123", email: "person@example.com", emailVerified: true };
+    withAuthMock.mockResolvedValue({ user, organizationId: null });
+    arrange();
+
+    const { getAppAuthContextAllowingNoWorkspace } = await import("./app-auth");
+
+    expect(
+      await getAppAuthContextAllowingNoWorkspace({ ignoreStoredActiveOrganization: true }),
+    ).toEqual({ sessionUser: user, auth: null });
+    expect(redirectForMissingOrganizationAccessMock).not.toHaveBeenCalled();
+    expect(redirectMock).not.toHaveBeenCalled();
+  });
+});
+
 describe("requireAppAuthContext", () => {
   afterEach(() => {
     vi.clearAllMocks();
@@ -83,6 +112,8 @@ describe("requireAppAuthContext", () => {
       "redirect:/auth/select-organization",
     );
     expect(redirectMock).toHaveBeenCalledWith("/auth/select-organization");
+    expect(resolveApiAuthContextFromSessionMock).toHaveBeenCalledOnce();
+    expect(setStoredActiveOrganizationSlugMock).not.toHaveBeenCalled();
   });
 
   it("routes missing organization access through the shared redirect helper", async () => {
@@ -102,6 +133,24 @@ describe("requireAppAuthContext", () => {
     expect(redirectForMissingOrganizationAccessMock).toHaveBeenCalledWith({
       email: "person@example.com",
       workosUserId: "user_123",
+    });
+  });
+
+  it("tells the redirect helper whether the email is verified", async () => {
+    withAuthMock.mockResolvedValue({
+      user: { id: "user_123", email: "person@example.com", emailVerified: true },
+      organizationId: null,
+    });
+    getStoredActiveOrganizationSlugMock.mockResolvedValue(null);
+    resolveApiAuthContextFromSessionMock.mockResolvedValue(null);
+
+    const { requireAppAuthContext } = await import("./app-auth");
+
+    await expect(requireAppAuthContext()).rejects.toThrow("redirect:/auth/onboarding");
+    expect(redirectForMissingOrganizationAccessMock).toHaveBeenCalledWith({
+      email: "person@example.com",
+      workosUserId: "user_123",
+      emailVerified: true,
     });
   });
 
@@ -170,5 +219,93 @@ describe("requireAppAuthContext", () => {
     ).rejects.toThrow("redirect:/org/new-slug/dashboard?error=oauth_callback");
     expect(setStoredActiveOrganizationSlugMock).toHaveBeenCalledWith("new-slug");
     expect(redirectMock).toHaveBeenCalledWith("/org/new-slug/dashboard?error=oauth_callback");
+  });
+
+  it("redirects from a stale slug when a page cannot set the cookie", async () => {
+    const { StaleOrganizationSlugError } = await import("@/api/auth/workos-session");
+
+    withAuthMock.mockResolvedValue({
+      user: { id: "user_123", email: "person@example.com" },
+      organizationId: null,
+    });
+    setStoredActiveOrganizationSlugMock.mockRejectedValueOnce(
+      new Error("Cookies can only be modified in a Server Action or Route Handler"),
+    );
+    resolveApiAuthContextFromSessionMock.mockRejectedValue(
+      new StaleOrganizationSlugError("other-workspace", "my-workspace"),
+    );
+
+    const { requireAppAuthContext } = await import("./app-auth");
+
+    await expect(requireAppAuthContext({ organizationSlug: "other-workspace" })).rejects.toThrow(
+      "redirect:/org/my-workspace/dashboard",
+    );
+  });
+
+  it("sends a vendor to My jobs when the workspace slug changed", async () => {
+    const session = {
+      user: { id: "user_123", email: "person@example.com" },
+      organizationId: null,
+    };
+    const { StaleOrganizationSlugError } = await import("@/api/auth/workos-session");
+
+    withAuthMock.mockResolvedValue(session);
+    getStoredActiveOrganizationSlugMock.mockResolvedValue("old-slug");
+    resolveApiAuthContextFromSessionMock.mockRejectedValue(
+      new StaleOrganizationSlugError("old-slug", "new-slug", true),
+    );
+
+    const { requireAppAuthContext } = await import("./app-auth");
+
+    await expect(requireAppAuthContext({ organizationSlug: "old-slug" })).rejects.toThrow(
+      "redirect:/org/new-slug/my-jobs",
+    );
+    expect(setStoredActiveOrganizationSlugMock).toHaveBeenCalledWith("new-slug");
+  });
+
+  describe("when the slug in the cookie is not a workspace any more", () => {
+    const user = { id: "user_123", email: "person@example.com" };
+    const workspace = (id: string) => ({ workosOrganizationId: id, slug: `${id}-slug` });
+
+    async function openDashboard(input: {
+      sessionOrganizationId: string | null;
+      organizations: string[];
+      active: string;
+    }) {
+      const { OrganizationSlugUnresolvableError } = await import("@/api/auth/workos-session");
+      withAuthMock.mockResolvedValue({ user, organizationId: input.sessionOrganizationId });
+      getStoredActiveOrganizationSlugMock.mockResolvedValue("old-slug");
+      resolveApiAuthContextFromSessionMock.mockImplementation(
+        async ({ organizationSlug }: { organizationSlug?: string }) => {
+          if (organizationSlug) {
+            throw new OrganizationSlugUnresolvableError(organizationSlug);
+          }
+          return {
+            activeOrganization: workspace(input.active),
+            organizations: input.organizations.map(workspace),
+          };
+        },
+      );
+      const { getDefaultOrganizationDashboardPath } = await import("./app-auth");
+      return getDefaultOrganizationDashboardPath();
+    }
+
+    it("opens the session's workspace", async () => {
+      await expect(
+        openDashboard({ sessionOrganizationId: "b", organizations: ["a", "b"], active: "b" }),
+      ).resolves.toBe("/org/b-slug/dashboard");
+    });
+
+    it("opens the only workspace", async () => {
+      await expect(
+        openDashboard({ sessionOrganizationId: null, organizations: ["a"], active: "a" }),
+      ).resolves.toBe("/org/a-slug/dashboard");
+    });
+
+    it("asks which workspace to open when it cannot tell", async () => {
+      await expect(
+        openDashboard({ sessionOrganizationId: null, organizations: ["a", "b"], active: "a" }),
+      ).rejects.toThrow("redirect:/auth/select-organization");
+    });
   });
 });

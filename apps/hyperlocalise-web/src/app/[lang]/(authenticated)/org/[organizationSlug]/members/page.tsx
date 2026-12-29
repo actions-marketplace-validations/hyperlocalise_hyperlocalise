@@ -10,17 +10,14 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { requireAppAuthContext } from "@/lib/workos/app-auth";
+import { redirect } from "next/navigation";
 
-import { MembersPageContent } from "../settings/_components/members-page-content";
-
+/** Members moved into Settings; this keeps old links working. */
 export default async function MembersPage({
   params,
 }: {
   params: Promise<{ organizationSlug: string }>;
 }) {
   const { organizationSlug } = await params;
-  await requireAppAuthContext({ organizationSlug });
-
-  return <MembersPageContent organizationSlug={organizationSlug} />;
+  redirect(`/org/${organizationSlug}/settings/members`);
 }

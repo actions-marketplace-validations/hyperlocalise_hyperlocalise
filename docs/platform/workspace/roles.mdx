@@ -1,0 +1,67 @@
+---
+title: "Roles and permissions"
+description: "Choose a workspace role for administration, development, translation, or review."
+---
+
+Your workspace role controls permitted actions. Team and project access determine where you can perform those actions. Organization-wide roles can have broader access; other members are limited to their permitted projects.
+
+| Role | Intended responsibilities |
+| --- | --- |
+| Admin | Full workspace administration, including billing and organization settings. Only admins can rename the workspace, change its slug, or archive it. |
+| Localization manager | Manage projects, connections, credentials, teams, and guidelines; approve and write back translations. |
+| Developer | Work on projects and technical jobs, sync, and repositories; no translation approval or organization administration. |
+| Reviewer | Work on jobs and AI actions; approve and write back translations; no organization administration. |
+| Translator | Work on assigned jobs and draft translations; no approval or administration. |
+| Member | Read permitted workspace, project, team, glossary, memory, and job information. |
+
+Open **Settings** → **Members** → **Role permissions** for the permissions shown in your workspace. An administrator can update a member’s role. Use [teams](/platform/workspace/teams) to decide which projects each person can open.
+
+## Choose roles for a translation team
+
+Translators change translations only through their jobs: in the editor they can save, replace, restore or undo only the strings and languages of an open job assigned to them. That includes uploading or regenerating an image or video for a string. They can still open and read the rest of a project they have access to: the editor shows those strings read-only, marked **Not in your job**. A save outside their jobs is refused with "This string is not part of an open job of yours in this language" (`403 outside_assigned_task`). The same rule holds for an agent signed in as them through the [hosted MCP server](/platform/developers/mcp-tools), and for saving or deleting a string's translation with their API key.
+
+Once a translation is approved, only someone who can approve in its language can change its text, send it back to review, or restore an earlier version. Everyone else is told to ask a reviewer (`409 cat_translation_approved`). The same holds for an approved image, video, or document: only they can replace it, edit it with AI, or change its status.
+
+Translators cannot import translation files: not with **Import translations** on **Files**, not with **Import bilingual file…** in the editor, and not through the API or the CLI. They can still download a file to work on offline. Someone in any other role that works on translations then imports it.
+
+Use translators for drafting and reviewers for final approval. Give localization managers responsibility for project setup and shared language resources. Reserve admin access for people who manage the workspace and billing.
+
+## Who can read guidelines
+
+Only admins and localization managers can open the **Guideline** pages. Everyone else gets guidelines through guideline checks and, while they translate, through the **Guideline** panel in the Content Editor, which shows only the documents that apply to the open project. The same rule holds for the assistant and for `get_knowledge_memory` on the [hosted MCP server](/platform/developers/mcp-tools).
+
+## Vendors
+
+Put an outside agency or freelancer in a **vendor team**: on **Teams**, select **Create team** and tick **Vendor team**. A freelancer is a vendor team of one. People in a vendor team keep a role such as **Translator** or **Reviewer**, and see their own work and nothing else in the workspace (the team's [manager](#a-vendor-teams-manager) also sees the jobs given to the team). Their role decides what they can do in that work, as it does for anyone in the editor.
+
+A person in a vendor team is in no other team: adding someone to a vendor team removes them from their other teams. A vendor team holds no projects. The admin who makes a vendor team does not join it, and the workspace always keeps an admin outside vendor teams.
+
+Their **My Jobs** lists the post-edit and proofread jobs given to them. From an open job they can:
+
+- open the editor for the job's file, in the job's languages only
+- save translations, comment, read the history of a string, and see screenshots already attached to it
+- select **New query** under **Key details** to ask about a string, and read the answers there. Your team answers in a comment on the query, so the person sees every comment written on it. They see only the queries they created. While their job is open, their **Inbox** (the bell at the top) tells them of each answer and opens the string. It puts what waits for them first: overdue jobs, strings sent back with the reviewer's reason, and jobs due soon. An email tells them of answers too, if they turned on **Email me about my jobs**
+- see the translation memory and glossary matches, and ask for an AI suggestion for a string, as their role allows
+- download the file
+- download the [reference files](/platform/translation/jobs#attach-reference-files-to-a-job) of a job they have a job in
+- select **Mark done**
+
+They work on text files. Images, video, office files and documents cannot be worked on through a job yet.
+
+A job [waiting for another](/platform/translation/jobs#jobs-that-wait-for-another) is listed, and opens for work when the earlier one is finished. When a job is marked done, cancelled, or given to someone else, they can no longer open it, unless it is still open or waiting and given to a team they manage. If a reviewer sends one of its strings back to them, the job they marked done opens again.
+
+They cannot open projects, files, other jobs, the member list, teams, glossaries, memories, dictionaries, guidelines, project templates, Reports, the project's queries, automations, the assistant, or settings. They cannot create API keys or use the API, MCP, the Slack and email assistants, or the design and content plugins, and cannot be the reviewer of a **Human approval** step.
+
+Only post-edit and proofread jobs on a file can be given to them. Each person in a vendor team counts as a member of the workspace on your plan.
+
+### A vendor team's manager
+
+A job can also be given to the vendor team itself, so the agency decides who does it: choose the team in the job's owner picker. Give the agency's project manager the **Manager** role in the vendor team first: the picker lists only vendor teams with a manager who has joined the workspace and whose role can work on jobs. Their **My Jobs** lists every open or waiting job given to the team, and on a job's page they pick the person in the team who does it, or **Not handed out** to take it back. They can open the editor and select **Mark done** only on a job they gave to themselves. Everyone else in the team sees only the jobs handed to them.
+
+The owner picker shows the team ticked while the job is with it. Choosing the team again takes the job back from the person it was handed to. Choosing another person or **Unassigned**, in the picker, the API or an automation, takes the job away from the team. If the team loses its manager, or its manager's role changes to **Member**, the jobs no one in the team has yet wait unseen and read as unassigned: give them to a person or to another team. Deleting the team leaves a job that was never handed out unassigned. The API, MCP and webhooks do not show the team: a job given to a team with no one handling it yet reads as unassigned there.
+
+## A button is unavailable
+
+Check the action’s role requirement, your team’s access to the project, and whether the resource belongs to an external TMS. Provider-owned resources can be read-only even when you can edit native resources.
+
+Tokens inherit their owner’s current access and permitted scopes. Creating a token does not bypass role or project restrictions. See [Credentials](/platform/settings#api-keys) and [Access troubleshooting](/platform/help/access).

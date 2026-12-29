@@ -1,0 +1,157 @@
+---
+title: "Glossary import and export"
+description: "Import and export workspace terms as TBX, CSV, or XLSX, and understand provider restrictions."
+---
+
+Native workspace **glossaries** support interchange through Platform. Provider-linked glossaries are read-only in Platform and follow different rules.
+
+## Supported formats
+
+| Format | Import | Export |
+| ------ | ------ | ------ |
+| **TBX** | Yes | Yes |
+| **CSV** | Yes | Yes |
+| **XLSX** | Yes | Yes |
+
+Exports use Hyperlocalise’s interchange profile: TBX 3 (`TBX-Basic`, DCA style), a concepts/terms CSV layout, and a two-sheet XLSX workbook.
+
+Imports also accept TBX 2 (`martif` / `termEntry` / `langSet` / `tig` or `ntig`), the format many terminology tools export. Forbidden terms come from `termNote` values (`forbidden`, `status`, or `administrativeStatus=forbiddenTerm`) as well as Hyperlocalise `descrip type="forbidden"`. A TBX file that contains term entries but yields no importable terms returns an error instead of an empty success.
+
+## Import in Platform
+
+1. Open **Glossaries** and select a **native** glossary (not a provider read-only glossary).
+2. Open the actions menu (**⋯**) → **Import glossary**. Under **Import from**, keep **A file** and choose a TBX, CSV, or XLSX file of up to 25 MB, or choose **A connected TMS** and pick one of its glossaries.
+3. If the file has one column per language, match its columns (see below).
+4. Choose an import mode: **Add new only**, **Update existing**, **Merge**, or **Replace all**.
+5. Select **Preview import**. Nothing in the glossary changes yet.
+6. On **Review import**, check the number of new, updated, unchanged, and skipped entries, the changes to each concept, and why rows are skipped. **Unchanged** entries match what the glossary already has.
+7. Select **Import N concepts** to apply the preview, or **Choose another file** to start again. You do not upload the file a second time.
+
+**Replace all** creates a TBX backup before it deletes anything, and refuses a file with errors. If someone edits the glossary between the preview and the import, the result can differ from the preview.
+
+### Files with one column per language
+
+A CSV or XLSX file can have one row per concept and one column per language, for example:
+
+```csv
+en-US,fr-FR,de_DE,Notes
+cart,panier,Warenkorb,Shown in the header
+checkout,paiement,Kasse,
+```
+
+After the upload, Platform lists each column and what it holds. A column is matched for you when its name is a language of the glossary or of a project in the workspace (`de_DE` and `de-DE` are the same), or a known field name such as `Notes` or `Definition`. Other columns are highlighted with **Choose a language · no exact match**. Pick a language or a concept field for them, or leave them out: a column without a match is not imported.
+
+- One column must hold the glossary's source language.
+- Two columns cannot hold the same language or field.
+- A language column holds only the text of the term. When the glossary already has the term, its status, notes, and review status stay as they are.
+- A blank cell changes nothing.
+
+Files with one row per term, such as Hyperlocalise exports, and TBX files name their own languages, so there is nothing to match.
+
+### Entries that are already in the glossary
+
+An import matches each entry to an existing concept in this order:
+
+1. The concept ID in the file, when it belongs to this glossary.
+2. The primary term, ignoring case.
+3. With **Merge entries that are already in the glossary** selected, the term in the glossary's source locale, ignoring case.
+
+An entry that matches nothing becomes a new concept. Files from other terminology tools carry their own IDs, so without the third step, importing the same terms twice can create a second copy. The option is selected by default in Platform. Clear it when two concepts may share a source term on purpose, for example the same word in two subjects.
+
+The third step applies in every import mode, and the public API turns it on by default too. To turn it off for `POST /v1/glossaries/{glossaryId}/import`, send the multipart field `deduplicate=false`.
+
+TBX exports keep each term's status, forbidden flag, and review status, and imports read them back, so a glossary survives a round trip through TBX. A file that does not give a review status keeps the one the term already has.
+
+### Pictures
+
+TBX files carry the [pictures of concepts](/platform/knowledge/glossaries#add-a-picture-to-a-concept) inside the file, so they survive a round trip and reach other tools that read TBX pictures. One file holds up to 15 MB of pictures; the ones beyond that are left out, and their concepts are exported without a picture. The export's report says how many.
+
+An import stores the PNG, JPEG and WebP pictures of up to 5 MB that it finds in the file. The preview and the report list each picture that is missing, too large or of another type, and the concept is imported without it. CSV and XLSX files don't carry pictures.
+
+New terms take the glossary's default matching settings when the file does not say whether to match case. When someone who can manage the glossary imports a file or copies a glossary from a TMS, new terms are approved at once and work right away, unless the file gives another review status or, in TBX, marks them as new. When someone who can edit the glossary but not manage it imports a file, the new terms are added as proposals for review. If the glossary does not accept proposals, they cannot import into it.
+
+The UI polls the import report until it reaches a terminal state. Refreshing the page is safe: the report ID identifies the durable run and does not re-upload or re-apply the import.
+
+Open **Import/export history** from the glossary detail page to review past and in-flight runs. The list shows imports and exports with format, status, timestamps, and error summaries. Active runs refresh automatically. Open a run to read the full report. Completed exports offer a download; completed **replace** imports offer a TBX backup when one was created. You can leave the page while a run is queued—the history entry remains after the dialog closes.
+
+Provider-backed glossaries cannot be imported through the file upload UI. Manage terms in the connected TMS, copy a provider glossary into a native one (below), or create a native glossary you control.
+
+## Import from a connected TMS
+
+When **Integrations** lists Crowdin, Phrase, or Smartling, you can copy a provider glossary into a **native** glossary without downloading a file first. Hyperlocalise exports TBX from the TMS in the background and imports it like a TBX upload.
+
+1. Connect the TMS under **Integrations** and confirm the connection works for your account.
+2. Create or open a native glossary whose locales can accept the provider terms.
+3. In the glossary, open the actions menu (**⋯**) → **Import glossary**, choose **A connected TMS**, and pick the glossary. You can also start the import with the public API (see below).
+4. Select **Preview import**, review the changes, then import them. The runs appear in **Import/export history** like a file import.
+
+**Active connection.** The workspace uses the TMS credential that was updated most recently. The import request must include that credential's id and the provider glossary's external id.
+
+**Supported providers.** Crowdin, Phrase, and Smartling. Phrase term bases need a Phrase TMS connection. Lokalise and other connectors do not expose this copy path yet.
+
+**Permissions.** The acting user's TMS token must be able to list and export the chosen glossary. Crowdin can store per-user connections; use a user who can read the glossary.
+
+**Failures.** Reconnect the TMS when the API returns `tms_not_connected`. Add a Smartling account UID on the connection, or link a Smartling project in the workspace, when Smartling requires account scope. Empty exports fail with `tms_export_empty`.
+
+## Export in Platform
+
+1. Open a native glossary, or a **mirrored** provider glossary stored in Hyperlocalise (a synced copy stored in Platform).
+2. Open the actions menu (**⋯**) → **Export**.
+3. Pick **TBX**, **CSV**, or **XLSX** for the full glossary, or use **Export filtered glossary** when the concept list is filtered by search or locale.
+
+Exports are queued asynchronously. When the report is complete, use the signed download link from the report to retrieve the generated file.
+
+Live Crowdin glossaries are read-only in Platform and cannot be exported from the UI.
+
+## Provider glossaries
+
+| Glossary type | Export | Import |
+| ------------- | ------ | ------ |
+| Live provider glossary | Not available | Not available |
+| Synced copy in Hyperlocalise | TBX, CSV, XLSX (from synced rows) | Not available |
+
+Use your TMS or the Hyperlocalise **CLI** for provider-native glossary downloads where supported. CLI glossary CSV is often a Hyperlocalise-shaped export and may not round-trip into every TMS upload endpoint.
+
+## Tips
+
+- **TBX** is the best interchange with other terminology tools. TBX 2 exports import as native terms, including forbidden flags.
+- **XLSX** is easiest for manual review and bulk edits in a spreadsheet.
+- **CSV** works well for scripts and narrow column-based tooling.
+- **Crowdin TBX** often uses short language IDs such as `de` while your glossary configures region-qualified locales such as `de-DE`. Platform maps those IDs to a matching configured locale when the mapping is unambiguous; terms are stored under your configured locale code.
+
+## Check the result
+
+Inspect the reported counts, locales, and representative entries after import. Keep an export before a bulk replacement. If terms or suggestions are missing, confirm that the resource is linked to the intended project and uses the expected locales. See [Translation quality](/platform/help/quality).
+
+## Public API (TMS copy)
+
+List glossaries available on the active TMS connection:
+
+`GET https://public-api.hyperlocalise.com/v1/orgs/{organizationSlug}/tms/glossaries`
+
+Permission: session or token with glossary read access on the organization (same host as other public API glossary routes).
+
+Start a background import into an existing native glossary:
+
+`POST https://public-api.hyperlocalise.com/v1/orgs/{organizationSlug}/glossaries/{glossaryId}/concepts/import/from-tms`
+
+JSON body:
+
+```json
+{
+  "credentialId": "<active TMS credential uuid>",
+  "externalId": "<provider glossary id>"
+}
+```
+
+Optional fields: `mode` (`merge` by default, or `preview`, `create`, `update`, `replace`), `previewForMode` (the mode a preview tries out), and `deduplicate` (`true` by default).
+
+`202 Accepted` returns `reportId` and `status: upload_pending`. Poll `GET .../glossaries/{glossaryId}/import-reports/{reportId}` until the run reaches a terminal state. Without a `mode`, the run merges the terms as soon as the export is ready. A run with `mode: "preview"` changes nothing: its report has the counts and a `preview` of the changes, and `POST .../import-reports/{reportId}/commit` imports it.
+
+## Related
+
+- [Knowledge](/platform/knowledge)
+- [TMS integrations](/platform/tms)
+- [Translation memory import and export](/platform/translation-memory-import-export)
+- [CLI](/platform/cli)
+- [API](/platform/api)

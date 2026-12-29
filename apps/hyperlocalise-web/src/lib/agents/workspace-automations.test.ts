@@ -13,11 +13,64 @@
 import "dotenv/config";
 
 import { eq } from "drizzle-orm";
-import { afterEach, beforeAll, describe, expect, it } from "vite-plus/test";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-import { createAhrefsConnection } from "@/lib/ahrefs/connections";
+const pipesMocks = vi.hoisted(() => ({
+  getAhrefsPipesConnectionStatus: vi.fn(),
+  getEmailPipesConnectionStatus: vi.fn(),
+  getGitLabPipesConnectionStatus: vi.fn(),
+  resolveBitbucketCredentialOwner: vi.fn(
+    async (..._args: unknown[]): Promise<string | null> => null,
+  ),
+}));
+
+const { enqueueAutomationRunStartedActivityMock } = vi.hoisted(() => ({
+  enqueueAutomationRunStartedActivityMock: vi.fn(),
+}));
+
+vi.mock("@/lib/activity-log/job-automation-events", () => ({
+  enqueueAutomationRunStartedActivity: enqueueAutomationRunStartedActivityMock,
+}));
+
+vi.mock("@/lib/ahrefs/pipes", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/ahrefs/pipes")>();
+  return {
+    ...actual,
+    getAhrefsPipesConnectionStatus: (...args: unknown[]) =>
+      pipesMocks.getAhrefsPipesConnectionStatus(...args),
+  };
+});
+
+vi.mock("@/lib/email/pipes", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/email/pipes")>();
+  return {
+    ...actual,
+    getEmailPipesConnectionStatus: (...args: unknown[]) =>
+      pipesMocks.getEmailPipesConnectionStatus(...args),
+  };
+});
+
+vi.mock("@/lib/gitlab/pipes", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/gitlab/pipes")>();
+  return {
+    ...actual,
+    getGitLabPipesConnectionStatus: (...args: unknown[]) =>
+      pipesMocks.getGitLabPipesConnectionStatus(...args),
+  };
+});
+
+vi.mock("@/lib/bitbucket/pipes", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/bitbucket/pipes")>();
+  return {
+    ...actual,
+    resolveBitbucketCredentialOwner: (...args: unknown[]) =>
+      pipesMocks.resolveBitbucketCredentialOwner(...args),
+  };
+});
+
 import { db, schema } from "@/lib/database/client";
-import { type Result } from "@/lib/primitives/result/results";
+import type { OrganizationMembershipRole } from "@/lib/database/types";
+import { ok, type Result } from "@/lib/primitives/result/results";
 import { uniqueTestProjectIdentifier } from "@/lib/projects/issue-identifier/test-project-identifier";
 import { encodeProviderProjectId } from "@/lib/providers/jobs/tms-provider-resource-id";
 import {
@@ -125,6 +178,36 @@ async function seedWorkspaceAutomationScope() {
     githubRepositoryId,
     githubInstallationRepositoryId: repository.id,
   };
+}
+
+async function seedWorkspaceMember(input: {
+  organizationId: string;
+  role: OrganizationMembershipRole;
+  firstName?: string;
+  lastName?: string;
+  invited?: boolean;
+  pending?: boolean;
+  replacing?: boolean;
+}) {
+  const userId = crypto.randomUUID();
+  await db.insert(schema.users).values({
+    id: userId,
+    workosUserId: input.invited ? `invited_user_${userId}` : `user_${userId}`,
+    email: `${userId}@example.test`,
+    firstName: input.firstName ?? "Grace",
+    lastName: input.lastName ?? "Hopper",
+  });
+  await db.insert(schema.organizationMemberships).values({
+    organizationId: input.organizationId,
+    userId,
+    role: input.role,
+    workosMembershipId: input.pending
+      ? null
+      : input.replacing
+        ? `replacing:${userId}`
+        : `membership_${userId}`,
+  });
+  return userId;
 }
 
 describe("workspaceAutomationConfigSchema web search", () => {
@@ -240,6 +323,31 @@ describe("workspace automations", () => {
     await db.$client.query("select 1");
   });
 
+  beforeEach(() => {
+    enqueueAutomationRunStartedActivityMock.mockClear();
+    pipesMocks.getAhrefsPipesConnectionStatus.mockResolvedValue(
+      ok({
+        connected: false,
+        needsReauthorization: false,
+        apiKeyLast4: null,
+      }),
+    );
+    pipesMocks.getEmailPipesConnectionStatus.mockResolvedValue(
+      ok({
+        connected: false,
+        needsReauthorization: false,
+        apiKeyLast4: null,
+      }),
+    );
+    pipesMocks.getGitLabPipesConnectionStatus.mockResolvedValue(
+      ok({
+        connected: false,
+        needsReauthorization: false,
+        apiKeyLast4: null,
+      }),
+    );
+  });
+
   afterEach(async () => {
     for (const organizationId of organizationIds.splice(0)) {
       await db.delete(schema.organizations).where(eq(schema.organizations.id, organizationId));
@@ -320,7 +428,7 @@ describe("workspace automations", () => {
       authorName: "Ada Lovelace",
       status: "active",
       name: "Refresh repository translations",
-      model: "openai/gpt-5.6-luna",
+      model: "openai/gpt-6-luna",
       triggerConfig: { mode: "manual" },
       repositoryTarget: { kind: "none" },
       toolConfig: {},
@@ -487,7 +595,7 @@ describe("workspace automations", () => {
     expect(notificationOnlySchedule.error).toMatchObject({
       code: "scheduled_workflow_required",
       message:
-        "Scheduled automations require at least one GitHub, Contentful, Issues, Web Search, or Crowdin workflow tool.",
+        "Scheduled automations require at least one GitHub, GitLab, Contentful, Intercom, Sanity, Webflow, Google Drive, Braze, Customer.io, Queries, Web Search, or Crowdin workflow tool.",
     });
 
     const scheduledWebSearch = expectOk(
@@ -537,7 +645,7 @@ describe("workspace automations", () => {
     expect(scheduledUpdate.error).toMatchObject({
       code: "scheduled_workflow_required",
       message:
-        "Scheduled automations require at least one GitHub, Contentful, Issues, Web Search, or Crowdin workflow tool.",
+        "Scheduled automations require at least one GitHub, GitLab, Contentful, Intercom, Sanity, Webflow, Google Drive, Braze, Customer.io, Queries, Web Search, or Crowdin workflow tool.",
     });
   });
 
@@ -757,6 +865,177 @@ describe("workspace automations", () => {
     expect(paused?.nextRunAt).toBeNull();
   });
 
+  it("keeps one of two edits made at the same time and refuses the other", async () => {
+    const scope = await seedWorkspaceAutomationScope();
+    const automation = expectOk(
+      await createWorkspaceAutomation({
+        organizationId: scope.organizationId,
+        authorUserId: scope.userId,
+        name: "Edited twice",
+        instructions: "First version.",
+      }),
+    );
+    const save = (instructions: string) =>
+      updateWorkspaceAutomation({
+        automationId: automation.id,
+        organizationId: scope.organizationId,
+        instructions,
+        expectedConfigVersion: 1,
+      });
+
+    const results = await Promise.all([save("From one person."), save("From another.")]);
+
+    const saved = results.filter((result) => result.ok);
+    const refused = results.filter((result) => !result.ok);
+    expect(saved).toHaveLength(1);
+    expect(refused).toMatchObject([{ error: { code: "version_conflict" } }]);
+    const stored = await getWorkspaceAutomationById({
+      automationId: automation.id,
+      organizationId: scope.organizationId,
+    });
+    expect(stored).toMatchObject({
+      configVersion: 2,
+      instructions: expectOk(saved[0]!)?.instructions,
+    });
+  });
+
+  it("stores attached skills and versions config when they change", async () => {
+    const scope = await seedWorkspaceAutomationScope();
+    const automation = expectOk(
+      await createWorkspaceAutomation({
+        organizationId: scope.organizationId,
+        authorUserId: scope.userId,
+        name: "Research brief",
+        instructions: "",
+        triggerConfig: { mode: "manual" },
+        toolConfig: { webSearch: { enabled: true, provider: "auto" } },
+        skillIds: ["research-web", "research-web"],
+      }),
+    );
+
+    expect(automation.skillIds).toEqual(["research-web"]);
+    expect(
+      (
+        await getWorkspaceAutomationById({
+          automationId: automation.id,
+          organizationId: scope.organizationId,
+        })
+      )?.skillIds,
+    ).toEqual(["research-web"]);
+
+    const renamed = expectOk(
+      await updateWorkspaceAutomation({
+        automationId: automation.id,
+        organizationId: scope.organizationId,
+        name: "Daily research brief",
+      }),
+    );
+    expect(renamed?.skillIds).toEqual(["research-web"]);
+    expect(renamed?.configVersion).toBe(1);
+
+    const detached = expectOk(
+      await updateWorkspaceAutomation({
+        automationId: automation.id,
+        organizationId: scope.organizationId,
+        skillIds: [],
+        instructions: "Research competitors.",
+      }),
+    );
+    expect(detached?.skillIds).toEqual([]);
+    expect(detached?.configVersion).toBe(2);
+  });
+
+  it("does not let an update leave an automation without instructions or a skill", async () => {
+    const scope = await seedWorkspaceAutomationScope();
+    const skillOnly = expectOk(
+      await createWorkspaceAutomation({
+        organizationId: scope.organizationId,
+        authorUserId: scope.userId,
+        name: "Research brief",
+        instructions: "",
+        triggerConfig: { mode: "manual" },
+        toolConfig: { webSearch: { enabled: true, provider: "auto" } },
+        skillIds: ["research-web"],
+      }),
+    );
+    const instructionsOnly = expectOk(
+      await createWorkspaceAutomation({
+        organizationId: scope.organizationId,
+        authorUserId: scope.userId,
+        name: "Hand-written",
+        instructions: "Summarise the week.",
+      }),
+    );
+
+    const lastSkillRemoved = await updateWorkspaceAutomation({
+      automationId: skillOnly.id,
+      organizationId: scope.organizationId,
+      skillIds: [],
+    });
+    const instructionsBlanked = await updateWorkspaceAutomation({
+      automationId: instructionsOnly.id,
+      organizationId: scope.organizationId,
+      instructions: "  ",
+    });
+
+    expect(lastSkillRemoved.ok ? null : lastSkillRemoved.error.code).toBe(
+      "instructions_or_skill_required",
+    );
+    expect(instructionsBlanked.ok ? null : instructionsBlanked.error.code).toBe(
+      "instructions_or_skill_required",
+    );
+    expect(
+      (
+        await getWorkspaceAutomationById({
+          automationId: skillOnly.id,
+          organizationId: scope.organizationId,
+        })
+      )?.skillIds,
+    ).toEqual(["research-web"]);
+
+    // Changes that touch neither field are not held to the rule.
+    const paused = expectOk(
+      await updateWorkspaceAutomation({
+        automationId: skillOnly.id,
+        organizationId: scope.organizationId,
+        status: "paused",
+      }),
+    );
+    expect(paused?.status).toBe("paused");
+  });
+
+  it("rejects skills that are unknown, do not fit the trigger, or lack their tools", async () => {
+    const scope = await seedWorkspaceAutomationScope();
+    const base = {
+      organizationId: scope.organizationId,
+      authorUserId: scope.userId,
+      name: "Research brief",
+      instructions: "",
+      triggerConfig: { mode: "manual" as const },
+    };
+
+    const unknown = await createWorkspaceAutomation({
+      ...base,
+      toolConfig: { webSearch: { enabled: true, provider: "auto" } },
+      skillIds: ["not-a-skill"],
+    });
+    const wrongTrigger = await createWorkspaceAutomation({
+      ...base,
+      triggerConfig: { mode: "web_chat" },
+      toolConfig: { webSearch: { enabled: true, provider: "auto" } },
+      skillIds: ["research-web"],
+    });
+    const missingTool = await createWorkspaceAutomation({
+      ...base,
+      toolConfig: {},
+      skillIds: ["research-web"],
+    });
+
+    expect(unknown.ok ? null : unknown.error.code).toBe("skill_not_found");
+    expect(wrongTrigger.ok ? null : wrongTrigger.error.code).toBe("skill_trigger_incompatible");
+    expect(missingTool.ok ? null : missingTool.error.code).toBe("skill_tools_required");
+  });
+
   it("persists the selected language model without versioning config", async () => {
     const scope = await seedWorkspaceAutomationScope();
     const automation = expectOk(
@@ -781,6 +1060,91 @@ describe("workspace automations", () => {
 
     expect(updated?.model).toBe("openai/gpt-5.6-sol");
     expect(updated?.configVersion).toBe(1);
+  });
+
+  it("reassigns the owner to an active workspace operator without versioning config", async () => {
+    const scope = await seedWorkspaceAutomationScope();
+    const nextOwnerUserId = await seedWorkspaceMember({
+      organizationId: scope.organizationId,
+      role: "localization_manager",
+      firstName: "Grace",
+      lastName: "Hopper",
+    });
+    const automation = expectOk(
+      await createWorkspaceAutomation({
+        organizationId: scope.organizationId,
+        authorUserId: scope.userId,
+        name: "Owned automation",
+        instructions: "Keep the same config when the owner changes.",
+      }),
+    );
+
+    const updated = expectOk(
+      await updateWorkspaceAutomation({
+        automationId: automation.id,
+        organizationId: scope.organizationId,
+        authorUserId: nextOwnerUserId,
+      }),
+    );
+
+    expect(updated?.authorUserId).toBe(nextOwnerUserId);
+    expect(updated?.authorName).toBe("Grace Hopper");
+    expect(updated?.configVersion).toBe(1);
+    expect(updated?.instructions).toBe("Keep the same config when the owner changes.");
+  });
+
+  it("rejects owners who are not active workspace operators", async () => {
+    const scope = await seedWorkspaceAutomationScope();
+    const [developerUserId, invitedUserId, pendingUserId, replacingUserId] = await Promise.all([
+      seedWorkspaceMember({
+        organizationId: scope.organizationId,
+        role: "developer",
+      }),
+      seedWorkspaceMember({
+        organizationId: scope.organizationId,
+        role: "admin",
+        invited: true,
+      }),
+      seedWorkspaceMember({
+        organizationId: scope.organizationId,
+        role: "admin",
+        pending: true,
+      }),
+      seedWorkspaceMember({
+        organizationId: scope.organizationId,
+        role: "admin",
+        replacing: true,
+      }),
+    ]);
+    const automation = expectOk(
+      await createWorkspaceAutomation({
+        organizationId: scope.organizationId,
+        authorUserId: scope.userId,
+        name: "Owned automation",
+        instructions: "Keep the current owner unless the next person can operate the workspace.",
+      }),
+    );
+
+    for (const authorUserId of [
+      developerUserId,
+      invitedUserId,
+      pendingUserId,
+      replacingUserId,
+      crypto.randomUUID(),
+    ]) {
+      const result = await updateWorkspaceAutomation({
+        automationId: automation.id,
+        organizationId: scope.organizationId,
+        authorUserId,
+      });
+      expect(result.ok ? null : result.error.code).toBe("author_not_found");
+    }
+
+    const unchanged = await getWorkspaceAutomationById({
+      automationId: automation.id,
+      organizationId: scope.organizationId,
+    });
+    expect(unchanged?.authorUserId).toBe(scope.userId);
   });
 
   it("does not pause archived automations", async () => {
@@ -888,7 +1252,7 @@ describe("workspace automations", () => {
         status: "active",
         name: "Legacy translation project automation",
         instructions: "Run from a legacy tool project id.",
-        model: "openai/gpt-5.6-luna",
+        model: "openai/gpt-6-luna",
         projectId: null,
         triggerConfig: { mode: "manual" },
         repositoryTarget: { kind: "none" },
@@ -960,6 +1324,49 @@ describe("workspace automations", () => {
     expect(loadedEmail?.authorName).toBe(`${emailOnlyUserId}@example.test`);
   });
 
+  it("attaches the latest agent run when listing automations", async () => {
+    const scope = await seedWorkspaceAutomationScope();
+    const automation = expectOk(
+      await createWorkspaceAutomation({
+        organizationId: scope.organizationId,
+        authorUserId: scope.userId,
+        name: "Daily localisation review",
+        instructions: "Review localisation.",
+      }),
+    );
+    const older = await createWorkspaceAutomationRun({
+      automationId: automation.id,
+      organizationId: scope.organizationId,
+      triggerSource: "scheduled",
+      status: "succeeded",
+      completedAt: new Date("2026-06-01T11:00:00.000Z"),
+    });
+    const latest = await createWorkspaceAutomationRun({
+      automationId: automation.id,
+      organizationId: scope.organizationId,
+      triggerSource: "scheduled",
+      status: "failed",
+      error: { message: "Slack channel missing" },
+      completedAt: new Date("2026-06-01T12:00:00.000Z"),
+    });
+    await db
+      .update(schema.workspaceAutomationRuns)
+      .set({ createdAt: new Date("2026-06-01T11:00:00.000Z") })
+      .where(eq(schema.workspaceAutomationRuns.id, older.id));
+    await db
+      .update(schema.workspaceAutomationRuns)
+      .set({ createdAt: new Date("2026-06-01T12:00:00.000Z") })
+      .where(eq(schema.workspaceAutomationRuns.id, latest.id));
+
+    const [listed] = await listWorkspaceAutomations({ organizationId: scope.organizationId });
+    expect(listed).toMatchObject({
+      id: automation.id,
+      lastRunStatus: "failed",
+      lastRunError: "Slack channel missing",
+      lastRunAt: "2026-06-01T12:00:00.000Z",
+    });
+  });
+
   it("creates and serializes run history with optional GitHub job links", async () => {
     const scope = await seedWorkspaceAutomationScope();
     const automation = expectOk(
@@ -1000,6 +1407,18 @@ describe("workspace automations", () => {
       completedAt,
     });
 
+    expect(enqueueAutomationRunStartedActivityMock).toHaveBeenCalledTimes(1);
+    expect(enqueueAutomationRunStartedActivityMock).toHaveBeenCalledWith({
+      actorCredentialId: null,
+      actorKind: "system",
+      actorUserId: null,
+      automationId: automation.id,
+      name: "Repository automation",
+      organizationId: scope.organizationId,
+      runId: run.id,
+      triggerSource: "scheduled",
+    });
+
     expect(completed).toMatchObject({
       id: run.id,
       automationId: automation.id,
@@ -1019,6 +1438,46 @@ describe("workspace automations", () => {
       organizationId: scope.organizationId,
     });
     expect(listedRun?.id).toBe(run.id);
+  });
+
+  it("records only the first transition of an automation run to running", async () => {
+    const scope = await seedWorkspaceAutomationScope();
+    const automation = expectOk(
+      await createWorkspaceAutomation({
+        organizationId: scope.organizationId,
+        authorUserId: scope.userId,
+        name: "Transition automation",
+        instructions: "Run once.",
+      }),
+    );
+    const run = await createWorkspaceAutomationRun({
+      automationId: automation.id,
+      organizationId: scope.organizationId,
+      triggerSource: "manual",
+    });
+
+    await updateWorkspaceAutomationRun({
+      runId: run.id,
+      organizationId: scope.organizationId,
+      status: "running",
+      startedAt: new Date(),
+    });
+    await updateWorkspaceAutomationRun({
+      runId: run.id,
+      organizationId: scope.organizationId,
+      status: "running",
+      outputSummary: { progress: "started" },
+    });
+
+    expect(enqueueAutomationRunStartedActivityMock).toHaveBeenCalledTimes(1);
+    expect(enqueueAutomationRunStartedActivityMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        automationId: automation.id,
+        name: "Transition automation",
+        runId: run.id,
+        triggerSource: "manual",
+      }),
+    );
   });
 
   it("rejects run creation when automation belongs to another organization", async () => {
@@ -1153,17 +1612,30 @@ describe("workspace automations", () => {
       kind: "email",
       enabled: false,
     });
+    pipesMocks.getEmailPipesConnectionStatus.mockResolvedValue(
+      ok({
+        connected: false,
+        needsReauthorization: false,
+        apiKeyLast4: null,
+      }),
+    );
     const emailDisabled = await createWorkspaceAutomation({
       ...base,
       toolConfig: {
-        email: { enabled: true, recipients: ["ops@example.test"] },
+        email: {
+          enabled: true,
+          provider: "resend",
+          workosUserId: "user_workos_1",
+          from: "notifications@example.test",
+          recipients: ["ops@example.test"],
+        },
       },
     });
     expect(emailDisabled.ok).toBe(false);
     if (emailDisabled.ok) {
       throw new Error("expected email validation error");
     }
-    expect(emailDisabled.error.code).toBe("email_not_connected");
+    expect(emailDisabled.error.code).toBe("email_provider_not_connected");
 
     const mcpMissing = await createWorkspaceAutomation({
       ...base,
@@ -1241,17 +1713,17 @@ describe("workspace automations", () => {
     }
     expect(semrushMissingId.error.code).toBe("semrush_connection_required");
 
-    const ahrefsMissingId = await createWorkspaceAutomation({
+    const ahrefsDisconnected = await createWorkspaceAutomation({
       ...base,
       toolConfig: {
         ahrefs: { enabled: true },
       },
     });
-    expect(ahrefsMissingId.ok).toBe(false);
-    if (ahrefsMissingId.ok) {
-      throw new Error("expected ahrefs connection required error");
+    expect(ahrefsDisconnected.ok).toBe(false);
+    if (ahrefsDisconnected.ok) {
+      throw new Error("expected ahrefs not-connected validation error");
     }
-    expect(ahrefsMissingId.error.code).toBe("ahrefs_connection_required");
+    expect(ahrefsDisconnected.error.code).toBe("ahrefs_not_connected");
 
     const semrushMissing = await createWorkspaceAutomation({
       ...base,
@@ -1268,20 +1740,25 @@ describe("workspace automations", () => {
     }
     expect(semrushMissing.error.code).toBe("semrush_connection_not_found");
 
-    const ahrefsMissing = await createWorkspaceAutomation({
+    pipesMocks.getAhrefsPipesConnectionStatus.mockResolvedValue(
+      ok({
+        connected: false,
+        needsReauthorization: true,
+        apiKeyLast4: "wxyz",
+      }),
+    );
+    const ahrefsNeedsReauthorization = await createWorkspaceAutomation({
       ...base,
+      actorWorkosUserId: "user_workos",
       toolConfig: {
-        ahrefs: {
-          enabled: true,
-          connectionId: "22222222-2222-4222-8222-222222222222",
-        },
+        ahrefs: { enabled: true },
       },
     });
-    expect(ahrefsMissing.ok).toBe(false);
-    if (ahrefsMissing.ok) {
-      throw new Error("expected ahrefs not-found validation error");
+    expect(ahrefsNeedsReauthorization.ok).toBe(false);
+    if (ahrefsNeedsReauthorization.ok) {
+      throw new Error("expected ahrefs reauthorization validation error");
     }
-    expect(ahrefsMissing.error.code).toBe("ahrefs_connection_not_found");
+    expect(ahrefsNeedsReauthorization.error.code).toBe("ahrefs_pipes_needs_reauthorization");
 
     const semrushUnvalidated = expectOk(
       await createSemrushConnection({
@@ -1307,35 +1784,58 @@ describe("workspace automations", () => {
     }
     expect(semrushNotValid.error.code).toBe("semrush_not_connected");
 
-    const ahrefsDisabled = expectOk(
-      await createAhrefsConnection({
-        organizationId: scope.organizationId,
-        userId: scope.userId,
-        displayName: "Disabled Ahrefs",
-        apiKey: "ahrefs_test_api_key_disabled",
-        enabled: false,
-        validate: false,
+    pipesMocks.getAhrefsPipesConnectionStatus.mockResolvedValue(
+      ok({
+        connected: true,
+        needsReauthorization: false,
+        apiKeyLast4: "abcd",
       }),
     );
-    await db
-      .update(schema.ahrefsConnections)
-      .set({ validationStatus: "valid", validationMessage: "test" })
-      .where(eq(schema.ahrefsConnections.id, ahrefsDisabled.id));
-
-    const ahrefsNotEnabled = await createWorkspaceAutomation({
-      ...base,
-      toolConfig: {
-        ahrefs: {
-          enabled: true,
-          connectionId: ahrefsDisabled.id,
+    const ahrefsConnected = expectOk(
+      await createWorkspaceAutomation({
+        ...base,
+        actorWorkosUserId: "user_workos",
+        name: "Ahrefs pipes automation",
+        toolConfig: {
+          ahrefs: { enabled: true },
         },
-      },
+      }),
+    );
+    expect(ahrefsConnected.toolConfig.ahrefs).toEqual({
+      enabled: true,
+      workosUserId: "user_workos",
     });
-    expect(ahrefsNotEnabled.ok).toBe(false);
-    if (ahrefsNotEnabled.ok) {
-      throw new Error("expected ahrefs disabled validation error");
-    }
-    expect(ahrefsNotEnabled.error.code).toBe("ahrefs_not_connected");
+
+    pipesMocks.getEmailPipesConnectionStatus.mockResolvedValue(
+      ok({
+        connected: true,
+        needsReauthorization: false,
+        apiKeyLast4: "efgh",
+      }),
+    );
+    const emailIgnoresClientWorkosUserId = expectOk(
+      await createWorkspaceAutomation({
+        ...base,
+        authorUserId: scope.userId,
+        name: "Email pipes owner from author",
+        toolConfig: {
+          email: {
+            enabled: true,
+            provider: "resend",
+            workosUserId: "user_victim_pipes_owner",
+            from: "notifications@example.test",
+            recipients: ["ops@example.test"],
+          },
+        },
+      }),
+    );
+    expect(emailIgnoresClientWorkosUserId.toolConfig.email).toEqual({
+      enabled: true,
+      provider: "resend",
+      workosUserId: `user_${scope.userId}`,
+      from: "notifications@example.test",
+      recipients: ["ops@example.test"],
+    });
 
     const updateRejected = await updateWorkspaceAutomation({
       automationId: expectOk(
@@ -1358,6 +1858,213 @@ describe("workspace automations", () => {
       throw new Error("expected update-path semrush validation error");
     }
     expect(updateRejected.error.code).toBe("semrush_not_connected");
+  });
+
+  it("saves a GitLab automation without a personal sign-in when the workspace has a server", async () => {
+    const scope = await seedWorkspaceAutomationScope();
+    await db.insert(schema.gitlabConnections).values({
+      organizationId: scope.organizationId,
+      serverUrl: "https://git.acme.example",
+      connectedUsername: "translations-bot",
+      encryptionAlgorithm: "aes-256-gcm",
+      ciphertext: "unused",
+      iv: "unused",
+      authTag: "unused",
+      maskedTokenSuffix: "••••abcd",
+    });
+
+    const created = expectOk(
+      await createWorkspaceAutomation({
+        organizationId: scope.organizationId,
+        authorUserId: scope.userId,
+        name: "GitLab automation",
+        instructions: "Review localisation impact.",
+        triggerConfig: { mode: "manual" as const },
+        repositoryTarget: { kind: "gitlab", gitlabPathWithNamespace: "acme/web" },
+        toolConfig: { gitlab: { enabled: true } },
+      }),
+    );
+
+    expect(created.toolConfig.gitlab?.enabled).toBe(true);
+    expect(pipesMocks.getGitLabPipesConnectionStatus).not.toHaveBeenCalled();
+  });
+
+  it("creates Bitbucket automations on the workspace's connection and keeps other providers out", async () => {
+    const scope = await seedWorkspaceAutomationScope();
+    const base = {
+      organizationId: scope.organizationId,
+      authorUserId: scope.userId,
+      name: "Bitbucket automation",
+      instructions: "Review localisation impact.",
+      triggerConfig: { mode: "manual" as const },
+    };
+    const target = { kind: "bitbucket" as const, bitbucketRepositoryFullName: "acme/web" };
+
+    pipesMocks.resolveBitbucketCredentialOwner.mockResolvedValue(null);
+    const disconnected = await createWorkspaceAutomation({
+      ...base,
+      repositoryTarget: target,
+      toolConfig: { bitbucket: { enabled: true } },
+    });
+    expect(!disconnected.ok && disconnected.error.code).toBe("bitbucket_not_connected");
+
+    pipesMocks.resolveBitbucketCredentialOwner.mockResolvedValue("bitbucket-connection:user_admin");
+    const created = expectOk(
+      await createWorkspaceAutomation({
+        ...base,
+        repositoryTarget: target,
+        toolConfig: { bitbucket: { enabled: true } },
+      }),
+    );
+    expect(created.toolConfig.bitbucket).toEqual({ enabled: true });
+    expect(created.repositoryTarget).toEqual(target);
+
+    const noTarget = await createWorkspaceAutomation({
+      ...base,
+      toolConfig: { bitbucket: { enabled: true } },
+    });
+    expect(!noTarget.ok && noTarget.error.code).toBe("bitbucket_repository_target_required");
+
+    const withGitlab = await createWorkspaceAutomation({
+      ...base,
+      repositoryTarget: target,
+      toolConfig: { bitbucket: { enabled: true }, gitlab: { enabled: true } },
+    });
+    expect(!withGitlab.ok && withGitlab.error.code).toBe("bitbucket_repository_exclusive");
+
+    const githubTrigger = await createWorkspaceAutomation({
+      ...base,
+      triggerConfig: { mode: "github", branches: ["main"], events: ["push"] },
+      repositoryTarget: target,
+      toolConfig: { bitbucket: { enabled: true } },
+    });
+    expect(!githubTrigger.ok && githubTrigger.error.code).toBe("bitbucket_agent_trigger_required");
+  });
+
+  it("creates GitLab.com automations and keeps GitHub exclusive", async () => {
+    const scope = await seedWorkspaceAutomationScope();
+    const base = {
+      organizationId: scope.organizationId,
+      authorUserId: scope.userId,
+      name: "GitLab automation",
+      instructions: "Review localisation impact.",
+      triggerConfig: { mode: "manual" as const },
+    };
+
+    const disconnected = await createWorkspaceAutomation({
+      ...base,
+      actorWorkosUserId: "user_workos",
+      repositoryTarget: {
+        kind: "gitlab",
+        gitlabPathWithNamespace: "acme/web",
+      },
+      toolConfig: {
+        gitlab: { enabled: true },
+      },
+    });
+    expect(disconnected.ok).toBe(false);
+    if (disconnected.ok) {
+      throw new Error("expected gitlab not-connected validation error");
+    }
+    expect(disconnected.error.code).toBe("gitlab_not_connected");
+
+    pipesMocks.getGitLabPipesConnectionStatus.mockResolvedValue(
+      ok({
+        connected: true,
+        needsReauthorization: false,
+        apiKeyLast4: null,
+      }),
+    );
+    const gitlabCom = expectOk(
+      await createWorkspaceAutomation({
+        ...base,
+        actorWorkosUserId: "user_workos",
+        repositoryTarget: {
+          kind: "gitlab",
+          gitlabPathWithNamespace: "acme/web",
+        },
+        toolConfig: {
+          gitlab: { enabled: true },
+        },
+      }),
+    );
+    expect(gitlabCom.toolConfig.gitlab).toEqual({
+      enabled: true,
+      workosUserId: "user_workos",
+    });
+    expect(gitlabCom.repositoryTarget).toEqual({
+      kind: "gitlab",
+      gitlabPathWithNamespace: "acme/web",
+    });
+
+    const exclusive = await createWorkspaceAutomation({
+      ...base,
+      actorWorkosUserId: "user_workos",
+      repositoryTarget: {
+        kind: "github",
+        githubInstallationRepositoryId: scope.githubInstallationRepositoryId,
+      },
+      toolConfig: {
+        github: {
+          enabled: true,
+          mode: "agent",
+          pushSource: false,
+          pullTranslations: false,
+          validation: false,
+        },
+        gitlab: { enabled: true },
+      },
+    });
+    expect(exclusive.ok).toBe(false);
+    if (exclusive.ok) {
+      throw new Error("expected gitlab github exclusive error");
+    }
+    expect(exclusive.error.code).toBe("gitlab_github_exclusive");
+
+    const githubTrigger = await createWorkspaceAutomation({
+      ...base,
+      actorWorkosUserId: "user_workos",
+      triggerConfig: {
+        mode: "github",
+        branches: ["main"],
+        events: ["push"],
+      },
+      repositoryTarget: {
+        kind: "gitlab",
+        gitlabPathWithNamespace: "acme/web",
+      },
+      toolConfig: {
+        gitlab: { enabled: true },
+      },
+    });
+    expect(githubTrigger.ok).toBe(false);
+    if (githubTrigger.ok) {
+      throw new Error("expected gitlab agent trigger error");
+    }
+    expect(githubTrigger.error.code).toBe("gitlab_agent_trigger_required");
+
+    const scheduled = expectOk(
+      await createWorkspaceAutomation({
+        ...base,
+        name: "Scheduled GitLab review",
+        actorWorkosUserId: "user_workos",
+        triggerConfig: {
+          mode: "scheduled",
+          schedule: { cadence: "daily", hourUtc: 9, timezone: "UTC" },
+        },
+        repositoryTarget: {
+          kind: "gitlab",
+          gitlabPathWithNamespace: "acme/platform",
+        },
+        toolConfig: {
+          gitlab: { enabled: true },
+        },
+      }),
+    );
+    expect(scheduled.toolConfig.gitlab).toEqual({
+      enabled: true,
+      workosUserId: "user_workos",
+    });
   });
 
   it("rejects Crowdin tools without a linked project or Crowdin connection", async () => {

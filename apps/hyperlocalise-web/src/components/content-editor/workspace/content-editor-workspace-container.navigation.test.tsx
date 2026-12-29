@@ -15,20 +15,21 @@
 import type { ReactElement } from "react";
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
   contentEditorSegmentsFixture,
   createContentEditorWorkspaceState,
   mockValidateFormat,
 } from "@/components/content-editor/shared/content-editor.fixture";
-import { renderWithContentEditorProviders } from "@/components/content-editor/shared/content-editor-test-utils";
-
-import { ContentEditorWorkspaceContainer } from "./content-editor-workspace-container";
 import {
-  CAT_WORKSPACE_VIEW_MODE_STORAGE_KEY,
-  writeCatWorkspaceViewMode,
-} from "./content-editor-workspace-view-mode";
+  renderWithContentEditorProviders,
+  typeIntoActiveContentEditorTarget,
+} from "@/components/content-editor/shared/content-editor-test-utils";
+
+import { ContentEditorQueueToolbarHost } from "@/components/content-editor/queue/content-editor-queue-toolbar-host";
+import { ContentEditorWorkspaceContainer } from "./content-editor-workspace-container";
+import { markContentEditorFirstRunSeen } from "./store/content-editor-guidance-store.fixture";
 
 const ROW_HEIGHT = 88;
 
@@ -42,6 +43,7 @@ type MockVirtualizer = {
     lane: number;
   }>;
   getTotalSize: () => number;
+  scrollToIndex: (index: number, options: { align: string }) => void;
   measureElement: () => undefined;
 };
 
@@ -49,7 +51,15 @@ const virtualizerByCount = new Map<number, MockVirtualizer>();
 
 beforeEach(() => {
   virtualizerByCount.clear();
+  localStorage.clear();
+  // The first-run card is a modal; these tests are about the workspace behind it.
+  markContentEditorFirstRunSeen();
 });
+
+// The grid view builds a go-svc client for the Match % column; these tests render no AuthKit provider.
+vi.mock("@/lib/go-svc/use-go-svc-client", () => ({
+  useGoSvcClient: () => ({ client: null, loading: false, accessToken: undefined }),
+}));
 
 vi.mock("@tanstack/react-virtual", () => ({
   useVirtualizer: (options: { count: number; estimateSize?: () => number }) => {
@@ -73,6 +83,7 @@ vi.mock("@tanstack/react-virtual", () => ({
     const virtualizer: MockVirtualizer = {
       getVirtualItems: () => virtualItems,
       getTotalSize: () => count * rowHeight,
+      scrollToIndex: vi.fn(),
       measureElement: () => undefined,
     };
 
@@ -99,18 +110,23 @@ function createUiCatWorkspaceState() {
 function renderCatWorkspace(ui: ReactElement) {
   return renderWithContentEditorProviders(
     <div style={{ height: "900px", width: "1280px" }} className="bg-background text-foreground">
+      <ContentEditorQueueToolbarHost />
       {ui}
     </div>,
   );
 }
 
+/** The Visual layout keeps the grid in a tab beside the file preview; open it to pick strings. */
+async function openStringsList(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(await screen.findByRole("tab", { name: "Grid" }));
+}
+
+/** A string's translation cell in the grid, which selects the string; found by its source text. */
 function getQueueSegmentButton(sourceText: string) {
-  const queueButton = screen
-    .getAllByText(sourceText)
-    .map((element) => element.closest("button"))
-    .find((button) => button !== null);
-  expect(queueButton).toBeTruthy();
-  return queueButton as HTMLButtonElement;
+  const segment = contentEditorSegmentsFixture.find((item) => item.sourceText === sourceText);
+  expect(segment?.targetText).toBeTruthy();
+  const [cell] = screen.getAllByRole("button", { name: segment!.targetText });
+  return cell as HTMLElement;
 }
 
 describe("ContentEditorWorkspaceContainer queue navigation", () => {
@@ -121,17 +137,20 @@ describe("ContentEditorWorkspaceContainer queue navigation", () => {
     renderCatWorkspace(
       <ContentEditorWorkspaceContainer
         initialState={createUiCatWorkspaceState()}
+        layoutPreset="visual"
         navigation={{ onSelectSegment }}
         services={{ validateFormat: mockValidateFormat }}
       />,
     );
 
+    await openStringsList(user);
     await user.click(getQueueSegmentButton("Reviews awaiting approval"));
 
     expect(onSelectSegment).toHaveBeenCalledWith("seg-01");
   });
 
   it("removes filtered-out queue rows when the server snapshot refreshes", async () => {
+    const user = userEvent.setup();
     const initialState = createUiCatWorkspaceState();
     const filteredState = createContentEditorWorkspaceState({
       selectedSegmentId: "seg-01",
@@ -145,17 +164,19 @@ describe("ContentEditorWorkspaceContainer queue navigation", () => {
       ],
     });
     const view = renderCatWorkspace(
-      <ContentEditorWorkspaceContainer initialState={initialState} />,
+      <ContentEditorWorkspaceContainer initialState={initialState} layoutPreset="visual" />,
     );
+    await openStringsList(user);
 
     expect(
-      getQueueSegmentButton("Dashboard card showing how many reviews still need approval."),
-    ).toBeInTheDocument();
+      screen.getAllByText("Dashboard card showing how many reviews still need approval.").length,
+    ).toBeGreaterThan(0);
 
     view.rerender(
       <div style={{ height: "900px", width: "1280px" }} className="bg-background text-foreground">
         <ContentEditorWorkspaceContainer
           initialState={initialState}
+          layoutPreset="visual"
           queueSnapshot={filteredState}
         />
       </div>,
@@ -166,7 +187,7 @@ describe("ContentEditorWorkspaceContainer queue navigation", () => {
         screen.queryAllByText("Dashboard card showing how many reviews still need approval."),
       ).toHaveLength(0);
     });
-    expect(getQueueSegmentButton("Reviews awaiting approval")).toBeInTheDocument();
+    expect(screen.getAllByText("Reviews awaiting approval").length).toBeGreaterThan(0);
   });
 
   it("switches queue segments without prompting when the current segment is dirty", async () => {
@@ -176,15 +197,16 @@ describe("ContentEditorWorkspaceContainer queue navigation", () => {
     renderCatWorkspace(
       <ContentEditorWorkspaceContainer
         initialState={createUiCatWorkspaceState()}
+        layoutPreset="visual"
         navigation={{ onSelectSegment }}
         services={{ validateFormat: mockValidateFormat }}
       />,
     );
 
-    const targetEditor = (await waitForTargetEditor()) as HTMLElement;
-    await user.click(targetEditor);
-    await user.keyboard(" unsaved");
+    await waitForTargetEditor();
+    typeIntoActiveContentEditorTarget(" unsaved");
 
+    await openStringsList(user);
     await user.click(getQueueSegmentButton("Reviews awaiting approval"));
 
     expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
@@ -197,24 +219,24 @@ describe("ContentEditorWorkspaceContainer queue navigation", () => {
     renderCatWorkspace(
       <ContentEditorWorkspaceContainer
         initialState={createUiCatWorkspaceState()}
+        layoutPreset="sidebars"
         services={{ validateFormat: mockValidateFormat }}
       />,
     );
 
-    const targetEditor = (await waitForTargetEditor()) as HTMLElement;
-    await user.click(targetEditor);
-    await user.keyboard(" unsaved");
-    await user.click(await screen.findByRole("button", { name: "Filter queue" }));
-    await user.click(await screen.findByRole("menuitemradio", { name: "Approved" }));
+    await waitForTargetEditor();
+    typeIntoActiveContentEditorTarget(" unsaved");
+    await user.click(await screen.findByRole("button", { name: /^Filter queue/ }));
+    await user.click(await screen.findByRole("menuitem", { name: "Status" }));
+    await user.click(await screen.findByRole("menuitemcheckbox", { name: "Approved" }));
 
     expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Filter queue" })).toHaveTextContent("Approved");
+    expect(screen.getByRole("button", { name: "Status: Approved. Change" })).toBeInTheDocument();
   });
 });
 
-describe("ContentEditorWorkspaceContainer side-by-side approve", () => {
+describe("ContentEditorWorkspaceContainer grid approve", () => {
   beforeEach(() => {
-    writeCatWorkspaceViewMode("side-by-side");
     Object.defineProperty(window, "matchMedia", {
       writable: true,
       configurable: true,
@@ -231,10 +253,6 @@ describe("ContentEditorWorkspaceContainer side-by-side approve", () => {
     });
   });
 
-  afterEach(() => {
-    window.localStorage.removeItem(CAT_WORKSPACE_VIEW_MODE_STORAGE_KEY);
-  });
-
   it("approves a dirty segment without opening the unsaved navigation dialog", async () => {
     const user = userEvent.setup();
     const onApprove = vi.fn().mockResolvedValue("reviewed");
@@ -242,14 +260,14 @@ describe("ContentEditorWorkspaceContainer side-by-side approve", () => {
     renderCatWorkspace(
       <ContentEditorWorkspaceContainer
         initialState={createUiCatWorkspaceState()}
+        layoutPreset="sidebars"
         review={{ onApprove }}
         services={{ validateFormat: mockValidateFormat }}
       />,
     );
 
-    const targetEditor = (await waitForTargetEditor()) as HTMLElement;
-    await user.click(targetEditor);
-    await user.keyboard(" unsaved");
+    await waitForTargetEditor();
+    typeIntoActiveContentEditorTarget(" unsaved");
 
     const approveButton = await screen.findByRole("button", { name: /Approve/i });
     await waitFor(() => expect(approveButton).not.toBeDisabled());
@@ -257,7 +275,11 @@ describe("ContentEditorWorkspaceContainer side-by-side approve", () => {
 
     expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
     await waitFor(() =>
-      expect(onApprove).toHaveBeenCalledWith("seg-02", expect.stringContaining(" unsaved")),
+      expect(onApprove).toHaveBeenCalledWith(
+        "seg-02",
+        expect.stringContaining(" unsaved"),
+        expect.objectContaining({ formatChecks: expect.any(Array) }),
+      ),
     );
   });
 });

@@ -10,37 +10,40 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { Suspense } from "react";
-
-import { TypographyP } from "@/components/ui/typography";
-import { getIntlShape } from "@/lib/app-i18n/intl";
-import { getAppLocale } from "@/lib/app-i18n/server-locale";
+import { normalizeProjectId } from "@/lib/projects/identity/project-id";
+import { pageAccess } from "../../../_components/page-access";
 import { requireAppAuthContext } from "@/lib/workos/app-auth";
+import { generateAuthenticatedPageMetadata } from "@/lib/seo/authenticated-page-metadata";
 
 import { ProjectFilesPageContent } from "./_components/project-files-page-content";
 
-export default async function ProjectFilesPage({
+export async function generateMetadata({ params }: { params: Promise<{ lang: string }> }) {
+  return generateAuthenticatedPageMetadata(params, "projectFiles");
+}
+
+export default function ProjectFilesPage({
   params,
 }: {
   params: Promise<{ organizationSlug: string; projectId: string }>;
 }) {
-  const { organizationSlug, projectId } = await params;
-  await requireAppAuthContext({ organizationSlug });
-  const intl = getIntlShape(await getAppLocale());
+  return <ProjectFilesPageLoader params={params} />;
+}
+
+async function ProjectFilesPageLoader({
+  params,
+}: {
+  params: Promise<{ organizationSlug: string; projectId: string }>;
+}) {
+  const { organizationSlug, projectId: rawProjectId } = await params;
+  // Next.js leaves the colons of a TMS project's id encoded, and go-svc knows no such project.
+  const projectId = normalizeProjectId(rawProjectId);
+  const auth = await requireAppAuthContext({ organizationSlug });
 
   return (
-    <Suspense
-      fallback={
-        <TypographyP className="text-sm text-muted-foreground">
-          {intl.formatMessage({
-            defaultMessage: "Loading files...",
-            id: "KWzlpvb4xC",
-            description: "Suspense fallback while project files content loads",
-          })}
-        </TypographyP>
-      }
-    >
-      <ProjectFilesPageContent organizationSlug={organizationSlug} projectId={projectId} />
-    </Suspense>
+    <ProjectFilesPageContent
+      organizationSlug={organizationSlug}
+      projectId={projectId}
+      {...pageAccess.projectFiles(auth.membership.role)}
+    />
   );
 }

@@ -1,0 +1,44 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "mt",
+    srcs = [
+        "amazon.go",
+        "config.go",
+        "deepl.go",
+        "doc.go",
+        "engine.go",
+        "errors.go",
+        "google.go",
+        "lara.go",
+        "microsoft.go",
+        "types.go",
+        "validate.go",
+    ],
+    importpath = "github.com/hyperlocalise/hyperlocalise/internal/mt",
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "@com_github_translated_lara_go//lara",
+        "@org_golang_x_text//language",
+    ],
+)
+
+go_test(
+    name = "mt_test",
+    srcs = [
+        "amazon_test.go",
+        "config_test.go",
+        "deepl_test.go",
+        "errors_test.go",
+        "google_test.go",
+        "lara_test.go",
+        "microsoft_test.go",
+        "testhelpers_test.go",
+        "validate_test.go",
+    ],
+    embed = [":mt"],
+    deps = [
+        "@com_github_stretchr_testify//require",
+        "@com_github_translated_lara_go//lara",
+    ],
+)

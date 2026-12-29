@@ -13,13 +13,17 @@
 import { Autumn } from "autumn-js";
 import { and, count, eq, ne, sql } from "drizzle-orm";
 
+import { PRODUCT_USAGE_ANALYTICS_EVENTS } from "@/lib/analytics/events";
+import { serverAnalytics } from "@/lib/analytics/server";
+import {
+  ensureAutumnBillingCustomer,
+  isAutumnCustomerNotFoundError,
+} from "@/lib/billing/autumn-customer";
+import { getAutumnApiUrl, getAutumnSecretKey } from "@/lib/billing/autumn-config";
 import { autumnFeatureIds } from "@/lib/billing/autumn-ids";
-import { getAutumnSecretKey } from "@/lib/billing/autumn-config";
 import type { DatabaseClient, DatabaseTransaction } from "@/lib/database/client";
 import { db, schema } from "@/lib/database/client";
 import { err, ok, type Result } from "@/lib/primitives/result/results";
-import { PRODUCT_USAGE_ANALYTICS_EVENTS } from "@/lib/analytics/events";
-import { serverAnalytics } from "@/lib/analytics/server";
 
 export const workspaceResourceFeatureIds = {
   seats: autumnFeatureIds.seats,
@@ -143,42 +147,55 @@ export async function getWorkspaceResourceUsage(input: {
 }
 
 async function countActiveIntegrations(database: DatabaseClient, organizationId: string) {
-  const [[tmsCredentials], [githubInstallations], [contentfulConnections], [connectors]] =
-    await Promise.all([
-      database
-        .select({ value: count() })
-        .from(schema.organizationExternalTmsProviderCredentials)
-        .where(
-          eq(schema.organizationExternalTmsProviderCredentials.organizationId, organizationId),
+  const [
+    [tmsCredentials],
+    [githubInstallations],
+    [contentfulConnections],
+    [webflowConnections],
+    [connectors],
+  ] = await Promise.all([
+    database
+      .select({ value: count() })
+      .from(schema.organizationExternalTmsProviderCredentials)
+      .where(eq(schema.organizationExternalTmsProviderCredentials.organizationId, organizationId)),
+    database
+      .select({ value: count() })
+      .from(schema.githubInstallations)
+      .where(eq(schema.githubInstallations.organizationId, organizationId)),
+    database
+      .select({ value: count() })
+      .from(schema.contentfulConnections)
+      .where(
+        and(
+          eq(schema.contentfulConnections.organizationId, organizationId),
+          eq(schema.contentfulConnections.enabled, true),
         ),
-      database
-        .select({ value: count() })
-        .from(schema.githubInstallations)
-        .where(eq(schema.githubInstallations.organizationId, organizationId)),
-      database
-        .select({ value: count() })
-        .from(schema.contentfulConnections)
-        .where(
-          and(
-            eq(schema.contentfulConnections.organizationId, organizationId),
-            eq(schema.contentfulConnections.enabled, true),
-          ),
+      ),
+    database
+      .select({ value: count() })
+      .from(schema.webflowConnections)
+      .where(
+        and(
+          eq(schema.webflowConnections.organizationId, organizationId),
+          eq(schema.webflowConnections.enabled, true),
         ),
-      database
-        .select({ value: count() })
-        .from(schema.connectors)
-        .where(
-          and(
-            eq(schema.connectors.organizationId, organizationId),
-            eq(schema.connectors.enabled, true),
-          ),
+      ),
+    database
+      .select({ value: count() })
+      .from(schema.connectors)
+      .where(
+        and(
+          eq(schema.connectors.organizationId, organizationId),
+          eq(schema.connectors.enabled, true),
         ),
-    ]);
+      ),
+  ]);
 
   return (
     countValue(tmsCredentials) +
     countValue(githubInstallations) +
     countValue(contentfulConnections) +
+    countValue(webflowConnections) +
     countValue(connectors)
   );
 }
@@ -196,18 +213,35 @@ async function checkAutumnWorkspaceResourceLimit(input: {
 }) {
   const autumn = new Autumn({
     secretKey: input.autumnApiKey,
+    serverURL: getAutumnApiUrl(),
     xApiVersion: AUTUMN_API_VERSION,
     failOpen: false,
   });
 
-  const response = await autumn.check({
-    customerId: input.organizationId,
-    featureId: input.featureId,
-    requiredBalance: input.requestedUsage,
-    withPreview: true,
-  });
+  const runCheck = async () => {
+    const response = await autumn.check({
+      customerId: input.organizationId,
+      featureId: input.featureId,
+      requiredBalance: input.requestedUsage,
+      withPreview: true,
+    });
 
-  return response.allowed;
+    return response.allowed;
+  };
+
+  try {
+    return await runCheck();
+  } catch (error) {
+    if (!isAutumnCustomerNotFoundError(error)) {
+      throw error;
+    }
+
+    await ensureAutumnBillingCustomer({
+      organizationId: input.organizationId,
+      autumnApiKey: input.autumnApiKey,
+    });
+    return await runCheck();
+  }
 }
 
 async function lockWorkspaceResourceLimit(
@@ -307,6 +341,7 @@ export async function withWorkspaceResourceLimit<T>(
     additionalUsage?: number;
     autumnApiKey?: string;
     db?: DatabaseTransaction;
+    analyticsSource?: string;
   },
   fn: (tx: DatabaseTransaction) => Promise<T>,
 ): Promise<Result<T, WorkspaceResourceLimitError>> {
@@ -326,7 +361,7 @@ export async function withWorkspaceResourceLimit<T>(
     const eventName = WORKSPACE_RESOURCE_ANALYTICS_EVENTS[input.featureId];
     serverAnalytics.track(eventName, {
       status: "created",
-      source: input.featureId,
+      source: input.analyticsSource ?? input.featureId,
     });
     return ok(value);
   };

@@ -13,16 +13,27 @@
 import type { Metadata } from "next";
 
 import { JsonLd } from "@/components/seo/json-ld";
-import { organizationJsonLd } from "@/components/seo/organization-json-ld";
+import { buildOrganizationJsonLd } from "@/components/seo/organization-json-ld";
 import { INDEXABLE_ROBOTS } from "@/lib/seo/robots-metadata";
 
 import Navbar from "./_components/navbar";
+import { marketingPrerenderLocales } from "./prerender-locales";
 
 export const metadata: Metadata = {
   robots: INDEXABLE_ROBOTS,
 };
 
-export default function MarketingLayout({ children }: { children: React.ReactNode }) {
+export function generateStaticParams() {
+  return marketingPrerenderLocales().map((lang) => ({ lang }));
+}
+
+type MarketingLayoutProps = {
+  children: React.ReactNode;
+};
+
+export default function MarketingLayout({ children }: MarketingLayoutProps) {
+  const organizationJsonLd = buildOrganizationJsonLd();
+
   return (
     <>
       <JsonLd data={organizationJsonLd} />

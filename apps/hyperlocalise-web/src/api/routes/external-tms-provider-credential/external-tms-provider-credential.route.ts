@@ -22,6 +22,12 @@ import { env } from "@/lib/env";
 import { isErr, ok, type Result } from "@/lib/primitives/result/results";
 import { db, schema, type DatabaseClient } from "@/lib/database/client";
 import {
+  enqueueIntegrationConnectedActivity,
+  enqueueIntegrationCredentialRevealedActivity,
+  enqueueIntegrationDisconnectedActivity,
+} from "@/lib/activity-log/integration-events";
+import { sessionActivityActor } from "@/lib/activity-log/file-segment-events";
+import {
   withWorkspaceResourceLimit,
   workspaceResourceFeatureIds,
   workspaceResourceLimitErrorDetails,
@@ -54,7 +60,9 @@ import {
 } from "@/lib/providers/credentials/organization-external-tms-provider-credentials";
 import {
   checkExternalTmsProviderHealth,
+  type ExternalTmsHealthCheckResult,
   persistExternalTmsProviderHealth,
+  validateExternalTmsCredential,
 } from "@/lib/providers/credentials/external-tms-health-check";
 import {
   isCrowdinEnterpriseApiBaseUrl,
@@ -114,13 +122,18 @@ const PHRASE_USER_OAUTH_STATE_TTL_MS = 60 * 60 * 1000;
 const LOKALISE_USER_OAUTH_STATE_TTL_MS = 60 * 60 * 1000;
 const logger = createLogger("tms-user-oauth");
 
+type IntegrationUpsertResult<T> = {
+  created: boolean;
+  value: T;
+};
+
 async function withNewIntegrationLimit<T>(
   input: {
     organizationId: string;
     providerKind: typeof schema.organizationExternalTmsProviderCredentials.$inferSelect.providerKind;
   },
   run: (database: DatabaseClient) => Promise<T>,
-): Promise<Result<T, WorkspaceResourceLimitError>> {
+): Promise<Result<IntegrationUpsertResult<T>, WorkspaceResourceLimitError>> {
   const [existing] = await db
     .select({ id: schema.organizationExternalTmsProviderCredentials.id })
     .from(schema.organizationExternalTmsProviderCredentials)
@@ -132,15 +145,36 @@ async function withNewIntegrationLimit<T>(
     )
     .limit(1);
 
-  if (existing) return ok(await db.transaction(run));
+  if (existing) {
+    return ok({ created: false, value: await db.transaction(run) });
+  }
 
-  return withWorkspaceResourceLimit(
+  const result = await withWorkspaceResourceLimit(
     {
       organizationId: input.organizationId,
       featureId: workspaceResourceFeatureIds.integrations,
+      analyticsSource: input.providerKind,
     },
     run,
   );
+  if (!result.ok) return result;
+  return ok({ created: true, value: result.value });
+}
+
+async function enqueueIntegrationConnectedIfCreated(input: {
+  created: boolean;
+  actorUserId: string;
+  organizationId: string;
+  connectionId: string;
+  integrationKind: string;
+}) {
+  if (!input.created) return;
+  await enqueueIntegrationConnectedActivity({
+    ...sessionActivityActor(input.actorUserId),
+    connectionId: input.connectionId,
+    integrationKind: input.integrationKind,
+    organizationId: input.organizationId,
+  });
 }
 
 function integrationLimitErrorResponse(limitError: WorkspaceResourceLimitError): {
@@ -157,6 +191,44 @@ function integrationLimitErrorResponse(limitError: WorkspaceResourceLimitError):
       details: workspaceResourceLimitErrorDetails(limitError),
     },
     status: limitError.code === "workspace_resource_limit_check_failed" ? 503 : 409,
+  };
+}
+
+/** Why a Smartling credential was not saved. */
+function smartlingCredentialRefusal(
+  health: Pick<ExternalTmsHealthCheckResult, "errorCode" | "authValidity" | "message">,
+): { body: { error: string; message: string }; status: 400 | 503 } {
+  const error = health.errorCode ?? "provider_health_check_failed";
+  if (error === "smartling_credentials_invalid") {
+    return {
+      body: {
+        error,
+        message:
+          "Enter the Smartling user identifier and user secret as userIdentifier:userSecret:accountUid.",
+      },
+      status: 400,
+    };
+  }
+  if (health.authValidity === "invalid") {
+    return {
+      body: {
+        error,
+        message:
+          "Smartling did not accept this user identifier and secret, so they were not saved. Check them and try again.",
+      },
+      status: 400,
+    };
+  }
+  if (error === "provider_base_url_invalid") {
+    return { body: { error, message: "Provider base URL is invalid." }, status: 400 };
+  }
+  return {
+    body: {
+      error,
+      message:
+        "Smartling could not check these credentials, so they were not saved. Try again later.",
+    },
+    status: 503,
   };
 }
 
@@ -1387,7 +1459,15 @@ export function createExternalTmsProviderCredentialRoutes() {
           return c.json(limitResponse.body, limitResponse.status);
         }
 
-        const providerCredential = credentialResult.value;
+        const { created, value: providerCredential } = credentialResult.value;
+
+        await enqueueIntegrationConnectedIfCreated({
+          actorUserId: c.var.auth.user.localUserId,
+          connectionId: providerCredential.id,
+          created,
+          integrationKind: "crowdin",
+          organizationId,
+        });
 
         return c.json(
           {
@@ -1439,9 +1519,19 @@ export function createExternalTmsProviderCredentialRoutes() {
           return c.json(limitResponse.body, limitResponse.status);
         }
 
+        const { created, value: providerCredential } = credentialResult.value;
+
+        await enqueueIntegrationConnectedIfCreated({
+          actorUserId: c.var.auth.user.localUserId,
+          connectionId: providerCredential.id,
+          created,
+          integrationKind: "crowdin",
+          organizationId,
+        });
+
         return c.json(
           {
-            externalTmsProviderCredential: credentialResult.value,
+            externalTmsProviderCredential: providerCredential,
             shouldConnectCrowdinUser: true,
           },
           200,
@@ -1488,7 +1578,15 @@ export function createExternalTmsProviderCredentialRoutes() {
           return c.json(limitResponse.body, limitResponse.status);
         }
 
-        const providerCredential = credentialResult.value;
+        const { created, value: providerCredential } = credentialResult.value;
+
+        await enqueueIntegrationConnectedIfCreated({
+          actorUserId: c.var.auth.user.localUserId,
+          connectionId: providerCredential.id,
+          created,
+          integrationKind: "phrase",
+          organizationId,
+        });
 
         return c.json(
           {
@@ -1542,7 +1640,15 @@ export function createExternalTmsProviderCredentialRoutes() {
           return c.json(limitResponse.body, limitResponse.status);
         }
 
-        const providerCredential = credentialResult.value;
+        const { created, value: providerCredential } = credentialResult.value;
+
+        await enqueueIntegrationConnectedIfCreated({
+          actorUserId: c.var.auth.user.localUserId,
+          connectionId: providerCredential.id,
+          created,
+          integrationKind: "lokalise",
+          organizationId,
+        });
 
         return c.json(
           {
@@ -1590,7 +1696,6 @@ export function createExternalTmsProviderCredentialRoutes() {
         {
           organizationId: c.var.auth.organization.localOrganizationId,
           userId: c.var.auth.user.localUserId,
-          organizationSlug,
           hasCode: Boolean(c.req.query("code")),
           hasError: Boolean(c.req.query("error")),
         },
@@ -1606,7 +1711,6 @@ export function createExternalTmsProviderCredentialRoutes() {
           {
             organizationId: c.var.auth.organization.localOrganizationId,
             userId: c.var.auth.user.localUserId,
-            organizationSlug,
             stateFound: Boolean(userState),
             error: errorParam,
           },
@@ -1630,7 +1734,6 @@ export function createExternalTmsProviderCredentialRoutes() {
           {
             organizationId: c.var.auth.organization.localOrganizationId,
             userId: c.var.auth.user.localUserId,
-            organizationSlug,
             stateFound: Boolean(userState),
           },
           "crowdin user oauth callback missing code",
@@ -1652,7 +1755,6 @@ export function createExternalTmsProviderCredentialRoutes() {
           {
             organizationId: c.var.auth.organization.localOrganizationId,
             userId: c.var.auth.user.localUserId,
-            organizationSlug,
           },
           "crowdin user oauth callback rejected: invalid state",
         );
@@ -1690,7 +1792,6 @@ export function createExternalTmsProviderCredentialRoutes() {
         {
           organizationId: c.var.auth.organization.localOrganizationId,
           userId: c.var.auth.user.localUserId,
-          organizationSlug,
           hasCode: Boolean(c.req.query("code")),
           hasError: Boolean(c.req.query("error")),
         },
@@ -1706,7 +1807,6 @@ export function createExternalTmsProviderCredentialRoutes() {
           {
             organizationId: c.var.auth.organization.localOrganizationId,
             userId: c.var.auth.user.localUserId,
-            organizationSlug,
             stateFound: Boolean(userState),
             error: errorParam,
           },
@@ -1730,7 +1830,6 @@ export function createExternalTmsProviderCredentialRoutes() {
           {
             organizationId: c.var.auth.organization.localOrganizationId,
             userId: c.var.auth.user.localUserId,
-            organizationSlug,
             stateFound: Boolean(userState),
           },
           "phrase user oauth callback missing code",
@@ -1752,7 +1851,6 @@ export function createExternalTmsProviderCredentialRoutes() {
           {
             organizationId: c.var.auth.organization.localOrganizationId,
             userId: c.var.auth.user.localUserId,
-            organizationSlug,
           },
           "phrase user oauth callback rejected: invalid state",
         );
@@ -1790,7 +1888,6 @@ export function createExternalTmsProviderCredentialRoutes() {
         {
           organizationId: c.var.auth.organization.localOrganizationId,
           userId: c.var.auth.user.localUserId,
-          organizationSlug,
           hasCode: Boolean(c.req.query("code")),
           hasError: Boolean(c.req.query("error")),
         },
@@ -1806,7 +1903,6 @@ export function createExternalTmsProviderCredentialRoutes() {
           {
             organizationId: c.var.auth.organization.localOrganizationId,
             userId: c.var.auth.user.localUserId,
-            organizationSlug,
             stateFound: Boolean(userState),
             error: errorParam,
           },
@@ -1830,7 +1926,6 @@ export function createExternalTmsProviderCredentialRoutes() {
           {
             organizationId: c.var.auth.organization.localOrganizationId,
             userId: c.var.auth.user.localUserId,
-            organizationSlug,
             stateFound: Boolean(userState),
           },
           "lokalise user oauth callback missing code",
@@ -1852,7 +1947,6 @@ export function createExternalTmsProviderCredentialRoutes() {
           {
             organizationId: c.var.auth.organization.localOrganizationId,
             userId: c.var.auth.user.localUserId,
-            organizationSlug,
           },
           "lokalise user oauth callback rejected: invalid state",
         );
@@ -2025,7 +2119,6 @@ export function createExternalTmsProviderCredentialRoutes() {
           organizationId: c.var.auth.organization.localOrganizationId,
           userId: c.var.auth.user.localUserId,
           providerCredentialId: credential.id,
-          organizationSlug,
         },
         "crowdin user oauth start requested",
       );
@@ -2161,7 +2254,6 @@ export function createExternalTmsProviderCredentialRoutes() {
           organizationId: c.var.auth.organization.localOrganizationId,
           userId: c.var.auth.user.localUserId,
           providerCredentialId: credential.id,
-          organizationSlug,
         },
         "phrase user oauth start requested",
       );
@@ -2204,7 +2296,6 @@ export function createExternalTmsProviderCredentialRoutes() {
           organizationId: c.var.auth.organization.localOrganizationId,
           userId: c.var.auth.user.localUserId,
           providerCredentialId: credential.id,
-          organizationSlug,
         },
         "lokalise user oauth start requested",
       );
@@ -2249,6 +2340,19 @@ export function createExternalTmsProviderCredentialRoutes() {
             400,
           );
         }
+        assertExternalTmsCredentialAdmin(c.var.auth.membership.role);
+        const health = await validateExternalTmsCredential({
+          providerKind: payload.providerKind,
+          secretMaterial: payload.secretMaterial,
+          baseUrl: payload.baseUrl ?? null,
+          region: payload.region ?? null,
+          fetchFn: fetch,
+        });
+        if (health.status !== "connected") {
+          const refusal = smartlingCredentialRefusal(health);
+          return c.json(refusal.body, refusal.status);
+        }
+
         const organizationId = c.var.auth.organization.localOrganizationId;
         const credentialResult = await withNewIntegrationLimit(
           {
@@ -2273,7 +2377,15 @@ export function createExternalTmsProviderCredentialRoutes() {
           return c.json(limitResponse.body, limitResponse.status);
         }
 
-        const providerCredential = credentialResult.value;
+        const { created, value: providerCredential } = credentialResult.value;
+
+        await enqueueIntegrationConnectedIfCreated({
+          actorUserId: c.var.auth.user.localUserId,
+          connectionId: providerCredential.id,
+          created,
+          integrationKind: payload.providerKind,
+          organizationId,
+        });
 
         return c.json({ externalTmsProviderCredential: providerCredential }, 200);
       } catch (error) {
@@ -2302,6 +2414,12 @@ export function createExternalTmsProviderCredentialRoutes() {
         });
 
         if (!providerCredential) return c.json({ error: "provider_credential_not_found" }, 404);
+        await enqueueIntegrationCredentialRevealedActivity({
+          ...sessionActivityActor(c.var.auth.user.localUserId),
+          connectionId: providerCredential.summary.id,
+          integrationKind: payload.providerKind,
+          organizationId: c.var.auth.organization.localOrganizationId,
+        });
         return c.json({ externalTmsProviderCredential: providerCredential }, 200);
       } catch (error) {
         if (error instanceof Error && error.message === "forbidden") {
@@ -2387,13 +2505,19 @@ export function createExternalTmsProviderCredentialRoutes() {
           return c.json({ error: "invalid_external_tms_provider_kind" }, 400);
         }
 
-        const deleted = await deleteOrganizationExternalTmsProviderCredential({
+        const deletedCredentialId = await deleteOrganizationExternalTmsProviderCredential({
           organizationId: c.var.auth.organization.localOrganizationId,
           role: c.var.auth.membership.role,
           providerKind: providerKind.data,
         });
 
-        if (!deleted) return c.json({ error: "provider_credential_not_found" }, 404);
+        if (!deletedCredentialId) return c.json({ error: "provider_credential_not_found" }, 404);
+        await enqueueIntegrationDisconnectedActivity({
+          ...sessionActivityActor(c.var.auth.user.localUserId),
+          connectionId: deletedCredentialId,
+          integrationKind: providerKind.data,
+          organizationId: c.var.auth.organization.localOrganizationId,
+        });
         return c.body(null, 204);
       } catch (error) {
         if (error instanceof Error && error.message === "forbidden") {

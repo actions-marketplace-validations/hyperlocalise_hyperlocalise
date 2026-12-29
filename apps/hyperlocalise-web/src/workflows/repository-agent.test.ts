@@ -13,6 +13,7 @@
 import { describe, expect, it, vi, beforeEach } from "vite-plus/test";
 
 vi.mock("workflow", () => ({
+  FatalError: class FatalError extends Error {},
   getWorkflowMetadata: vi.fn(() => ({ workflowRunId: "run_123" })),
 }));
 
@@ -25,6 +26,9 @@ const {
   getInstallationOctokitMock,
   getMock,
   installCommandMock,
+  meteringSpy,
+  postGitHubRepositoryAnswerMock,
+  resolveHyperlocaliseAgentLanguageModelMock,
   stopMock,
   toolLoopAgentCtor,
 } = vi.hoisted(() => {
@@ -37,9 +41,17 @@ const {
   const getMock = vi.fn(async () => ({ stop: stopMock }));
   const getInstallationOctokitMock = vi.fn(async () => ({ auth: authMock }));
   const generateMock = vi.fn(async () => ({ text: "done" }));
+  const resolveHyperlocaliseAgentLanguageModelMock = vi.fn(async () => ({
+    model: { modelId: "x" } as unknown,
+    source: "gateway" as string,
+    modelId: "openai/x",
+  }));
   const toolLoopAgentCtor = vi.fn(function ToolLoopAgent(_options: unknown) {
     return { generate: generateMock };
   });
+
+  const meteringSpy = vi.fn();
+  const postGitHubRepositoryAnswerMock = vi.fn(async () => undefined);
 
   return {
     authMock,
@@ -50,6 +62,9 @@ const {
     getInstallationOctokitMock,
     getMock,
     installCommandMock,
+    meteringSpy,
+    postGitHubRepositoryAnswerMock,
+    resolveHyperlocaliseAgentLanguageModelMock,
     stopMock,
     toolLoopAgentCtor,
   };
@@ -63,9 +78,34 @@ vi.mock("@/lib/agents/github/app", () => ({
   getInstallationOctokit: getInstallationOctokitMock,
 }));
 
+vi.mock("@/lib/agents/github/bot", () => ({
+  postGitHubRepositoryAnswer: postGitHubRepositoryAnswerMock,
+}));
+
 vi.mock("@/lib/agent-runtime/loops/hyperlocalise-agent", () => ({
-  getHyperlocaliseAgentModel: vi.fn(() => ({ modelId: "x" })),
   buildHyperlocaliseAgentInstructions: buildHyperlocaliseAgentInstructionsMock,
+}));
+
+vi.mock("@/lib/billing/agent-runtime-usage", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/billing/agent-runtime-usage")>();
+  return {
+    ...actual,
+    withAgentRuntimeUsageMetering: (
+      input: Parameters<typeof actual.withAgentRuntimeUsageMetering>[0],
+    ) => {
+      meteringSpy(input);
+      return actual.withAgentRuntimeUsageMetering(input);
+    },
+  };
+});
+
+vi.mock("@/lib/providers/organization-language-model", () => ({
+  resolveHyperlocaliseAgentLanguageModel: resolveHyperlocaliseAgentLanguageModelMock,
+}));
+
+vi.mock("@/lib/ai/ai-policy", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/ai/ai-policy")>()),
+  readAiDisabledBy: vi.fn(async () => null),
 }));
 
 vi.mock("@/lib/agent-runtime/tools/registry", () => ({ buildTools: buildToolsMock }));
@@ -117,6 +157,67 @@ describe("repositoryAgentWorkflow", () => {
       workflowRunId: "run_123",
       sourceReplyTarget: { source: "github", threadId: "thread_1" },
       summary: "done",
+    });
+  });
+
+  it("answers in the pull request thread where the person asked", async () => {
+    await repositoryAgentWorkflow(baseTask as never);
+    expect(postGitHubRepositoryAnswerMock).toHaveBeenCalledWith({
+      organizationId: "org_1",
+      sourceThreadId: "thread_1",
+      text: "done",
+    });
+
+    // The reason stays out of the pull request, which people outside the workspace can read.
+    generateMock.mockRejectedValueOnce(new Error("tool failed"));
+    await repositoryAgentWorkflow(baseTask as never);
+    expect(postGitHubRepositoryAnswerMock).toHaveBeenLastCalledWith({
+      organizationId: "org_1",
+      sourceThreadId: "thread_1",
+      text: expect.stringContaining("I could not finish this request."),
+    });
+  });
+
+  it("leaves the answer of other sources to their own channel", async () => {
+    await repositoryAgentWorkflow({ ...baseTask, source: "slack" } as never);
+    expect(postGitHubRepositoryAnswerMock).not.toHaveBeenCalled();
+  });
+
+  it("runs on the workspace's own model when it has one", async () => {
+    const ownModel = { modelId: "claude-sonnet-5" };
+    resolveHyperlocaliseAgentLanguageModelMock.mockResolvedValueOnce({
+      model: ownModel,
+      source: "anthropic",
+      modelId: "anthropic/claude-sonnet-5",
+    });
+
+    await repositoryAgentWorkflow(baseTask as never);
+
+    expect(resolveHyperlocaliseAgentLanguageModelMock).toHaveBeenCalledWith({
+      capability: "coding",
+      organizationId: "org_1",
+      projectId: null,
+    });
+    expect(toolLoopAgentCtor).toHaveBeenCalledWith(expect.objectContaining({ model: ownModel }));
+    expect(meteringSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        aiCreditModelId: "anthropic/claude-sonnet-5",
+        aiCreditCredentialSource: "byok",
+      }),
+    );
+  });
+
+  it("fails without running the agent when the workspace key cannot be loaded", async () => {
+    resolveHyperlocaliseAgentLanguageModelMock.mockRejectedValueOnce(
+      new Error("organization provider credential is incomplete"),
+    );
+
+    const result = await repositoryAgentWorkflow(baseTask as never);
+
+    expect(toolLoopAgentCtor).not.toHaveBeenCalled();
+    expect(result).toMatchObject({
+      ok: false,
+      error: "organization provider credential is incomplete",
     });
   });
 

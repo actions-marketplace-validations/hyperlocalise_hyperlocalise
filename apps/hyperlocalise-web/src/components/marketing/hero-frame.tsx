@@ -12,18 +12,20 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
+import { translationLength } from "@/packages/strings/describing-strings/translation-length";
 import { motion, useReducedMotion } from "motion/react";
 import type { IntlShape } from "react-intl";
 import { useIntl } from "react-intl";
 
 import { ContentEditorWorkspaceContainer } from "@/components/content-editor/workspace/content-editor-workspace-container";
+import type { ContentEditorLayoutPresetId } from "@/packages/content-editor/arranging-panels/starting-layouts";
 import { toQueueSegment } from "@/components/content-editor/workspace/store/content-editor-segment-view";
 import type {
   ContentEditorFormatCheck,
   ContentEditorSegment,
   ContentEditorSegmentIntelligence,
   ContentEditorWorkspaceState,
-} from "@/components/content-editor/shared/types";
+} from "@/packages/strings/describing-strings/string-types";
 import { cn } from "@/lib/primitives/cn";
 
 import { heroFrameMessages } from "./hero-frame.messages";
@@ -36,6 +38,8 @@ type HeroFrameProps = {
   initialSelectedSegmentId?: string;
   /** Override the workspace viewport height (contained layouts). */
   workspaceClassName?: string;
+  /** The demo workspace's layout; the visitor's own saved layouts are left alone. */
+  layoutPreset?: ContentEditorLayoutPresetId;
 };
 
 const DEFAULT_WORKSPACE_CLASSNAME =
@@ -696,7 +700,7 @@ function createHeroDemoServices(intl: IntlShape, heroDemoState: ContentEditorWor
   ): Promise<ContentEditorFormatCheck[]> {
     const checks = [...(heroDemoState.segmentFormatChecks?.[segment.id] ?? heroDemoChecks)];
 
-    if (segment.maxLength && value.length > segment.maxLength) {
+    if (segment.maxLength && translationLength(value) > segment.maxLength) {
       return [
         {
           id: "check-length-over",
@@ -727,6 +731,7 @@ export function HeroFrame({
   className,
   initialSelectedSegmentId,
   workspaceClassName = DEFAULT_WORKSPACE_CLASSNAME,
+  layoutPreset = "sidebars",
 }: HeroFrameProps) {
   const intl = useIntl();
   const shouldReduceMotion = useReducedMotion();
@@ -737,22 +742,28 @@ export function HeroFrame({
       : heroDemoState;
   const services = createHeroDemoServices(intl, heroDemoState);
   const frameClassName = cn(
-    "relative overflow-hidden rounded-2xl border border-border bg-background shadow-2xl shadow-gray-alpha-200",
+    "relative overflow-hidden rounded-2xl border border-border bg-background shadow-floating",
     className,
   );
   const workspace = (
-    <div className={workspaceClassName}>
+    <div
+      className={cn(
+        workspaceClassName,
+        layout === "contained" && "flex h-full min-h-0 flex-col overflow-hidden",
+      )}
+    >
       <ContentEditorWorkspaceContainer
         initialState={initialState}
-        initialViewMode="comfortable"
+        layoutPreset={layoutPreset}
         services={services}
+        className={layout === "contained" ? "min-h-0 flex-1" : undefined}
       />
     </div>
   );
 
   // Contained layout is staged by the parent (e.g. whileInView); skip mount animation.
   if (layout === "contained") {
-    return <div className={frameClassName}>{workspace}</div>;
+    return <div className={cn(frameClassName, "flex h-full min-h-0 flex-col")}>{workspace}</div>;
   }
 
   return (

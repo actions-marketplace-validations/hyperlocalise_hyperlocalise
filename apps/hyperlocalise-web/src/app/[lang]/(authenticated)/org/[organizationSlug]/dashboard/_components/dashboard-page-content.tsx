@@ -12,224 +12,76 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
-import { useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useIntl } from "react-intl";
 import { toast } from "sonner";
 
-import { readApiResponseError } from "@/lib/api-error";
-import { createApiClient } from "@/lib/api-client";
 import { useAppShellStore } from "@/components/app-shell/store/app-shell-store-context";
+import { UpdateAnnouncer } from "@/components/app-shell/update-announcer/update-announcer";
+import { useOptionalUserPreferences } from "@/components/user-preferences/user-preferences-provider";
+import { WorkspaceQaAttentionCard } from "@/components/qa/workspace-qa-attention-card";
 import { WORKSPACE_FEATURE_UNAVAILABLE_REASON } from "@/lib/flags/workos-flag-entities";
-import { mapWithConcurrency } from "@/lib/primitives/map-with-concurrency/map-with-concurrency";
-import { isNativeWorkspaceJob } from "@/lib/projects/workspace-resource-capabilities";
-import { getTmsProviderBranding } from "@/lib/providers/shared/tms-provider-branding";
-import { readTmsProviderListResponse } from "@/lib/providers/jobs/tms-provider-list-fetch";
-import type { WorkspaceAutomationRunRecord } from "@/lib/agents/workspace-automation-types";
+import { goSvcErrorMessage } from "@/lib/go-svc/go-svc-error";
+import { useGoSvcClient } from "@/lib/go-svc/use-go-svc-client";
+import {
+  OVERVIEW_PROJECT_LIMIT,
+  mergeOverviewProjectsWithLive,
+  type OverviewLiveProjectSource,
+} from "@/lib/workspace/overview-snapshot-model";
+import type { OverviewFailureDismissal } from "@/packages/workspace/viewing-overview/overview-page";
+import type { WorkspaceOverviewSnapshot } from "@/packages/workspace/viewing-overview/overview";
+import {
+  getStartedDownloadedMark,
+  getStartedHiddenMark,
+} from "@/packages/workspace/viewing-overview/get-started-marks";
+import type { OverviewViewer } from "@/packages/workspace/viewing-overview/overview-mode";
 
-import { buildJobDetailHref } from "../../jobs/_components/jobs-view-helpers";
-import {
-  formatJobKind,
-  getJobName,
-  type ApiJob,
-  type JobRow,
-} from "../../jobs/_components/jobs-page-view";
-import { mapProjectToListRow, type ProjectListRow } from "../../projects/_components/project-list";
-import {
-  readRecentProjectVisits,
-  type RecentProjectVisit,
-} from "../../projects/_components/recent-projects";
-import { useActiveTmsProvider } from "../../_hooks/use-active-tms-provider";
-import { fetchTmsLiveProjects, tmsLiveProjectsQueryKey } from "../../_hooks/use-tms-live-projects";
-import { providerLabel } from "../../_components/workspace-files-shared";
-import { createAutomationsApi } from "../../automations/_components/automations-api";
-import {
-  formatDashboardLocaleRoute,
-  mapDashboardAutomationRuns,
-  mergeDashboardJobSources,
-  mergeDashboardProjectSources,
-  resolveAutomationSnapshotStats,
-  resolveDashboardHero,
-  resolveDashboardIntegrations,
-  resolveWorkspacePendingActionCount,
-  sortDashboardJobs,
-  sortDashboardLatestJobs,
-  sortDashboardProjects,
-  type DashboardJobItem,
-  type DashboardProjectItem,
-} from "./dashboard-page-view-model";
+import { useTmsLiveProjects } from "../../_hooks/use-tms-live-projects";
 import { dashboardPageContentMessages } from "./dashboard-page-content.messages";
-import { dashboardPageViewModelMessages } from "./dashboard-page-view-model.messages";
 import { DashboardPageView } from "./dashboard-page-view";
+import { SlackConnectInviteBanner } from "./slack-connect-invite-banner";
+import {
+  overviewQueryError,
+  overviewSectionQueryKey,
+  useOverviewAdaptiveState,
+} from "./use-overview-adaptive-state";
 
-const api = createApiClient();
-const automationsApi = createAutomationsApi(api);
+const EMPTY_OVERVIEW: WorkspaceOverviewSnapshot = {
+  metrics: {
+    jobs: { count: 0, series: [0, 0, 0, 0, 0, 0, 0] },
+    translations: { count: 0, series: [0, 0, 0, 0, 0, 0, 0] },
+    automations: null,
+    issues: { open: 0, p1: 0 },
+  },
+  activity: [],
+  projects: [],
+  board: [],
+  automations: [],
+};
 
-/** Workspace jobs can include synced TMS rows; fetch extra so five native jobs remain after filtering. */
-const DASHBOARD_NATIVE_JOB_FETCH_LIMIT = "100";
-
-async function fetchAssignedJobs(organizationSlug: string) {
-  const response = await api.api.orgs[":organizationSlug"].jobs.$get({
-    param: { organizationSlug },
-    query: {
-      limit: "10",
-      relationship: "assigned",
-    },
-  });
-
-  if (!response.ok) {
-    throw await readApiResponseError(response, "Failed to load my jobs");
-  }
-
-  const body = (await response.json()) as { jobs: JobRow[] };
-  return body.jobs;
-}
-
-async function fetchLatestJobs(organizationSlug: string) {
-  const response = await api.api.orgs[":organizationSlug"].jobs.$get({
-    param: { organizationSlug },
-    query: {
-      limit: DASHBOARD_NATIVE_JOB_FETCH_LIMIT,
-    },
-  });
-
-  if (!response.ok) {
-    throw await readApiResponseError(response, "Failed to load latest jobs");
-  }
-
-  const body = (await response.json()) as { jobs: JobRow[] };
-  return body.jobs;
-}
-
-async function fetchTmsJobs(organizationSlug: string, mine: boolean) {
-  const response = await api.api.orgs[":organizationSlug"]["tms-provider"].jobs.$get({
-    param: { organizationSlug },
-    query: { mine: mine ? "true" : "false" },
-  });
-
-  return readTmsProviderListResponse<JobRow>(
-    response,
-    "jobs",
-    mine ? "Failed to load assigned TMS jobs" : "Failed to load latest TMS jobs",
-  );
-}
-
-async function fetchNativeProjects(organizationSlug: string) {
-  const response = await api.api.orgs[":organizationSlug"].projects.$get({
-    param: { organizationSlug },
-  });
-
-  if (response.status !== 200) {
-    throw await readApiResponseError(response, "Failed to load projects");
-  }
-
-  const body = await response.json();
-  return body.projects;
-}
-
-async function fetchSlackConnected(organizationSlug: string) {
-  const response = await api.api.orgs[":organizationSlug"]["agent-slack"].$get({
-    param: { organizationSlug },
-  });
-
-  if (!response.ok) {
-    throw new Error("Failed to load Slack connection");
-  }
-
-  const body = await response.json();
-  return Boolean(body.slackAgent.teamId);
-}
-
-async function fetchGithubConnected(organizationSlug: string) {
-  const response = await api.api.orgs[":organizationSlug"]["github-installation"].$get({
-    param: { organizationSlug },
-  });
-
-  if (!response.ok) {
-    throw new Error("Failed to load GitHub installation");
-  }
-
-  const body = (await response.json()) as { installation: Record<string, unknown> | null };
-  return body.installation !== null;
-}
-
-async function fetchRecentAutomationRuns(
-  organizationSlug: string,
-  automationIds: string[],
-): Promise<WorkspaceAutomationRunRecord[]> {
-  const runsByAutomation = await mapWithConcurrency(automationIds, 3, async (automationId) => {
-    const response = await api.api.orgs[":organizationSlug"].automations[":automationId"].runs.$get(
-      {
-        param: { organizationSlug, automationId },
-        query: { limit: "5", offset: "0" },
-      },
-    );
-
-    if (!response.ok) {
-      return [] as WorkspaceAutomationRunRecord[];
-    }
-
-    const body = (await response.json()) as { automationRuns: WorkspaceAutomationRunRecord[] };
-    return body.automationRuns;
-  });
-
-  return runsByAutomation.flat();
-}
-
-function mapDashboardJobs(
-  organizationSlug: string,
-  jobs: readonly JobRow[],
-  order: "priority" | "latest",
-): DashboardJobItem[] {
-  const sortedJobs = order === "priority" ? sortDashboardJobs(jobs) : sortDashboardLatestJobs(jobs);
-
-  return sortedJobs.slice(0, 5).map((job) => ({
-    id: job.id,
-    name: getJobName(job),
-    projectName: job.projectName,
-    kindLabel: formatJobKind(job),
-    status: job.status,
-    updatedAt: job.updatedAt,
-    href: buildJobDetailHref(organizationSlug, job.projectId, job.id),
-  }));
-}
-
-function mapDashboardProjects(
-  organizationSlug: string,
-  projects: readonly ProjectListRow[],
-  recentProjectVisits: readonly RecentProjectVisit[],
-  nativeSourceLabel: string,
-): DashboardProjectItem[] {
-  return sortDashboardProjects(projects, recentProjectVisits)
-    .slice(0, 5)
-    .map((project) => ({
-      id: project.id,
-      name: project.name,
-      sourceLabel:
-        project.source === "external_tms" && project.externalProviderKind
-          ? providerLabel(project.externalProviderKind)
-          : nativeSourceLabel,
-      localeRoute: formatDashboardLocaleRoute(project.sourceLocale, project.targetLocales),
-      pendingActionCount: project.openJobCount,
-      updatedAt: project.lastSyncedAt ?? project.updated,
-      href: `/org/${organizationSlug}/projects/${encodeURIComponent(project.id)}`,
-    }));
-}
+const EMPTY_LIVE_PROJECTS: OverviewLiveProjectSource[] = [];
 
 export function DashboardPageContent({
   organizationSlug,
+  userId,
   automationsEnabled = false,
+  queriesEnabled,
+  viewer,
 }: {
   organizationSlug: string;
+  userId: string;
   automationsEnabled?: boolean;
+  queriesEnabled: boolean;
+  viewer: OverviewViewer;
 }) {
   const intl = useIntl();
   const searchParams = useSearchParams();
   const { chatDock } = useAppShellStore();
+  const { client: goSvcClient } = useGoSvcClient();
+  const queryClient = useQueryClient();
   const handledFeatureUnavailableRef = useRef(false);
-  const [recentProjectVisits, setRecentProjectVisits] = useState<RecentProjectVisit[] | null>(null);
 
   useEffect(() => {
     if (
@@ -248,260 +100,208 @@ export function DashboardPageContent({
     toast.error(intl.formatMessage(dashboardPageContentMessages.featureUnavailable));
   }, [intl, searchParams]);
 
-  useEffect(() => {
-    setRecentProjectVisits(readRecentProjectVisits(organizationSlug));
-  }, [organizationSlug]);
-
-  const integrationsHref = `/org/${organizationSlug}/integrations`;
-  const myJobsHref = `/org/${organizationSlug}/my-jobs`;
-
-  const activeTmsProviderQuery = useActiveTmsProvider(organizationSlug);
-  const activeTmsProvider = activeTmsProviderQuery.data;
-  const hasTmsConnection = Boolean(activeTmsProvider);
-
-  const nativeProjectsQuery = useQuery({
-    queryKey: ["dashboard-projects", organizationSlug],
-    queryFn: () => fetchNativeProjects(organizationSlug),
-    select: (projects) => projects.map((project) => mapProjectToListRow(project, intl)),
+  const metricsQuery = useQuery({
+    queryKey: overviewSectionQueryKey(organizationSlug, "metrics"),
+    queryFn: async () => {
+      try {
+        const body = await goSvcClient.overview.metrics(organizationSlug);
+        return body.metrics;
+      } catch (error) {
+        throw overviewQueryError(error);
+      }
+    },
   });
 
-  const assignedJobsQuery = useQuery({
-    queryKey: ["dashboard-my-jobs", organizationSlug],
-    queryFn: () => fetchAssignedJobs(organizationSlug),
+  const activityQuery = useQuery({
+    queryKey: overviewSectionQueryKey(organizationSlug, "activity"),
+    queryFn: async () => {
+      try {
+        const body = await goSvcClient.overview.activity(organizationSlug);
+        return body.activity;
+      } catch (error) {
+        throw overviewQueryError(error);
+      }
+    },
   });
 
-  const latestJobsQuery = useQuery({
-    queryKey: ["dashboard-latest-jobs", organizationSlug],
-    queryFn: () => fetchLatestJobs(organizationSlug),
+  const liveProjectsQuery = useTmsLiveProjects(organizationSlug);
+  const liveProjects = liveProjectsQuery.data ?? EMPTY_LIVE_PROJECTS;
+  const livePreviewIds = liveProjects.slice(0, OVERVIEW_PROJECT_LIMIT).map((project) => project.id);
+
+  const storedProjectsQuery = useQuery({
+    queryKey: [...overviewSectionQueryKey(organizationSlug, "projects"), livePreviewIds],
+    placeholderData: keepPreviousData,
+    queryFn: async () => {
+      try {
+        const body = await goSvcClient.overview.projects(
+          organizationSlug,
+          livePreviewIds.length > 0 ? { query: { id: livePreviewIds } } : {},
+        );
+        return body.projects;
+      } catch (error) {
+        throw overviewQueryError(error);
+      }
+    },
   });
 
-  const assignedTmsJobsQuery = useQuery({
-    queryKey: ["dashboard-my-jobs", organizationSlug, "tms-live"],
-    queryFn: () => fetchTmsJobs(organizationSlug, true),
-    enabled: hasTmsConnection,
-  });
-
-  const latestTmsJobsQuery = useQuery({
-    queryKey: ["dashboard-latest-jobs", organizationSlug, "tms-live"],
-    queryFn: () => fetchTmsJobs(organizationSlug, false),
-    enabled: hasTmsConnection,
-  });
-
-  const slackQuery = useQuery({
-    queryKey: ["dashboard-slack-connected", organizationSlug],
-    queryFn: () => fetchSlackConnected(organizationSlug),
-  });
-
-  const githubQuery = useQuery({
-    queryKey: ["dashboard-github-connected", organizationSlug],
-    queryFn: () => fetchGithubConnected(organizationSlug),
-  });
-
-  const tmsProjectsQuery = useQuery({
-    queryKey: tmsLiveProjectsQueryKey(organizationSlug),
-    queryFn: () => fetchTmsLiveProjects(organizationSlug),
-    select: (projects) => projects.map((project) => mapProjectToListRow(project, intl)),
-    enabled: hasTmsConnection,
+  const boardQuery = useQuery({
+    queryKey: overviewSectionQueryKey(organizationSlug, "board"),
+    enabled: queriesEnabled,
+    queryFn: async () => {
+      try {
+        const body = await goSvcClient.overview.board(organizationSlug);
+        return body.board;
+      } catch (error) {
+        throw overviewQueryError(error);
+      }
+    },
   });
 
   const automationsQuery = useQuery({
-    queryKey: ["dashboard-automations", organizationSlug],
-    queryFn: () => automationsApi.listAutomations(organizationSlug),
+    queryKey: overviewSectionQueryKey(organizationSlug, "automations"),
     enabled: automationsEnabled,
-  });
-
-  const automationRunsQuery = useQuery({
-    queryKey: [
-      "dashboard-automation-runs",
-      organizationSlug,
-      automationsQuery.data?.map((automation) => automation.id).join(",") ?? "",
-    ],
     queryFn: async () => {
-      const automations = automationsQuery.data ?? [];
-      const activeAutomationIds = automations
-        .filter((automation) => automation.status === "active")
-        .slice(0, 3)
-        .map((automation) => automation.id);
-
-      if (activeAutomationIds.length === 0) {
-        return [];
+      try {
+        const body = await goSvcClient.overview.automations(organizationSlug);
+        return body.automations;
+      } catch (error) {
+        throw overviewQueryError(error);
       }
-
-      return fetchRecentAutomationRuns(organizationSlug, [...activeAutomationIds]);
     },
-    enabled: automationsEnabled && automationsQuery.isSuccess,
   });
 
-  const allProjects = useMemo(
-    () => mergeDashboardProjectSources(nativeProjectsQuery.data ?? [], tmsProjectsQuery.data ?? []),
-    [nativeProjectsQuery.data, tmsProjectsQuery.data],
-  );
-  const assignedJobs = useMemo(
+  const storedProjects = storedProjectsQuery.data ?? EMPTY_OVERVIEW.projects;
+  const projects = useMemo(
     () =>
-      mergeDashboardJobSources(
-        (assignedJobsQuery.data ?? []).filter(isNativeWorkspaceJob),
-        assignedTmsJobsQuery.data ?? [],
-      ),
-    [assignedJobsQuery.data, assignedTmsJobsQuery.data],
-  );
-  const latestJobs = useMemo(
-    () => (latestJobsQuery.data ?? []).filter(isNativeWorkspaceJob),
-    [latestJobsQuery.data],
-  );
-  const tmsBranding = getTmsProviderBranding(activeTmsProvider?.providerKind);
-  const integrations = useMemo(
-    () =>
-      resolveDashboardIntegrations(intl, {
-        tmsConnected: hasTmsConnection,
-        tmsProviderKind: activeTmsProvider?.providerKind,
-        tmsProviderName: hasTmsConnection ? tmsBranding.name : undefined,
-        githubConnected: githubQuery.data ?? false,
-        slackConnected: slackQuery.data ?? false,
-      }),
-    [
-      activeTmsProvider?.providerKind,
-      githubQuery.data,
-      hasTmsConnection,
-      intl,
-      slackQuery.data,
-      tmsBranding.name,
-    ],
-  );
-
-  const pendingCount = useMemo(
-    () =>
-      resolveWorkspacePendingActionCount({
-        projects: allProjects,
-        jobs: assignedJobs as readonly ApiJob[],
-      }),
-    [allProjects, assignedJobs],
-  );
-
-  const hero = useMemo(
-    () =>
-      resolveDashboardHero(intl, {
-        integrations,
-        projectCount: allProjects.length,
-        pendingCount,
-        integrationsHref,
-        myJobsHref,
-      }),
-    [allProjects.length, integrations, integrationsHref, intl, myJobsHref, pendingCount],
-  );
-
-  const automationStats = useMemo(
-    () => resolveAutomationSnapshotStats(automationsQuery.data ?? []),
-    [automationsQuery.data],
-  );
-
-  const automationRuns = useMemo(
-    () =>
-      mapDashboardAutomationRuns(intl, {
+      mergeOverviewProjectsWithLive({
         organizationSlug,
-        automations: automationsQuery.data ?? [],
-        runs: automationRunsQuery.data ?? [],
-        limit: 5,
+        stored: storedProjects,
+        live: liveProjects,
       }),
-    [automationRunsQuery.data, automationsQuery.data, intl, organizationSlug],
+    [liveProjects, organizationSlug, storedProjects],
   );
 
-  const mappedJobs = useMemo(
-    () => mapDashboardJobs(organizationSlug, assignedJobs, "priority"),
-    [assignedJobs, organizationSlug],
+  const overview = useMemo(
+    () => ({
+      metrics: metricsQuery.data ?? EMPTY_OVERVIEW.metrics,
+      activity: activityQuery.data ?? EMPTY_OVERVIEW.activity,
+      projects,
+      board: boardQuery.data ?? EMPTY_OVERVIEW.board,
+      automations: automationsQuery.data ?? EMPTY_OVERVIEW.automations,
+    }),
+    [activityQuery.data, automationsQuery.data, boardQuery.data, metricsQuery.data, projects],
   );
 
-  const mappedLatestJobs = useMemo(
-    () => mapDashboardJobs(organizationSlug, latestJobs, "latest"),
-    [latestJobs, organizationSlug],
-  );
+  const account = useOptionalUserPreferences();
+  const seen = account?.preferences.editorTipsSeen ?? [];
+  const hiddenMark = getStartedHiddenMark(organizationSlug);
+  const [isGetStartedHidden, setGetStartedHidden] = useState(false);
 
-  const mappedTmsJobs = useMemo(
-    () => mapDashboardJobs(organizationSlug, latestTmsJobsQuery.data ?? [], "latest"),
-    [latestTmsJobsQuery.data, organizationSlug],
-  );
+  const hideGetStarted = () => {
+    setGetStartedHidden(true);
+    // When this fails, the steps come back on the next visit.
+    account?.update({ editorTipsSeen: [...seen, hiddenMark] }).catch(() => undefined);
+  };
 
-  const nativeSourceLabel = intl.formatMessage(dashboardPageViewModelMessages.nativeSourceLabel);
+  const adaptive = useOverviewAdaptiveState({
+    organizationSlug,
+    viewer,
+    automationsEnabled,
+    queriesEnabled,
+    metricsQuery,
+    liveProjectsQuery: {
+      data: liveProjectsQuery.data,
+      isLoading: liveProjectsQuery.isLoading,
+      isError: liveProjectsQuery.isError,
+    },
+    previewProjectIds: projects.map((project) => project.id),
+    getStartedMarks: account?.isLoading
+      ? null
+      : {
+          // Nobody knows whether they were hidden when the account did not load.
+          isHidden: isGetStartedHidden || (account?.isError ?? false) || seen.includes(hiddenMark),
+          hasDownloaded: seen.includes(getStartedDownloadedMark(organizationSlug)),
+        },
+  });
 
-  const mappedProjects = useMemo(
-    () =>
-      recentProjectVisits
-        ? mapDashboardProjects(
-            organizationSlug,
-            nativeProjectsQuery.data ?? [],
-            recentProjectVisits,
-            nativeSourceLabel,
-          )
-        : [],
-    [nativeProjectsQuery.data, nativeSourceLabel, organizationSlug, recentProjectVisits],
-  );
+  const failureDismissal: OverviewFailureDismissal = {
+    onSetDismissed: async (risk, dismissed) => {
+      let result;
+      try {
+        const body = await goSvcClient.job.setFailuresDismissed(
+          organizationSlug,
+          [risk.id],
+          dismissed,
+        );
+        result = body.jobs[0];
+      } catch (error) {
+        throw new Error(
+          goSvcErrorMessage(error, intl.formatMessage(dashboardPageContentMessages.tryAgain)),
+          { cause: error },
+        );
+      }
+      if (result?.outcome === "updated") return;
+      throw new Error(intl.formatMessage(dashboardPageContentMessages.failureChanged));
+    },
+    onReload: async () => {
+      // The Jobs and project pages leave settled failures out too.
+      for (const list of ["jobs", "project-overview-jobs"]) {
+        void queryClient.invalidateQueries({ queryKey: [list, organizationSlug] });
+      }
+      await Promise.all(
+        ["risks", "projects"].map((section) =>
+          queryClient.invalidateQueries({
+            queryKey: overviewSectionQueryKey(organizationSlug, section),
+          }),
+        ),
+      );
+    },
+  };
 
-  const mappedTmsProjects = useMemo(
-    () =>
-      recentProjectVisits
-        ? mapDashboardProjects(
-            organizationSlug,
-            tmsProjectsQuery.data ?? [],
-            recentProjectVisits,
-            nativeSourceLabel,
-          )
-        : [],
-    [nativeSourceLabel, organizationSlug, recentProjectVisits, tmsProjectsQuery.data],
-  );
+  // A launch can wait while a workspace is being set up.
+  const showsLaunches = adaptive.mode.kind !== "loading" && !adaptive.getStarted;
 
-  const isSetupLoading =
-    nativeProjectsQuery.isLoading ||
-    activeTmsProviderQuery.isLoading ||
-    (hasTmsConnection && tmsProjectsQuery.isLoading) ||
-    slackQuery.isLoading ||
-    githubQuery.isLoading;
   return (
-    <DashboardPageView
-      organizationSlug={organizationSlug}
-      hero={hero}
-      isHeroLoading={isSetupLoading}
-      integrations={integrations}
-      jobs={mappedJobs}
-      latestJobs={mappedLatestJobs}
-      projects={mappedProjects}
-      showTmsSections={hasTmsConnection}
-      tmsProviderName={tmsBranding.name}
-      tmsJobs={mappedTmsJobs}
-      tmsProjects={mappedTmsProjects}
-      automationStats={automationStats}
-      automationRuns={automationRuns}
-      automationsEnabled={automationsEnabled}
-      isIntegrationsLoading={
-        slackQuery.isLoading || githubQuery.isLoading || activeTmsProviderQuery.isLoading
-      }
-      isJobsLoading={
-        assignedJobsQuery.isLoading || (hasTmsConnection && assignedTmsJobsQuery.isLoading)
-      }
-      isJobsError={assignedJobsQuery.isError && (!hasTmsConnection || assignedTmsJobsQuery.isError)}
-      jobsWarning={
-        assignedTmsJobsQuery.isError && !assignedJobsQuery.isError
-          ? intl.formatMessage(dashboardPageContentMessages.liveTmsJobsWarning)
-          : assignedJobsQuery.isError && assignedTmsJobsQuery.isSuccess
-            ? intl.formatMessage(dashboardPageContentMessages.nativeJobsWarning)
-            : undefined
-      }
-      isLatestJobsLoading={latestJobsQuery.isLoading}
-      isLatestJobsError={latestJobsQuery.isError}
-      isProjectsLoading={nativeProjectsQuery.isLoading || recentProjectVisits === null}
-      isProjectsError={nativeProjectsQuery.isError}
-      isTmsJobsLoading={hasTmsConnection && latestTmsJobsQuery.isLoading}
-      isTmsJobsError={latestTmsJobsQuery.isError}
-      isTmsProjectsLoading={
-        hasTmsConnection && (tmsProjectsQuery.isLoading || recentProjectVisits === null)
-      }
-      isTmsProjectsError={tmsProjectsQuery.isError}
-      isAutomationsLoading={automationsQuery.isLoading || automationRunsQuery.isLoading}
-      isAutomationsError={automationsQuery.isError || automationRunsQuery.isError}
-      onNewRequest={() => chatDock.openNewTab()}
-      renderLink={({ href, className, children, onClick }) => (
-        <Link href={href} className={className} onClick={onClick}>
-          {children}
-        </Link>
-      )}
-    />
+    <>
+      <DashboardPageView
+        adaptive={adaptive}
+        canManageJobs={viewer.canManageJobs}
+        queriesEnabled={queriesEnabled}
+        organizationSlug={organizationSlug}
+        overview={overview}
+        automationsEnabled={automationsEnabled}
+        sectionStatus={{
+          metrics: {
+            isLoading: metricsQuery.isLoading,
+            isError: metricsQuery.isError && metricsQuery.data === undefined,
+          },
+          activity: { isLoading: activityQuery.isLoading, isError: activityQuery.isError },
+          projects: {
+            isLoading:
+              (storedProjectsQuery.isLoading ||
+                (storedProjectsQuery.isError && liveProjectsQuery.isFetching)) &&
+              liveProjects.length === 0 &&
+              storedProjects.length === 0,
+            isError:
+              storedProjectsQuery.isError &&
+              liveProjects.length === 0 &&
+              !liveProjectsQuery.isFetching,
+          },
+          board: { isLoading: boardQuery.isLoading, isError: boardQuery.isError },
+          automations: {
+            isLoading: automationsEnabled && automationsQuery.isLoading,
+            isError: automationsEnabled && automationsQuery.isError,
+          },
+        }}
+        onNewRequest={() => chatDock.openNewTab()}
+        onHideGetStarted={hideGetStarted}
+        failureDismissal={failureDismissal}
+        qaAttentionCard={<WorkspaceQaAttentionCard organizationSlug={organizationSlug} />}
+        slackConnectCard={<SlackConnectInviteBanner organizationSlug={organizationSlug} />}
+      />
+      {showsLaunches ? (
+        <UpdateAnnouncer organizationSlug={organizationSlug} userId={userId} />
+      ) : null}
+    </>
   );
 }

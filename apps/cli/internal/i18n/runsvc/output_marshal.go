@@ -4,6 +4,7 @@ package runsvc
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,21 +14,57 @@ import (
 )
 
 func (s *Service) marshalTargetFile(path, sourcePath, sourceLocale, targetLocale string, values map[string]string, stagedEntries map[string]string, pruneKeys map[string]struct{}) ([]byte, []string, error) {
+	content, render, err := s.marshalTargetFileWithFallbacks(path, sourcePath, sourceLocale, targetLocale, "", values, stagedEntries, pruneKeys)
+	return content, render.warnings, err
+}
+
+// targetRender is what writing a target reported besides its content: warnings, and the keys
+// the renderer wrote the source for in place of their translation.
+type targetRender struct {
+	warnings     []string
+	fallbackKeys []string
+}
+
+func warningsOnly(content []byte, warnings []string, err error) ([]byte, targetRender, error) {
+	return content, targetRender{warnings: warnings}, err
+}
+
+// importSettings is the mapping's import filter file, which says how a workbook's rows are
+// keyed and which column receives targetLocale.
+func (s *Service) marshalTargetFileWithFallbacks(path, sourcePath, sourceLocale, targetLocale, importSettings string, values map[string]string, stagedEntries map[string]string, pruneKeys map[string]struct{}) ([]byte, targetRender, error) {
 	ext := strings.ToLower(filepath.Ext(path))
 	if isJSTSLocaleModuleExt(ext) {
-		return s.marshalTemplateBasedTarget(ext, path, sourcePath, sourceLocale, targetLocale, values, stagedEntries)
+		return s.marshalTemplateBasedTargetWithFallbacks(ext, path, sourcePath, sourceLocale, targetLocale, values, stagedEntries)
 	}
 	switch ext {
-	case ".xlf", ".xlif", ".xliff", ".po", ".md", ".mdx", ".markdown", ".mdown", ".mkdn", ".mdwn", ".mkd", ".strings", ".stringsdict", ".xcstrings", ".csv", ".arb", ".ftl", ".html", ".htm", ".liquid", ".php", ".xml", ".resx", ".properties", ".srt", ".vtt":
-		return s.marshalTemplateBasedTarget(ext, path, sourcePath, sourceLocale, targetLocale, values, stagedEntries)
+	case ".xlf", ".xlif", ".xliff", ".po", ".pot", ".md", ".mdx", ".markdown", ".mdown", ".mkdn", ".mdwn", ".mkd", ".adoc", ".asciidoc", ".asc", ".txt", ".strings", ".stringsdict", ".xcstrings", ".csv", ".tsv", ".toml", ".arb", ".ftl", ".html", ".htm", ".liquid", ".php", ".xml", ".resx", ".resw", ".properties", ".ini", ".srt", ".vtt", ".sbv", ".svg":
+		return s.marshalTemplateBasedTargetWithFallbacks(ext, path, sourcePath, sourceLocale, targetLocale, values, stagedEntries)
 	case ".json", ".jsonc":
 		content, err := s.marshalJSONTargetWithFallback(path, sourcePath, values, pruneKeys)
-		return content, nil, err
+		return content, targetRender{}, err
 	case ".yaml", ".yml":
 		content, err := s.marshalYAMLTargetWithFallback(path, sourcePath, values, pruneKeys)
-		return content, nil, err
+		return content, targetRender{}, err
+	case ".lottie":
+		content, err := s.marshalDotLottieTarget(path, sourcePath, values)
+		return content, targetRender{}, err
+	case ".xlsx":
+		content, err := s.marshalXLSXTarget(path, sourcePath, sourceLocale, targetLocale, importSettings, values)
+		return content, targetRender{}, err
+	case ".docx":
+		content, err := s.marshalOfficeTarget(path, sourcePath, values, func(template []byte, values map[string]string) ([]byte, error) {
+			return translationfileparser.MarshalDOCXForLocale(template, values, targetLocale)
+		})
+		return content, targetRender{}, err
+	case ".pptx":
+		content, err := s.marshalOfficeTarget(path, sourcePath, values, func(template []byte, values map[string]string) ([]byte, error) {
+			return translationfileparser.MarshalPPTXForLocale(template, values, targetLocale)
+		})
+		return content, targetRender{}, err
+	case ".pdf":
+		return warningsOnly(s.marshalPDFTarget(path, sourcePath, values))
 	default:
-		return nil, nil, fmt.Errorf("flush outputs: unsupported target file extension %q for %q", ext, path)
+		return nil, targetRender{}, fmt.Errorf("flush outputs: unsupported target file extension %q for %q", ext, path)
 	}
 }
 
@@ -40,43 +77,73 @@ func isMarkdownFileExt(ext string) bool {
 	}
 }
 
+func isAsciiDocFileExt(ext string) bool {
+	switch ext {
+	case ".adoc", ".asciidoc", ".asc":
+		return true
+	default:
+		return false
+	}
+}
+
 func isHTMLFileExt(ext string) bool {
 	return ext == ".html" || ext == ".htm"
 }
 
+func isPlainTextFileExt(ext string) bool {
+	return ext == ".txt"
+}
+
 func (s *Service) marshalTemplateBasedTarget(ext, path, sourcePath, sourceLocale, targetLocale string, values map[string]string, stagedEntries map[string]string) ([]byte, []string, error) {
+	content, render, err := s.marshalTemplateBasedTargetWithFallbacks(ext, path, sourcePath, sourceLocale, targetLocale, values, stagedEntries)
+	return content, render.warnings, err
+}
+
+func (s *Service) marshalTemplateBasedTargetWithFallbacks(ext, path, sourcePath, sourceLocale, targetLocale string, values map[string]string, stagedEntries map[string]string) ([]byte, targetRender, error) {
 	if isMarkdownFileExt(ext) {
-		return s.marshalMarkdownTarget(path, sourcePath, stagedEntries)
+		return s.marshalMarkdownTargetWithFallbacks(path, sourcePath, stagedEntries)
+	}
+	if isAsciiDocFileExt(ext) {
+		return s.marshalAsciiDocTargetWithFallbacks(path, sourcePath, stagedEntries)
+	}
+	if isPlainTextFileExt(ext) {
+		return warningsOnly(s.marshalPlainTextTarget(path, sourcePath, stagedEntries))
 	}
 	if isHTMLFileExt(ext) {
-		return s.marshalHTMLTarget(path, sourcePath, stagedEntries)
+		return s.marshalHTMLTargetWithFallbacks(path, sourcePath, targetLocale, stagedEntries)
 	}
 	if ext == ".liquid" {
-		return s.marshalLiquidTarget(path, sourcePath, stagedEntries)
+		return s.marshalLiquidTargetWithFallbacks(path, sourcePath, stagedEntries)
 	}
-	if ext == ".xlf" || ext == ".xlif" || ext == ".xliff" || ext == ".po" || ext == ".strings" || ext == ".stringsdict" || ext == ".xcstrings" || ext == ".arb" || ext == ".ftl" || ext == ".php" || ext == ".xml" || ext == ".resx" || ext == ".properties" || ext == ".srt" || ext == ".vtt" || isJSTSLocaleModuleExt(ext) {
-		content, err := s.marshalSourceTemplateTarget(ext, path, sourcePath, sourceLocale, targetLocale, values)
-		return content, nil, err
+	if ext == ".xlf" || ext == ".xlif" || ext == ".xliff" || ext == ".po" || ext == ".pot" || ext == ".strings" || ext == ".stringsdict" || ext == ".xcstrings" || ext == ".arb" || ext == ".ftl" || ext == ".php" || ext == ".xml" || ext == ".resx" || ext == ".resw" || ext == ".properties" || ext == ".ini" || ext == ".toml" || ext == ".srt" || ext == ".vtt" || ext == ".sbv" || ext == ".svg" || isJSTSLocaleModuleExt(ext) {
+		content, err := s.marshalSourceTemplateTarget(ext, path, sourcePath, sourceLocale, targetLocale, values, stagedEntries)
+		return content, targetRender{}, err
 	}
 
 	template, err := s.loadTemplateFallback(path, sourcePath)
 	if err != nil {
-		return nil, nil, err
+		return nil, targetRender{}, err
 	}
 
 	switch ext {
 	case ".csv":
 		content, err := marshalCSVTarget(template, values, targetLocale)
 		if err != nil {
-			return nil, nil, fmt.Errorf("flush outputs: marshal %q: %w", path, err)
+			return nil, targetRender{}, fmt.Errorf("flush outputs: marshal %q: %w", path, err)
 		}
-		return content, nil, nil
+		return content, targetRender{}, nil
+	case ".tsv":
+		content, err := marshalTSVTarget(template, values, targetLocale)
+		if err != nil {
+			return nil, targetRender{}, fmt.Errorf("flush outputs: marshal %q: %w", path, err)
+		}
+		return content, targetRender{}, nil
 	default:
-		return nil, nil, fmt.Errorf("flush outputs: unsupported target file extension %q for %q", ext, path)
+		return nil, targetRender{}, fmt.Errorf("flush outputs: unsupported target file extension %q for %q", ext, path)
 	}
 }
 
-func (s *Service) marshalSourceTemplateTarget(ext, path, sourcePath, sourceLocale, targetLocale string, values map[string]string) ([]byte, error) {
+func (s *Service) marshalSourceTemplateTarget(ext, path, sourcePath, sourceLocale, targetLocale string, values, stagedEntries map[string]string) ([]byte, error) {
 	sourceTemplate, err := s.readProjectFile(sourcePath)
 	if err != nil {
 		return nil, fmt.Errorf("flush outputs: read template source %q: %w", sourcePath, err)
@@ -112,6 +179,14 @@ func (s *Service) marshalSourceTemplateTarget(ext, path, sourcePath, sourceLocal
 				if translationfileparser.SubtitleCueStructureEqual(sourceTemplate, targetTemplate, translationfileparser.SubtitleVTT) {
 					template = targetTemplate
 				}
+			case ext == ".sbv":
+				if translationfileparser.SubtitleCueStructureEqual(sourceTemplate, targetTemplate, translationfileparser.SubtitleSBV) {
+					template = targetTemplate
+				}
+			case ext == ".xlf" || ext == ".xlif" || ext == ".xliff":
+				if hasExactKeySet(targetEntries, values) && translationfileparser.XLIFFSourceStructureEqual(sourceTemplate, targetTemplate) {
+					template = targetTemplate
+				}
 			case hasExactKeySet(targetEntries, values):
 				template = targetTemplate
 			}
@@ -125,8 +200,8 @@ func (s *Service) marshalSourceTemplateTarget(ext, path, sourcePath, sourceLocal
 			return nil, fmt.Errorf("flush outputs: marshal %q: %w", path, err)
 		}
 		return content, nil
-	case ".po":
-		content, err := translationfileparser.MarshalPOFile(template, values)
+	case ".po", ".pot":
+		content, err := translationfileparser.MarshalPOFileForLocale(template, values, targetLocale)
 		if err != nil {
 			return nil, fmt.Errorf("flush outputs: marshal %q: %w", path, err)
 		}
@@ -180,7 +255,7 @@ func (s *Service) marshalSourceTemplateTarget(ext, path, sourcePath, sourceLocal
 			return nil, fmt.Errorf("flush outputs: marshal %q: %w", path, err)
 		}
 		return content, nil
-	case ".resx":
+	case ".resx", ".resw":
 		content, err := translationfileparser.MarshalGenericXMLWithTargetLocale(template, values, sourceLocale, targetLocale)
 		if err != nil {
 			return nil, fmt.Errorf("flush outputs: marshal %q: %w", path, err)
@@ -188,6 +263,12 @@ func (s *Service) marshalSourceTemplateTarget(ext, path, sourcePath, sourceLocal
 		return content, nil
 	case ".properties":
 		content, err := translationfileparser.MarshalJavaProperties(template, values)
+		if err != nil {
+			return nil, fmt.Errorf("flush outputs: marshal %q: %w", path, err)
+		}
+		return content, nil
+	case ".ini":
+		content, err := translationfileparser.MarshalINI(template, values)
 		if err != nil {
 			return nil, fmt.Errorf("flush outputs: marshal %q: %w", path, err)
 		}
@@ -204,7 +285,32 @@ func (s *Service) marshalSourceTemplateTarget(ext, path, sourcePath, sourceLocal
 			return nil, fmt.Errorf("flush outputs: marshal %q: %w", path, err)
 		}
 		return content, nil
+	case ".sbv":
+		content, err := translationfileparser.MarshalSubtitles(template, values, translationfileparser.SubtitleSBV)
+		if err != nil {
+			return nil, fmt.Errorf("flush outputs: marshal %q: %w", path, err)
+		}
+		return content, nil
+	case ".toml":
+		content, err := translationfileparser.MarshalTOML(template, values)
+		if err != nil {
+			return nil, fmt.Errorf("flush outputs: marshal %q: %w", path, err)
+		}
+		return content, nil
+	case ".svg":
+		content, err := translationfileparser.MarshalSVG(template, values)
+		if err != nil {
+			return nil, fmt.Errorf("flush outputs: marshal %q: %w", path, err)
+		}
+		return content, nil
 	default:
+		if ext == ".ts" && translationfileparser.LooksLikeQtLinguistTS(template) {
+			content, err := translationfileparser.MarshalQtLinguistStaged(template, values, stagedEntries, sourceLocale, targetLocale)
+			if err != nil {
+				return nil, fmt.Errorf("flush outputs: marshal %q: %w", path, err)
+			}
+			return content, nil
+		}
 		if isJSTSLocaleModuleExt(ext) {
 			content, err := translationfileparser.MarshalJSTSLocaleModule(template, values)
 			if err != nil {
@@ -214,6 +320,69 @@ func (s *Service) marshalSourceTemplateTarget(ext, path, sourcePath, sourceLocal
 		}
 		return nil, fmt.Errorf("flush outputs: unsupported target file extension %q for %q", ext, path)
 	}
+}
+
+// dotLottie targets are localized copies of the source archive, so they are always
+// rebuilt from the source to carry over animation and asset changes.
+func (s *Service) marshalDotLottieTarget(path, sourcePath string, values map[string]string) ([]byte, error) {
+	sourceTemplate, err := s.readProjectFile(sourcePath)
+	if err != nil {
+		return nil, fmt.Errorf("flush outputs: read template source %q: %w", sourcePath, err)
+	}
+	content, err := translationfileparser.MarshalDotLottie(sourceTemplate, values)
+	if err != nil {
+		return nil, fmt.Errorf("flush outputs: marshal %q: %w", path, err)
+	}
+	return content, nil
+}
+
+// Excel targets are always written into a copy of the source workbook so new
+// rows, sheets, and formatting carry over. When the target path is the source
+// path, that copy already holds the other locales' columns.
+func (s *Service) marshalXLSXTarget(path, sourcePath, sourceLocale, targetLocale, importSettings string, values map[string]string) ([]byte, error) {
+	sourceTemplate, err := s.readProjectFile(sourcePath)
+	if err != nil {
+		return nil, fmt.Errorf("flush outputs: read template source %q: %w", sourcePath, err)
+	}
+	importOptions, err := s.loadImportOptions(importSettings)
+	if err != nil {
+		return nil, fmt.Errorf("flush outputs: %w", err)
+	}
+	content, err := translationfileparser.MarshalXLSXWithOptions(sourceTemplate, values, sourceLocale, targetLocale, importOptions.Excel)
+	if err != nil {
+		return nil, fmt.Errorf("flush outputs: marshal %q: %w", path, err)
+	}
+	return content, nil
+}
+
+// Word and PowerPoint targets are written into a copy of the source package,
+// because paragraph keys address the source's structure.
+func (s *Service) marshalOfficeTarget(path, sourcePath string, values map[string]string, marshal func([]byte, map[string]string) ([]byte, error)) ([]byte, error) {
+	sourceTemplate, err := s.readProjectFile(sourcePath)
+	if err != nil {
+		return nil, fmt.Errorf("flush outputs: read template source %q: %w", sourcePath, err)
+	}
+	content, err := marshal(sourceTemplate, values)
+	if err != nil {
+		return nil, fmt.Errorf("flush outputs: marshal %q: %w", path, err)
+	}
+	return content, nil
+}
+
+func (s *Service) marshalPDFTarget(path, sourcePath string, values map[string]string) ([]byte, []string, error) {
+	sourceTemplate, err := s.readProjectFile(sourcePath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("flush outputs: read template source %q: %w", sourcePath, err)
+	}
+	content, overflow, err := translationfileparser.MarshalPDF(sourceTemplate, values)
+	if err != nil {
+		return nil, nil, fmt.Errorf("flush outputs: marshal %q: %w", path, err)
+	}
+	var warnings []string
+	if len(overflow) > 0 {
+		warnings = []string{fmt.Sprintf("pdf text overflow for %d blocks in %q (keys: %s)", len(overflow), path, strings.Join(overflow, ", "))}
+	}
+	return content, warnings, nil
 }
 
 func isJSTSLocaleModuleExt(ext string) bool {
@@ -236,34 +405,35 @@ func hasExactKeySet(a, b map[string]string) bool {
 var marshalMarkdownTargetHook func(path, sourcePath string, stagedEntries map[string]string) ([]byte, []string, error)
 
 func (s *Service) marshalMarkdownTarget(path, sourcePath string, stagedEntries map[string]string) ([]byte, []string, error) {
+	content, render, err := s.marshalMarkdownTargetWithFallbacks(path, sourcePath, stagedEntries)
+	return content, render.warnings, err
+}
+
+func (s *Service) marshalMarkdownTargetWithFallbacks(path, sourcePath string, stagedEntries map[string]string) ([]byte, targetRender, error) {
 	if marshalMarkdownTargetHook != nil {
-		return marshalMarkdownTargetHook(path, sourcePath, stagedEntries)
+		return warningsOnly(marshalMarkdownTargetHook(path, sourcePath, stagedEntries))
 	}
 	mdx := strings.EqualFold(filepath.Ext(sourcePath), ".mdx")
 	sourceTemplate, err := s.readProjectFile(sourcePath)
 	if err != nil {
-		return nil, nil, fmt.Errorf("flush outputs: read template source %q: %w", sourcePath, err)
+		return nil, targetRender{}, fmt.Errorf("flush outputs: read template source %q: %w", sourcePath, err)
 	}
 
+	var content []byte
+	var diags translationfileparser.MarkdownRenderDiagnostics
 	targetTemplate, err := s.readProjectFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			content, diags := translationfileparser.MarshalMarkdownWithDiagnostics(sourceTemplate, stagedEntries, mdx)
-			warnings := markdownRenderWarnings(path, diags)
-			if astErr := markdownASTParityFlushError(path, sourceTemplate, content, sourcePath); astErr != nil {
-				return nil, nil, astErr
-			}
-			return content, warnings, nil
-		}
-		return nil, nil, fmt.Errorf("flush outputs: read target file %q: %w", path, err)
+	switch {
+	case err == nil:
+		content, diags = translationfileparser.MarshalMarkdownWithTargetFallbackDiagnostics(sourceTemplate, targetTemplate, stagedEntries, mdx)
+	case os.IsNotExist(err):
+		content, diags = translationfileparser.MarshalMarkdownWithDiagnostics(sourceTemplate, stagedEntries, mdx)
+	default:
+		return nil, targetRender{}, fmt.Errorf("flush outputs: read target file %q: %w", path, err)
 	}
-
-	content, diags := translationfileparser.MarshalMarkdownWithTargetFallbackDiagnostics(sourceTemplate, targetTemplate, stagedEntries, mdx)
-	warnings := markdownRenderWarnings(path, diags)
 	if astErr := markdownASTParityFlushError(path, sourceTemplate, content, sourcePath); astErr != nil {
-		return nil, nil, astErr
+		return nil, targetRender{}, astErr
 	}
-	return content, warnings, nil
+	return content, targetRender{warnings: markdownRenderWarnings(path, diags), fallbackKeys: diags.SourceFallbackKeys}, nil
 }
 
 func markdownASTParityFlushError(targetPath string, sourceTemplate, marshaledContent []byte, sourcePath string) error {
@@ -273,42 +443,96 @@ func markdownASTParityFlushError(targetPath string, sourceTemplate, marshaledCon
 	return nil
 }
 
-func (s *Service) marshalHTMLTarget(path, sourcePath string, stagedEntries map[string]string) ([]byte, []string, error) {
+func (s *Service) marshalAsciiDocTargetWithFallbacks(path, sourcePath string, stagedEntries map[string]string) ([]byte, targetRender, error) {
+	sourceTemplate, err := s.readProjectFile(sourcePath)
+	if err != nil {
+		return nil, targetRender{}, fmt.Errorf("flush outputs: read template source %q: %w", sourcePath, err)
+	}
+
+	targetTemplate, err := s.readProjectFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			content, diags := translationfileparser.MarshalAsciiDocWithDiagnostics(sourceTemplate, stagedEntries)
+			return content, targetRender{warnings: asciiDocRenderWarnings(path, diags), fallbackKeys: diags.SourceFallbackKeys}, nil
+		}
+		return nil, targetRender{}, fmt.Errorf("flush outputs: read target file %q: %w", path, err)
+	}
+
+	content, diags := translationfileparser.MarshalAsciiDocWithTargetFallbackDiagnostics(sourceTemplate, targetTemplate, stagedEntries)
+	return content, targetRender{warnings: asciiDocRenderWarnings(path, diags), fallbackKeys: diags.SourceFallbackKeys}, nil
+}
+
+func (s *Service) marshalPlainTextTarget(path, sourcePath string, stagedEntries map[string]string) ([]byte, []string, error) {
 	sourceTemplate, err := s.readProjectFile(sourcePath)
 	if err != nil {
 		return nil, nil, fmt.Errorf("flush outputs: read template source %q: %w", sourcePath, err)
+	}
+
+	targetTemplate, err := s.readProjectFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return translationfileparser.MarshalPlainText(sourceTemplate, stagedEntries), nil, nil
+		}
+		return nil, nil, fmt.Errorf("flush outputs: read target file %q: %w", path, err)
+	}
+
+	aligned := translationfileparser.AlignPlainTextTargetToSource(sourceTemplate, targetTemplate)
+	maps.Copy(aligned, stagedEntries)
+	return translationfileparser.MarshalPlainText(sourceTemplate, aligned), nil, nil
+}
+
+func asciiDocRenderWarnings(path string, diags translationfileparser.AsciiDocRenderDiagnostics) []string {
+	if len(diags.SourceFallbackKeys) == 0 {
+		return nil
+	}
+	keys := slices.Clone(diags.SourceFallbackKeys)
+	slices.Sort(keys)
+	keys = slices.Compact(keys)
+	if len(keys) > 3 {
+		return []string{fmt.Sprintf("asciidoc render fell back to source for %d segments in %q due to unrecoverable placeholder corruption (first keys: %s)", len(keys), path, strings.Join(keys[:3], ", "))}
+	}
+	return []string{fmt.Sprintf("asciidoc render fell back to source for %d segments in %q due to unrecoverable placeholder corruption (keys: %s)", len(keys), path, strings.Join(keys, ", "))}
+}
+
+// The page is written from the source template, so its <html> says the target language.
+func (s *Service) marshalHTMLTargetWithFallbacks(path, sourcePath, targetLocale string, stagedEntries map[string]string) ([]byte, targetRender, error) {
+	sourceTemplate, err := s.readProjectFile(sourcePath)
+	if err != nil {
+		return nil, targetRender{}, fmt.Errorf("flush outputs: read template source %q: %w", sourcePath, err)
 	}
 
 	targetTemplate, err := s.readProjectFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			content, diags := translationfileparser.MarshalHTML(sourceTemplate, stagedEntries)
-			return content, htmlRenderWarnings(path, diags), nil
+			content = translationfileparser.SetHTMLDocumentLanguage(content, targetLocale)
+			return content, targetRender{warnings: htmlRenderWarnings(path, diags), fallbackKeys: diags.SourceFallbackKeys}, nil
 		}
-		return nil, nil, fmt.Errorf("flush outputs: read target file %q: %w", path, err)
+		return nil, targetRender{}, fmt.Errorf("flush outputs: read target file %q: %w", path, err)
 	}
 
 	content, diags := translationfileparser.MarshalHTMLWithTargetFallback(sourceTemplate, targetTemplate, stagedEntries)
-	return content, htmlRenderWarnings(path, diags), nil
+	content = translationfileparser.SetHTMLDocumentLanguage(content, targetLocale)
+	return content, targetRender{warnings: htmlRenderWarnings(path, diags), fallbackKeys: diags.SourceFallbackKeys}, nil
 }
 
-func (s *Service) marshalLiquidTarget(path, sourcePath string, stagedEntries map[string]string) ([]byte, []string, error) {
+func (s *Service) marshalLiquidTargetWithFallbacks(path, sourcePath string, stagedEntries map[string]string) ([]byte, targetRender, error) {
 	sourceTemplate, err := s.readProjectFile(sourcePath)
 	if err != nil {
-		return nil, nil, fmt.Errorf("flush outputs: read template source %q: %w", sourcePath, err)
+		return nil, targetRender{}, fmt.Errorf("flush outputs: read template source %q: %w", sourcePath, err)
 	}
 
 	targetTemplate, err := s.readProjectFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			content, diags := translationfileparser.MarshalLiquid(sourceTemplate, stagedEntries)
-			return content, liquidRenderWarnings(path, diags), nil
+			return content, targetRender{warnings: liquidRenderWarnings(path, diags), fallbackKeys: diags.SourceFallbackKeys}, nil
 		}
-		return nil, nil, fmt.Errorf("flush outputs: read target file %q: %w", path, err)
+		return nil, targetRender{}, fmt.Errorf("flush outputs: read target file %q: %w", path, err)
 	}
 
 	content, diags := translationfileparser.MarshalLiquidWithTargetFallback(sourceTemplate, targetTemplate, stagedEntries)
-	return content, liquidRenderWarnings(path, diags), nil
+	return content, targetRender{warnings: liquidRenderWarnings(path, diags), fallbackKeys: diags.SourceFallbackKeys}, nil
 }
 
 func htmlRenderWarnings(path string, diags translationfileparser.HTMLRenderDiagnostics) []string {

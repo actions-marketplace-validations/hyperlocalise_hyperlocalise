@@ -38,6 +38,7 @@ export const linkedDomains = pgTable(
     domainKey: text("domain_key").notNull(),
     domainSlug: text("domain_slug").notNull(),
     sourceUrl: text("source_url").notNull(),
+    marketIds: text("market_ids").array().notNull().default([]),
     status: text("status").$type<LinkedDomainStatus>().notNull().default("pending_verification"),
     verificationToken: text("verification_token").notNull(),
     preferredMethod: text("preferred_method").$type<LinkedDomainVerificationMethod>(),
@@ -58,7 +59,6 @@ export const linkedDomains = pgTable(
     uniqueIndex("uq_linked_domains_verified_domain_key")
       .on(table.domainKey)
       .where(sql`${table.status} = 'verified'`),
-    index("idx_linked_domains_org").on(table.organizationId),
     index("idx_linked_domains_domain_slug").on(table.domainSlug),
     index("idx_linked_domains_status").on(table.status),
     index("idx_linked_domains_localisation_audit_id").on(table.localisationAuditId),

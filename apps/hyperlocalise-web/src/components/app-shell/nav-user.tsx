@@ -12,21 +12,21 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
+import { PersonAvatar } from "@/components/ui/person-avatar";
+import { FlagEmoji } from "@/components/ui/language";
+import { useState } from "react";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
 import {
-  AiUserIcon,
-  Building02Icon,
-  CheckmarkCircle01Icon,
+  UserCircleIcon,
   CreditCardIcon,
-  Key01Icon,
-  Logout01Icon,
-  UserGroupIcon,
-} from "@hugeicons/core-free-icons";
-import { HugeiconsIcon } from "@hugeicons/react";
+  GlobeIcon,
+  KeyIcon,
+  KeyboardIcon,
+  SignOutIcon,
+  UsersThreeIcon,
+} from "@phosphor-icons/react";
 import { FormattedMessage } from "react-intl";
 
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -35,180 +35,188 @@ import {
   DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuSeparator,
-  DropdownMenuSub,
-  DropdownMenuSubContent,
-  DropdownMenuSubTrigger,
+  DropdownMenuShortcut,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { Row } from "@/components/ui/layout/row";
+import { Box } from "@/components/ui/layout/box";
+import { Shortcut } from "@/components/ui/shortcuts/shortcut";
+import { shortcutStore } from "@/components/ui/shortcuts/shortcut-store";
+import { HELP_SHORTCUT } from "@/components/ui/shortcuts/shortcuts-dialog";
+import { shortcutsMessages } from "@/components/ui/shortcuts/shortcuts.messages";
+import { Text } from "@/components/ui/typography";
+import { VisuallyHidden } from "@/components/ui/visually-hidden";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { buildOrganizationSwitchHref } from "@/components/team-switcher";
+import { LocaleDialog } from "@/components/locale-toggle/locale-dialog";
+import { localeDialogMessages } from "@/components/locale-toggle/locale-dialog.messages";
+import ThemeToggle from "@/components/theme-toggle/theme-toggle";
+import {
+  getAppLocaleFlagEmoji,
+  getNativeLocaleDisplayName,
+} from "@/lib/app-i18n/rewrite-app-locale-path";
+import { useIsMobile } from "@/hooks/use-mobile";
+import { useAppLocale } from "@/lib/app-i18n/use-app-locale";
 import { buildPlanUsageHref } from "@/lib/billing/plan-usage";
 
+import { HelpMenuItems } from "./help-menu";
+import { SignOutLink } from "./sign-out-link";
 import { navUserMessages } from "./nav-user.messages";
-
-type OrganizationOption = {
-  name: string;
-  slug?: string | null;
-};
+import { WorkspaceWhatsNewDialog } from "./whats-new/workspace-whats-new";
 
 export function NavUser({
-  organizationName,
   organizationSlug,
-  organizations,
   showApiKeysLink = false,
   showBillingLink = false,
   showMembersLink = false,
   user,
 }: {
-  organizationName: string;
   organizationSlug: string;
-  organizations: OrganizationOption[];
   showApiKeysLink?: boolean;
   showBillingLink?: boolean;
   showMembersLink?: boolean;
   user: {
+    id?: string;
     name: string;
+    email: string;
     avatar: string;
   };
 }) {
-  const pathname = usePathname();
-  const switchableOrganizations = organizations.filter(
-    (organization): organization is { name: string; slug: string } => Boolean(organization.slug),
-  );
-  const canSwitchWorkspace = organizationSlug && switchableOrganizations.length > 1;
-  const initials =
-    user.name
-      .split(" ")
-      .slice(0, 2)
-      .map((namePart) => namePart[0])
-      .join("")
-      .toUpperCase() || "HL";
+  const activeLocale = useAppLocale();
+  const [languageDialogOpen, setLanguageDialogOpen] = useState(false);
+  const [whatsNewOpen, setWhatsNewOpen] = useState(false);
+  const isMobile = useIsMobile();
 
   return (
-    <DropdownMenu>
-      <Tooltip>
-        <TooltipTrigger
-          render={
-            <DropdownMenuTrigger
-              render={
-                <Button
-                  variant="outline"
-                  size="icon-sm"
-                  className="rounded-full p-0 data-open:bg-accent"
-                >
-                  <Avatar className="size-7 rounded-full">
-                    <AvatarImage src={user.avatar} alt={user.name} />
-                    <AvatarFallback className="rounded-full text-xs">{initials}</AvatarFallback>
-                  </Avatar>
-                  <span className="sr-only">
-                    <FormattedMessage
-                      {...navUserMessages.openAccountMenu}
-                      values={{ name: user.name }}
+    <>
+      <DropdownMenu>
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <DropdownMenuTrigger
+                render={
+                  <Button variant="outline" size="icon-sm" shape="pill">
+                    <PersonAvatar
+                      userId={user.id}
+                      name={user.name}
+                      avatarUrl={user.avatar}
+                      size="md"
                     />
-                  </span>
-                </Button>
-              }
-            />
-          }
-        />
-        <TooltipContent side="bottom" align="center">
-          <FormattedMessage {...navUserMessages.accountTooltip} />
-        </TooltipContent>
-      </Tooltip>
-      <DropdownMenuContent className="min-w-56 rounded-lg" side="bottom" align="end" sideOffset={4}>
-        <DropdownMenuGroup>
-          <DropdownMenuLabel className="p-0 font-normal">
-            <div className="flex items-center gap-2 px-1 py-1.5 text-left text-sm">
-              <Avatar className="h-8 w-8 rounded-lg">
-                <AvatarImage src={user.avatar} alt={user.name} />
-                <AvatarFallback className="rounded-lg">{initials}</AvatarFallback>
-              </Avatar>
-              <div className="grid flex-1 text-left text-sm leading-tight">
-                <span className="truncate font-medium">{user.name}</span>
-                <span className="truncate text-xs text-muted-foreground">{organizationName}</span>
-              </div>
-            </div>
-          </DropdownMenuLabel>
-        </DropdownMenuGroup>
-        <DropdownMenuSeparator />
-        <DropdownMenuGroup>
-          <DropdownMenuItem render={<Link href={`/org/${organizationSlug}/settings/account`} />}>
-            <HugeiconsIcon icon={AiUserIcon} strokeWidth={2} className="size-4" />
-            <FormattedMessage {...navUserMessages.account} />
+                    <VisuallyHidden>
+                      <FormattedMessage
+                        {...navUserMessages.openAccountMenu}
+                        values={{ name: user.name }}
+                      />
+                    </VisuallyHidden>
+                  </Button>
+                }
+              />
+            }
+          />
+          <TooltipContent side="bottom" align="center">
+            <FormattedMessage {...navUserMessages.accountTooltip} />
+          </TooltipContent>
+        </Tooltip>
+        <DropdownMenuContent minWidth="sm" side="bottom" align="end" sideOffset={4}>
+          <DropdownMenuGroup>
+            <DropdownMenuLabel>
+              <Row spacing="1u" alignY="center" textSize="small" textAlign="start" width="auto">
+                <PersonAvatar
+                  userId={user.id}
+                  name={user.name}
+                  avatarUrl={user.avatar}
+                  size="default"
+                />
+                <div className="grid min-w-0 flex-1 text-start text-sm leading-tight">
+                  <Text tagName="span" lineClamp={1} weight="medium" size="inherit">
+                    {user.name}
+                  </Text>
+                  <Text tagName="span" lineClamp={1} size="xsmall" tone="subtle">
+                    {user.email}
+                  </Text>
+                </div>
+              </Row>
+            </DropdownMenuLabel>
+          </DropdownMenuGroup>
+          <DropdownMenuSeparator />
+          <ThemeToggle variant="segmented" />
+          <DropdownMenuItem onClick={() => setLanguageDialogOpen(true)}>
+            <GlobeIcon />
+            <Box tagName="span" flexSize="grow">
+              <FormattedMessage {...localeDialogMessages.menuItem} />
+            </Box>
+            <Row
+              tagName="span"
+              spacing="1u"
+              alignY="center"
+              textSize="xsmall"
+              textTone="subtle"
+              width="auto"
+              minWidth="0"
+            >
+              <FlagEmoji>{getAppLocaleFlagEmoji(activeLocale)}</FlagEmoji>
+              <Text tagName="span" lineClamp={1} size="inherit" lang={activeLocale}>
+                {getNativeLocaleDisplayName(activeLocale)}
+              </Text>
+            </Row>
           </DropdownMenuItem>
-          {showMembersLink ? (
-            <DropdownMenuItem render={<Link href={`/org/${organizationSlug}/members`} />}>
-              <HugeiconsIcon icon={UserGroupIcon} strokeWidth={2} className="size-4" />
-              <FormattedMessage {...navUserMessages.members} />
-            </DropdownMenuItem>
+          <DropdownMenuItem onClick={() => shortcutStore.setHelpOpen(true)}>
+            <KeyboardIcon />
+            <FormattedMessage {...shortcutsMessages.title} />
+            <DropdownMenuShortcut>
+              <Shortcut keys={HELP_SHORTCUT} />
+            </DropdownMenuShortcut>
+          </DropdownMenuItem>
+          {/* The bottom bar of a phone has no room for Help. */}
+          {isMobile && organizationSlug ? (
+            <HelpMenuItems
+              organizationSlug={organizationSlug}
+              onOpenWhatsNew={() => setWhatsNewOpen(true)}
+            />
           ) : null}
-          {showApiKeysLink ? (
-            <DropdownMenuItem render={<Link href={`/org/${organizationSlug}/settings/api-keys`} />}>
-              <HugeiconsIcon icon={Key01Icon} strokeWidth={2} className="size-4" />
-              <FormattedMessage {...navUserMessages.apiKeys} />
+          <DropdownMenuSeparator />
+          <DropdownMenuGroup>
+            <DropdownMenuItem render={<Link href={`/org/${organizationSlug}/settings/account`} />}>
+              <UserCircleIcon />
+              <FormattedMessage {...navUserMessages.account} />
             </DropdownMenuItem>
-          ) : null}
-          {showBillingLink ? (
-            <DropdownMenuItem render={<Link href={buildPlanUsageHref(organizationSlug)} />}>
-              <HugeiconsIcon icon={CreditCardIcon} strokeWidth={2} className="size-4" />
-              <FormattedMessage {...navUserMessages.billing} />
-            </DropdownMenuItem>
-          ) : null}
-        </DropdownMenuGroup>
-        <DropdownMenuSeparator />
-        {canSwitchWorkspace ? (
-          <>
-            <DropdownMenuSub>
-              <DropdownMenuSubTrigger>
-                <HugeiconsIcon icon={Building02Icon} strokeWidth={2} className="size-4" />
-                <FormattedMessage {...navUserMessages.switchWorkspace} />
-              </DropdownMenuSubTrigger>
-              <DropdownMenuSubContent className="min-w-56">
-                <DropdownMenuLabel className="text-xs text-muted-foreground">
-                  <FormattedMessage {...navUserMessages.workspaces} />
-                </DropdownMenuLabel>
-                {switchableOrganizations.map((organization) => {
-                  const isActive = organization.slug === organizationSlug;
-
-                  return (
-                    <DropdownMenuItem
-                      key={organization.slug}
-                      className="gap-2 p-2"
-                      render={
-                        <Link
-                          href={buildOrganizationSwitchHref(
-                            organization.slug,
-                            pathname,
-                            organizationSlug,
-                          )}
-                        />
-                      }
-                    >
-                      <span className="flex-1 truncate">{organization.name}</span>
-                      {isActive ? (
-                        <HugeiconsIcon
-                          icon={CheckmarkCircle01Icon}
-                          strokeWidth={1.8}
-                          className="size-4 text-bud-400"
-                        />
-                      ) : null}
-                    </DropdownMenuItem>
-                  );
-                })}
-                <DropdownMenuSeparator />
-                <DropdownMenuItem render={<Link href="/auth/select-organization" />}>
-                  <FormattedMessage {...navUserMessages.viewAllWorkspaces} />
-                </DropdownMenuItem>
-              </DropdownMenuSubContent>
-            </DropdownMenuSub>
-            <DropdownMenuSeparator />
-          </>
-        ) : null}
-        <DropdownMenuItem render={<Link href="/auth/sign-out?returnTo=/" prefetch={false} />}>
-          <HugeiconsIcon icon={Logout01Icon} strokeWidth={2} className="size-4" />
-          <FormattedMessage {...navUserMessages.logOut} />
-        </DropdownMenuItem>
-      </DropdownMenuContent>
-    </DropdownMenu>
+            {showMembersLink ? (
+              <DropdownMenuItem
+                render={<Link href={`/org/${organizationSlug}/settings/members`} />}
+              >
+                <UsersThreeIcon />
+                <FormattedMessage {...navUserMessages.members} />
+              </DropdownMenuItem>
+            ) : null}
+            {showApiKeysLink ? (
+              <DropdownMenuItem
+                render={<Link href={`/org/${organizationSlug}/settings/api-keys`} />}
+              >
+                <KeyIcon />
+                <FormattedMessage {...navUserMessages.apiKeys} />
+              </DropdownMenuItem>
+            ) : null}
+            {showBillingLink ? (
+              <DropdownMenuItem render={<Link href={buildPlanUsageHref(organizationSlug)} />}>
+                <CreditCardIcon />
+                <FormattedMessage {...navUserMessages.billing} />
+              </DropdownMenuItem>
+            ) : null}
+          </DropdownMenuGroup>
+          <DropdownMenuSeparator />
+          <DropdownMenuItem render={<SignOutLink />}>
+            <SignOutIcon />
+            <FormattedMessage {...navUserMessages.logOut} />
+          </DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
+      {isMobile && organizationSlug ? (
+        <WorkspaceWhatsNewDialog
+          organizationSlug={organizationSlug}
+          open={whatsNewOpen}
+          onOpenChange={setWhatsNewOpen}
+        />
+      ) : null}
+      <LocaleDialog open={languageDialogOpen} onOpenChange={setLanguageDialogOpen} />
+    </>
   );
 }

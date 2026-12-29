@@ -15,6 +15,11 @@
 import { defineMessages } from "react-intl";
 
 export const marketingFooterMessages = defineMessages({
+  siteMapLabel: {
+    defaultMessage: "Site map",
+    id: "Dsi9yIl0IX",
+    description: "Accessible label for the link columns in the marketing footer",
+  },
   logoAlt: {
     defaultMessage: "Hyperlocalise logo",
     id: "wUnHS3QtO/",
@@ -37,7 +42,8 @@ export const marketingFooterMessages = defineMessages({
   },
   brandWordmark: {
     defaultMessage: "Hyperlocalise",
-    id: "nqI6KIqpLi",
-    description: "Large brand wordmark centered on the marketing footer image",
+    id: "Lvi06Dtb0e",
+    description:
+      "Accessible label for the large brand wordmark image centered on the marketing footer image",
   },
 });

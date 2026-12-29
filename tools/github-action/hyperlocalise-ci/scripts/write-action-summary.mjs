@@ -81,7 +81,9 @@ function writeDriftSummary(reportPath, summaryPath, report, lines) {
   const warnings = Array.isArray(report.warnings) ? report.warnings : []
   const failures = Array.isArray(report.failures) ? report.failures : []
 
-  const driftDetected = executable.length > 0 || pruneCandidates.length > 0
+  // A report without the list of tasks still has their count.
+  const driftDetected =
+    executable.length > 0 || pruneCandidates.length > 0 || numberValue(report.executableTotal) > 0
 
   lines.push('report_found=true')
   lines.push(`drift_detected=${driftDetected}`)
@@ -245,6 +247,9 @@ function formatFindingMessage(finding) {
   if (finding?.key) {
     context.push(`key=${finding.key}`)
   }
+  if (typeof finding?.probability === 'number') {
+    context.push(`p=${finding.probability.toFixed(2)}`)
+  }
   if (context.length > 0) {
     parts.push(context.join(' '))
   }
@@ -404,6 +409,9 @@ function formatFindingBullet(finding) {
   }
   if (finding?.key) {
     parts.push(`key=${finding.key}`)
+  }
+  if (typeof finding?.probability === 'number') {
+    parts.push(`p=${finding.probability.toFixed(2)}`)
   }
   return parts.join(' | ')
 }

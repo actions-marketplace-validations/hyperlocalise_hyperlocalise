@@ -10,43 +10,43 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { Suspense } from "react";
-
-import { hasCapability } from "@/api/auth/policy";
-import { TypographyP } from "@/components/ui/typography";
-import { getIntlShape } from "@/lib/app-i18n/intl";
-import { getAppLocale } from "@/lib/app-i18n/server-locale";
+import { PlanFeaturePage } from "@/components/plan-feature-page/plan-feature-page";
+import { autumnFeatureIds } from "@/lib/billing/autumn-ids";
+import { getAutumnWorkspaceBooleanFeatureEnabled } from "@/lib/flags/workspace-flags";
+import { pageAccess } from "../../../_components/page-access";
 import { requireAppAuthContext } from "@/lib/workos/app-auth";
+import { generateAuthenticatedPageMetadata } from "@/lib/seo/authenticated-page-metadata";
 
 import { IssueSheetPageContent } from "./_components/issue-sheet-page-content";
 
-export default async function IssueSheetPage({
+export async function generateMetadata({ params }: { params: Promise<{ lang: string }> }) {
+  return generateAuthenticatedPageMetadata(params, "projectQueries");
+}
+
+export default function IssueSheetPage({
+  params,
+}: {
+  params: Promise<{ organizationSlug: string; projectId: string }>;
+}) {
+  return <IssueSheetPageLoader params={params} />;
+}
+
+async function IssueSheetPageLoader({
   params,
 }: {
   params: Promise<{ organizationSlug: string; projectId: string }>;
 }) {
   const { organizationSlug, projectId } = await params;
   const auth = await requireAppAuthContext({ organizationSlug });
-  const intl = getIntlShape(await getAppLocale());
-  const canEditIssues = hasCapability(auth.membership.role, "write_back:translation");
+  if (!(await getAutumnWorkspaceBooleanFeatureEnabled(autumnFeatureIds.queriesBoard, auth))) {
+    return <PlanFeaturePage feature="queries-board" organizationSlug={organizationSlug} />;
+  }
 
   return (
-    <Suspense
-      fallback={
-        <TypographyP className="text-sm text-muted-foreground">
-          {intl.formatMessage({
-            defaultMessage: "Loading Issue Sheet...",
-            id: "RQpMZIFSEX",
-            description: "Suspense fallback while Issue Sheet content loads",
-          })}
-        </TypographyP>
-      }
-    >
-      <IssueSheetPageContent
-        organizationSlug={organizationSlug}
-        projectId={projectId}
-        canEditIssues={canEditIssues}
-      />
-    </Suspense>
+    <IssueSheetPageContent
+      organizationSlug={organizationSlug}
+      projectId={projectId}
+      {...pageAccess.projectQueries(auth.membership.role)}
+    />
   );
 }

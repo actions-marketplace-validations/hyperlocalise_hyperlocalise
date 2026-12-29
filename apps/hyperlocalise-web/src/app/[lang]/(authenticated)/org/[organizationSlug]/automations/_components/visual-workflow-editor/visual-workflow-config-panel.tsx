@@ -12,167 +12,101 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { ArrowLeft01Icon } from "@hugeicons/core-free-icons";
-import { HugeiconsIcon } from "@hugeicons/react";
-import { FormattedMessage, useIntl } from "react-intl";
+import { useQuery } from "@tanstack/react-query";
+import { useMemo } from "react";
 
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
+import { useGoSvcClient } from "@/lib/go-svc/use-go-svc-client";
+import type { VisualNodeConfig } from "@/lib/visual-workflows/schema/types";
 import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import { Textarea } from "@/components/ui/textarea";
-import { TypographyP } from "@/components/ui/typography";
-import type {
-  HttpMethod,
-  MockValidationIssue,
-  VisualNodeConfig,
-  VisualWorkflowRfNode,
-} from "@/lib/visual-workflows/mock/types";
+  StepSettings,
+  type ConnectedStepFields,
+  type WebhookUrl,
+} from "@/packages/workflows/changing-step-settings/step-settings";
+import type { WorkflowStepSettings } from "@/packages/workflows/editing-workflows/workflow-editor";
 
-import { visualWorkflowEditorMessages as messages } from "./visual-workflow-editor.messages";
+import { getVisualWorkflowWebhookUrl } from "../visual-workflows-api";
+import { useCreateJobTemplate, useJobTemplateOptions } from "./job-template-options";
+import { goSvcSourceUploadProjectFiles } from "./source-upload-project-files";
+import { useVisualWorkflowResourceOptions } from "./visual-workflow-resource-options";
+import { WorkspaceCredentialField } from "./workspace-credential-field";
+import { WorkspaceSourceUploadFields } from "./workspace-source-upload-fields";
+import { WorkspaceStepChannelField } from "./workspace-step-channel-field";
+import { WorkspaceStepIssueDestinationField } from "./workspace-step-issue-destination-field";
+import { WorkspaceTaskSplitField } from "./workspace-task-split-field";
+import { WorkspaceTestDataPanel } from "./workspace-test-data-panel";
+import { WorkspaceWorkWhatLine } from "./workspace-work-what-line";
 
-const HTTP_METHODS: HttpMethod[] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
+/** A webhook trigger's address, which a workflow has once it is saved. */
+function useWebhookUrl(
+  organizationSlug: string | undefined,
+  visualWorkflowId: string | undefined,
+  config: VisualNodeConfig,
+): WebhookUrl {
+  const tokenVersion = config.kind === "trigger.webhook" ? config.tokenVersion : undefined;
+  const saved = Boolean(organizationSlug && visualWorkflowId);
+  const query = useQuery({
+    queryKey: ["visual-workflow-webhook-url", organizationSlug, visualWorkflowId, tokenVersion],
+    enabled: saved && tokenVersion !== undefined,
+    queryFn: () => getVisualWorkflowWebhookUrl(organizationSlug!, visualWorkflowId!, tokenVersion!),
+    staleTime: Infinity,
+  });
+  if (!saved) return { status: "unsaved" };
+  if (query.isError) return { status: "failed" };
+  return query.data === undefined ? { status: "loading" } : { status: "ready", url: query.data };
+}
 
+/** Loads what a step's settings can name in the workspace, and connects the fields that load more. */
 export function VisualWorkflowConfigPanel({
-  node,
-  issues,
-  onBack,
-  onChangeConfig,
-}: {
-  node: VisualWorkflowRfNode;
-  issues: readonly MockValidationIssue[];
-  onBack: () => void;
-  onChangeConfig: (config: VisualNodeConfig) => void;
+  organizationSlug,
+  visualWorkflowId,
+  ...settings
+}: WorkflowStepSettings & {
+  organizationSlug?: string;
+  /** The saved workflow, which a webhook trigger's URL belongs to. */
+  visualWorkflowId?: string;
 }) {
-  const intl = useIntl();
-  const { config } = node.data;
+  const { config } = settings.node.data;
+  const resources = useVisualWorkflowResourceOptions(organizationSlug);
+  const webhookUrl = useWebhookUrl(organizationSlug, visualWorkflowId, config);
+  const templatesQuery = useJobTemplateOptions(
+    config.kind === "action.apply_job_template" ? organizationSlug : undefined,
+  );
+  const createJobTemplate = useCreateJobTemplate(organizationSlug);
+  const { client: goSvcClient } = useGoSvcClient();
+  const projectFiles = useMemo(
+    () =>
+      organizationSlug ? goSvcSourceUploadProjectFiles(goSvcClient, organizationSlug) : undefined,
+    [goSvcClient, organizationSlug],
+  );
+
+  const connectedFields: ConnectedStepFields = {
+    credentialField: organizationSlug
+      ? (field) => <WorkspaceCredentialField organizationSlug={organizationSlug} {...field} />
+      : undefined,
+    channelField: (field) => (
+      <WorkspaceStepChannelField organizationSlug={organizationSlug} {...field} />
+    ),
+    issueDestinationField: (field) => (
+      <WorkspaceStepIssueDestinationField organizationSlug={organizationSlug} {...field} />
+    ),
+    workWhatLine: (line) => <WorkspaceWorkWhatLine organizationSlug={organizationSlug} {...line} />,
+    taskSplitField: (field) => (
+      <WorkspaceTaskSplitField organizationSlug={organizationSlug} {...field} />
+    ),
+    sourceUploadFields: (fields) => (
+      <WorkspaceSourceUploadFields projectFiles={projectFiles} {...fields} />
+    ),
+    testDataPanel: (panel) => <WorkspaceTestDataPanel {...panel} />,
+  };
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
-      <div className="flex items-center gap-2 border-b border-border px-3 py-2">
-        <Button type="button" variant="ghost" size="sm" onClick={onBack}>
-          <HugeiconsIcon icon={ArrowLeft01Icon} className="size-4" strokeWidth={2} />
-          <FormattedMessage {...messages.backToPicker} />
-        </Button>
-      </div>
-      <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4">
-        <h2 className="text-sm font-medium">
-          <FormattedMessage {...messages.configTitle} />
-        </h2>
-        {config.kind === "action.http" ? (
-          <>
-            <div className="grid gap-1.5">
-              <Label htmlFor="vw-http-method">
-                <FormattedMessage {...messages.httpMethod} />
-              </Label>
-              <Select
-                value={config.method}
-                items={HTTP_METHODS.map((method) => ({ value: method, label: method }))}
-                onValueChange={(value) => {
-                  if (!value || !isHttpMethod(value)) {
-                    return;
-                  }
-                  onChangeConfig({ ...config, method: value });
-                }}
-              >
-                <SelectTrigger id="vw-http-method" className="w-full">
-                  <SelectValue>{config.method}</SelectValue>
-                </SelectTrigger>
-                <SelectContent>
-                  {HTTP_METHODS.map((method) => (
-                    <SelectItem key={method} value={method} label={method}>
-                      {method}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            <div className="grid gap-1.5">
-              <Label htmlFor="vw-http-url">
-                <FormattedMessage {...messages.httpUrl} />
-              </Label>
-              <Input
-                id="vw-http-url"
-                value={config.url}
-                onChange={(event) => onChangeConfig({ ...config, url: event.target.value })}
-                placeholder="https://"
-              />
-            </div>
-          </>
-        ) : null}
-        {config.kind === "logic.if" ? (
-          <div className="grid gap-1.5">
-            <Label htmlFor="vw-if-condition">
-              <FormattedMessage {...messages.ifCondition} />
-            </Label>
-            <Textarea
-              id="vw-if-condition"
-              value={config.condition}
-              onChange={(event) => onChangeConfig({ ...config, condition: event.target.value })}
-            />
-          </div>
-        ) : null}
-        {config.kind === "ai.agent" ? (
-          <>
-            <div className="grid gap-1.5">
-              <Label htmlFor="vw-ai-prompt">
-                <FormattedMessage {...messages.aiPrompt} />
-              </Label>
-              <Textarea
-                id="vw-ai-prompt"
-                value={config.prompt}
-                onChange={(event) => onChangeConfig({ ...config, prompt: event.target.value })}
-              />
-            </div>
-            <div className="rounded-lg border border-dashed border-border px-3 py-2 text-sm text-muted-foreground">
-              <p>
-                <FormattedMessage {...messages.aiModelSlot} />
-              </p>
-              <p>
-                <FormattedMessage {...messages.aiToolsSlot} />
-              </p>
-              <p className="mt-1 text-xs">
-                <FormattedMessage {...messages.stubSlotHint} />
-              </p>
-            </div>
-          </>
-        ) : null}
-        {config.kind === "trigger.manual" ? (
-          <TypographyP className="text-sm text-muted-foreground">
-            <FormattedMessage {...messages.noConfig} />
-          </TypographyP>
-        ) : null}
-      </div>
-      {issues.length > 0 ? (
-        <div className="border-t border-border px-4 py-3 text-sm text-destructive">
-          {issues.map((issue) => (
-            <p key={`${issue.code}-${issue.nodeId ?? "all"}`}>
-              {intl.formatMessage(issueMessage(issue.code))}
-            </p>
-          ))}
-        </div>
-      ) : null}
-    </div>
+    <StepSettings
+      {...settings}
+      resources={resources}
+      connectedFields={connectedFields}
+      webhookUrl={webhookUrl}
+      jobTemplates={templatesQuery.data}
+      onCreateJobTemplate={createJobTemplate}
+    />
   );
-}
-
-function isHttpMethod(value: string): value is HttpMethod {
-  return HTTP_METHODS.includes(value as HttpMethod);
-}
-
-function issueMessage(code: MockValidationIssue["code"]) {
-  switch (code) {
-    case "missing_trigger":
-      return messages.missingTrigger;
-    case "multiple_triggers":
-      return messages.multipleTriggers;
-    case "orphan_node":
-      return messages.orphanNode;
-  }
 }

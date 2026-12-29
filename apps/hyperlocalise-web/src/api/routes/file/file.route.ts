@@ -14,14 +14,23 @@ import { and, eq } from "drizzle-orm";
 import { Hono } from "hono";
 
 import { canAccessStoredFile } from "@/api/auth/team-access";
-import type { AuthVariables } from "@/api/auth/workos";
+import { isInVendorTeam } from "@/api/auth/vendor-access";
+import type { ApiAuthContext, AuthVariables } from "@/api/auth/workos";
 import { workosAuthMiddleware } from "@/api/auth/workos";
 import { createRequestBodyLimitMiddleware } from "@/api/middleware/request-body-limit";
 import { badRequestResponse, payloadTooLargeResponse } from "@/api/response.schema";
 import { db, schema } from "@/lib/database/client";
-import { getFileStorageAdapter } from "@/lib/file-storage/get-file-storage-adapter";
+import { getStoredFileStore } from "@/lib/file-storage/stored-file-store";
 import type { FileStorageAdapter } from "@/lib/file-storage/types";
 import { createStoredFile } from "@/lib/file-storage/records";
+import {
+  canReadGlossaryPicture,
+  readGlossaryPictureGlossaryId,
+} from "@/lib/glossary/glossary-picture-access";
+import {
+  canReadCommentImage,
+  readCommentImagePlace,
+} from "@/lib/projects/content-editor/comment-image-access";
 import { isEncodedProviderProjectId } from "@/lib/providers/jobs/tms-provider-resource-id";
 import { getOwnedProject } from "@/api/routes/project/project.shared";
 
@@ -52,6 +61,25 @@ function resolveStoredFileProjectId(projectId: string | null | undefined): strin
 function isAllowedEditorImageContentType(contentType: string) {
   const normalized = contentType.toLowerCase().split(";")[0]?.trim() ?? "";
   return (editorImageContentTypes as readonly string[]).includes(normalized);
+}
+
+/** A vendor is let in for the pictures in their comments and beside their terms, and for no other file. */
+async function canReadFile(
+  auth: ApiAuthContext,
+  file: Parameters<typeof canAccessStoredFile>[1] & {
+    projectId: string | null;
+    metadata: Record<string, unknown> | null;
+  },
+) {
+  const commentImage = readCommentImagePlace(file);
+  if (commentImage) {
+    return canReadCommentImage(auth, commentImage);
+  }
+  const pictureGlossaryId = readGlossaryPictureGlossaryId(file);
+  if (pictureGlossaryId) {
+    return canReadGlossaryPicture(auth, pictureGlossaryId);
+  }
+  return !isInVendorTeam(auth) && canAccessStoredFile(auth, file);
 }
 
 const editorImageUploadBodyLimit = createRequestBodyLimitMiddleware({
@@ -102,7 +130,7 @@ export function createFileRoutes(options: CreateFileRoutesOptions = {}) {
         projectId = project.id;
       }
 
-      const adapter = options.fileStorageAdapter ?? getFileStorageAdapter();
+      const adapter = options.fileStorageAdapter;
       const storedFile = await createStoredFile({
         organizationId: orgId,
         projectId,
@@ -146,29 +174,22 @@ export function createFileRoutes(options: CreateFileRoutesOptions = {}) {
           organizationId: schema.storedFiles.organizationId,
           projectId: schema.storedFiles.projectId,
           createdByUserId: schema.storedFiles.createdByUserId,
+          sourceInteractionId: schema.storedFiles.sourceInteractionId,
           storageProvider: schema.storedFiles.storageProvider,
           storageKey: schema.storedFiles.storageKey,
-          storageUrl: schema.storedFiles.storageUrl,
           filename: schema.storedFiles.filename,
           contentType: schema.storedFiles.contentType,
+          metadata: schema.storedFiles.metadata,
         })
         .from(schema.storedFiles)
         .where(and(eq(schema.storedFiles.id, fileId), eq(schema.storedFiles.organizationId, orgId)))
         .limit(1);
 
-      if (
-        !file ||
-        !(await canAccessStoredFile(c.var.auth, {
-          organizationId: file.organizationId,
-          projectId: file.projectId,
-          createdByUserId: file.createdByUserId,
-        }))
-      ) {
+      if (!file || !(await canReadFile(c.var.auth, file))) {
         return fileNotFoundResponse(c);
       }
 
-      const adapter = options.fileStorageAdapter ?? getFileStorageAdapter();
-      const storedObject = await adapter.get({ keyOrUrl: file.storageKey });
+      const storedObject = await getStoredFileStore(options.fileStorageAdapter).read(file);
 
       if (!storedObject) {
         return fileNotFoundResponse(c);

@@ -13,26 +13,29 @@
  * Version 2.0 or later.
  */
 import { useEffect, useState } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { FormattedMessage, useIntl } from "react-intl";
-import { toast } from "sonner";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useIntl } from "react-intl";
 
 import type { ProjectFileRecord } from "@/api/routes/project/project.schema";
-import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import { Spinner } from "@/components/ui/spinner";
+import { useJobModel } from "@/components/model-picker/use-job-model";
+import { LoadingRows } from "@/components/ui/loading-shapes";
+import { PretranslationOptions } from "@/packages/projects/setting-editor-behavior/pretranslation-options";
+import { useFailureNotice } from "@/components/ui/failure-notice";
 import { readApiResponseError } from "@/lib/api-error";
 import { apiClient } from "@/lib/api-client-instance";
+import { useGoSvcClient } from "@/lib/go-svc/use-go-svc-client";
+import {
+  DEFAULT_PRETRANSLATION_POLICY,
+  type PretranslationOverride,
+  type PretranslationPolicy,
+} from "@/lib/projects/pretranslation-policy";
+import type { ModelChoice } from "@/lib/providers/shared/model-preferences";
 import { inferSupportedTranslationFileFormat } from "@/lib/translation/file-formats";
-
-import { createTranslationJobDialogMessages as messages } from "./create-translation-job-dialog.messages";
+import {
+  TranslateFileDialog,
+  type Pretranslation,
+} from "@/packages/files/translating-files/translate-file-dialog";
+import { translateFileDialogMessages as messages } from "@/packages/files/translating-files/translate-file-dialog.messages";
 
 type CreateTranslationJobDialogProps = {
   open: boolean;
@@ -42,7 +45,9 @@ type CreateTranslationJobDialogProps = {
   file: ProjectFileRecord | null;
   sourceLocale: string;
   targetLocales: string[];
-  onCreated?: (jobId: string) => void;
+  branch?: string | null;
+  /** Called once a job is created, with the words to show where people started it. */
+  onCreated?: (label: string) => void;
 };
 
 export function CreateTranslationJobDialog({
@@ -53,32 +58,63 @@ export function CreateTranslationJobDialog({
   file,
   sourceLocale,
   targetLocales,
+  branch,
   onCreated,
 }: CreateTranslationJobDialogProps) {
   const intl = useIntl();
   const queryClient = useQueryClient();
+  const failure = useFailureNotice();
+  const { client: goSvcClient } = useGoSvcClient();
   const [selectedLocales, setSelectedLocales] = useState<string[]>(targetLocales);
+  const [pretranslation, setPretranslation] = useState<Pretranslation>("project");
+  const [pretranslationOverride, setPretranslationOverride] = useState<PretranslationOverride>({});
+  // The project's settings, shared with the project settings page's query.
+  const projectSettingsQuery = useQuery({
+    queryKey: ["project-content-editor-behavior", organizationSlug, projectId],
+    queryFn: async () =>
+      (await goSvcClient.project.contentEditorBehavior(organizationSlug, projectId))
+        .contentEditorBehavior,
+    enabled: open && pretranslation === "job",
+  });
+  const projectPretranslation: PretranslationPolicy =
+    projectSettingsQuery.data?.pretranslation ?? DEFAULT_PRETRANSLATION_POLICY;
+  const jobPretranslation = { ...projectPretranslation, ...pretranslationOverride };
 
+  const [model, setModel] = useState<ModelChoice | null>(null);
+  const { clear: clearFailure } = failure;
   useEffect(() => {
     if (open) {
+      setModel(null);
       setSelectedLocales(targetLocales);
+      setPretranslation("project");
+      setPretranslationOverride({});
+      clearFailure();
     }
-  }, [open, targetLocales]);
+  }, [open, targetLocales, clearFailure]);
+
+  const storedFileId = file?.storedFileId;
+  const fileFormat = file ? inferSupportedTranslationFileFormat(file.sourcePath) : null;
+  const fileInput =
+    storedFileId && fileFormat && selectedLocales.length > 0
+      ? {
+          sourceFileId: storedFileId,
+          fileFormat,
+          sourceLocale,
+          targetLocales: selectedLocales,
+          ignoreTranslationMemory: pretranslation === "none",
+          ...(pretranslation === "job" && Object.keys(pretranslationOverride).length > 0
+            ? { pretranslation: pretranslationOverride }
+            : {}),
+          ...(branch?.trim() ? { branch: branch.trim() } : {}),
+        }
+      : null;
+
+  const problem = !storedFileId ? "no_source_file" : !fileFormat ? "unsupported_format" : undefined;
 
   const createJob = useMutation({
+    onMutate: failure.clear,
     mutationFn: async () => {
-      if (!file?.storedFileId) {
-        throw new Error(intl.formatMessage(messages.uploadSourceRequired));
-      }
-
-      const fileFormat = inferSupportedTranslationFileFormat(file.sourcePath);
-      if (!fileFormat) {
-        throw new Error(intl.formatMessage(messages.unsupportedFormat));
-      }
-
-      if (selectedLocales.length === 0) {
-        throw new Error(intl.formatMessage(messages.localesRequired));
-      }
+      if (!fileInput) return null;
 
       const response = await apiClient.api.orgs[":organizationSlug"].projects[
         ":projectId"
@@ -86,12 +122,10 @@ export function CreateTranslationJobDialog({
         param: { organizationSlug, projectId },
         json: {
           type: "file",
-          fileInput: {
-            sourceFileId: file.storedFileId,
-            fileFormat,
-            sourceLocale,
-            targetLocales: selectedLocales,
-          },
+          assignToAgent: true,
+          ...(model ? { model } : {}),
+          ...jobModel.estimate,
+          fileInput,
         },
       });
 
@@ -103,6 +137,7 @@ export function CreateTranslationJobDialog({
       return body.job.id;
     },
     onSuccess: async (jobId) => {
+      if (!jobId) return;
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["project-files", organizationSlug, projectId] }),
         queryClient.invalidateQueries({
@@ -110,96 +145,56 @@ export function CreateTranslationJobDialog({
         }),
         queryClient.invalidateQueries({ queryKey: ["jobs", organizationSlug] }),
       ]);
-      toast.success(intl.formatMessage(messages.createSuccess));
-      onCreated?.(jobId);
       onOpenChange(false);
+      onCreated?.(intl.formatMessage(messages.createSuccess));
     },
-    onError: (error) => {
-      toast.error(
-        error instanceof Error ? error.message : intl.formatMessage(messages.createFailed),
-      );
-    },
+    onError: (error) => failure.show(intl.formatMessage(messages.createFailed), error),
   });
 
-  function toggleLocale(locale: string) {
-    setSelectedLocales((current) =>
-      current.includes(locale)
-        ? current.filter((entry) => entry !== locale)
-        : [...current, locale].toSorted(),
-    );
-  }
-
-  const pathLabel = file?.sourcePath ?? intl.formatMessage(messages.thisFile);
+  const jobModel = useJobModel({
+    organizationSlug,
+    projectId,
+    enabled: open && targetLocales.length > 0 && !problem,
+    jobs: fileInput ? [{ type: "file", fileInput }] : [],
+    value: model,
+    onChange: setModel,
+    showCaret: true,
+    disabled: createJob.isPending,
+  });
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
-        <DialogHeader>
-          <DialogTitle>
-            <FormattedMessage {...messages.title} />
-          </DialogTitle>
-          <DialogDescription>
-            <FormattedMessage
-              {...messages.description}
-              values={{
-                path: <span className="font-mono text-foreground">{pathLabel}</span>,
-              }}
-            />
-          </DialogDescription>
-        </DialogHeader>
-
-        {targetLocales.length === 0 ? (
-          <p className="text-sm text-muted-foreground">
-            <FormattedMessage {...messages.noTargetLocales} />
-          </p>
+    <TranslateFileDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      sourcePath={file?.sourcePath ?? null}
+      problem={problem}
+      sourceLocale={sourceLocale}
+      targetLocales={targetLocales}
+      selectedLocales={selectedLocales}
+      onSelectedLocalesChange={setSelectedLocales}
+      pretranslation={pretranslation}
+      onPretranslationChange={(next) => {
+        setPretranslation(next);
+        if (next !== "job") setPretranslationOverride({});
+      }}
+      pretranslationOptions={
+        projectSettingsQuery.isLoading ? (
+          <LoadingRows rows={3} value flush />
         ) : (
-          <div className="space-y-3">
-            <p className="text-sm text-muted-foreground">
-              <FormattedMessage
-                {...messages.sourceLocale}
-                values={{
-                  locale: <span className="font-medium text-foreground">{sourceLocale}</span>,
-                }}
-              />
-            </p>
-            <div className="space-y-2">
-              {targetLocales.map((locale) => (
-                <label
-                  key={locale}
-                  className="flex cursor-pointer items-center gap-2 rounded-md border border-border px-3 py-2 text-sm"
-                >
-                  <input
-                    type="checkbox"
-                    className="size-4 rounded border border-input accent-primary"
-                    checked={selectedLocales.includes(locale)}
-                    onChange={() => toggleLocale(locale)}
-                  />
-                  <span>{locale}</span>
-                </label>
-              ))}
-            </div>
-          </div>
-        )}
-
-        <DialogFooter>
-          <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
-            <FormattedMessage {...messages.cancel} />
-          </Button>
-          <Button
-            type="button"
-            disabled={
-              createJob.isPending ||
-              targetLocales.length === 0 ||
-              selectedLocales.length === 0 ||
-              !file?.storedFileId
+          <PretranslationOptions
+            value={jobPretranslation}
+            disabled={createJob.isPending}
+            hideExactMatchApproval={projectSettingsQuery.data?.canManage !== true}
+            onChange={(change) =>
+              setPretranslationOverride((current) => ({ ...current, ...change }))
             }
-            onClick={() => createJob.mutate()}
-          >
-            {createJob.isPending ? <Spinner className="size-4" /> : null}
-            <FormattedMessage {...messages.submit} />
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+          />
+        )
+      }
+      model={jobModel}
+      creating={createJob.isPending}
+      failure={failure.notice}
+      onSubmit={() => createJob.mutate()}
+    />
   );
 }

@@ -4,30 +4,33 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
-func validateProfileParityWithTokens(source, translated string) (bool, error) {
+func validateProfileParityWithTokens(format MessageFormat, source, translated string) (bool, error) {
 	// BOLT OPTIMIZATION: If source and translated are identical, we only extract and verify on the source.
 	// This avoids duplicate placeholder extraction, duplicate special characters scanning, and
 	// duplicate whitespace profiling of the translated string entirely.
 	if source == translated {
-		hasExtra := len(extractExtraPlaceholders(source)) > 0
+		hasExtra := len(extractExtraPlaceholdersFor(format, source)) > 0
 		sourceNorm := normalizeProfileText(source)
 		hasWS := hasProfileWhitespaceSignals(sourceNorm)
 		hasSpecial := len(extractSpecialCharLiterals(source)) > 0
 		return hasExtra || hasWS || hasSpecial, nil
 	}
 
-	hasExtra, err := validateExtraPlaceholderParityWithTokens(source, translated)
+	hasExtra, err := validateExtraPlaceholderParityWithTokens(format, source, translated)
+	if err != nil {
+		return false, err
+	}
+	// Special characters come before whitespace: a whitespace difference is only a warning by
+	// default (whitespace_mismatch), so it must not hide a broken escape, which is a format error.
+	hasSpecial, err := validateSpecialCharParityWithTokens(source, translated)
 	if err != nil {
 		return false, err
 	}
 	hasWS, err := validateWhitespaceProfileWithTokens(source, translated)
-	if err != nil {
-		return false, err
-	}
-	hasSpecial, err := validateSpecialCharParityWithTokens(source, translated)
 	if err != nil {
 		return false, err
 	}
@@ -68,12 +71,15 @@ func validateWhitespaceProfileWithTokens(source, translated string) (bool, error
 	if sourceLeading != targetLeading {
 		parts = append(parts, "leading whitespace differs from source")
 	}
-	if sourceTrailing != targetTrailing {
+	if !equivalentTrailingWhitespace(sourceTrailing, targetTrailing) {
 		parts = append(parts, "trailing whitespace differs from source")
 	}
+	// A translation may add non-breaking spaces its language's typography needs, such as
+	// before a currency sign in German or before "?" and ":" in French. Only dropping one the
+	// source has is an error, since the source used it to keep words on one line.
 	srcNBSP := countNBSP(sourceNorm)
-	if srcNBSP != countNBSP(targetNorm) {
-		parts = append(parts, "non-breaking space count differs from source")
+	if countNBSP(targetNorm) < srcNBSP {
+		parts = append(parts, "translation has fewer non-breaking spaces than source")
 	}
 	if len(parts) == 0 {
 		hasWS := sourceLeading != "" || sourceTrailing != "" || srcNBSP > 0
@@ -135,6 +141,12 @@ func isASCIIEdgeWhitespace(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
 }
 
+// Word paragraphs often end with a regular space. Tabs and line breaks still
+// have to match; only U+0020 on the edge is ignored.
+func equivalentTrailingWhitespace(source, target string) bool {
+	return strings.TrimRight(source, " ") == strings.TrimRight(target, " ")
+}
+
 func isProfileEdgeWhitespace(r rune) bool {
 	return r == '\u00a0' || r == ' ' || r == '\t' || r == '\r' || r == '\n'
 }
@@ -165,6 +177,90 @@ func validateSpecialCharParityWithTokens(source, translated string) (bool, error
 		got,
 		formatInvariantDebugContext(source, translated),
 	)
+}
+
+// IntroducedEscapedChars reports escape sequences and control characters that
+// appear in target but not in source. It covers both literal two-character
+// sequences such as `\t` and decoded Unicode control runes (Cc), including
+// NUL, backspace, and escape after JSON or CAT unescape.
+func IntroducedEscapedChars(source, target string) []string {
+	if target == "" || target == source {
+		return nil
+	}
+	hasLiteralEscapes := strings.Contains(target, "\\")
+	controlTokens := extractControlCharTokens(target)
+	if !hasLiteralEscapes && len(controlTokens) == 0 {
+		return nil
+	}
+
+	var extras []string
+	if hasLiteralEscapes {
+		extras = append(extras, extraTokens(extractSpecialCharLiterals(target), extractSpecialCharLiterals(source))...)
+	}
+	if len(controlTokens) > 0 {
+		extras = append(extras, extraTokens(controlTokens, extractControlCharTokens(source))...)
+	}
+	if len(extras) == 0 {
+		return nil
+	}
+	slices.Sort(extras)
+	return slices.Compact(extras)
+}
+
+func extraTokens(got, expected []string) []string {
+	if len(got) == 0 {
+		return nil
+	}
+	expectedCounts := make(map[string]int, len(expected))
+	for _, token := range expected {
+		expectedCounts[token]++
+	}
+	seen := make(map[string]struct{})
+	var extras []string
+	for _, token := range got {
+		if expectedCounts[token] > 0 {
+			expectedCounts[token]--
+			continue
+		}
+		if _, ok := seen[token]; ok {
+			continue
+		}
+		seen[token] = struct{}{}
+		extras = append(extras, token)
+	}
+	return extras
+}
+
+func extractControlCharTokens(value string) []string {
+	if value == "" || !strings.ContainsFunc(value, unicode.IsControl) {
+		return nil
+	}
+	var out []string
+	for _, r := range value {
+		if token := controlCharToken(r); token != "" {
+			out = append(out, token)
+		}
+	}
+	return out
+}
+
+func controlCharToken(r rune) string {
+	switch r {
+	case '\t':
+		return `\t`
+	case '\n':
+		return `\n`
+	case '\r':
+		return `\r`
+	case '\v':
+		return `\v`
+	case '\f':
+		return `\f`
+	}
+	if unicode.IsControl(r) {
+		return fmt.Sprintf(`\u%04x`, r)
+	}
+	return ""
 }
 
 func extractSpecialCharLiterals(value string) []string {
@@ -266,8 +362,8 @@ func isHexByte(b byte) bool {
 }
 
 // profileHasFormatTokens reports whether the segment contains profile-managed tokens.
-func profileHasFormatTokens(source string) bool {
-	return len(extractExtraPlaceholders(source)) > 0 ||
+func profileHasFormatTokens(format MessageFormat, source string) bool {
+	return len(extractExtraPlaceholdersFor(format, source)) > 0 ||
 		len(extractSpecialCharLiterals(source)) > 0 ||
 		hasProfileWhitespaceSignals(source)
 }

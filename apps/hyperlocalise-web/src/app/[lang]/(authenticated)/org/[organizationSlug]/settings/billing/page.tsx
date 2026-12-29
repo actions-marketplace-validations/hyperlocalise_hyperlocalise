@@ -13,10 +13,23 @@
 import { hasCapability } from "@/api/auth/policy";
 import { isAutumnConfigured } from "@/lib/billing/autumn-config";
 import { requireAppAuthContext, requireAppCapability } from "@/lib/workos/app-auth";
+import { generateAuthenticatedPageMetadata } from "@/lib/seo/authenticated-page-metadata";
 
 import { BillingSettingsPageContent } from "./_components/billing-settings-content";
 
-export default async function BillingSettingsPage({
+export async function generateMetadata({ params }: { params: Promise<{ lang: string }> }) {
+  return generateAuthenticatedPageMetadata(params, "settingsBilling");
+}
+
+export default function BillingSettingsPage({
+  params,
+}: {
+  params: Promise<{ organizationSlug: string }>;
+}) {
+  return <BillingSettingsPageLoader params={params} />;
+}
+
+async function BillingSettingsPageLoader({
   params,
 }: {
   params: Promise<{ organizationSlug: string }>;

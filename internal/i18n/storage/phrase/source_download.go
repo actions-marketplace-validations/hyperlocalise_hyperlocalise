@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/antihax/optional"
+	"github.com/hyperlocalise/hyperlocalise/internal/tmsapi"
 	phraseapi "github.com/phrase/phrase-go/v4"
 )
 
@@ -195,12 +196,12 @@ func (c *HTTPClient) downloadSourceFile(ctx context.Context, token, projectID, l
 		if err == nil {
 			return readAndRemovePhraseTempFile(file)
 		}
-		if !shouldRetry(apiResponseHTTPResponse(resp), err) || attempt >= maxRetries {
+		if !tmsapi.ShouldRetry(apiResponseHTTPResponse(resp), err) || attempt >= maxRetries {
 			return nil, phraseAPIError("GET", fmt.Sprintf("/projects/%s/locales/%s/download", projectID, localeID), resp, err)
 		}
-		delay := retryDelay(attempt, apiResponseHTTPResponse(resp))
+		delay := tmsapi.RetryDelay(attempt, apiResponseHTTPResponse(resp))
 		attempt++
-		if err := sleepWithContext(ctx, delay); err != nil {
+		if err := tmsapi.Sleep(ctx, delay); err != nil {
 			return nil, err
 		}
 	}

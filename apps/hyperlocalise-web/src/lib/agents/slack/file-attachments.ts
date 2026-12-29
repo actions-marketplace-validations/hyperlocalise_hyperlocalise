@@ -18,9 +18,10 @@ import {
   type StoredTranslationFileRef,
 } from "@/lib/conversations/stored-file-context";
 import { createStoredFile } from "@/lib/file-storage/records";
+import { storedFileAppUrlFor } from "@/lib/file-storage/stored-file-app-url";
 import {
   inferSupportedFileTranslationFileFormat,
-  supportedFileTranslationFileFormats,
+  availableFileTranslationFileFormats,
 } from "@/lib/translation/file-formats";
 
 type SlackAttachment = NonNullable<Message["attachments"]>[number];
@@ -49,9 +50,10 @@ function attachmentContentType(attachment: SlackAttachment) {
   return attachment.mimeType?.trim() || "application/octet-stream";
 }
 
-async function attachmentData(attachment: SlackAttachment) {
+async function attachmentData(attachment: SlackAttachment): Promise<Buffer> {
   if (attachment.fetchData) {
-    return attachment.fetchData();
+    const data = await attachment.fetchData();
+    return Buffer.isBuffer(data) ? data : Buffer.from(data);
   }
 
   const { data } = attachment;
@@ -113,7 +115,7 @@ export async function storeSlackFileAttachments(input: StoreSlackFileAttachments
         slackAttachmentUrl: attachment.url,
       },
     });
-    const url = file.downloadUrl ?? file.storageUrl;
+    const url = await storedFileAppUrlFor(file);
     if (!url) {
       throw new Error(`Stored Slack file ${file.id} has no retrievable URL`);
     }
@@ -147,7 +149,9 @@ export function buildUnsupportedSlackFilesMessage(attachments: SlackAttachment[]
     "I received the file upload, but it is not a supported text translation source yet.",
     "",
     "Supported file formats:",
-    supportedFileTranslationFileFormats.map((format) => `\`${format}\``).join(", "),
+    availableFileTranslationFileFormats()
+      .map((format) => `\`${format}\``)
+      .join(", "),
     "",
     "Unsupported files:",
     ...filenames,

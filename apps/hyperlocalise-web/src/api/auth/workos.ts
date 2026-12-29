@@ -11,10 +11,16 @@
  * Version 2.0 or later.
  */
 import { createMiddleware } from "hono/factory";
+import { matchedRoutes } from "hono/route";
 import type { EvlogVariables } from "evlog/hono";
 
 import { apiErrorResponse, forbiddenResponse, unauthorizedResponse } from "@/api/response.schema";
 import { type OrganizationCapability } from "@/api/auth/policy";
+import {
+  isVendorApiRoute,
+  VendorAccessDeniedError,
+  workspaceHomePath,
+} from "@/api/auth/vendor-access";
 import type { OrganizationMembershipRole, TeamMembershipRole } from "@/lib/database/types";
 import type { OrganizationMembershipAccessSource } from "@/lib/workos/membership-access";
 import {
@@ -22,13 +28,6 @@ import {
   OrganizationSlugUnresolvableError,
   StaleOrganizationSlugError,
 } from "@/api/auth/workos-session";
-import { resolveApiAuthContextFromCrowdinEmbed } from "@/lib/crowdin-app/build-auth-context";
-import {
-  CROWDIN_EMBED_SESSION_HEADER,
-  CROWDIN_EMBED_SESSION_TOKEN_PREFIX,
-  verifyCrowdinEmbedSessionToken,
-  type CrowdinEmbedSessionPayload,
-} from "@/lib/crowdin-app/embed-session";
 
 export type WorkosUserIdentity = {
   workosUserId: string;
@@ -98,6 +97,11 @@ export type ApiAuthContext = {
     workosMembershipId?: string | null;
     role: OrganizationMembershipRole;
     accessSource: OrganizationMembershipAccessSource;
+    /**
+     * In a vendor team of the workspace: reaches only the open tasks they own
+     * (`vendor-access.ts`). Set from the web session; other ways in refuse vendors themselves.
+     */
+    inVendorTeam?: boolean;
   };
   activeTeam: {
     id: string;
@@ -106,40 +110,18 @@ export type ApiAuthContext = {
     role: TeamMembershipRole;
   } | null;
   capabilities: OrganizationCapability[];
+  /**
+   * What this context reads goes to a model: an agent of ours, or an MCP client. The access rules
+   * then leave out projects with AI off (`team-access.ts`), whoever the person is.
+   */
+  readsForAi?: true;
 };
 
 export { enrichAuthContextWithCapabilities } from "@/api/auth/policy";
 
 export type AuthVariables = EvlogVariables["Variables"] & {
   auth: ApiAuthContext;
-  crowdinEmbedSession?: CrowdinEmbedSessionPayload;
 };
-
-/**
- * Explicit embed credentials only — never the Path=/ embed cookie.
- * The cookie is shared across the whole origin and must not hijack WorkOS auth
- * on the regular app; Crowdin App clients send the header (or Bearer) instead.
- */
-function readExplicitCrowdinEmbedSessionToken(c: {
-  req: {
-    header(name: string): string | undefined;
-  };
-}) {
-  const headerToken = c.req.header(CROWDIN_EMBED_SESSION_HEADER)?.trim();
-  if (headerToken) {
-    return headerToken;
-  }
-
-  const authorization = c.req.header("authorization");
-  if (authorization?.toLowerCase().startsWith("bearer ")) {
-    const token = authorization.slice("bearer ".length).trim();
-    if (token.startsWith(CROWDIN_EMBED_SESSION_TOKEN_PREFIX)) {
-      return token;
-    }
-  }
-
-  return null;
-}
 
 export function createWorkosAuthMiddleware() {
   return createMiddleware<{ Variables: AuthVariables }>(async (c, next) => {
@@ -155,49 +137,22 @@ export function createWorkosAuthMiddleware() {
         requestUrl.searchParams.get("teamSlug") ||
         undefined;
 
-      c.get("log").set({
-        auth: { organizationSlug, teamSlug },
-      });
-
-      const embedToken = readExplicitCrowdinEmbedSessionToken(c);
-      if (embedToken) {
-        const embedSession = verifyCrowdinEmbedSessionToken(embedToken);
-        if ("error" in embedSession) {
-          throw new Error("missing_auth_context");
-        }
-        if (organizationSlug && organizationSlug !== embedSession.hlOrganizationSlug) {
-          throw new Error("organization_access_denied");
-        }
-
-        const authFromEmbed = await resolveApiAuthContextFromCrowdinEmbed(embedSession);
-        if (!authFromEmbed) {
-          throw new Error("organization_access_denied");
-        }
-
-        c.set("auth", authFromEmbed);
-        c.set("crowdinEmbedSession", embedSession);
-        c.get("log").set({
-          auth: {
-            organizationSlug,
-            teamSlug,
-            localUserId: authFromEmbed.user.localUserId,
-            localOrganizationId: authFromEmbed.organization.localOrganizationId,
-            activeTeamId: authFromEmbed.activeTeam?.id,
-            channel: "crowdin_embed",
-          },
-        });
-        await next();
-        return;
-      }
-
       if (!c.req.raw.headers.has("cookie")) {
         throw new Error("missing_auth_context");
       }
 
+      // The routes that can handle the request: every match that is not a middleware. Hono runs
+      // them in the order they were registered, so a vendor is let in only when all of them are
+      // vendor routes; a closed route that also matched the path could otherwise answer first.
+      const handlerRoutes = matchedRoutes(c).filter((route) => route.method !== "ALL");
+      const allowVendor =
+        handlerRoutes.length > 0 &&
+        handlerRoutes.every((route) => isVendorApiRoute(route.method, route.path));
       const authFromSession = await resolveApiAuthContextFromSession({
         cookie: c.req.header("cookie"),
         organizationSlug,
         teamSlug,
+        allowVendor,
       });
       if (!authFromSession) {
         if (organizationSlug) {
@@ -210,8 +165,6 @@ export function createWorkosAuthMiddleware() {
       c.set("auth", authFromSession);
       c.get("log").set({
         auth: {
-          organizationSlug,
-          teamSlug,
           localUserId: authFromSession.user.localUserId,
           localOrganizationId: authFromSession.organization.localOrganizationId,
           activeTeamId: authFromSession.activeTeam?.id,
@@ -219,11 +172,17 @@ export function createWorkosAuthMiddleware() {
       });
     } catch (error) {
       if (error instanceof StaleOrganizationSlugError) {
-        return apiErrorResponse(c, 403, "stale_organization_slug", "Organization slug changed", {
-          requestedSlug: error.requestedSlug,
-          currentSlug: error.currentSlug,
-          redirectTo: `/org/${error.currentSlug}/dashboard`,
-        });
+        return apiErrorResponse(
+          c,
+          403,
+          "stale_organization_slug",
+          "Workspace is archived; use another workspace",
+          {
+            requestedSlug: error.requestedSlug,
+            currentSlug: error.currentSlug,
+            redirectTo: workspaceHomePath(error.currentSlug, error.inVendorTeam),
+          },
+        );
       }
 
       if (error instanceof OrganizationSlugUnresolvableError) {
@@ -232,6 +191,10 @@ export function createWorkosAuthMiddleware() {
           "organization_slug_unresolvable",
           "Organization slug is unavailable; choose another workspace",
         );
+      }
+
+      if (error instanceof VendorAccessDeniedError) {
+        return forbiddenResponse(c, "forbidden", "Insufficient permissions");
       }
 
       const message = error instanceof Error ? error.message : "unauthorized";

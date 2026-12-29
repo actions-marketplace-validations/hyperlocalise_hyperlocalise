@@ -3,6 +3,9 @@ package runsvc
 import (
 	"bytes"
 	"context"
+	"image"
+	"image/color"
+	"image/png"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -20,6 +23,46 @@ func imageTestConfig(sourcePath, targetPath string) config.I18NConfig {
 	profile.Model = "ignored-text-model"
 	cfg.LLM.Profiles["default"] = profile
 	return cfg
+}
+
+func TestConvertCopiedImagePNGToWebP(t *testing.T) {
+	t.Parallel()
+	pngBytes := func() []byte {
+		img := image.NewRGBA(image.Rect(0, 0, 2, 2))
+		img.Set(0, 0, color.RGBA{R: 255, A: 255})
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, img); err != nil {
+			t.Fatalf("encode png: %v", err)
+		}
+		return buf.Bytes()
+	}()
+	if detectImageFormat(pngBytes) != "png" {
+		t.Fatalf("fixture format=%q, want png", detectImageFormat(pngBytes))
+	}
+
+	same, err := convertCopiedImage(pngBytes, "png")
+	if err != nil {
+		t.Fatalf("same-format convert: %v", err)
+	}
+	if !bytes.Equal(same, pngBytes) {
+		t.Fatal("same-format convert should keep original bytes")
+	}
+
+	webpBytes, err := convertCopiedImage(pngBytes, "webp")
+	if err != nil {
+		t.Fatalf("png to webp: %v", err)
+	}
+	if detectImageFormat(webpBytes) != "webp" {
+		t.Fatalf("converted format=%q, want webp", detectImageFormat(webpBytes))
+	}
+
+	jpegBytes, err := convertCopiedImage(pngBytes, "jpeg")
+	if err != nil {
+		t.Fatalf("png to jpeg: %v", err)
+	}
+	if detectImageFormat(jpegBytes) != "jpeg" {
+		t.Fatalf("converted format=%q, want jpeg", detectImageFormat(jpegBytes))
+	}
 }
 
 func TestImageCheckpointStoresHashAndReadsTargetFile(t *testing.T) {
@@ -124,6 +167,66 @@ func TestRunImageRejectsNonOpenAIProvider(t *testing.T) {
 	}
 }
 
+func TestRunImageRejectsMTRoutedGroup(t *testing.T) {
+	svc := newTestService()
+	sourcePath := "/tmp/source.png"
+	svc.loadConfig = func(_ string) (*config.I18NConfig, error) {
+		cfg := imageTestConfig(sourcePath, "/tmp/fr/image.png")
+		cfg.MT = &config.MTConfig{
+			Profiles: map[string]config.MTProfile{
+				"google": {Provider: "google", APIKeyEnv: "GOOGLE_TRANSLATE_API_KEY"},
+			},
+		}
+		cfg.Translation = &config.TranslationConfig{
+			Default: config.TranslationSelection{Type: config.TranslationTypeMT, Profile: "google"},
+		}
+		return &cfg, nil
+	}
+	svc.readFile = func(path string) ([]byte, error) {
+		if path == sourcePath {
+			return []byte("source-image"), nil
+		}
+		return nil, filepath.ErrBadPattern
+	}
+
+	_, err := svc.Run(context.Background(), Input{DryRun: true})
+	if err == nil {
+		t.Fatal("expected mt-routed image error")
+	}
+	if got := err.Error(); !strings.Contains(got, "image localization is only supported with type \"llm\"") || !strings.Contains(got, sourcePath) {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestRunImageStillRequiresOpenAIProviderWhenTranslationPresent(t *testing.T) {
+	svc := newTestService()
+	sourcePath := "/tmp/source.png"
+	svc.loadConfig = func(_ string) (*config.I18NConfig, error) {
+		cfg := imageTestConfig(sourcePath, "/tmp/fr/image.png")
+		profile := cfg.LLM.Profiles["default"]
+		profile.Provider = "anthropic"
+		cfg.LLM.Profiles["default"] = profile
+		cfg.Translation = &config.TranslationConfig{
+			Default: config.TranslationSelection{Type: config.TranslationTypeLLM, Profile: "default"},
+		}
+		return &cfg, nil
+	}
+	svc.readFile = func(path string) ([]byte, error) {
+		if path == sourcePath {
+			return []byte("source-image"), nil
+		}
+		return nil, filepath.ErrBadPattern
+	}
+
+	_, err := svc.Run(context.Background(), Input{DryRun: true})
+	if err == nil {
+		t.Fatal("expected non-OpenAI provider error")
+	}
+	if got := err.Error(); !strings.Contains(got, "image localization is only supported with provider \"openai\"") || !strings.Contains(got, sourcePath) {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
 func TestRunImageEditWritesLocalizedImage(t *testing.T) {
 	svc := newTestService()
 	sourcePath := "/tmp/source.png"
@@ -149,11 +252,11 @@ func TestRunImageEditWritesLocalizedImage(t *testing.T) {
 	}
 	var wrotePath string
 	var wroteContent []byte
-	svc.writeFile = func(path string, content []byte) error {
+	svc.writeFile = serialWriteFile(func(path string, content []byte) error {
 		wrotePath = path
 		wroteContent = append([]byte(nil), content...)
 		return nil
-	}
+	})
 
 	report, err := svc.Run(context.Background(), Input{Workers: 1})
 	if err != nil {

@@ -58,56 +58,331 @@ export async function prepareSourceIngestSandboxStep(sandboxId: string) {
   return prepareSandbox(sandboxId);
 }
 
+/**
+ * Writes a stored file into the sandbox. The content is read here, not passed in, because a
+ * workflow saves every step's input and result, and stops at 50 MB.
+ */
 export async function writeSourceIngestFileStep(
   sandboxId: string,
   filename: string,
-  content: Buffer,
-) {
+  storedFile: { id: string; organizationId: string },
+  /** For a source file: `hl entries` then reads an XLIFF file's source text, not its targets. */
+  options?: { sourceTextOnly?: boolean },
+): Promise<{ unreadableText: boolean }> {
   "use step";
+  const { getStoredFileContentStep } = await import("./translation-job");
   const { writeFileToSandbox } = await import("@/lib/translation/sandbox");
-  return writeFileToSandbox(sandboxId, filename, content);
+  const { isXliffFilename, removeXliffTargets } =
+    await import("@/lib/projects/files/bilingual-file-inspection");
+  const { isUnreadableTextFile, withoutGettextByteOrderMark } =
+    await import("@/lib/projects/files/text-file-encoding");
+  const content = await getStoredFileContentStep(storedFile.id, storedFile.organizationId);
+  await writeFileToSandbox(
+    sandboxId,
+    filename,
+    options?.sourceTextOnly && isXliffFilename(filename)
+      ? removeXliffTargets(content)
+      : withoutGettextByteOrderMark(filename, content),
+  );
+  return { unreadableText: isUnreadableTextFile(filename, content) };
 }
 
-export async function extractSourceIngestEntriesStep(sandboxId: string, filePath: string) {
+/** Reads the source text of a Trados or memoQ file, which the sandbox's `hl` can't. */
+export async function extractBilingualDocumentEntriesStep(input: {
+  organizationId: string;
+  storedFileId: string;
+  sourcePath: string;
+}): Promise<HlEntriesPayload> {
+  "use step";
+  const { getStoredFileContentStep } = await import("./translation-job");
+  const { readBilingualDocument } = await import("@/lib/projects/files/bilingual-document");
+  const content = await getStoredFileContentStep(input.storedFileId, input.organizationId);
+  const { entries } = await readBilingualDocument({ filename: input.sourcePath, content });
+  return entries;
+}
+
+/** Reads a workbook whose import settings the sandbox's `hl` does not know. */
+export async function extractWorkbookStringsStep(input: {
+  organizationId: string;
+  projectId: string;
+  storedFileId: string;
+  /** Set for a translated copy of the source. */
+  targetLocale?: string;
+  importSettings: import("@/lib/projects/files/source-file-import-settings-schema").RepositorySourceFileImportSettings;
+}): Promise<HlEntriesPayload> {
+  "use step";
+  const { getStoredFileContentStep } = await import("./translation-job");
+  const { readWorkbookStrings } = await import("@/lib/projects/files/workbook-strings");
+  const [content, sourceLocale] = await Promise.all([
+    getStoredFileContentStep(input.storedFileId, input.organizationId),
+    getProjectSourceLocaleStep(input),
+  ]);
+  return readWorkbookStrings({
+    content,
+    sourceLocale,
+    importSettings: input.importSettings,
+    ...(input.targetLocale ? { targetLocale: input.targetLocale } : {}),
+  });
+}
+
+/** Reads a Word or PowerPoint file, or a translated copy of it, with its picture descriptions. */
+export async function extractOfficeWithAltTextStep(input: {
+  organizationId: string;
+  storedFileId: string;
+  sourcePath: string;
+  importSettings: import("@/lib/projects/files/source-file-import-settings-schema").RepositorySourceFileImportSettings;
+}): Promise<HlEntriesPayload> {
+  "use step";
+  const { getStoredFileContentStep } = await import("./translation-job");
+  const { readOfficeWithAltText } = await import("@/lib/projects/files/office-alt-text");
+  return readOfficeWithAltText({
+    content: await getStoredFileContentStep(input.storedFileId, input.organizationId),
+    sourcePath: input.sourcePath,
+    importSettings: input.importSettings,
+  });
+}
+
+/** Returns "scanned_pdf" for a PDF of scanned pages, which has no text for the CLI to extract. */
+export async function extractSourceIngestEntriesStep(
+  sandboxId: string,
+  filePath: string,
+  options?: {
+    srx?: string;
+    sourceLocale?: string;
+    locale?: string;
+    importSettingsPath?: string;
+    /** The file is not UTF-8: refuse it when a string lost letters, instead of saving it. */
+    unreadableText?: boolean;
+  },
+): Promise<HlEntriesPayload | "scanned_pdf"> {
   "use step";
   const { extractSandboxEntries } = await import("@/lib/translation/sandbox");
-  const result = await extractSandboxEntries(sandboxId, filePath);
+  const extract = (importSettingsPath?: string) =>
+    extractSandboxEntries(sandboxId, filePath, {
+      srx: options?.srx,
+      sourceLocale: options?.sourceLocale,
+      locale: options?.locale,
+      importSettingsPath,
+    });
+  let result = await extract(options?.importSettingsPath);
+  // Filters that read nothing keep the unfiltered reading, so a mistyped include never empties
+  // the file and deletes its strings. CLI releases before 1.17.0 return no entries instead.
+  if (result.ok && options?.importSettingsPath && Object.keys(result.entries).length === 0) {
+    result = await extract();
+  }
+  const { hasLostCharacters, NOT_UTF8_REASON } =
+    await import("@/lib/projects/files/text-file-encoding");
+  if (options?.unreadableText && (!result.ok || hasLostCharacters(result.entries))) {
+    const { PARSER_ERROR_MARKER } = await import("@/lib/projects/files/cli-parser-failure-reason");
+    throw new Error(
+      `failed to extract entries for ${filePath}: ${PARSER_ERROR_MARKER}${NOT_UTF8_REASON}`,
+    );
+  }
   if (!result.ok) {
-    throw new Error(`failed to extract entries for ${filePath}: exitCode=${result.exitCode}`);
+    const { isScannedPdfCliOutput } = await import("@/lib/projects/files/scanned-pdf-entries");
+    if (isScannedPdfCliOutput(result.output)) {
+      return "scanned_pdf";
+    }
+    const { cliParserFailureReason, PARSER_ERROR_MARKER } =
+      await import("@/lib/projects/files/cli-parser-failure-reason");
+    const reason = cliParserFailureReason(result.output);
+    throw new Error(
+      `failed to extract entries for ${filePath}: exitCode=${result.exitCode}` +
+        (reason ? `; ${PARSER_ERROR_MARKER}${reason}` : ""),
+    );
   }
   return result.entries;
+}
+
+/**
+ * Writes the file's import settings into the sandbox for `hl entries` and `hl run`, and returns
+ * their sandbox path, or null when the settings for the file's format are not active.
+ */
+export async function writeImportSettingsStep(
+  sandboxId: string,
+  sourcePath: string,
+  settings:
+    | import("@/lib/projects/files/source-file-import-settings-schema").RepositorySourceFileImportSettings
+    | null,
+): Promise<string | null> {
+  "use step";
+  const { cliImportSettings, IMPORT_SETTINGS_SANDBOX_FILENAME } =
+    await import("@/lib/projects/files/import-settings-cli");
+  const cliSettings = cliImportSettings(sourcePath, settings);
+  if (!cliSettings) {
+    return null;
+  }
+  const { writeFileToSandbox } = await import("@/lib/translation/sandbox");
+  await writeFileToSandbox(
+    sandboxId,
+    IMPORT_SETTINGS_SANDBOX_FILENAME,
+    Buffer.from(JSON.stringify(cliSettings), "utf8"),
+  );
+  return IMPORT_SETTINGS_SANDBOX_FILENAME;
+}
+
+export async function loadSourceFileSegmentationStep(input: {
+  organizationId: string;
+  projectId: string;
+  repositorySourceFileId: string;
+}) {
+  "use step";
+  const { loadSegmentationForIngest } =
+    await import("@/lib/projects/files/source-file-segmentation");
+  return loadSegmentationForIngest(input);
+}
+
+export async function loadSourceFileImportSettingsStep(input: {
+  organizationId: string;
+  projectId: string;
+  repositorySourceFileId: string;
+}) {
+  "use step";
+  const { loadImportSettingsForIngest } =
+    await import("@/lib/projects/files/source-file-import-settings");
+  return loadImportSettingsForIngest(input);
+}
+
+/** Saved import settings for `sourcePath` on its branch, or null when the file has none. */
+export async function loadSourceFileImportSettingsByPathStep(input: {
+  organizationId: string;
+  projectId: string;
+  sourcePath: string;
+  branchName?: string | null;
+}) {
+  "use step";
+  const { getRepositorySourceFileImportSettings } =
+    await import("@/lib/projects/files/source-file-import-settings");
+  const saved = await getRepositorySourceFileImportSettings(input);
+  return saved?.importSettings ?? null;
+}
+
+export async function writeSourceFileSegmentationSrxStep(
+  sandboxId: string,
+  settings: import("@/lib/projects/files/source-file-segmentation-schema").RepositorySourceFileSegmentationSettings,
+) {
+  "use step";
+  const { resolveSandboxSrxCliSpec } =
+    await import("@/lib/projects/files/source-file-segmentation-schema");
+  const { writeFileToSandbox } = await import("@/lib/translation/sandbox");
+  const resolved = resolveSandboxSrxCliSpec(settings);
+  if (resolved.customSandboxPath && resolved.customSandboxContent) {
+    await writeFileToSandbox(
+      sandboxId,
+      resolved.customSandboxPath,
+      Buffer.from(resolved.customSandboxContent, "utf8"),
+    );
+  }
+  return { srxFlag: resolved.srxFlag };
 }
 
 export async function parseHlEntriesStep(
   extractedEntries: HlEntriesPayload,
 ): Promise<ProjectSourceStringEntry[]> {
   "use step";
-  const { entriesFromHlOutput } = await import("@/lib/projects/files/source-file-ingest");
-  return entriesFromHlOutput(extractedEntries);
+  const { applyIngestKeyLayout } = await import("@/lib/projects/files/ingest-key-layout");
+  return applyIngestKeyLayout(extractedEntries);
+}
+
+/**
+ * Figma plugin uploads keep context, character limits and labels in the stored file's
+ * metadata. Puts context and limits on the entries; returns the labels for after reconcile.
+ */
+export async function applyFigmaKeyMetadataStep(input: {
+  storedFileId: string;
+  organizationId: string;
+  entries: ProjectSourceStringEntry[];
+}): Promise<{ entries: ProjectSourceStringEntry[]; tags: string[] }> {
+  "use step";
+  const { loadFigmaKeyMetadata } = await import("@/lib/figma/figma-key-tags");
+  const { mergeFigmaKeyMetadataIntoEntries } = await import("@/lib/figma/figma-key-metadata");
+  const metadata = await loadFigmaKeyMetadata(input);
+  return {
+    entries: mergeFigmaKeyMetadataIntoEntries(input.entries, metadata),
+    tags: metadata?.tags ?? [],
+  };
+}
+
+export async function addFigmaKeyTagsStep(input: {
+  organizationId: string;
+  projectId: string;
+  repositorySourceFileId: string;
+  keys: string[];
+  tags: string[];
+}) {
+  "use step";
+  const { addTagsToFigmaKeys } = await import("@/lib/figma/figma-key-tags");
+  return addTagsToFigmaKeys(input);
+}
+
+export async function extractOfficeSourceEntriesStep(input: {
+  organizationId: string;
+  projectId: string;
+  storedFileId: string;
+  sourcePath: string;
+  excelImportSettings?: import("@/lib/projects/files/source-file-import-settings-schema").ExcelImportSettings;
+  officeImportSettings?: import("@/lib/projects/files/source-file-import-settings-schema").OfficeImportSettings;
+}): Promise<ProjectSourceStringEntry[]> {
+  "use step";
+  const { loadProjectOfficeSourceEntries } =
+    await import("@/lib/projects/files/office-source-entries");
+  const entries = await loadProjectOfficeSourceEntries(input);
+  if (!entries.ok) {
+    throw new Error(`failed to extract entries from the Office file: ${entries.error.code}`);
+  }
+  return entries.value;
+}
+
+export async function getProjectSourceLocaleStep(input: {
+  organizationId: string;
+  projectId: string;
+}): Promise<string | null> {
+  "use step";
+  const { getProjectSourceLocale } = await import("@/lib/projects/files/office-source-entries");
+  const sourceLocale = await getProjectSourceLocale(input);
+  if (!sourceLocale.ok) {
+    throw new Error(`project ${input.projectId} not found`);
+  }
+  return sourceLocale.value;
 }
 
 export async function stopSourceIngestSandboxStep(sandboxId: string) {
   "use step";
-  const { stopTranslationSandbox } = await import("@/lib/translation/sandbox");
-  return stopTranslationSandbox(sandboxId);
+  const { disposeTranslationSandbox } = await import("@/lib/translation/sandbox");
+  return disposeTranslationSandbox(sandboxId);
 }
 
-export async function upsertSourceFileTranslationKeysStep(input: {
+export async function reconcileSourceFileTranslationKeysStep(input: {
   organizationId: string;
   projectId: string;
   repositorySourceFileId: string;
   sourceFileVersionId: string;
+  workflowRunId: string;
   entries: ProjectSourceStringEntry[];
+  /** Lets positional document keys (HTML, Markdown, AsciiDoc, text, PDF) follow their text. */
+  sourcePath?: string;
+  /** The stored source file. HTML is read, so split-key translations can move onto sentence keys. */
+  storedFileId?: string;
 }) {
   "use step";
-  const { upsertProjectTranslationKeysFromEntries } =
-    await import("@/lib/projects/translations/project-translation-service");
-  return upsertProjectTranslationKeysFromEntries({
-    organizationId: input.organizationId,
-    projectId: input.projectId,
-    repositorySourceFileId: input.repositorySourceFileId,
-    sourceFileVersionId: input.sourceFileVersionId,
-    entries: input.entries,
+  const { reconcileSourceFileTranslationKeys } =
+    await import("@/lib/projects/files/reconcile-source-file-translation-keys");
+  const { sourcePath, storedFileId, ...rest } = input;
+  let sourceHtml: string | undefined;
+  if (sourcePath && storedFileId) {
+    const { isHtmlTranslationSourcePath, utf8FromStoredFileContent } =
+      await import("@/lib/projects/files/html-ingest-entries");
+    if (isHtmlTranslationSourcePath(sourcePath)) {
+      const { getStoredFileContentStep } = await import("./translation-job");
+      sourceHtml = utf8FromStoredFileContent(
+        await getStoredFileContentStep(storedFileId, input.organizationId),
+      );
+    }
+  }
+  return reconcileSourceFileTranslationKeys({
+    ...rest,
+    ...(sourcePath ? { sourcePath } : {}),
+    ...(sourceHtml ? { sourceHtml } : {}),
   });
 }
 
@@ -179,6 +454,20 @@ export async function ensureImageVariantsForSourceFileStep(input: {
   const { ensureImageVariantsForSourceFile } =
     await import("@/lib/projects/files/image-variant-service");
   return ensureImageVariantsForSourceFile(input);
+}
+
+export async function markFileVariantsSourceOutdatedStep(input: {
+  kind: "image" | "video";
+  organizationId: string;
+  projectId: string;
+  sourcePath: string;
+  repositorySourceFileId: string;
+  sourceFileVersionId: string;
+}) {
+  "use step";
+  const { markFileVariantsSourceOutdated } =
+    await import("@/lib/projects/files/file-variant-source-outdated");
+  return markFileVariantsSourceOutdated(input);
 }
 
 export async function ensureVideoVariantsForSourceFileStep(input: {

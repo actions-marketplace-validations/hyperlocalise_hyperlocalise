@@ -17,6 +17,7 @@ import { testClient } from "hono/testing";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { app } from "@/api/app";
+import type { AppType } from "@/api/typed-app";
 import { createProjectTestFixture } from "@/api/routes/project/project.fixture";
 import { verifySlackState } from "@/lib/agents/slack/oauth-state";
 import { db, schema } from "@/lib/database/client";
@@ -37,12 +38,13 @@ const mocks = vi.hoisted(() => ({
   loggerErrorMock: vi.fn(),
 }));
 
-vi.mock("@/lib/log", () => ({
-  createLogger: vi.fn(() => ({
-    error: mocks.loggerErrorMock,
-  })),
-  serializeErrorForLog: (error: unknown) => error,
-}));
+vi.mock("@/lib/log", async () => {
+  const { createTestLogger } = await import("@/test/create-test-logger");
+  return {
+    createLogger: vi.fn(() => createTestLogger({ error: mocks.loggerErrorMock })),
+    serializeErrorForLog: (error: unknown) => error,
+  };
+});
 
 vi.mock("@/lib/agents/slack/bot", () => ({
   getSlackBot: mocks.getSlackBotMock.mockResolvedValue({
@@ -61,8 +63,8 @@ vi.mock("@/api/auth/workos-session", async (importOriginal) => {
   };
 });
 
-const client = testClient(app);
-const fixture = createProjectTestFixture(client);
+const client = testClient<AppType>(app);
+const fixture = createProjectTestFixture();
 
 async function createStoredSlackConnector(input: {
   organizationId: string;

@@ -15,10 +15,14 @@ import { describe, expect, it } from "vite-plus/test";
 import type {
   ContentEditorFileContext,
   ContentEditorSegmentComment,
-} from "@/components/content-editor/shared/types";
+} from "@/packages/strings/describing-strings/string-types";
 
 import { ContentEditorSegmentDraft } from "./content-editor-segment-draft";
-import { composeSegmentView, toQueueSegment } from "./content-editor-segment-view";
+import {
+  composeLazySegmentView,
+  composeSegmentView,
+  toQueueSegment,
+} from "./content-editor-segment-view";
 
 const fileContext: ContentEditorFileContext = {
   sourcePath: "locales/en.json",
@@ -121,6 +125,29 @@ describe("composeSegmentView", () => {
     });
   });
 
+  it("hides leaked Office token names in the composed target", () => {
+    const open = "\u001eHLOXPH_6F30_0\u001f";
+    const close = "\u001eHLOXPH_6330_1\u001f";
+    const view = composeSegmentView({
+      fileContext,
+      meta: {
+        id: "seg-01",
+        index: 1,
+        key: "word/document.xml#0",
+        sourceText: `${open}RECIPE${close} Strawberry Vanilla Pancakes`,
+      },
+      draft: new ContentEditorSegmentDraft(
+        "seg-01",
+        `${open}HLOXPH_6F30_0 レシピ${close} HLOXPH_6330_1 いちごとバニラのパンケーキ`,
+        "reviewed",
+      ),
+      comments: undefined,
+      intelligence: undefined,
+    });
+
+    expect(view.targetText).toBe(`${open}レシピ${close} いちごとバニラのパンケーキ`);
+  });
+
   it("defaults to empty target and pending status without a draft", () => {
     const view = composeSegmentView({
       fileContext,
@@ -151,6 +178,40 @@ describe("composeSegmentView", () => {
     expect(view.contextLabel).toBe("Card description");
     expect(view.maxLength).toBe(80);
     expect(view.tags).toEqual(["card"]);
+  });
+
+  it("checks a merged row against the strictest limit of its copies", () => {
+    const meta = {
+      id: "seg-01",
+      index: 1,
+      key: "hero.title",
+      sourceText: "Hello",
+      occurrenceCount: 2,
+      otherCopiesMaxLength: 8,
+    };
+    const limits = (maxLength?: number) => {
+      const intelligence = { glossaryTerms: [], ...(maxLength ? { maxLength } : {}) };
+      return [
+        composeSegmentView({
+          fileContext,
+          meta,
+          draft: undefined,
+          comments: undefined,
+          intelligence,
+        }).maxLength,
+        composeLazySegmentView(meta, {
+          fileContext: () => fileContext,
+          draft: () => undefined,
+          comments: () => undefined,
+          openIssueCount: () => undefined,
+          intelligence: () => intelligence,
+        }).maxLength,
+      ];
+    };
+
+    expect(limits(14)).toEqual([8, 8]);
+    expect(limits(5)).toEqual([5, 5]);
+    expect(limits()).toEqual([8, 8]);
   });
 
   it("ignores non-positive maxLength values", () => {

@@ -25,6 +25,12 @@ type propertiesEntry struct {
 type propertiesDocument struct {
 	template string
 	entries  []propertiesEntry
+	// latin1 is set when the file was not UTF-8 and was read as ISO-8859-1, the
+	// encoding Java used for .properties files before Java 9.
+	latin1 bool
+	// escapeNonASCII is set when written values must keep the file ASCII-safe:
+	// it was ISO-8859-1, or it is ASCII and spells characters as \uXXXX escapes.
+	escapeNonASCII bool
 }
 
 type propertiesLogicalLine struct {
@@ -79,13 +85,24 @@ func MarshalJavaProperties(template []byte, values map[string]string) ([]byte, e
 }
 
 func parseJavaPropertiesDocument(content []byte) (propertiesDocument, error) {
-	if !utf8.Valid(content) {
-		return propertiesDocument{}, fmt.Errorf("properties decode: content must be valid UTF-8")
+	latin1 := !utf8.Valid(content)
+	var text string
+	if latin1 {
+		text = decodeLatin1(content)
+	} else {
+		text = string(content)
 	}
-
-	text := string(content)
-	doc := propertiesDocument{template: text, entries: []propertiesEntry{}}
-	seen := map[string]int{}
+	// Pre-allocate from a sampled count of plausible property lines, not every
+	// physical newline. Blank- or comment-heavy files would otherwise reserve
+	// an entry slot and map bucket per line.
+	capHint := propertiesEntryCapHint(text)
+	doc := propertiesDocument{
+		template:       text,
+		entries:        make([]propertiesEntry, 0, capHint),
+		latin1:         latin1,
+		escapeNonASCII: latin1 || (isASCII(content) && strings.Contains(text, `\u`)),
+	}
+	seen := make(map[string]int, capHint)
 	var pendingComments []string
 	currentLine := 1
 
@@ -95,7 +112,9 @@ func parseJavaPropertiesDocument(content []byte) (propertiesDocument, error) {
 		first := firstPropertiesNonWhitespace(rawLine)
 		if first >= len(rawLine) {
 			pendingComments = nil
-			currentLine += countPropertiesLines(text[pos:next])
+			if contentEnd < next {
+				currentLine++
+			}
 			pos = next
 			continue
 		}
@@ -107,12 +126,14 @@ func parseJavaPropertiesDocument(content []byte) (propertiesDocument, error) {
 				comment = comment[1:]
 			}
 			pendingComments = append(pendingComments, comment)
-			currentLine += countPropertiesLines(text[pos:next])
+			if contentEnd < next {
+				currentLine++
+			}
 			pos = next
 			continue
 		}
 
-		logical, nextPos, err := readPropertiesLogicalLine(text, pos, currentLine)
+		logical, nextPos, lineCount, err := readPropertiesLogicalLine(text, pos, contentStart, contentEnd, next, currentLine)
 		if err != nil {
 			return propertiesDocument{}, err
 		}
@@ -127,11 +148,62 @@ func parseJavaPropertiesDocument(content []byte) (propertiesDocument, error) {
 		}
 		seen[entry.key] = entry.line
 		doc.entries = append(doc.entries, entry)
-		currentLine += countPropertiesLines(text[pos:nextPos])
+		currentLine += lineCount
 		pos = nextPos
 	}
 
 	return doc, nil
+}
+
+const (
+	propertiesEntryCapHintSampleBytes = 8 << 10
+	propertiesEntryCapHintMax         = 8 << 10
+)
+
+func propertiesEntryCapHint(text string) int {
+	if len(text) == 0 {
+		return 0
+	}
+
+	sample := propertiesEntrySample(text)
+	candidates := countPlausiblePropertiesEntryLines(sample)
+	if candidates == 0 {
+		return 0
+	}
+	if len(sample) >= len(text) {
+		return min(candidates, propertiesEntryCapHintMax)
+	}
+
+	estimated := max(int(int64(candidates)*int64(len(text))/int64(len(sample))), candidates)
+	return min(estimated, propertiesEntryCapHintMax)
+}
+
+func propertiesEntrySample(text string) string {
+	if len(text) <= propertiesEntryCapHintSampleBytes {
+		return text
+	}
+	prefix := text[:propertiesEntryCapHintSampleBytes]
+	if nl := strings.LastIndexAny(prefix, "\n\r"); nl >= 0 {
+		return text[:nl+1]
+	}
+	return prefix
+}
+
+func countPlausiblePropertiesEntryLines(text string) int {
+	count := 0
+	for pos := 0; pos < len(text); {
+		start, end, next := readPropertiesPhysicalLine(text, pos)
+		if isPlausiblePropertiesEntryLine(text[start:end]) {
+			count++
+		}
+		pos = next
+	}
+	return count
+}
+
+func isPlausiblePropertiesEntryLine(rawLine string) bool {
+	first := firstPropertiesNonWhitespace(rawLine)
+	return first < len(rawLine) && rawLine[first] != '#' && rawLine[first] != '!'
 }
 
 func parseJavaPropertiesEntry(line propertiesLogicalLine, comments []string) (propertiesEntry, error) {
@@ -199,12 +271,18 @@ func parseJavaPropertiesEntry(line propertiesLogicalLine, comments []string) (pr
 		valueStartRaw = line.boundaryRaw[valueStart]
 	}
 
+	// BOLT OPTIMIZATION: Guard slices.Clone to avoid heap allocation when comments is empty.
+	var commentsClone []string
+	if len(comments) > 0 {
+		commentsClone = slices.Clone(comments)
+	}
+
 	return propertiesEntry{
 		key:         key,
 		sourceValue: value,
 		valueStart:  valueStartRaw,
 		valueEnd:    line.rawEnd,
-		comments:    slices.Clone(comments),
+		comments:    commentsClone,
 		line:        line.line,
 	}, nil
 }
@@ -222,15 +300,25 @@ func (d propertiesDocument) render(values map[string]string) []byte {
 		}
 
 		b.WriteString(d.template[cursor:entry.valueStart])
-		if value, ok := values[entry.key]; ok {
+		if value, ok := values[entry.key]; ok && value != entry.sourceValue {
 			seen[entry.key] = struct{}{}
-			b.WriteString(encodeJavaPropertiesValue(value))
+			b.WriteString(d.encodeValue(value))
 		} else {
+			if ok {
+				// An unchanged value keeps its own spelling: escapes, line
+				// continuations and all.
+				seen[entry.key] = struct{}{}
+			}
 			b.WriteString(d.template[entry.valueStart:entry.valueEnd])
 		}
 		cursor = entry.valueEnd
 	}
 	b.WriteString(d.template[cursor:])
+
+	// BOLT OPTIMIZATION: If all keys in values were present in the template, bypass missing slice allocations.
+	if len(seen) == len(values) {
+		return d.encodeOutput(b.String())
+	}
 
 	missing := make([]string, 0, len(values)-len(seen))
 	for key := range values {
@@ -241,7 +329,7 @@ func (d propertiesDocument) render(values map[string]string) []byte {
 	}
 	slices.Sort(missing)
 	if len(missing) == 0 {
-		return []byte(b.String())
+		return d.encodeOutput(b.String())
 	}
 
 	rendered := b.String()
@@ -251,34 +339,101 @@ func (d propertiesDocument) render(values map[string]string) []byte {
 		out.WriteByte('\n')
 	}
 	for _, key := range missing {
-		out.WriteString(encodeJavaPropertiesKey(key))
+		out.WriteString(d.escapeForFile(encodeJavaPropertiesKey(key)))
 		out.WriteByte('=')
-		out.WriteString(encodeJavaPropertiesValue(values[key]))
+		out.WriteString(d.encodeValue(values[key]))
 		out.WriteByte('\n')
 	}
-	return []byte(out.String())
+	return d.encodeOutput(out.String())
 }
 
-func readPropertiesLogicalLine(text string, start int, lineNumber int) (propertiesLogicalLine, int, error) {
-	contentStart, contentEnd, next := readPropertiesPhysicalLine(text, start)
+// encodeValue escapes a value for this file, spelling non-ASCII characters as
+// \uXXXX escapes when the file must stay ASCII-safe.
+func (d propertiesDocument) encodeValue(value string) string {
+	return d.escapeForFile(encodeJavaPropertiesValue(value))
+}
+
+// escapeForFile takes an already-escaped key or value and spells its non-ASCII
+// characters as \uXXXX escapes when the file must stay ASCII-safe.
+func (d propertiesDocument) escapeForFile(encoded string) string {
+	if !d.escapeNonASCII || isASCII([]byte(encoded)) {
+		return encoded
+	}
+	var b strings.Builder
+	b.Grow(len(encoded) + 16)
+	for _, r := range encoded {
+		if r < utf8.RuneSelf {
+			b.WriteRune(r)
+			continue
+		}
+		writeJavaPropertiesUnicodeEscape(&b, r)
+	}
+	return b.String()
+}
+
+// encodeOutput writes the rendered file back in the encoding it was read in.
+func (d propertiesDocument) encodeOutput(rendered string) []byte {
+	if !d.latin1 {
+		return []byte(rendered)
+	}
+	out := make([]byte, 0, len(rendered))
+	var escaped strings.Builder
+	for _, r := range rendered {
+		// Template text came from ISO-8859-1 bytes and new keys and values are
+		// escaped to ASCII, so every rune should fit in a byte. Escape anything
+		// that does not rather than truncating it to its low byte.
+		if r <= 0xFF {
+			out = append(out, byte(r))
+			continue
+		}
+		escaped.Reset()
+		writeJavaPropertiesUnicodeEscape(&escaped, r)
+		out = append(out, escaped.String()...)
+	}
+	return out
+}
+
+func decodeLatin1(content []byte) string {
+	runes := make([]rune, len(content))
+	for i, c := range content {
+		runes[i] = rune(c)
+	}
+	return string(runes)
+}
+
+func isASCII(content []byte) bool {
+	for _, c := range content {
+		if c >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+func readPropertiesLogicalLine(text string, start, contentStart, contentEnd, next int, lineNumber int) (propertiesLogicalLine, int, int, error) {
 	continued := propertiesLineContinues(text[contentStart:contentEnd])
 
 	// Fast-path: Single-line properties without continuations (the common case)
 	// avoid strings.Builder and boundaryRaw slice allocations.
 	if !continued {
+		lineCount := 0
+		if contentEnd < next {
+			lineCount = 1
+		}
 		return propertiesLogicalLine{
 			text:        text[contentStart:contentEnd],
 			rawStart:    contentStart,
 			rawEnd:      contentEnd,
 			boundaryRaw: nil,
 			line:        lineNumber,
-		}, next, nil
+		}, next, lineCount, nil
 	}
 
 	var b strings.Builder
 	boundaryRaw := []int{contentStart}
 	pos := start
 	firstPhysicalLine := true
+	lineCount := 0
 
 	for {
 		// Use the already-calculated physical line bounds for the first iteration
@@ -288,6 +443,10 @@ func readPropertiesLogicalLine(text string, start int, lineNumber int) (properti
 			pStart, pEnd, pNext = contentStart, contentEnd, next
 		} else {
 			pStart, pEnd, pNext = readPropertiesPhysicalLine(text, pos)
+		}
+
+		if pEnd < pNext {
+			lineCount++
 		}
 
 		appendStart := pStart
@@ -308,13 +467,19 @@ func readPropertiesLogicalLine(text string, start int, lineNumber int) (properti
 				rawEnd:      pEnd,
 				boundaryRaw: boundaryRaw,
 				line:        lineNumber,
-			}, pNext, nil
+			}, pNext, lineCount, nil
 		}
 
 		if pNext >= len(text) {
-			// Accurately report the line where the dangling continuation was found.
-			errLine := lineNumber + countPropertiesLines(text[start:pEnd])
-			return propertiesLogicalLine{}, pNext, fmt.Errorf("line %d: continuation escape at end of file", errLine)
+			// lineCount already includes this physical line's terminator when
+			// the dangling backslash is followed by a newline. Report the
+			// source line of the backslash, not the empty line after it.
+			precedingTerminators := lineCount
+			if pEnd < pNext {
+				precedingTerminators--
+			}
+			errLine := lineNumber + precedingTerminators
+			return propertiesLogicalLine{}, pNext, lineCount, fmt.Errorf("line %d: continuation escape at end of file", errLine)
 		}
 
 		pos = pNext
@@ -387,15 +552,9 @@ func isPropertiesWhitespace(ch byte) bool {
 	return ch == ' ' || ch == '\t' || ch == '\f'
 }
 
-func countPropertiesLines(s string) int {
-	// Java properties lines can be terminated by \n, \r, or \r\n.
-	// We count all \n and all \r, then subtract \r\n to avoid double-counting.
-	return strings.Count(s, "\n") + strings.Count(s, "\r") - strings.Count(s, "\r\n")
-}
-
 func decodeJavaPropertiesEscapes(raw string) (string, error) {
-	// BOLT OPTIMIZATION: Fast-path for strings without escapes to avoid
-	// strings.Builder allocations and byte-by-byte iteration.
+	// Fast-path for strings without escapes. Clone so keys and values do not
+	// retain the document-wide backing array after the source bytes are gone.
 	if !strings.Contains(raw, "\\") {
 		return strings.Clone(raw), nil
 	}
@@ -567,6 +726,19 @@ func encodeJavaPropertiesValue(s string) string {
 		leadingSpace = false
 	}
 	return b.String()
+}
+
+// writeJavaPropertiesUnicodeEscape writes r as one \uXXXX escape, or as a
+// surrogate pair of escapes when it is outside the Basic Multilingual Plane.
+func writeJavaPropertiesUnicodeEscape(b *strings.Builder, r rune) {
+	if writeJavaPropertiesEscapedRune(b, r) {
+		return
+	}
+	b.WriteString(`\u`)
+	b.WriteByte(hexDigits[(r>>12)&0xF])
+	b.WriteByte(hexDigits[(r>>8)&0xF])
+	b.WriteByte(hexDigits[(r>>4)&0xF])
+	b.WriteByte(hexDigits[r&0xF])
 }
 
 func writeJavaPropertiesEscapedRune(b *strings.Builder, r rune) bool {

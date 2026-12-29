@@ -13,7 +13,7 @@
 import { isStepCount, ToolLoopAgent, type ToolSet } from "ai";
 import { z } from "zod";
 
-import { defineAgentTool } from "@/agents/_runtime/define-agent-tool";
+import { defineAgentTool, type AgentToolExecuteOptions } from "@/agents/_runtime/define-agent-tool";
 import {
   SUBAGENT_NO_QUESTIONS_RULES,
   SUBAGENT_RESPONSE_FORMAT,
@@ -25,7 +25,7 @@ import {
   withAgentRuntimeUsageMetering,
 } from "@/lib/billing/agent-runtime-usage";
 import { AHREFS_MCP_CONNECT_TIMEOUT_MS } from "@/lib/ahrefs/constants";
-import { loadAhrefsConnectionWithApiKey } from "@/lib/ahrefs/connections";
+import { loadAhrefsPipesApiKey } from "@/lib/ahrefs/pipes";
 import { createAhrefsMcpClient, listAhrefsMcpTools } from "@/lib/ahrefs/mcp-client";
 import { isErr } from "@/lib/primitives/result/results";
 
@@ -49,25 +49,18 @@ export function createUseAhrefsTool(session: WorkspaceOrchestratorSession) {
     description:
       "Query Ahrefs SEO data through the connected Ahrefs MCP server. Use available Ahrefs tools to gather keyword, backlink, ranking, and site metrics.",
     inputSchema: useAhrefsInputSchema,
-    execute: async ({ objective }) => {
+    execute: async ({ objective }, { toolCallId }: AgentToolExecuteOptions = {}) => {
       const ahrefs = session.automation.toolConfig.ahrefs;
-      if (!ahrefs?.enabled || !ahrefs.connectionId) {
+      if (!ahrefs?.enabled || !ahrefs.workosUserId) {
         throw new Error("ahrefs_not_configured");
       }
 
-      const connectionResult = await loadAhrefsConnectionWithApiKey({
-        organizationId: session.organizationId,
-        connectionId: ahrefs.connectionId,
+      const apiKeyResult = await loadAhrefsPipesApiKey({
+        localOrganizationId: session.organizationId,
+        workosUserId: ahrefs.workosUserId,
       });
-      if (isErr(connectionResult)) {
-        throw new Error(connectionResult.error.code);
-      }
-
-      if (
-        !connectionResult.value.connection.enabled ||
-        connectionResult.value.connection.validationStatus !== "valid"
-      ) {
-        throw new Error("ahrefs_not_connected");
+      if (isErr(apiKeyResult)) {
+        throw new Error(apiKeyResult.error.code);
       }
 
       // Short-lived signal for connect + tool discovery only. Tool-call fetch
@@ -76,7 +69,7 @@ export function createUseAhrefsTool(session: WorkspaceOrchestratorSession) {
       const connectSignal = AbortSignal.timeout(AHREFS_MCP_CONNECT_TIMEOUT_MS);
       let requestSignal = connectSignal;
       const clientResult = await createAhrefsMcpClient({
-        apiKey: connectionResult.value.apiKey,
+        apiKey: apiKeyResult.value,
         signal: connectSignal,
         getRequestSignal: () => requestSignal,
       });
@@ -115,14 +108,17 @@ export function createUseAhrefsTool(session: WorkspaceOrchestratorSession) {
 
         const result = await withAgentRuntimeUsageMetering({
           organizationId: session.organizationId,
-          operationKey: `workspace-ahrefs:${session.run.id}:agent_runs`,
+          projectId: session.automation.projectId,
+          operationKey: `workspace-ahrefs:${session.run.id}:${toolCallId ?? crypto.randomUUID()}:agent_runs`,
           source: "workspace_ahrefs_agent",
           dimensions: {
             surface: "automation",
             agent_surface: "ahrefs",
-            connection_id: connectionResult.value.connection.id,
+            workos_user_id: ahrefs.workosUserId,
           },
+          meter: { lineItemId: "ai.agent.tokens" },
           extractTokenUsage: extractGenerateResultTokenUsage,
+          aiCreditModelId: resolveWorkspaceAutomationModel(session.automation.model),
           run: () =>
             agent.generate({
               messages: [
@@ -145,7 +141,6 @@ export function createUseAhrefsTool(session: WorkspaceOrchestratorSession) {
 
         const payload = {
           summary,
-          connectionId: connectionResult.value.connection.id,
           toolCount: toolNames.length,
         };
         session.stepResults.use_ahrefs = payload;

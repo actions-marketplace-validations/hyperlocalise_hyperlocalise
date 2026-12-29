@@ -280,7 +280,7 @@ From static linguistic assets to self-evolving knowledge.
 
 From Translation Management to Translation Intelligence.
 
-Hyperlocalise is building toward this future through [AI agents](/product/agents-automation), a [next-generation CAT experience](/product/next-gen-cat-tool), and a [self-evolving context engine](/product/self-evolving-knowledge) designed to help global teams produce better translations with less manual investigation.
+Hyperlocalise is building toward this future through [AI agents](/product/agents-automation), a [next-generation CAT experience](/product/next-gen-cat-tool), and a [self-evolving context engine](/product/guidelines) designed to help global teams produce better translations with less manual investigation.
 
 The next generation of localisation software will not simply manage translation.
 
@@ -289,6 +289,7 @@ It will make the organisation more intelligent about how it communicates across 
 ## Further reading
 
 - [What Is Translation Intelligence?](/blog/what-is-translation-intelligence)
+- [How to Choose a Continuous Localisation Workflow](/blog/how-to-choose-a-continuous-localisation-workflow)
 - [Hyperlocalise](/)
 - [Translation management overview — RWS](https://www.rws.com/glossary/translation-management/)
 - [Context-aware machine translation research — ScienceDirect](https://www.sciencedirect.com/science/article/pii/S2589004224021035)

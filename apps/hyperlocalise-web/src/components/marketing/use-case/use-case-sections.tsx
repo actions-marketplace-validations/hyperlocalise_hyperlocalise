@@ -12,277 +12,585 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { FormattedMessage } from "react-intl";
+import type { Icon } from "@phosphor-icons/react";
+import {
+  ArrowsSplitIcon,
+  ChartLineUpIcon,
+  ChatsCircleIcon,
+  CheckIcon,
+  CodeIcon,
+  GitBranchIcon,
+  GlobeHemisphereWestIcon,
+  KeyIcon,
+  LightningIcon,
+  MagnifyingGlassIcon,
+  PaletteIcon,
+  PauseIcon,
+  PlayIcon,
+  PlugsConnectedIcon,
+  ShieldCheckIcon,
+  StackIcon,
+  TerminalWindowIcon,
+  TrayIcon,
+  UsersThreeIcon,
+  XIcon,
+} from "@phosphor-icons/react";
+import { useInView, useReducedMotion } from "motion/react";
+import Image from "next/image";
+import Link from "next/link";
+import { rewriteAppLocalePath } from "@/lib/app-i18n/rewrite-app-locale-path";
+import { useAppLocale } from "@/lib/app-i18n/use-app-locale";
+import { useEffect, useRef, useState } from "react";
+import { FormattedMessage, useIntl } from "react-intl";
 
-import { REQUEST_DEMO_URL } from "@/components/marketing/request-demo";
+import {
+  PRODUCT_PREVIEW_VIDEO_URL,
+  getYouTubeVideoId,
+} from "@/components/marketing/homepage/product-preview";
+import { BlogArticles } from "@/components/marketing/blog/blog-articles";
+import { marketingPageMessages } from "@/components/marketing/marketing-page-content.messages";
+import { List } from "@/components/ui/list";
+import { Row } from "@/components/ui/layout/row";
+import { Rows } from "@/components/ui/layout/rows";
+import { Box } from "@/components/ui/layout/box";
+import { VisuallyHidden } from "@/components/ui/visually-hidden";
+import { Title, Text, TypographyLead, TypographyP } from "@/components/ui/typography";
+import { MarketingConversionCtaButtons } from "@/components/marketing/marketing-conversion-cta-buttons";
+import {
+  DomainsAuditDashboard,
+  type DomainsAuditFocus,
+} from "@/components/marketing/product/domains-mock-ui";
+import { StyleGuidePanel } from "@/components/marketing/product/guideline-mock-ui";
+import { HyperlabExperimentsPanel } from "@/components/marketing/product/hyperlab-mock-ui";
+import type { PostSummary } from "@/lib/blog/blog-post";
+import { IRIS_LAUNCH_YOUTUBE_ID } from "@/lib/iris/iris-launch-film";
 import { Button } from "@/components/ui/button";
-import { TypographyH1, TypographyH2, TypographyH3, TypographyP } from "@/components/ui/typography";
+import { cn } from "@/lib/primitives/cn";
 
-import type { UseCasePageContent } from "./use-case-page-content";
-import { useCasePageMessages, type UseCaseMessageKey } from "./use-case-page-content.messages";
+import { CreativeVariants, UseCaseMedia } from "./use-case-media";
+import { USE_CASE_INTEGRATIONS } from "./use-case-integrations";
+import { AppWindow, UseCaseMockVisualView } from "./use-case-mock-kit";
+import type { UseCasePageContent, UseCasePersona } from "./use-case-page-content";
+import { useCasePageMessages as shared } from "./use-case-page-content.messages";
 
-function UseCaseMessage({ messageKey }: { messageKey: UseCaseMessageKey }) {
-  return <FormattedMessage {...useCasePageMessages[messageKey]} />;
-}
+import type { UseCaseHeroVisual, UseCaseStory } from "./use-case-story-types";
 
-function formatStepLabel(index: number, offset = 0) {
-  return `0${index + 1 + offset}`;
-}
+const GUIDE_STEP_MS = 6500;
+const HERO_CYCLE_MS = 3200;
 
-type UseCaseHeroProps = {
-  content: UseCasePageContent;
-};
-
-export function UseCaseHero({ content }: UseCaseHeroProps) {
+function SectionIntro({
+  eyebrow,
+  title,
+  body,
+  align = "start",
+}: {
+  eyebrow: React.ReactNode;
+  title: React.ReactNode;
+  body?: React.ReactNode;
+  align?: "start" | "center";
+}) {
   return (
-    <section className="pt-16 lg:pt-20">
-      <div className="max-w-3xl space-y-8">
-        <p className="text-sm font-medium tracking-[0.14em] text-muted-foreground uppercase">
-          <UseCaseMessage messageKey={content.hero.eyebrowKey} />
-        </p>
-        <TypographyH1 className="text-left text-balance">
-          <UseCaseMessage messageKey={content.hero.headlineKey} />
-        </TypographyH1>
-        <TypographyP className="max-w-2xl text-muted-foreground">
-          <UseCaseMessage messageKey={content.hero.subheadlineKey} />
-        </TypographyP>
-        <Button
-          nativeButton={false}
-          render={<a href={REQUEST_DEMO_URL} target="_blank" rel="noopener noreferrer" />}
-        >
-          <UseCaseMessage messageKey={content.hero.ctaLabelKey} />
-        </Button>
-      </div>
-
-      <div className="mt-12 overflow-hidden rounded-[1.5rem] border border-border bg-background shadow-[0_20px_48px_rgba(0,0,0,0.14)] sm:rounded-[2rem]">
-        <div className="grid divide-y divide-border lg:grid-cols-[1.05fr_1.7fr] lg:divide-x lg:divide-y-0">
-          <div className="px-6 py-7 sm:px-8 sm:py-9">
-            <TypographyP className="text-[0.95rem] tracking-[-0.02em] text-muted-foreground">
-              <UseCaseMessage messageKey="problemPanelEyebrow" />
-            </TypographyP>
-            <TypographyH2 className="mt-8 max-w-xl text-3xl leading-[1.04] tracking-[-0.045em] sm:text-4xl">
-              <UseCaseMessage messageKey={content.problem.titleKey} />
-            </TypographyH2>
-          </div>
-          <div className="grid divide-y divide-border sm:grid-cols-3 sm:divide-x sm:divide-y-0">
-            {content.problem.painKeys.slice(0, 3).map((painKey, index) => (
-              <article key={painKey} className="flex flex-col gap-8 px-6 py-7 sm:px-7 sm:py-8">
-                <TypographyP className="text-[0.95rem] tracking-[-0.02em] text-muted-foreground">
-                  {formatStepLabel(index)}
-                </TypographyP>
-                <TypographyP className="text-sm leading-relaxed text-muted-foreground">
-                  <UseCaseMessage messageKey={painKey} />
-                </TypographyP>
-              </article>
-            ))}
-          </div>
-        </div>
-      </div>
-    </section>
-  );
-}
-
-type UseCaseOverviewSectionProps = {
-  content: UseCasePageContent;
-};
-
-export function UseCaseOverviewSection({ content }: UseCaseOverviewSectionProps) {
-  return (
-    <section>
-      <div className="grid gap-10 lg:grid-cols-[0.9fr_1.4fr] lg:items-start">
-        <div className="max-w-2xl space-y-5">
-          <div className="text-sm text-muted-foreground">
-            <UseCaseMessage messageKey="overviewSectionLabel" />
-          </div>
-          <TypographyH2 className="text-4xl sm:text-5xl">
-            <UseCaseMessage messageKey={content.problem.descriptionKey} />
-          </TypographyH2>
-        </div>
-
-        <div className="grid gap-4 sm:grid-cols-2">
-          {content.capabilities.items.slice(0, 4).map((item, index) => (
-            <article key={item.titleKey} className="border-t border-border pt-5">
-              <div className="text-xs font-medium tracking-[0.12em] text-muted-foreground uppercase">
-                {formatStepLabel(index)}
-              </div>
-              <TypographyH3 className="mt-3 text-xl font-medium tracking-[-0.03em]">
-                <UseCaseMessage messageKey={item.titleKey} />
-              </TypographyH3>
-              <TypographyP className="mt-3 text-sm leading-relaxed text-muted-foreground">
-                <UseCaseMessage messageKey={item.descriptionKey} />
-              </TypographyP>
-            </article>
-          ))}
-        </div>
-      </div>
-    </section>
-  );
-}
-
-type UseCaseWorkflowSectionProps = {
-  content: UseCasePageContent["workflow"];
-};
-
-export function UseCaseWorkflowSection({ content }: UseCaseWorkflowSectionProps) {
-  return (
-    <section>
-      <div className="max-w-2xl space-y-5">
-        <div className="text-sm text-muted-foreground">
-          <UseCaseMessage messageKey={content.labelKey} />
-        </div>
-        <TypographyH2 className="text-4xl sm:text-5xl">
-          <UseCaseMessage messageKey={content.titleKey} />
-        </TypographyH2>
-        <TypographyP className="text-muted-foreground">
-          <UseCaseMessage messageKey={content.descriptionKey} />
-        </TypographyP>
-      </div>
-
-      <div className="mt-12 overflow-hidden rounded-[1.5rem] border border-border bg-background shadow-[0_20px_48px_rgba(0,0,0,0.14)] sm:rounded-[2rem]">
-        <div className="grid divide-y divide-border sm:grid-cols-2 lg:grid-cols-3 lg:divide-x lg:divide-y-0">
-          {content.steps.map((step, index) => (
-            <article key={step.labelKey} className="flex flex-col gap-3 px-6 py-7 sm:px-7 sm:py-8">
-              <TypographyP className="text-[0.95rem] tracking-[-0.02em] text-muted-foreground">
-                {formatStepLabel(index)}
-              </TypographyP>
-              <TypographyH3 className="text-xl font-medium tracking-[-0.03em] text-foreground">
-                <UseCaseMessage messageKey={step.labelKey} />
-              </TypographyH3>
-              {step.descriptionKey ? (
-                <TypographyP className="text-sm leading-relaxed text-muted-foreground">
-                  <UseCaseMessage messageKey={step.descriptionKey} />
-                </TypographyP>
-              ) : null}
-            </article>
-          ))}
-        </div>
-      </div>
-    </section>
-  );
-}
-
-type UseCaseCapabilitiesSectionProps = {
-  content: UseCasePageContent["capabilities"];
-};
-
-export function UseCaseCapabilitiesSection({ content }: UseCaseCapabilitiesSectionProps) {
-  return (
-    <section>
-      <div className="grid gap-10 lg:grid-cols-[0.85fr_1.6fr]">
-        <div className="max-w-2xl space-y-5">
-          <div className="text-sm text-muted-foreground">
-            <UseCaseMessage messageKey={content.labelKey} />
-          </div>
-          <TypographyH2 className="text-4xl sm:text-5xl">
-            <UseCaseMessage messageKey={content.titleKey} />
-          </TypographyH2>
-        </div>
-
-        <div className="grid gap-6 sm:grid-cols-2">
-          {content.items.slice(4).map((item, index) => (
-            <article key={item.titleKey} className="border-t border-border pt-5">
-              <div className="text-xs font-medium tracking-[0.12em] text-muted-foreground uppercase">
-                {formatStepLabel(index, 4)}
-              </div>
-              <TypographyH3 className="mt-3 text-xl font-medium tracking-[-0.03em]">
-                <UseCaseMessage messageKey={item.titleKey} />
-              </TypographyH3>
-              <TypographyP className="mt-3 text-sm leading-relaxed text-muted-foreground">
-                <UseCaseMessage messageKey={item.descriptionKey} />
-              </TypographyP>
-            </article>
-          ))}
-        </div>
-      </div>
-    </section>
-  );
-}
-
-type UseCaseDifferentiatorSectionProps = {
-  content: UseCasePageContent["differentiator"];
-};
-
-export function UseCaseDifferentiatorSection({ content }: UseCaseDifferentiatorSectionProps) {
-  return (
-    <section>
-      <div className="grid gap-10 lg:grid-cols-[1.25fr_1fr] lg:items-start">
-        <div className="max-w-3xl space-y-5">
-          <div className="text-sm text-muted-foreground">
-            <UseCaseMessage messageKey={content.labelKey} />
-          </div>
-          <TypographyH2 className="text-4xl text-balance sm:text-5xl">
-            <UseCaseMessage messageKey={content.titleKey} />
-          </TypographyH2>
-          <TypographyP className="max-w-2xl text-muted-foreground">
-            <UseCaseMessage messageKey={content.descriptionKey} />
-          </TypographyP>
-        </div>
-
-        <div className="space-y-4">
-          {content.pointKeys.map((pointKey, index) => (
-            <div
-              key={pointKey}
-              className="flex gap-4 border-t border-border pt-4 text-sm text-muted-foreground"
-            >
-              <span className="min-w-8 text-muted-foreground">{formatStepLabel(index)}</span>
-              <span>
-                <UseCaseMessage messageKey={pointKey} />
-              </span>
-            </div>
-          ))}
-        </div>
-      </div>
-    </section>
-  );
-}
-
-type UseCaseScenarioSectionProps = {
-  content: UseCasePageContent["scenario"];
-};
-
-export function UseCaseScenarioSection({ content }: UseCaseScenarioSectionProps) {
-  return (
-    <section>
-      <div className="grid gap-8 lg:grid-cols-[0.8fr_1.4fr] lg:items-start">
-        <div className="max-w-2xl space-y-5">
-          <div className="text-sm text-muted-foreground">
-            <UseCaseMessage messageKey={content.labelKey} />
-          </div>
-          <TypographyH2 className="text-4xl sm:text-5xl">
-            <UseCaseMessage messageKey={content.titleKey} />
-          </TypographyH2>
-        </div>
-
-        <TypographyP className="max-w-3xl text-lg leading-relaxed text-muted-foreground sm:text-xl sm:leading-8">
-          <UseCaseMessage messageKey={content.narrativeKey} />
-        </TypographyP>
-      </div>
-    </section>
-  );
-}
-
-type UseCaseCtaSectionProps = {
-  content: UseCasePageContent["cta"];
-};
-
-export function UseCaseCtaSection({ content }: UseCaseCtaSectionProps) {
-  return (
-    <section id="waitlist" className="text-center">
-      <TypographyH2 className="pb-0 text-4xl leading-[1.04] font-semibold tracking-[-0.04em] normal-case sm:text-5xl">
-        <UseCaseMessage messageKey={content.headlineKey} />
-      </TypographyH2>
-      <TypographyP className="mx-auto mt-5 max-w-2xl text-muted-foreground">
-        <UseCaseMessage messageKey={content.descriptionKey} />
+    <div
+      className={cn(
+        "flex max-w-3xl flex-col gap-4",
+        align === "center" && "mx-auto items-center text-center",
+      )}
+    >
+      <TypographyP tone="primary" weight="medium">
+        {eyebrow}
       </TypographyP>
-      <div className="mt-8 flex justify-center">
-        <Button
-          className="rounded-full px-5"
-          nativeButton={false}
-          render={<a href={REQUEST_DEMO_URL} target="_blank" rel="noopener noreferrer" />}
-        >
-          <UseCaseMessage messageKey={content.primaryLabelKey} />
-        </Button>
+      <Title weight="medium" tagName="h2" typographyRole="marketing-section">
+        {title}
+      </Title>
+      {body ? (
+        <TypographyP maxWidth="42rem" size="large" tone="subtlest" wrapStyle="pretty">
+          {body}
+        </TypographyP>
+      ) : null}
+    </div>
+  );
+}
+
+/** Cycles 0..count-1 while `active`; returns the current index. */
+function useCycle(count: number, intervalMs: number, active: boolean) {
+  const [index, setIndex] = useState(0);
+  useEffect(() => {
+    if (!active || count <= 1) {
+      return;
+    }
+    const timer = window.setInterval(
+      () => setIndex((current) => (current + 1) % count),
+      intervalMs,
+    );
+    return () => window.clearInterval(timer);
+  }, [active, count, intervalMs]);
+  return index;
+}
+
+const DOMAIN_FOCUS_ORDER: DomainsAuditFocus[] = ["localisation", "seo", "aeo"];
+
+function HeroProductVisual({ visual, scene }: { visual: UseCaseHeroVisual; scene: string }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const inView = useInView(ref, { amount: 0.3 });
+  const reduceMotion = useReducedMotion() ?? false;
+  const animate = visual.kind !== "composition" && inView && !reduceMotion;
+  const cycle = useCycle(3, HERO_CYCLE_MS, animate);
+  const intl = useIntl();
+
+  let content: React.ReactNode;
+  switch (visual.kind) {
+    case "domains":
+      content = (
+        <AppWindow>
+          <div className="p-3 sm:p-4">
+            <DomainsAuditDashboard focus={DOMAIN_FOCUS_ORDER[cycle]} />
+          </div>
+        </AppWindow>
+      );
+      break;
+    case "hyperlab":
+      content = (
+        <AppWindow>
+          <div className="p-3 sm:p-4">
+            <HyperlabExperimentsPanel rolloutPercent={[10, 50, 100][cycle]} />
+          </div>
+        </AppWindow>
+      );
+      break;
+    case "guidelines":
+      content = (
+        <AppWindow>
+          <div className="p-3 sm:p-4">
+            <StyleGuidePanel activeRuleIndex={cycle} />
+          </div>
+        </AppWindow>
+      );
+      break;
+    case "composition":
+      content =
+        visual.primary.kind === "creative" || visual.primary.kind === "strings" ? (
+          <UseCaseMedia visual={visual.primary} scene={scene} />
+        ) : (
+          <UseCaseMockVisualView visual={visual.primary} />
+        );
+      break;
+  }
+
+  return (
+    <div
+      ref={ref}
+      role="group"
+      aria-label={intl.formatMessage(shared.mockPreviewLabel)}
+      className="relative isolate flex min-w-0 items-center justify-center overflow-hidden rounded-2xl bg-primary-muted p-3 sm:min-h-[512px] sm:p-10 lg:p-6 xl:p-[50px]"
+    >
+      <Image
+        fill
+        preload
+        alt=""
+        src={scene}
+        sizes="(min-width:1280px) 620px, (min-width:1024px) 50vw, 100vw"
+        className="-z-10 object-cover"
+      />
+      <div className="w-full min-w-0 max-w-[520px]">{content}</div>
+    </div>
+  );
+}
+
+const ACTIONS_CLASS = "flex flex-wrap items-center gap-3 [&_a]:h-10 [&_a]:px-5";
+
+export function UseCaseHero({ page, story }: { page: UseCasePageContent; story: UseCaseStory }) {
+  const locale = useAppLocale();
+  return (
+    <section className="mx-auto grid max-w-7xl items-center gap-10 px-5 py-14 sm:px-8 lg:grid-cols-[minmax(0,53fr)_minmax(0,62fr)] lg:gap-x-[4.1667%] lg:px-10 lg:py-24">
+      <div className="flex flex-col items-start gap-6 lg:gap-7">
+        <TypographyP tone="primary" weight="medium">
+          <Link href={rewriteAppLocalePath("/use-cases", locale)} className="hover:underline">
+            <FormattedMessage {...marketingPageMessages.footerUseCasesTitle} />
+          </Link>
+          <span aria-hidden className="mx-2 text-subtle-foreground">
+            /
+          </span>
+          <FormattedMessage {...shared[page.labelKey]} />
+        </TypographyP>
+        <Title weight="medium" tagName="h1" typographyRole="marketing-page" wrapStyle="balance">
+          <FormattedMessage {...story.hero.headline} />
+        </Title>
+        <TypographyLead maxWidth="30rem" tone="subtlest" wrapStyle="pretty">
+          <FormattedMessage {...story.hero.body} />
+        </TypographyLead>
+        <MarketingConversionCtaButtons className={ACTIONS_CLASS} />
+      </div>
+      <HeroProductVisual visual={story.hero.visual} scene={page.scene} />
+    </section>
+  );
+}
+
+export function UseCaseShiftSection({ story }: { story: UseCaseStory }) {
+  const visual = story.hero.visual;
+  return (
+    <div
+      className={cn(
+        "grid gap-10",
+        visual.kind === "composition" && "lg:grid-cols-2 lg:items-center",
+      )}
+    >
+      <Box display="grid" spacing="4u">
+        {[story.shift.before, story.shift.after].map((items, index) => {
+          const Icon = index === 0 ? XIcon : CheckIcon;
+          return (
+            <Rows spacing="2u" key={index}>
+              <Title weight="medium" tagName="h3" typographyRole="marketing-item">
+                <FormattedMessage
+                  {...(index === 0 ? shared.shiftBeforeLabel : shared.shiftAfterLabel)}
+                />
+              </Title>
+              <List spacing="1.5u">
+                {items.map((item) => (
+                  <Row tagName="li" key={item.id} spacing="1.5u" width="auto">
+                    <Icon
+                      aria-hidden
+                      className={cn(
+                        "mt-1 size-5 shrink-0",
+                        index === 0 ? "text-subtle-foreground" : "text-primary",
+                      )}
+                    />
+                    <TypographyP tone="subtle">
+                      <FormattedMessage {...item} />
+                    </TypographyP>
+                  </Row>
+                ))}
+              </List>
+            </Rows>
+          );
+        })}
+      </Box>
+      {visual.kind === "composition" && (
+        <Box minWidth="0">
+          <UseCaseMockVisualView visual={visual.floating} />
+        </Box>
+      )}
+    </div>
+  );
+}
+
+export function UseCaseGuideSection({ story }: { story: UseCaseStory }) {
+  const intl = useIntl();
+  const { guide, scenario } = story;
+  const [active, setActive] = useState(0);
+  const [playing, setPlaying] = useState(false);
+  const stage = useRef<HTMLDivElement>(null);
+  const inView = useInView(stage);
+  const event = scenario.events[active];
+  const visual = guide.steps[active].visual;
+
+  useEffect(() => {
+    if (!playing || !inView) return;
+    const timer = window.setInterval(
+      () => setActive((step) => (step + 1) % guide.steps.length),
+      GUIDE_STEP_MS,
+    );
+    return () => window.clearInterval(timer);
+  }, [playing, inView, guide.steps.length]);
+
+  function selectStep(index: number) {
+    setPlaying(false);
+    setActive(index);
+  }
+
+  return (
+    <section>
+      <div className="border-y bg-muted-faint">
+        <div className="mx-auto max-w-7xl px-5 py-14 sm:px-8 lg:px-10 lg:pt-[84px] lg:pb-24">
+          <SectionIntro
+            eyebrow={<FormattedMessage {...shared.guideSectionLabel} />}
+            title={<FormattedMessage {...guide.title} />}
+            body={<FormattedMessage {...guide.body} />}
+          />
+          <ol className="mt-10 grid gap-8 sm:grid-cols-2 lg:mt-14 lg:grid-cols-4">
+            {guide.steps.map((step, index) => (
+              <li key={step.title.id}>
+                <button
+                  type="button"
+                  aria-pressed={active === index}
+                  aria-controls="guide-panel"
+                  onClick={() => {
+                    selectStep(index);
+                    stage.current?.scrollIntoView({ block: "nearest" });
+                  }}
+                  className="group flex w-full cursor-pointer flex-col gap-4 text-start"
+                >
+                  <span className="flex w-full items-center gap-4 text-primary">
+                    <VisuallyHidden>
+                      <FormattedMessage {...shared.guideStepLabel} values={{ number: index + 1 }} />
+                    </VisuallyHidden>
+                    <Text tagName="span" font="mono" size="inherit" aria-hidden>
+                      {String(index + 1).padStart(2, "0")}
+                    </Text>
+                    <span className="h-px flex-1 bg-primary/25 group-hover:bg-primary group-aria-pressed:h-0.5 group-aria-pressed:bg-primary" />
+                  </span>
+                  <Title weight="medium" tagName="span" typographyRole="marketing-item">
+                    <span className="group-aria-pressed:text-primary">
+                      <FormattedMessage {...step.title} />
+                    </span>
+                  </Title>
+                  <TypographyP tagName="span" size="large" tone="subtlest">
+                    <FormattedMessage {...step.body} />
+                  </TypographyP>
+                </button>
+              </li>
+            ))}
+          </ol>
+        </div>
+      </div>
+      <div
+        ref={stage}
+        id="guide-panel"
+        className="scroll-mt-20 mx-auto grid max-w-7xl items-center gap-10 px-5 py-16 sm:px-8 lg:grid-cols-[minmax(0,64fr)_minmax(0,45fr)] lg:gap-x-[9%] lg:px-10 lg:py-[110px]"
+      >
+        <Box minWidth="0">
+          {visual.kind === "creative" ? (
+            <CreativeVariants visual={visual} />
+          ) : (
+            <UseCaseMockVisualView key={active} visual={visual} />
+          )}
+          <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+            {guide.steps.map((step, index) => (
+              <Button
+                key={step.title.id}
+                variant={index === active ? "secondary" : "ghost"}
+                size="icon"
+                aria-label={intl.formatMessage(shared.guideStepLabel, { number: index + 1 })}
+                aria-pressed={index === active}
+                onClick={() => selectStep(index)}
+              >
+                {index + 1}
+              </Button>
+            ))}
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={() => setPlaying((value) => !value)}
+              aria-label={intl.formatMessage(playing ? shared.guidePause : shared.guidePlay)}
+            >
+              {playing ? <PauseIcon aria-hidden /> : <PlayIcon aria-hidden />}
+            </Button>
+          </div>
+        </Box>
+        <div className="space-y-6">
+          <SectionIntro
+            eyebrow={<FormattedMessage {...shared.scenarioSectionLabel} />}
+            title={<FormattedMessage {...scenario.title} />}
+            body={<FormattedMessage {...scenario.body} />}
+          />
+          {event && (
+            <Box
+              border="top"
+              paddingTop="2.5u"
+              display="flex"
+              flexDirection="column"
+              spacing="1u"
+              aria-live={playing ? "off" : "polite"}
+            >
+              <TypographyP tone="primary" weight="medium">
+                <FormattedMessage {...event.time} />
+              </TypographyP>
+              <Title weight="medium" tagName="h3" typographyRole="marketing-item">
+                <FormattedMessage {...event.title} />
+              </Title>
+              <TypographyP tone="subtlest" size="large">
+                <FormattedMessage {...event.body} />
+              </TypographyP>
+            </Box>
+          )}
+        </div>
       </div>
     </section>
+  );
+}
+
+const IRIS_VIDEO_USE_CASE_SLUGS = new Set([
+  "marketing-localisation",
+  "video-localisation",
+  "ad-creative-localisation",
+]);
+
+/** Campaign and creative pages show Iris, which localises video creative; every other page shows the platform walkthrough. */
+function getUseCaseVideo(slug: string) {
+  if (IRIS_VIDEO_USE_CASE_SLUGS.has(slug)) {
+    return { id: IRIS_LAUNCH_YOUTUBE_ID, title: shared.videoIrisTitle, body: shared.videoIrisBody };
+  }
+  return {
+    id: getYouTubeVideoId(PRODUCT_PREVIEW_VIDEO_URL),
+    title: shared.videoSectionTitle,
+    body: shared.videoSectionBody,
+  };
+}
+
+export function UseCaseVideoSection({ slug }: { slug: string }) {
+  const intl = useIntl();
+  const [playing, setPlaying] = useState(false);
+  const video = getUseCaseVideo(slug);
+  const videoId = video.id;
+
+  if (!videoId) {
+    return null;
+  }
+
+  return (
+    <div className="flex flex-col gap-10">
+      <SectionIntro
+        align="center"
+        eyebrow={<FormattedMessage {...shared.videoSectionLabel} />}
+        title={<FormattedMessage {...video.title} />}
+        body={<FormattedMessage {...video.body} />}
+      />
+      <div className="mx-auto w-full max-w-4xl">
+        <div className="relative aspect-video overflow-hidden rounded-xl bg-black">
+          {playing ? (
+            <iframe
+              className="absolute inset-0 size-full"
+              src={`https://www.youtube-nocookie.com/embed/${videoId}?autoplay=1&rel=0`}
+              title={intl.formatMessage(shared.videoFrameTitle)}
+              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+              allowFullScreen
+              referrerPolicy="strict-origin-when-cross-origin"
+            />
+          ) : (
+            <button
+              type="button"
+              onClick={() => setPlaying(true)}
+              aria-label={intl.formatMessage(shared.videoPlay)}
+              className="group absolute inset-0 flex items-center justify-center focus-visible:outline-2 focus-visible:-outline-offset-4 focus-visible:outline-white"
+            >
+              <Image
+                src={`https://i.ytimg.com/vi/${videoId}/maxresdefault.jpg`}
+                alt=""
+                fill
+                unoptimized
+                sizes="(min-width: 1024px) 64rem, 100vw"
+                className="object-cover opacity-80 transition-[opacity,transform] duration-700 group-hover:scale-[1.02] group-hover:opacity-90"
+              />
+              <span
+                aria-hidden
+                className="absolute inset-0 bg-gradient-to-t from-black/50 via-black/10 to-transparent"
+              />
+              <span className="relative flex size-20 items-center justify-center rounded-full bg-white/90 text-ink shadow-floating backdrop-blur transition-transform duration-300 group-hover:scale-105 sm:size-24">
+                <PlayIcon aria-hidden weight="fill" className="ms-1 size-8" />
+              </span>
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function UseCaseIntegrationsRow({ story }: { story: UseCaseStory }) {
+  return (
+    <Rows spacing="4u" alignX="center" textAlign="center">
+      <ul className="flex max-w-4xl flex-wrap justify-center gap-3">
+        {story.integrations.ids.map((id) => {
+          const integration = USE_CASE_INTEGRATIONS[id];
+          return (
+            <Box
+              tagName="li"
+              key={id}
+              display="flex"
+              alignY="center"
+              spacing="1.25u"
+              paddingX="2u"
+              paddingY="1u"
+            >
+              <span className="flex size-7 items-center justify-center rounded-full bg-muted-faint">
+                <Image
+                  src={integration.logo}
+                  alt=""
+                  width={18}
+                  height={18}
+                  className={cn(
+                    "size-[18px] object-contain",
+                    "invertInDark" in integration && integration.invertInDark && "dark:invert",
+                  )}
+                />
+              </span>
+              <TypographyP tagName="span" weight="medium">
+                {integration.name}
+              </TypographyP>
+            </Box>
+          );
+        })}
+      </ul>
+    </Rows>
+  );
+}
+
+const CAPABILITY_ICONS: Record<UseCasePersona, Icon[]> = {
+  "localisation-manager": [
+    TrayIcon,
+    ArrowsSplitIcon,
+    UsersThreeIcon,
+    StackIcon,
+    PlugsConnectedIcon,
+    ChartLineUpIcon,
+  ],
+  "international-growth": [
+    MagnifyingGlassIcon,
+    GlobeHemisphereWestIcon,
+    PaletteIcon,
+    ShieldCheckIcon,
+    UsersThreeIcon,
+    ChartLineUpIcon,
+  ],
+  developer: [GitBranchIcon, CodeIcon, TerminalWindowIcon, ShieldCheckIcon, KeyIcon, LightningIcon],
+};
+
+export function UseCaseCapabilitiesSection({
+  page,
+  story,
+}: {
+  page: UseCasePageContent;
+  story: UseCaseStory;
+}) {
+  const icons = CAPABILITY_ICONS[page.persona];
+  return (
+    <ul className="grid gap-x-10 gap-y-8 sm:grid-cols-2 lg:grid-cols-3">
+      {story.capabilities.items.map((item, index) => {
+        const ItemIcon = icons[index % icons.length] ?? ChatsCircleIcon;
+        return (
+          <li key={item.title.id} className="space-y-3">
+            <ItemIcon aria-hidden className="size-6 text-primary" />
+            <Title weight="medium" tagName="h3" typographyRole="marketing-item">
+              <FormattedMessage {...item.title} />
+            </Title>
+            <TypographyP tone="subtlest">
+              <FormattedMessage {...item.body} />
+            </TypographyP>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+/** Blog posts that go deeper on this use case. Renders nothing when there are none. */
+export function UseCaseRelatedPostsSection({
+  posts,
+  lang,
+}: {
+  posts: PostSummary[];
+  lang: string;
+}) {
+  if (posts.length === 0) {
+    return null;
+  }
+
+  return (
+    <div className="flex flex-col gap-10">
+      <SectionIntro
+        eyebrow={<FormattedMessage {...shared.relatedPostsLabel} />}
+        title={<FormattedMessage {...shared.relatedPostsTitle} />}
+      />
+      <BlogArticles posts={posts} lang={lang} />
+    </div>
   );
 }

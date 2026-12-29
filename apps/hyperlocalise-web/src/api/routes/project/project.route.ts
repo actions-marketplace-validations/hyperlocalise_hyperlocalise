@@ -10,74 +10,114 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { randomUUID } from "node:crypto";
 import path from "node:path";
 
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
-import { Hono } from "hono";
+import { and, eq, inArray, sql } from "drizzle-orm";
+import { Hono, type Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { validator } from "hono/validator";
 
+import { isInVendorTeam } from "@/api/auth/vendor-access";
+import { accessAllowsLocale } from "@/api/routes/mcp/mcp-locale-access";
+import { taskRuleAllowsStringWrite } from "@/lib/projects/jobs/translator-task-strings";
+import {
+  resolveTaskRouteAiText,
+  resolveTaskRouteProjectAccess,
+  TASK_PASSAGE_MAX_LENGTH,
+  taskRouteAccessCovers,
+  taskRouteAccessIsTaskScoped,
+  taskRouteAccessHasSourceText,
+} from "@/lib/projects/jobs/task-access";
 import { workosAuthMiddleware, type ApiAuthContext, type AuthVariables } from "@/api/auth/workos";
 import {
+  rejectIfAiFeaturesUnavailable,
+  rejectIfTranslationUnavailable,
+} from "@/api/billing/ai-features-response";
+import {
+  apiErrorResponse,
   badRequestResponse,
   conflictResponse,
   forbiddenResponse as sharedForbiddenResponse,
   notFoundResponse,
   serviceUnavailableResponse,
 } from "@/api/response.schema";
-import { createProjectKnowledgeMemoryRoutes } from "@/api/routes/knowledge-memory/project-knowledge-memory.route";
+import { createOtaDistributionRoutes } from "@/api/routes/ota-distribution/ota-distribution.route";
+import { createProjectQaReportScanRoutes } from "@/api/routes/project/qa-report-scan.route";
+import { createProjectContentSyncRoutes } from "@/api/routes/project/project-content-sync.route";
+import { createProjectGrammarCheckRoutes } from "./project-grammar-check.route";
+import { createProjectLiveGuidelineRoutes } from "@/api/routes/project/project-live-guidelines.route";
+import { createProjectRepositoryRoutes } from "@/api/routes/project/project-repositories.route";
 import {
-  deleteProjectWithTeamGlossaryGuard,
-  glossaryTeamProjectRequiredResponse,
-} from "@/api/routes/glossary/glossary.shared";
-import { translationsNotFoundResponse } from "@/api/routes/public-translations/public-translations.shared";
+  branchNotFoundResponse,
+  createTranslationBuildErrorResponse,
+  resolveExportBranch,
+  translationBuildArchiveErrorResponse,
+  pseudoLocaleInProjectResponse,
+  translationFileDownloadErrorResponse,
+} from "@/api/routes/public-translations/public-translations.shared";
 import {
-  withWorkspaceResourceLimit,
-  workspaceResourceFeatureIds,
-  workspaceResourceLimitErrorDetails,
-  workspaceResourceLimitMessage,
-} from "@/lib/billing/workspace-resource-limits";
-import { db, schema, type DatabaseClient } from "@/lib/database/client";
+  createPublicTranslationBuildBodySchema,
+  publicTranslationBuildParamsSchema,
+} from "@/api/routes/public-translations/public-translations.schema";
+import {
+  createProjectTranslationBuild,
+  failProjectTranslationBuild,
+  getProjectTranslationBuild,
+  loadProjectTranslationBuildArchive,
+} from "@/lib/projects/translation-builds/project-translation-build-service";
+import { isProjectLocale } from "@/lib/projects/files/pseudo-translation";
+import { loadProjectTranslationFileDownload } from "@/lib/projects/files/project-translation-file-download";
+import {
+  enqueueStringSegmentApprovedActivity,
+  enqueueStringSegmentCommentedActivity,
+  enqueueStringSegmentHiddenActivity,
+  enqueueStringSegmentLockedActivity,
+  enqueueStringSegmentTranslationUpdatedActivity,
+  sessionActivityActor,
+} from "@/lib/activity-log/file-segment-events";
+import { enqueueActivityLogEvent } from "@/lib/activity-log/activity-log-writer";
+import { db, schema } from "@/lib/database/client";
 import type { Project } from "@/lib/database/types";
-import { getFileStorageAdapter } from "@/lib/file-storage/get-file-storage-adapter";
 import type { FileStorageAdapter } from "@/lib/file-storage/types";
 import { PRODUCT_USAGE_ANALYTICS_EVENTS } from "@/lib/analytics/events";
 import { serverAnalytics } from "@/lib/analytics/server";
 import { isReleaseContentEditorAllFilesEnabled } from "@/lib/flags/release-flags";
 import { createLogger } from "@/lib/log";
-import { ensureDefaultNativeProjectMemory } from "@/lib/memory/ensure-default-native-project-memory";
-import {
-  insertWithAllocatedProjectIdentifier,
-  isProjectIdentifierTaken,
-} from "@/lib/projects/issue-identifier/allocate-issue-identifier";
+import { isProjectIdentifierTaken } from "@/lib/projects/issue-identifier/allocate-issue-identifier";
 import { projectIssueIdentifierSchema } from "@/lib/projects/issue-identifier/project-issue-identifier";
 import {
-  createRepositorySourceFileVersion,
-  createStoredFile,
-  getLatestRepositorySourceFileVersion,
-} from "@/lib/file-storage/records";
+  projectHasContent,
+  sameLocale,
+} from "@/lib/projects/source-locale-lock/project-has-content";
+import { getLatestRepositorySourceFileVersion } from "@/lib/file-storage/records";
 import { sourceContentType } from "@/lib/file-storage/source-file-metadata";
 import {
   isContentEditorAllFilesSourcePath,
   parseCatSourcePathsFilter,
 } from "@/lib/projects/content-editor-all-files";
+import { projectBranchService } from "@/lib/projects/branches/project-branch-service";
+import { listProjectKeyTags } from "@/lib/projects/jobs/key-job";
 
 import {
-  countTmsProviderLiveOpenJobsForProject,
-  getTmsProviderLiveContentEditorAllFiles,
-  getTmsProviderLiveCatFile,
+  getTmsProviderLiveProject,
+  getTmsProviderLiveProjectLocaleReadiness,
+  listTmsProviderLiveFileProgress,
+  listTmsProviderLiveFilesForProject,
+  listTmsProviderLiveHiddenFiles,
+} from "@/lib/providers/jobs/tms-provider-live";
+import { getTmsProviderLiveFileDetail } from "@/lib/providers/jobs/tms-provider-live-job-files";
+import {
   getTmsProviderLiveCatSegmentComments,
   getTmsProviderLiveCatSegmentTarget,
-  getTmsProviderLiveFileDetail,
-  getTmsProviderLiveProject,
-  listTmsProviderLiveFilesForProject,
-  listTmsProviderLiveProjectBranches,
-  saveTmsProviderLiveCatTranslation,
-  saveTmsProviderLiveCatComment,
-  setTmsProviderLiveCatStringsHidden,
   resolveTmsProviderLiveCatComment,
-} from "@/lib/providers/jobs/tms-provider-live";
+  saveTmsProviderLiveCatComment,
+  saveTmsProviderLiveCatTranslation,
+  setTmsProviderLiveCatStringsHidden,
+  getTmsProviderLiveCatFile,
+  getTmsProviderLiveContentEditorAllFiles,
+  getTmsProviderLiveCatLabels,
+} from "@/lib/providers/jobs/tms-provider-live-strings";
+import { normalizeProviderLocaleProgress } from "@/lib/projects/locale-progress/provider-locale-progress";
 import { listOrganizationProjects } from "@/lib/projects/organization/organization-project-service";
 import {
   getNativeProjectContentEditorFile,
@@ -89,8 +129,11 @@ import {
   saveNativeProjectContentEditorTranslation,
   setNativeProjectContentEditorStringsHidden,
   setNativeProjectContentEditorKeyMaxLength,
-  updateNativeProjectTranslationStatus,
 } from "@/lib/projects/content-editor/native-content-editor-service";
+import {
+  trackNativeCatCommentProductUsage,
+  trackNativeCatTranslationProductUsage,
+} from "@/lib/projects/content-editor/native-cat-product-analytics";
 import {
   enrichExternalContentEditorFileImageFields,
   enrichExternalContentEditorTranslationImageFields,
@@ -105,22 +148,44 @@ import {
   setCatSegmentLocks,
 } from "@/lib/projects/content-editor/content-editor-segment-lock-service";
 import { resolveProjectFileContentEditorPagination } from "@/lib/projects/content-editor/project-file-content-editor-pagination";
-import {
-  buildCatFilteredExportPayload,
-  collectCatFilteredExportRows,
-} from "@/lib/projects/content-editor/content-editor-filtered-export-service";
-import { maxCatFilteredExportSegments } from "@/lib/projects/content-editor/content-editor-filtered-export";
+import { listContentEditorActivityLogs } from "@/lib/projects/content-editor/content-editor-activity-log-service";
 import {
   getProjectFileDetail,
   listFilteredProjectFiles,
 } from "@/lib/projects/files/project-file-service";
-import { enqueueSourceFileIngestAfterUpload } from "@/lib/projects/files/source-file-ingest";
+import { deleteRepositorySourceFile } from "@/lib/projects/files/source-file-delete";
+import { moveRepositorySourceFile } from "@/lib/projects/files/source-file-move";
 import {
+  getRepositorySourceFileSegmentation,
+  updateRepositorySourceFileSegmentation,
+} from "@/lib/projects/files/source-file-segmentation";
+import {
+  getProjectPlaceholderPatterns,
+  getRepositorySourceFilePlaceholderSettings,
+  type RepositorySourceFilePlaceholderSettings,
+  updateProjectPlaceholderPatterns,
+  updateRepositorySourceFilePlaceholderSettings,
+} from "@/lib/projects/files/source-file-message-format";
+import {
+  getRepositorySourceFileImportSettings,
+  updateRepositorySourceFileImportSettings,
+} from "@/lib/projects/files/source-file-import-settings";
+import { localizeAndStoreDocumentVariant } from "@/lib/projects/files/document-variant-service";
+import {
+  imageEditReferenceCount,
+  imageEditRequestSchema,
+  imageEditUsesMask,
+} from "@/lib/projects/files/image-edit";
+import { loadProjectImageTranslationContextLines } from "@/lib/projects/files/image-translation-context-loader";
+import {
+  editAndStoreImageVariant,
   localizeAndStoreImageVariant,
+  readStoredImageText,
   projectImageAssetPath,
   replaceImageVariantBytes,
   updateImageVariantStatus,
 } from "@/lib/projects/files/image-variant-service";
+import type { FileVariantBase } from "@/lib/projects/files/file-variant-base";
 import {
   isImageUrlContentKind,
   localizeImageUrlTranslation,
@@ -143,66 +208,79 @@ import {
   lookupCachedProjectFileStringRepositoryContext,
   lookupProjectFileStringRepositoryContext,
 } from "@/lib/projects/string-context/project-string-context-service";
-import {
-  getRepositorySourceFileByPath,
-  loadProjectTranslationsAsPrefilledEntries,
-} from "@/lib/projects/translations/project-translation-service";
+import { getRepositorySourceFileByPath } from "@/lib/projects/translations/project-translation-service";
 import type { ExternalTmsFileKeyMetadata } from "@/lib/providers/jobs/tms-provider-types";
 import type {
   JobQueue,
-  TranslationFileImportQueue,
+  TranslationBuildQueue,
   TranslationJobEventData,
+  ProjectContentSyncQueue,
+  TranslationQaScanQueue,
 } from "@/lib/workflow/types";
 import {
-  createTranslationFileImportQueue,
+  createTranslationBuildQueue,
   createTranslationJobEventQueue,
+  createTranslationQaScanQueue,
 } from "@/workflows/adapters";
 
 import {
-  createProjectBodySchema,
   maxProjectFileUploadBytes,
   projectFileCatSegmentParamsSchema,
   projectFileCatSegmentQuerySchema,
+  projectFileCatProviderActivityLogQuerySchema,
   projectFileCatQuerySchema,
-  projectFileCatExportQuerySchema,
   projectFileCatConcordanceBodySchema,
+  projectFileCatTmSegmentGetQuerySchema,
+  projectFileCatTmSegmentPatchBodySchema,
+  projectFileCatTmSegmentDeleteQuerySchema,
+  projectFileCatTmSegmentRecordParamsSchema,
   projectFileCatCommentBodySchema,
   projectFileCatCommentResolveBodySchema,
   projectFileCatHiddenStringsBodySchema,
   projectFileCatLockedStringsBodySchema,
   projectFileCatMaxLengthBodySchema,
+  projectFileCatBranchQuerySchema,
   projectFileCatImageRegenerateBodySchema,
   projectFileCatImageStatusBodySchema,
   projectFileCatRecommendationBodySchema,
-  projectFileCatStatusBodySchema,
   projectFileCatTreatAsImageBodySchema,
   projectFileCatTreatAsVideoBodySchema,
   projectFileCatTranslationBodySchema,
   projectFileCatVisualContextBodySchema,
   projectFileDetailQuerySchema,
+  projectFileSegmentationQuerySchema,
+  projectFileDeleteQuerySchema,
+  moveProjectFileBodySchema,
+  updateProjectFileSegmentationBodySchema,
+  projectFileMessageFormatQuerySchema,
+  updateProjectFileMessageFormatBodySchema,
+  updateProjectPlaceholderPatternsBodySchema,
+  projectFileImportSettingsQuerySchema,
+  updateProjectFileImportSettingsBodySchema,
   projectFileStringContextBodySchema,
-  projectFileUploadBodySchema,
-  projectFileTranslationImportBodySchema,
   projectFileTranslationDownloadQuerySchema,
+  projectFileProgressQuerySchema,
   projectFilesQuerySchema,
   projectIdParamsSchema,
   projectFileCatCommentIdParamsSchema,
   updateProjectBodySchema,
-  updateProjectContentEditorBehaviorBodySchema,
-  type CreateProjectBody,
   type ProjectFileContentEditorQuery,
   type ProjectFileContentEditorQueueFile,
   type UpdateProjectBody,
 } from "./project.schema";
-import { getVisibleTeamIds, hasOrganizationWideProjectAccess } from "@/api/auth/team-access";
+import {
+  buildAccessibleProjectsWhere,
+  getVisibleTeamIds,
+  hasOrganizationWideProjectAccess,
+  resolveCallerProjectAccessLevel,
+} from "@/api/auth/team-access";
 import { normalizeProjectLocalePatch, type ProjectLocalePatchError } from "@/lib/i18n/locales";
 import { err, isErr, ok, type Result } from "@/lib/primitives/result/results";
-import {
-  ensureDefaultWorkspaceTeam,
-  ensureTeamMembership,
-} from "@/lib/teams/default-workspace-team";
+import { assertNever } from "@/lib/primitives/assert-never/assert-never";
+import { ensureDefaultWorkspaceTeam } from "@/lib/teams/default-workspace-team";
 import { ensureOrganizationProjectRecord } from "@/lib/projects/organization/organization-project-service";
 import { normalizeProjectId } from "@/lib/projects/identity/project-id";
+import { countShownMemoryMatches } from "@/lib/memory/count-shown-memory-matches";
 import { parseProviderProjectId } from "@/lib/providers/jobs/tms-provider-resource-id";
 
 import {
@@ -214,24 +292,23 @@ import {
 import {
   isGlossaryContributorRole,
   isGlossaryManageAllowed,
-} from "@/api/routes/glossary/glossary.shared";
+  markEditableGlossaryConcepts,
+} from "@/lib/glossary/glossary-access";
 import {
   isAiActionAllowed,
-  isProjectContentEditorBehaviorMutationAllowed,
+  isMemoryWriteAllowed,
   isReviewApproveAllowed,
+  isWriteBackApproveAllowed,
   isWriteBackTranslationAllowed,
+  isProjectContentEditorBehaviorMutationAllowed,
 } from "@/api/auth/capability-guards";
 import {
-  previewIdenticalStringGrouping,
-  updateProjectContentEditorGroupingPolicy,
-} from "@/lib/projects/content-editor/project-content-editor-behavior-service";
-import {
-  buildAccessibleProjectsWhere,
+  canApproveProjectLocale,
+  canEditProjectLocale,
   projectForbiddenResponse,
   getOwnedProject,
   getOwnedProjectRecord,
   invalidProjectPayloadResponse,
-  isProjectCreateAllowed,
   isProjectMutationAllowed,
   ownedProjectWhere,
   projectNotFoundResponse,
@@ -240,20 +317,39 @@ import {
   resolveProjectResourceTarget,
   scheduleProjectNotFoundDiagnostics,
   tmsProviderLiveErrorResponse,
-  unsupportedProjectFileResponse,
 } from "./project.shared";
+import {
+  resolveTranslationBuildAccess,
+  scopedTranslationBuildLocales,
+  translationBuildAccessCoversSource,
+} from "./project-translation-build-access";
+import { createJobAiSpendRoutes } from "./job-ai-spend.route";
 import { createJobRoutes } from "./job.route";
-import { createIssueSheetRoutes } from "./issue-sheet.route";
+import { createJobCostEstimateRoutes } from "./job-cost-estimate.route";
+import { createFileMatchAnalysisRoutes } from "./file-match-analysis.route";
 import { createProjectAssetRoutes } from "./project-assets.route";
+import { createTranslationAsSourceRoutes } from "./translation-as-source.route";
 import {
   generateContentEditorAiRecommendation,
   loadContentEditorSegmentConcordance,
+  toLookupOnlyConcordance,
   loadContentEditorSegmentVisualContext,
 } from "@/lib/translation/content-editor-core";
+import { mapCatConcordanceForAiRecommendation } from "@/lib/translation/content-editor-recommendation-mapper";
 import {
-  inferSupportedFileTranslationFileFormat,
+  deleteContentEditorExternalTmSegmentRecord,
+  loadContentEditorExternalTmSegment,
+  updateContentEditorExternalTmSegment,
+  type ContentEditorExternalTmSegmentError,
+} from "@/lib/translation/content-editor-external-tm-segment";
+import {
+  isAwaitingSourceReview,
+  SOURCE_REVIEW_PENDING_CODE,
+  SOURCE_REVIEW_PENDING_MESSAGE,
+} from "@/lib/projects/source-review/source-review";
+import {
+  inferSupportedDocumentTranslationFileFormat,
   inferSupportedImageTranslationFileFormat,
-  inferSupportedSourceUploadFormat,
   inferSupportedVideoTranslationFileFormat,
   inferSupportedWholeFileTranslationFileFormat,
   looksLikeImageUrl,
@@ -264,6 +360,7 @@ type ProjectUpdateErrorCode =
   | "invalid_project_team"
   | "external_project_locales_readonly"
   | "project_source_locale_attached_glossaries"
+  | "source_locale_locked"
   | "identifier_taken"
   | "invalid_identifier"
   | ProjectLocalePatchError;
@@ -278,7 +375,7 @@ type ProjectUpdateResult = Result<Project | null, ProjectUpdateError>;
 const projectLocalePatchErrorMessages: Record<
   Exclude<
     ProjectUpdateErrorCode,
-    "invalid_project_team" | "identifier_taken" | "invalid_identifier"
+    "invalid_project_team" | "identifier_taken" | "invalid_identifier" | "source_locale_locked"
   >,
   string
 > = {
@@ -291,19 +388,12 @@ const projectLocalePatchErrorMessages: Record<
 };
 
 type ProjectStore = {
-  list(auth: ApiAuthContext): Promise<Project[]>;
-  create(
-    auth: ApiAuthContext,
-    payload: CreateProjectBody,
-    database?: DatabaseClient,
-  ): Promise<Project>;
   getById(auth: ApiAuthContext, projectId: string): Promise<Project | null>;
   update(
     auth: ApiAuthContext,
     projectId: string,
     payload: UpdateProjectBody,
   ): Promise<ProjectUpdateResult>;
-  delete(auth: ApiAuthContext, projectId: string): Promise<boolean>;
 };
 
 async function countOpenJobs(auth: ApiAuthContext, projectId: string): Promise<number> {
@@ -336,6 +426,8 @@ async function resolveProjectTeamId(auth: ApiAuthContext, requestedTeamId?: stri
         and(
           eq(schema.teams.id, requestedTeamId),
           eq(schema.teams.organizationId, auth.organization.localOrganizationId),
+          // A vendor team owns no projects (`vendor-access.ts`).
+          eq(schema.teams.isVendor, false),
         ),
       )
       .limit(1);
@@ -352,67 +444,6 @@ async function resolveProjectTeamId(auth: ApiAuthContext, requestedTeamId?: stri
 }
 
 const projectStore: ProjectStore = {
-  async list(auth) {
-    return db
-      .select()
-      .from(schema.projects)
-      .where(await buildAccessibleProjectsWhere(auth))
-      .orderBy(desc(schema.projects.createdAt));
-  },
-  async create(auth, payload, database = db) {
-    const teamId = await resolveProjectTeamId(auth, payload.teamId);
-    if (!teamId) {
-      throw new Error("invalid_project_team");
-    }
-
-    const [project] = await insertWithAllocatedProjectIdentifier({
-      organizationId: auth.organization.localOrganizationId,
-      name: payload.name,
-      database,
-      insert: async (identifier, attemptDb) => {
-        const created = await attemptDb
-          .insert(schema.projects)
-          .values({
-            id: `project_${randomUUID()}`,
-            organizationId: auth.organization.localOrganizationId,
-            teamId,
-            createdByUserId: auth.user.localUserId,
-            name: payload.name,
-            identifier,
-            description: payload.description ?? "",
-            translationContext: payload.translationContext ?? "",
-            source: "native",
-            sourceLocale: payload.sourceLocale,
-            targetLocales: payload.targetLocales,
-          })
-          .returning();
-        const createdProject = created[0];
-        if (createdProject) {
-          await ensureDefaultNativeProjectMemory({
-            organizationId: auth.organization.localOrganizationId,
-            projectId: createdProject.id,
-            projectName: createdProject.name,
-            createdByUserId: auth.user.localUserId,
-            database: attemptDb,
-          });
-        }
-        return created;
-      },
-    });
-
-    // Creators without teams:write only see projects on teams they belong to.
-    // Mirror team-create behavior so the new project is immediately listable.
-    if (!hasOrganizationWideProjectAccess(auth)) {
-      await ensureTeamMembership({
-        teamId,
-        userId: auth.user.localUserId,
-        role: "member",
-        database,
-      });
-    }
-
-    return project;
-  },
   async getById(auth, projectId) {
     const [project] = await db
       .select()
@@ -530,6 +561,17 @@ const projectStore: ProjectStore = {
         }
 
         if (
+          !sameLocale(updateValues.sourceLocale, existing.sourceLocale) &&
+          (await projectHasContent(projectId, tx))
+        ) {
+          return err({
+            code: "source_locale_locked",
+            message:
+              "The source locale cannot change once the project has strings, translations or source files",
+          });
+        }
+
+        if (
           await hasAttachedGlossarySourceLocaleConflict(projectId, updateValues.sourceLocale!, tx)
         ) {
           return err({
@@ -555,14 +597,6 @@ const projectStore: ProjectStore = {
       .returning();
 
     return ok(project ?? null);
-  },
-  async delete(auth, projectId) {
-    const deletedProjects = await db
-      .delete(schema.projects)
-      .where(await ownedProjectWhere(auth, projectId))
-      .returning({ id: schema.projects.id });
-
-    return deletedProjects.length > 0;
   },
 };
 
@@ -611,6 +645,105 @@ const validateProjectFileDetailQuery = validator("query", (value, c) => {
   return parsed.data;
 });
 
+const validateProjectFileSegmentationQuery = validator("query", (value, c) => {
+  const parsed = projectFileSegmentationQuerySchema.safeParse(value);
+
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
+  }
+
+  return parsed.data;
+});
+
+const validateProjectFileDeleteQuery = validator("query", (value, c) => {
+  const parsed = projectFileDeleteQuerySchema.safeParse(value);
+
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
+  }
+
+  return parsed.data;
+});
+
+const validateMoveProjectFileBody = validator("json", (value, c) => {
+  const parsed = moveProjectFileBodySchema.safeParse(value);
+
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
+  }
+
+  return parsed.data;
+});
+
+const validateUpdateProjectFileSegmentationBody = validator("json", (value, c) => {
+  const parsed = updateProjectFileSegmentationBodySchema.safeParse(value);
+
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
+  }
+
+  return parsed.data;
+});
+
+const validateProjectFileMessageFormatQuery = validator("query", (value, c) => {
+  const parsed = projectFileMessageFormatQuerySchema.safeParse(value);
+
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
+  }
+
+  return parsed.data;
+});
+
+const validateUpdateProjectFileMessageFormatBody = validator("json", (value, c) => {
+  const parsed = updateProjectFileMessageFormatBodySchema.safeParse(value);
+
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
+  }
+
+  return parsed.data;
+});
+
+const validateUpdateProjectPlaceholderPatternsBody = validator("json", (value, c) => {
+  const parsed = updateProjectPlaceholderPatternsBodySchema.safeParse(value);
+
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
+  }
+
+  return parsed.data;
+});
+
+function placeholderSettingsResponse(settings: RepositorySourceFilePlaceholderSettings) {
+  return {
+    messageFormat: settings.messageFormat,
+    placeholderPatterns: settings.placeholderPatterns,
+    usesProjectPlaceholderPatterns: settings.filePlaceholderPatterns === null,
+    projectPlaceholderPatterns: settings.projectPlaceholderPatterns,
+  };
+}
+
+const validateProjectFileImportSettingsQuery = validator("query", (value, c) => {
+  const parsed = projectFileImportSettingsQuerySchema.safeParse(value);
+
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
+  }
+
+  return parsed.data;
+});
+
+const validateUpdateProjectFileImportSettingsBody = validator("json", (value, c) => {
+  const parsed = updateProjectFileImportSettingsBodySchema.safeParse(value);
+
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
+  }
+
+  return parsed.data;
+});
+
 const validateProjectFileContentEditorSegmentParams = validator("param", (value, c) => {
   const parsed = projectFileCatSegmentParamsSchema.safeParse(value);
 
@@ -631,8 +764,8 @@ const validateProjectFileContentEditorSegmentQuery = validator("query", (value, 
   return parsed.data;
 });
 
-const validateProjectFileContentEditorQuery = validator("query", (value, c) => {
-  const parsed = projectFileCatQuerySchema.safeParse(value);
+const validateProjectFileContentEditorProviderActivityLogQuery = validator("query", (value, c) => {
+  const parsed = projectFileCatProviderActivityLogQuerySchema.safeParse(value);
 
   if (!parsed.success) {
     return invalidProjectPayloadResponse(c);
@@ -641,8 +774,8 @@ const validateProjectFileContentEditorQuery = validator("query", (value, c) => {
   return parsed.data;
 });
 
-const validateProjectFileContentEditorExportQuery = validator("query", (value, c) => {
-  const parsed = projectFileCatExportQuerySchema.safeParse(value);
+const validateProjectFileContentEditorQuery = validator("query", (value, c) => {
+  const parsed = projectFileCatQuerySchema.safeParse(value);
 
   if (!parsed.success) {
     return invalidProjectPayloadResponse(c);
@@ -691,6 +824,51 @@ const validateProjectFileContentEditorConcordanceBody = validator("json", (value
   return parsed.data;
 });
 
+const validateProjectFileCatTmSegmentQuery = validator("query", (value, c) => {
+  const parsed = projectFileCatTmSegmentGetQuerySchema.safeParse(value);
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
+  }
+  return parsed.data;
+});
+
+const validateProjectFileCatTmSegmentPatchBody = validator("json", (value, c) => {
+  const parsed = projectFileCatTmSegmentPatchBodySchema.safeParse(value);
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
+  }
+  return parsed.data;
+});
+
+const validateProjectFileCatTmSegmentDeleteQuery = validator("query", (value, c) => {
+  const parsed = projectFileCatTmSegmentDeleteQuerySchema.safeParse(value);
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
+  }
+  return parsed.data;
+});
+
+const validateProjectFileCatTmSegmentRecordParams = validator("param", (value, c) => {
+  const parsed = projectFileCatTmSegmentRecordParamsSchema.safeParse(value);
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
+  }
+  return parsed.data;
+});
+
+function contentEditorExternalTmSegmentErrorResponse(
+  c: Parameters<typeof notFoundResponse>[0],
+  error: ContentEditorExternalTmSegmentError,
+) {
+  if (error.code === "invalid_tm_segment") {
+    return badRequestResponse(c, error.code, error.message);
+  }
+  if (error.code === "tm_segment_unsupported") {
+    return badRequestResponse(c, error.code, error.message);
+  }
+  return notFoundResponse(c, error.code, error.message);
+}
+
 const validateProjectFileContentEditorVisualContextBody = validator("json", (value, c) => {
   const parsed = projectFileCatVisualContextBodySchema.safeParse(value);
 
@@ -703,16 +881,6 @@ const validateProjectFileContentEditorVisualContextBody = validator("json", (val
 
 const validateProjectFileContentEditorRecommendationBody = validator("json", (value, c) => {
   const parsed = projectFileCatRecommendationBodySchema.safeParse(value);
-
-  if (!parsed.success) {
-    return invalidProjectPayloadResponse(c);
-  }
-
-  return parsed.data;
-});
-
-const validateProjectFileContentEditorStatusBody = validator("json", (value, c) => {
-  const parsed = projectFileCatStatusBodySchema.safeParse(value);
 
   if (!parsed.success) {
     return invalidProjectPayloadResponse(c);
@@ -743,6 +911,16 @@ const validateProjectFileContentEditorLockedStringsBody = validator("json", (val
 
 const validateProjectFileContentEditorMaxLengthBody = validator("json", (value, c) => {
   const parsed = projectFileCatMaxLengthBodySchema.safeParse(value);
+
+  if (!parsed.success) {
+    return invalidProjectPayloadResponse(c);
+  }
+
+  return parsed.data;
+});
+
+const validateProjectFileContentEditorBranchQuery = validator("query", (value, c) => {
+  const parsed = projectFileCatBranchQuerySchema.safeParse(value);
 
   if (!parsed.success) {
     return invalidProjectPayloadResponse(c);
@@ -806,8 +984,17 @@ function asString(value: unknown) {
 }
 
 function asFile(value: unknown) {
+  return asFiles(value)[0] ?? null;
+}
+
+function asFiles(value: unknown) {
   const values = Array.isArray(value) ? value : value ? [value] : [];
-  return values.find((item): item is File => item instanceof File && item.size > 0) ?? null;
+  return values.filter((item): item is File => item instanceof File && item.size > 0);
+}
+
+function asStrings(value: unknown) {
+  const values = Array.isArray(value) ? value : value === undefined ? [] : [value];
+  return values.filter((item): item is string => typeof item === "string");
 }
 
 async function getNativeContentEditorTranslationKey(input: {
@@ -877,8 +1064,8 @@ const validateProjectFilesQuery = validator("query", (value, c) => {
   return parsed.data;
 });
 
-const validateCreateProjectBody = validator("json", (value, c) => {
-  const parsed = createProjectBodySchema.safeParse(value);
+const validateProjectFileProgressQuery = validator("query", (value, c) => {
+  const parsed = projectFileProgressQuerySchema.safeParse(value);
 
   if (!parsed.success) {
     return invalidProjectPayloadResponse(c);
@@ -897,20 +1084,13 @@ const validateUpdateProjectBody = validator("json", (value, c) => {
   return parsed.data;
 });
 
-const validateUpdateProjectContentEditorBehaviorBody = validator("json", (value, c) => {
-  const parsed = updateProjectContentEditorBehaviorBodySchema.safeParse(value);
-
-  if (!parsed.success) {
-    return invalidProjectPayloadResponse(c);
-  }
-
-  return parsed.data;
-});
-
 type CreateProjectRoutesOptions = {
   jobQueue?: JobQueue<TranslationJobEventData>;
   fileStorageAdapter?: FileStorageAdapter;
-  translationFileImportQueue?: TranslationFileImportQueue;
+  translationBuildQueue?: TranslationBuildQueue;
+  translationQaScanQueue?: TranslationQaScanQueue;
+  projectContentSyncQueue?: ProjectContentSyncQueue;
+  deferAfterResponse?: (task: () => Promise<unknown>) => void;
 };
 
 async function withCatTeamGlossaryContext(
@@ -975,6 +1155,7 @@ export async function loadProjectFileContentEditorQueue(
       organizationSlug,
       pagination,
       sourcePaths: sourcePathsFilter,
+      branchName: query.branch,
     });
 
     if (!contentEditorQueue) {
@@ -995,58 +1176,58 @@ export async function loadProjectFileContentEditorQueue(
     };
   }
 
-  try {
-    const contentEditorQueue = allFiles
-      ? await getTmsProviderLiveContentEditorAllFiles(
-          auth.organization.localOrganizationId,
-          target.externalProjectId,
-          query.targetLocale,
-          {
-            actorUserId: auth.user.localUserId,
-            canEditTranslations: isWriteBackTranslationAllowed(auth.membership.role),
-            pagination,
-            sourcePaths: sourcePathsFilter,
-          },
-        )
-      : await getTmsProviderLiveCatFile(
-          auth.organization.localOrganizationId,
-          target.externalProjectId,
-          query.sourcePath,
-          query.targetLocale,
-          {
-            actorUserId: auth.user.localUserId,
-            canEditTranslations: isWriteBackTranslationAllowed(auth.membership.role),
-            externalResourceId: query.externalResourceId,
-            resourceType: query.resourceType,
-            pagination,
-          },
-        );
+  const loaded = allFiles
+    ? await getTmsProviderLiveContentEditorAllFiles(
+        auth.organization.localOrganizationId,
+        target.externalProjectId,
+        query.targetLocale,
+        {
+          actorUserId: auth.user.localUserId,
+          canEditTranslations: isWriteBackTranslationAllowed(auth.membership.role),
+          pagination,
+          sourcePaths: sourcePathsFilter,
+        },
+      )
+    : await getTmsProviderLiveCatFile(
+        auth.organization.localOrganizationId,
+        target.externalProjectId,
+        query.sourcePath,
+        query.targetLocale,
+        {
+          actorUserId: auth.user.localUserId,
+          canEditTranslations: isWriteBackTranslationAllowed(auth.membership.role),
+          externalResourceId: query.externalResourceId,
+          resourceType: query.resourceType,
+          pagination,
+        },
+      );
 
-    if (!contentEditorQueue) {
-      return { kind: "project_not_found" as const };
-    }
-
-    const enrichedCatQueue = await enrichExternalContentEditorFileImageFields({
-      organizationId: auth.organization.localOrganizationId,
-      projectId,
-      contentEditorFile: contentEditorQueue,
-    });
-
-    return {
-      kind: "ok" as const,
-      contentEditorQueue: await withCatTeamGlossaryContext(
-        auth,
-        projectId,
-        await attachCatSegmentLocks({
-          organizationId: auth.organization.localOrganizationId,
-          projectId,
-          contentEditorQueue: enrichedCatQueue,
-        }),
-      ),
-    };
-  } catch (error) {
-    return { kind: "provider_error" as const, error };
+  if (isErr(loaded)) {
+    return { kind: "provider_error" as const, error: loaded.error };
   }
+  const contentEditorQueue = loaded.value;
+  if (!contentEditorQueue) {
+    return { kind: "project_not_found" as const };
+  }
+
+  const enrichedCatQueue = await enrichExternalContentEditorFileImageFields({
+    organizationId: auth.organization.localOrganizationId,
+    projectId,
+    contentEditorFile: contentEditorQueue,
+  });
+
+  return {
+    kind: "ok" as const,
+    contentEditorQueue: await withCatTeamGlossaryContext(
+      auth,
+      projectId,
+      await attachCatSegmentLocks({
+        organizationId: auth.organization.localOrganizationId,
+        projectId,
+        contentEditorQueue: enrichedCatQueue,
+      }),
+    ),
+  };
 }
 
 async function contentEditorSegmentLockedResponse(
@@ -1083,65 +1264,122 @@ async function contentEditorSegmentLockedResponse(
   return conflictResponse(c, "translation_locked", "This string is locked. Unlock it to edit.");
 }
 
+async function writableProjectFileBranch(
+  c: Context<{ Variables: AuthVariables }>,
+  projectId: string,
+  branch?: string,
+) {
+  await projectBranchService.ensureDefaultBranch({
+    organizationId: c.var.auth.organization.localOrganizationId,
+    projectId,
+    createdByUserId: c.var.auth.user.localUserId,
+  });
+  const writableBranch = await projectBranchService.assertWritable({
+    projectId,
+    branchName: branch,
+  });
+  if (!writableBranch.ok) {
+    if (writableBranch.error === "protected_branch") {
+      return {
+        ok: false as const,
+        response: conflictResponse(c, "protected_branch", "This branch is protected."),
+      };
+    }
+    return {
+      ok: false as const,
+      response: notFoundResponse(c, "branch_not_found", "Branch not found."),
+    };
+  }
+  return { ok: true as const, branchName: writableBranch.value };
+}
+
+/** The base a whole-file save names: absent on older clients, empty when no file was shown. */
+function baseStoredFileIdFromForm(value: unknown): FileVariantBase {
+  return typeof value === "string" ? value.trim() || null : undefined;
+}
+
+function staleFileVariantResponse(
+  c: Context<{ Variables: AuthVariables }>,
+  targetAssetUrl: string | null,
+) {
+  return conflictResponse(c, "stale_base", "File changed", { targetAssetUrl });
+}
+
+function approvedTranslationResponse(c: Context<{ Variables: AuthVariables }>) {
+  return conflictResponse(
+    c,
+    "cat_translation_approved",
+    "This translation is approved. Ask a reviewer for this language to change it.",
+  );
+}
+
+/** A refusal when no open job of a translator covers the string, as for a save of its text. */
+async function outsideAssignedTaskResponse(
+  c: Context<{ Variables: AuthVariables }>,
+  input: { projectId: string; translationKeyId: string; targetLocale: string },
+) {
+  const inOwnTask = await taskRuleAllowsStringWrite({
+    ...input,
+    organizationId: c.var.auth.organization.localOrganizationId,
+    userId: c.var.auth.user.localUserId,
+    role: c.var.auth.membership.role,
+  });
+  return inOwnTask
+    ? null
+    : sharedForbiddenResponse(
+        c,
+        "outside_assigned_task",
+        "This string is not part of an open job of yours in this language",
+      );
+}
+
+function mediaVariantMutationErrorResponse(
+  c: Context<{ Variables: AuthVariables }>,
+  code: string,
+  fallbackMessage: string,
+) {
+  if (code === "variant_branch_conflict") {
+    return conflictResponse(c, code, "This localized file belongs to another version branch.");
+  }
+  return badRequestResponse(c, code, fallbackMessage);
+}
+
 export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
   const jobQueue = options.jobQueue ?? createTranslationJobEventQueue();
-  const translationFileImportQueue =
-    options.translationFileImportQueue ?? createTranslationFileImportQueue();
-
+  const translationQaScanQueue = options.translationQaScanQueue ?? createTranslationQaScanQueue();
+  const translationBuildQueue = options.translationBuildQueue ?? createTranslationBuildQueue();
   return new Hono<{ Variables: AuthVariables }>()
     .use("*", workosAuthMiddleware)
     .get("/", async (c) => {
       const projects = await listOrganizationProjects(c.var.auth);
       return c.json({ projects }, 200);
     })
-    .post("/", validateCreateProjectBody, async (c) => {
-      if (!isProjectCreateAllowed(c.var.auth.membership.role)) {
-        return projectForbiddenResponse(c);
-      }
-
-      const payload = c.req.valid("json");
-
-      try {
-        const limitResult = await withWorkspaceResourceLimit(
-          {
-            organizationId: c.var.auth.organization.localOrganizationId,
-            featureId: workspaceResourceFeatureIds.projects,
-          },
-          async (tx) => projectStore.create(c.var.auth, payload, tx),
-        );
-        if (!limitResult.ok) {
-          if (limitResult.error.code === "workspace_resource_limit_check_failed") {
-            return serviceUnavailableResponse(
-              c,
-              limitResult.error.code,
-              "Unable to verify project limits. Try again later.",
-            );
-          }
-
-          return conflictResponse(
-            c,
-            limitResult.error.code,
-            workspaceResourceLimitMessage(limitResult.error.featureId),
-            workspaceResourceLimitErrorDetails(limitResult.error),
-          );
-        }
-
-        const project = limitResult.value;
-        return c.json({ project: { ...project, openJobCount: 0 } }, 201);
-      } catch (error) {
-        if (error instanceof Error && error.message === "invalid_project_team") {
-          return invalidProjectPayloadResponse(c);
-        }
-
-        throw error;
-      }
-    })
     .route("/:projectId/jobs", createJobRoutes({ jobQueue }))
-    .route("/:projectId/issue-sheet", createIssueSheetRoutes())
-    .route("/:projectId/knowledge-memory", createProjectKnowledgeMemoryRoutes())
+    .route("/:projectId/job-ai-spend", createJobAiSpendRoutes())
+    .route("/:projectId/job-cost-estimates", createJobCostEstimateRoutes())
+    .route("/:projectId/match-analysis", createFileMatchAnalysisRoutes())
+    .route("/:projectId/qa-reports", createProjectQaReportScanRoutes({ translationQaScanQueue }))
+    .route(
+      "/:projectId/content-sync",
+      createProjectContentSyncRoutes({ projectContentSyncQueue: options.projectContentSyncQueue }),
+    )
+    .route("/:projectId/repositories", createProjectRepositoryRoutes())
     .route(
       "/:projectId/assets",
       createProjectAssetRoutes({ fileStorageAdapter: options.fileStorageAdapter }),
+    )
+    .route(
+      "/:projectId/files/translation-source",
+      createTranslationAsSourceRoutes({
+        fileStorageAdapter: options.fileStorageAdapter,
+        deferAfterResponse: options.deferAfterResponse,
+      }),
+    )
+    .route("/:projectId/ota-distributions", createOtaDistributionRoutes())
+    .route("/:projectId/files/detail/cat/guidance/documents", createProjectLiveGuidelineRoutes())
+    .route(
+      "/:projectId/files/detail/cat/grammar",
+      createProjectGrammarCheckRoutes({ deferAfterResponse: options.deferAfterResponse }),
     )
     .get(
       "/:projectId/files/detail/cat/queue",
@@ -1180,9 +1418,9 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
       },
     )
     .get(
-      "/:projectId/files/detail/cat/export",
+      "/:projectId/files/detail/cat/activity-logs",
       validateProjectParams,
-      validateProjectFileContentEditorExportQuery,
+      validateProjectFileContentEditorProviderActivityLogQuery,
       async (c) => {
         const params = c.req.valid("param");
         const query = c.req.valid("query");
@@ -1190,112 +1428,63 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
         if (target.kind === "provider_unavailable") {
           return providerProjectUnavailableResponse(c, target);
         }
-
-        let sourceLocale = query.sourceLocale?.trim() || "";
-        if (!sourceLocale) {
-          if (target.kind === "provider") {
-            sourceLocale = "en";
-          } else {
-            const project = await getOwnedProjectRecord(c.var.auth, params.projectId);
-            if (!project) {
-              return projectNotFoundResponse(c);
-            }
-            sourceLocale = project.sourceLocale?.trim() || "en";
-          }
+        if (target.kind !== "provider" && !(await getOwnedProject(c.var.auth, params.projectId))) {
+          return projectNotFoundResponse(c);
         }
 
-        const { format, sourceLocale: _sourceLocale, ...contentEditorQuery } = query;
-        const collected = await collectCatFilteredExportRows({
-          auth: c.var.auth,
+        const result = await listContentEditorActivityLogs({
+          organizationId: c.var.auth.organization.localOrganizationId,
           projectId: params.projectId,
-          query: contentEditorQuery,
-          sourceLocale,
-          loadCatQueue: loadProjectFileContentEditorQueue,
-          externalProjectId: target.kind === "provider" ? target.externalProjectId : null,
-        });
-
-        if (collected.kind === "feature_unavailable") {
-          return sharedForbiddenResponse(
-            c,
-            "feature_unavailable",
-            "All Files CAT is not enabled for this organization",
-          );
-        }
-        if (collected.kind === "provider_unavailable") {
-          return providerProjectUnavailableResponse(c, collected.target);
-        }
-        if (collected.kind === "project_not_found") {
-          return projectNotFoundResponse(c);
-        }
-        if (collected.kind === "source_file_not_found") {
-          return badRequestResponse(
-            c,
-            "source_file_not_found",
-            "Source file not found for the given path",
-          );
-        }
-        if (collected.kind === "provider_error") {
-          return tmsProviderLiveErrorResponse(c, collected.error);
-        }
-        if (collected.kind === "empty") {
-          return notFoundResponse(c, "cat_export_empty", "No segments match the current filters.");
-        }
-
-        const payload = buildCatFilteredExportPayload({
-          format,
-          rows: collected.rows,
           sourcePath: query.sourcePath,
+          segmentId: query.segmentId,
           targetLocale: query.targetLocale,
+          eventTypes: query.eventTypes?.split(",").map((type) => type.trim()),
+          actorKind: query.actorKind,
+          since: query.since,
+          cursor: query.cursor,
+          limit: query.limit,
         });
+        if (!result.ok) {
+          return badRequestResponse(c, result.error, "Activity log cursor is invalid");
+        }
 
-        return c.body(payload.body, 200, {
-          "Content-Type": payload.contentType,
-          "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(payload.filename)}`,
-          ...(collected.truncated
-            ? {
-                "X-Hyperlocalise-Export-Truncated": "true",
-                "X-Hyperlocalise-Export-Limit": String(maxCatFilteredExportSegments),
-              }
-            : {}),
-        });
+        return c.json({ activityLogs: result.activityLogs, nextCursor: result.nextCursor }, 200);
       },
     )
-    .get(
-      "/:projectId/files/detail/cat",
-      validateProjectParams,
-      validateProjectFileContentEditorQuery,
-      async (c) => {
-        const params = c.req.valid("param");
-        const query = c.req.valid("query");
-        const result = await loadProjectFileContentEditorQueue(c.var.auth, params.projectId, query);
+    .get("/:projectId/files/detail/cat/labels", validateProjectParams, async (c) => {
+      const params = c.req.valid("param");
+      const auth = c.var.auth;
+      const target = await resolveProjectResourceTarget(auth, params.projectId);
 
-        if (result.kind === "feature_unavailable") {
-          return sharedForbiddenResponse(
-            c,
-            "feature_unavailable",
-            "All Files CAT is not enabled for this organization",
-          );
-        }
-        if (result.kind === "provider_unavailable") {
-          return providerProjectUnavailableResponse(c, result.target);
-        }
-        if (result.kind === "project_not_found") {
+      if (target.kind === "provider_unavailable") {
+        return providerProjectUnavailableResponse(c, target);
+      }
+
+      if (target.kind === "native") {
+        if (!(await getOwnedProject(auth, target.projectId, { includeGrants: true }))) {
           return projectNotFoundResponse(c);
         }
-        if (result.kind === "source_file_not_found") {
-          return badRequestResponse(
-            c,
-            "source_file_not_found",
-            "Source file not found for the given path",
-          );
-        }
-        if (result.kind === "provider_error") {
-          return tmsProviderLiveErrorResponse(c, result.error);
-        }
+        const tags = await listProjectKeyTags(
+          auth.organization.localOrganizationId,
+          target.projectId,
+        );
+        return c.json({ labels: tags.map((tag) => ({ id: tag, title: tag })) }, 200);
+      }
 
-        return c.json({ contentEditorFile: result.contentEditorQueue }, 200);
-      },
-    )
+      if (target.kind !== "provider") {
+        return c.json({ labels: [] }, 200);
+      }
+
+      const labels = await getTmsProviderLiveCatLabels(
+        auth.organization.localOrganizationId,
+        target.externalProjectId,
+        { actorUserId: auth.user.localUserId },
+      );
+      if (isErr(labels)) {
+        return tmsProviderLiveErrorResponse(c, labels.error);
+      }
+      return c.json({ labels: labels.value }, 200);
+    })
     .get(
       "/:projectId/files/detail/cat/segments/:externalStringId/target",
       validateProjectParams,
@@ -1332,46 +1521,46 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
           return c.json({ target: segmentTarget }, 200);
         }
 
-        try {
-          const segmentTarget = await getTmsProviderLiveCatSegmentTarget(
-            c.var.auth.organization.localOrganizationId,
-            target.externalProjectId,
-            query.sourcePath,
-            query.targetLocale,
-            params.externalStringId,
-            {
-              actorUserId: c.var.auth.user.localUserId,
-              externalResourceId: query.externalResourceId,
-              resourceType: query.resourceType,
-            },
-          );
-          if (segmentTarget === "not_found") {
-            return notFoundResponse(c, "cat_segment_not_found");
-          }
-
-          if (!query.externalResourceId) {
-            return c.json({ target: segmentTarget }, 200);
-          }
-
-          const overlay = await getExternalContentEditorStringOverlay({
-            organizationId: c.var.auth.organization.localOrganizationId,
-            projectId: params.projectId,
-            sourcePath: query.sourcePath,
+        const loaded = await getTmsProviderLiveCatSegmentTarget(
+          c.var.auth.organization.localOrganizationId,
+          target.externalProjectId,
+          query.sourcePath,
+          query.targetLocale,
+          params.externalStringId,
+          {
+            actorUserId: c.var.auth.user.localUserId,
             externalResourceId: query.externalResourceId,
-            externalStringId: params.externalStringId,
-          });
-
-          return c.json(
-            {
-              target: segmentTarget
-                ? enrichExternalContentEditorTranslationImageFields(segmentTarget, overlay)
-                : segmentTarget,
-            },
-            200,
-          );
-        } catch (error) {
-          return tmsProviderLiveErrorResponse(c, error);
+            resourceType: query.resourceType,
+          },
+        );
+        if (isErr(loaded)) {
+          return tmsProviderLiveErrorResponse(c, loaded.error);
         }
+        const segmentTarget = loaded.value;
+        if (segmentTarget === "not_found") {
+          return notFoundResponse(c, "cat_segment_not_found");
+        }
+
+        if (!query.externalResourceId) {
+          return c.json({ target: segmentTarget }, 200);
+        }
+
+        const overlay = await getExternalContentEditorStringOverlay({
+          organizationId: c.var.auth.organization.localOrganizationId,
+          projectId: params.projectId,
+          sourcePath: query.sourcePath,
+          externalResourceId: query.externalResourceId,
+          externalStringId: params.externalStringId,
+        });
+
+        return c.json(
+          {
+            target: segmentTarget
+              ? enrichExternalContentEditorTranslationImageFields(segmentTarget, overlay)
+              : segmentTarget,
+          },
+          200,
+        );
       },
     )
     .get(
@@ -1404,24 +1593,89 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
           return c.json({ comments }, 200);
         }
 
-        try {
-          const comments = await getTmsProviderLiveCatSegmentComments(
-            c.var.auth.organization.localOrganizationId,
-            target.externalProjectId,
-            query.sourcePath,
-            query.targetLocale,
-            params.externalStringId,
-            {
-              actorUserId: c.var.auth.user.localUserId,
-              externalResourceId: query.externalResourceId,
-              resourceType: query.resourceType,
-            },
-          );
-
-          return c.json({ comments }, 200);
-        } catch (error) {
-          return tmsProviderLiveErrorResponse(c, error);
+        const loaded = await getTmsProviderLiveCatSegmentComments(
+          c.var.auth.organization.localOrganizationId,
+          target.externalProjectId,
+          query.sourcePath,
+          query.targetLocale,
+          params.externalStringId,
+          {
+            actorUserId: c.var.auth.user.localUserId,
+            externalResourceId: query.externalResourceId,
+            resourceType: query.resourceType,
+          },
+        );
+        if (isErr(loaded)) {
+          return tmsProviderLiveErrorResponse(c, loaded.error);
         }
+        const comments = loaded.value;
+
+        return c.json({ comments }, 200);
+      },
+    )
+    .post(
+      "/:projectId/files/detail/cat/translations/reporting-capture",
+      validateProjectParams,
+      validateProjectFileContentEditorTranslationBody,
+      async (c) => {
+        if (!isWriteBackTranslationAllowed(c.var.auth.membership.role)) {
+          return projectForbiddenResponse(c);
+        }
+
+        const params = c.req.valid("param");
+        const body = c.req.valid("json");
+        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind === "provider_unavailable") {
+          return providerProjectUnavailableResponse(c, target);
+        }
+        if (target.kind === "provider") {
+          return badRequestResponse(
+            c,
+            "provider_cat_deferred",
+            "Reporting capture applies to native CAT only",
+          );
+        }
+
+        // Reports records Go-service saves from their activity events (reporting-capture cron);
+        // this route only keeps the product analytics event the browser sends after a save.
+        trackNativeCatTranslationProductUsage({ approve: body.approve });
+
+        return c.body(null, 204);
+      },
+    )
+    .post(
+      "/:projectId/files/detail/cat/comments/product-usage-capture",
+      validateProjectParams,
+      validateProjectFileContentEditorCommentBody,
+      async (c) => {
+        if (!isWriteBackTranslationAllowed(c.var.auth.membership.role)) {
+          return projectForbiddenResponse(c);
+        }
+
+        const params = c.req.valid("param");
+        const body = c.req.valid("json");
+        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind === "provider_unavailable") {
+          return providerProjectUnavailableResponse(c, target);
+        }
+        if (target.kind === "provider") {
+          return badRequestResponse(
+            c,
+            "provider_cat_deferred",
+            "Product usage capture applies to native CAT only",
+          );
+        }
+        if (body.type === "issue") {
+          return badRequestResponse(
+            c,
+            "native_cat_issue_unsupported",
+            "Native CAT issues are tracked in Issues.",
+          );
+        }
+
+        trackNativeCatCommentProductUsage({ type: body.type });
+
+        return c.body(null, 204);
       },
     )
     .post(
@@ -1470,6 +1724,36 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
             );
           }
 
+          if (
+            await isAwaitingSourceReview({
+              projectId: params.projectId,
+              translationKeyId: body.externalStringId,
+            })
+          ) {
+            return conflictResponse(c, SOURCE_REVIEW_PENDING_CODE, SOURCE_REVIEW_PENDING_MESSAGE);
+          }
+
+          // The editor saves native strings through go-svc. This route holds to the same rules.
+          const { role } = c.var.auth.membership;
+          const access = await resolveCallerProjectAccessLevel(c.var.auth, params.projectId);
+          const canApprove =
+            isWriteBackApproveAllowed(role) &&
+            accessAllowsLocale(access, "approve", body.targetLocale);
+          if (
+            !accessAllowsLocale(access, "edit", body.targetLocale) ||
+            (body.approve && !canApprove)
+          ) {
+            return projectForbiddenResponse(c);
+          }
+          const outsideTask = await outsideAssignedTaskResponse(c, {
+            projectId: params.projectId,
+            translationKeyId: body.externalStringId,
+            targetLocale: body.targetLocale,
+          });
+          if (outsideTask) {
+            return outsideTask;
+          }
+
           const translation = await saveNativeProjectContentEditorTranslation({
             organizationId: c.var.auth.organization.localOrganizationId,
             projectId: params.projectId,
@@ -1478,6 +1762,7 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
             translationKeyId: body.externalStringId,
             text: body.text,
             approve: body.approve,
+            keepApproved: !canApprove,
             actorUserId: c.var.auth.user.localUserId,
           });
 
@@ -1485,50 +1770,82 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
             return badRequestResponse(c, "translation_key_not_found", "Translation key not found");
           }
 
-          serverAnalytics.track(
-            body.approve
-              ? PRODUCT_USAGE_ANALYTICS_EVENTS.contentEditorSegmentApproved
-              : PRODUCT_USAGE_ANALYTICS_EVENTS.contentEditorSegmentDraftSaved,
-            {
-              source: "native",
-              status: body.approve ? "approved" : "draft",
-            },
-          );
-
-          return c.json({ translation }, 200);
-        }
-
-        try {
-          const translation = await saveTmsProviderLiveCatTranslation(
-            c.var.auth.organization.localOrganizationId,
-            target.externalProjectId,
-            body.sourcePath,
-            {
-              targetLocale: body.targetLocale,
-              externalStringId: body.externalStringId,
-              externalResourceId: body.externalResourceId,
-              text: body.text,
-            },
-            { actorUserId: c.var.auth.user.localUserId },
-          );
-          if (!translation) {
-            return projectNotFoundResponse(c);
+          if (!canApprove && translation.isApproved) {
+            // Nothing was written. Its current text is no change; other text is refused.
+            return translation.text === body.text
+              ? c.json({ translation }, 200)
+              : approvedTranslationResponse(c);
           }
 
-          serverAnalytics.track(
-            translation.isApproved
-              ? PRODUCT_USAGE_ANALYTICS_EVENTS.contentEditorSegmentApproved
-              : PRODUCT_USAGE_ANALYTICS_EVENTS.contentEditorSegmentDraftSaved,
-            {
-              source: "external_tms",
-              status: translation.isApproved ? "approved" : "draft",
-            },
-          );
+          trackNativeCatTranslationProductUsage({ approve: body.approve });
+
+          if (body.approve) {
+            await enqueueStringSegmentApprovedActivity({
+              ...sessionActivityActor(c.var.auth.user.localUserId),
+              organizationId: c.var.auth.organization.localOrganizationId,
+              projectId: params.projectId,
+              segmentId: body.externalStringId,
+              sourcePath: body.sourcePath,
+              targetLocale: body.targetLocale,
+            });
+          }
 
           return c.json({ translation }, 200);
-        } catch (error) {
-          return tmsProviderLiveErrorResponse(c, error);
         }
+
+        const saved = await saveTmsProviderLiveCatTranslation(
+          c.var.auth.organization.localOrganizationId,
+          target.externalProjectId,
+          body.sourcePath,
+          {
+            targetLocale: body.targetLocale,
+            externalStringId: body.externalStringId,
+            externalResourceId: body.externalResourceId,
+            text: body.text,
+            baseText: body.baseText,
+          },
+          { actorUserId: c.var.auth.user.localUserId },
+        );
+        if (isErr(saved)) {
+          return tmsProviderLiveErrorResponse(c, saved.error);
+        }
+        const translation = saved.value;
+        if (!translation) {
+          return projectNotFoundResponse(c);
+        }
+
+        serverAnalytics.track(
+          translation.isApproved
+            ? PRODUCT_USAGE_ANALYTICS_EVENTS.contentEditorSegmentApproved
+            : PRODUCT_USAGE_ANALYTICS_EVENTS.contentEditorSegmentDraftSaved,
+          {
+            source: "external_tms",
+            status: translation.isApproved ? "approved" : "draft",
+          },
+        );
+
+        await enqueueStringSegmentTranslationUpdatedActivity({
+          ...sessionActivityActor(c.var.auth.user.localUserId),
+          organizationId: c.var.auth.organization.localOrganizationId,
+          projectId: params.projectId,
+          segmentId: body.externalStringId,
+          sourcePath: body.sourcePath,
+          targetLocale: body.targetLocale,
+          nextStatus: translation.isApproved ? "approved" : "translated",
+        });
+
+        if (translation.isApproved) {
+          await enqueueStringSegmentApprovedActivity({
+            ...sessionActivityActor(c.var.auth.user.localUserId),
+            organizationId: c.var.auth.organization.localOrganizationId,
+            projectId: params.projectId,
+            segmentId: body.externalStringId,
+            sourcePath: body.sourcePath,
+            targetLocale: body.targetLocale,
+          });
+        }
+
+        return c.json({ translation }, 200);
       },
     )
     .post(
@@ -1580,42 +1897,57 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
             );
           }
 
-          serverAnalytics.track(PRODUCT_USAGE_ANALYTICS_EVENTS.contentEditorCommentCreated, {
-            source: "native",
-            feature: "comment",
+          trackNativeCatCommentProductUsage({ type: body.type });
+
+          await enqueueStringSegmentCommentedActivity({
+            ...sessionActivityActor(c.var.auth.user.localUserId),
+            organizationId: c.var.auth.organization.localOrganizationId,
+            projectId: params.projectId,
+            segmentId: body.externalStringId,
+            sourcePath: body.sourcePath,
+            targetLocale: body.targetLocale,
           });
 
           return c.json({ comment }, 200);
         }
 
-        try {
-          const comment = await saveTmsProviderLiveCatComment(
-            c.var.auth.organization.localOrganizationId,
-            target.externalProjectId,
-            body.sourcePath,
-            {
-              targetLocale: body.targetLocale,
-              externalStringId: body.externalStringId,
-              externalResourceId: body.externalResourceId,
-              text: body.text,
-              type: body.type,
-              issueType: body.issueType,
-            },
-            { actorUserId: c.var.auth.user.localUserId },
-          );
-          if (!comment) {
-            return projectNotFoundResponse(c);
-          }
-
-          serverAnalytics.track(PRODUCT_USAGE_ANALYTICS_EVENTS.contentEditorCommentCreated, {
-            source: "external_tms",
-            feature: body.type === "issue" ? "issue" : "comment",
-          });
-
-          return c.json({ comment }, 200);
-        } catch (error) {
-          return tmsProviderLiveErrorResponse(c, error);
+        const saved = await saveTmsProviderLiveCatComment(
+          c.var.auth.organization.localOrganizationId,
+          target.externalProjectId,
+          body.sourcePath,
+          {
+            targetLocale: body.targetLocale,
+            externalStringId: body.externalStringId,
+            externalResourceId: body.externalResourceId,
+            text: body.text,
+            type: body.type,
+            issueType: body.issueType,
+          },
+          { actorUserId: c.var.auth.user.localUserId },
+        );
+        if (isErr(saved)) {
+          return tmsProviderLiveErrorResponse(c, saved.error);
         }
+        const comment = saved.value;
+        if (!comment) {
+          return projectNotFoundResponse(c);
+        }
+
+        serverAnalytics.track(PRODUCT_USAGE_ANALYTICS_EVENTS.contentEditorCommentCreated, {
+          source: "external_tms",
+          feature: body.type === "issue" ? "issue" : "comment",
+        });
+
+        await enqueueStringSegmentCommentedActivity({
+          ...sessionActivityActor(c.var.auth.user.localUserId),
+          organizationId: c.var.auth.organization.localOrganizationId,
+          projectId: params.projectId,
+          segmentId: body.externalStringId,
+          sourcePath: body.sourcePath,
+          targetLocale: body.targetLocale,
+        });
+
+        return c.json({ comment }, 200);
       },
     )
     .patch(
@@ -1628,7 +1960,6 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
         }
 
         const params = c.req.valid("param");
-        const body = c.req.valid("json");
         const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
         if (target.kind === "provider_unavailable") {
           return providerProjectUnavailableResponse(c, target);
@@ -1661,25 +1992,18 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
           return c.json({ comment }, 200);
         }
 
-        try {
-          const comment = await resolveTmsProviderLiveCatComment(
-            c.var.auth.organization.localOrganizationId,
-            target.externalProjectId,
-            body.sourcePath,
-            {
-              externalCommentId: params.commentId,
-              externalResourceId: body.externalResourceId,
-            },
-            { actorUserId: c.var.auth.user.localUserId },
-          );
-          if (!comment) {
-            return projectNotFoundResponse(c);
-          }
-
-          return c.json({ comment }, 200);
-        } catch (error) {
-          return tmsProviderLiveErrorResponse(c, error);
+        const saved = await resolveTmsProviderLiveCatComment(
+          c.var.auth.organization.localOrganizationId,
+          target.externalProjectId,
+          params.commentId,
+          { actorUserId: c.var.auth.user.localUserId },
+        );
+        if (isErr(saved)) {
+          return tmsProviderLiveErrorResponse(c, saved.error);
         }
+        const comment = saved.value;
+
+        return c.json({ comment }, 200);
       },
     )
     .post(
@@ -1690,19 +2014,38 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
         const params = c.req.valid("param");
         const body = c.req.valid("json");
         const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind !== "native" && isInVendorTeam(c.var.auth)) {
+          return projectNotFoundResponse(c);
+        }
         if (target.kind === "provider_unavailable") {
           return providerProjectUnavailableResponse(c, target);
         }
 
+        // Open to the owner of an open task in the project, a vendor included
+        // (`vendor-access.ts`): lookup only, for the task's languages.
+        let lookupOnly = false;
+        let canReadFallbackLocale: ((locale: string) => boolean) | undefined;
         if (target.kind === "native") {
-          const project = await getOwnedProject(c.var.auth, params.projectId);
-          if (!project) {
+          const access = await resolveTaskRouteProjectAccess(c.var.auth, params.projectId);
+          if (
+            !access ||
+            !taskRouteAccessCovers(access, { locale: body.targetLocale }) ||
+            // Only for the text of a string in the task's file, so it cannot be used to browse.
+            !(await taskRouteAccessHasSourceText(access, {
+              organizationId: c.var.auth.organization.localOrganizationId,
+              projectId: params.projectId,
+              sourceText: body.sourceText,
+              locale: body.targetLocale,
+            }))
+          ) {
             return projectNotFoundResponse(c);
           }
+          lookupOnly = taskRouteAccessIsTaskScoped(access, body.targetLocale);
+          canReadFallbackLocale = (locale) => !taskRouteAccessIsTaskScoped(access, locale);
         }
 
         try {
-          const concordance = await loadContentEditorSegmentConcordance({
+          const found = await loadContentEditorSegmentConcordance({
             organizationId: c.var.auth.organization.localOrganizationId,
             organizationSlug: c.var.auth.organization.slug ?? undefined,
             projectId: params.projectId,
@@ -1711,9 +2054,180 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
             sourceLocale: body.sourceLocale,
             targetLocale: body.targetLocale,
             sourceText: body.sourceText,
+            sourceContext:
+              body.key || body.context
+                ? { segmentKey: body.key ?? null, context: body.context ?? null }
+                : undefined,
+            canReadFallbackLocale,
+            provenanceViewer: {
+              managesMemories: isMemoryWriteAllowed(c.var.auth.membership.role),
+              isVendor: isInVendorTeam(c.var.auth),
+              accessibleProjectsWhere: () =>
+                buildAccessibleProjectsWhere(c.var.auth, { includeGrants: true }),
+            },
           });
+          countShownMemoryMatches(
+            {
+              userId: c.var.auth.user.localUserId,
+              projectId: params.projectId,
+              targetLocale: body.targetLocale,
+              key: body.key,
+              context: body.context,
+              sourceText: body.sourceText,
+            },
+            found.translationMemoryMatches,
+            options.deferAfterResponse,
+          );
+          const concordance = lookupOnly
+            ? toLookupOnlyConcordance(found)
+            : {
+                ...found,
+                glossaryConcepts:
+                  found.glossaryConcepts &&
+                  (await markEditableGlossaryConcepts(c.var.auth, found.glossaryConcepts)),
+              };
 
           return c.json({ concordance }, 200);
+        } catch (error) {
+          return tmsProviderLiveErrorResponse(c, error);
+        }
+      },
+    )
+    .get(
+      "/:projectId/files/detail/cat/tm-segments",
+      validateProjectParams,
+      validateProjectFileCatTmSegmentQuery,
+      async (c) => {
+        if (!isWriteBackTranslationAllowed(c.var.auth.membership.role)) {
+          return projectForbiddenResponse(c);
+        }
+
+        const params = c.req.valid("param");
+        const query = c.req.valid("query");
+        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind === "provider_unavailable") {
+          return providerProjectUnavailableResponse(c, target);
+        }
+        if (target.kind !== "provider" || target.providerKind !== "crowdin") {
+          return badRequestResponse(
+            c,
+            "tm_segment_unsupported",
+            "This translation memory cannot be edited here",
+          );
+        }
+
+        try {
+          const result = await loadContentEditorExternalTmSegment({
+            organizationId: c.var.auth.organization.localOrganizationId,
+            actorUserId: c.var.auth.user.localUserId,
+            sourceLocale: query.sourceLocale,
+            externalProjectId: target.externalProjectId,
+            ref: {
+              providerKind: "crowdin",
+              resourceId: query.resourceId,
+              externalResourceId: query.externalResourceId,
+              externalSegmentId: query.externalSegmentId,
+            },
+          });
+          if (isErr(result)) {
+            return contentEditorExternalTmSegmentErrorResponse(c, result.error);
+          }
+          return c.json({ tmSegment: result.value }, 200);
+        } catch (error) {
+          return tmsProviderLiveErrorResponse(c, error);
+        }
+      },
+    )
+    .patch(
+      "/:projectId/files/detail/cat/tm-segments",
+      validateProjectParams,
+      validateProjectFileCatTmSegmentPatchBody,
+      async (c) => {
+        // The provider's memory is shared across projects: editing an entry needs memory-write
+        // rights, as deleting one does.
+        if (!isMemoryWriteAllowed(c.var.auth.membership.role)) {
+          return projectForbiddenResponse(c);
+        }
+
+        const params = c.req.valid("param");
+        const body = c.req.valid("json");
+        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind === "provider_unavailable") {
+          return providerProjectUnavailableResponse(c, target);
+        }
+        if (target.kind !== "provider" || target.providerKind !== "crowdin") {
+          return badRequestResponse(
+            c,
+            "tm_segment_unsupported",
+            "This translation memory cannot be edited here",
+          );
+        }
+
+        try {
+          const result = await updateContentEditorExternalTmSegment({
+            organizationId: c.var.auth.organization.localOrganizationId,
+            actorUserId: c.var.auth.user.localUserId,
+            sourceLocale: body.sourceLocale,
+            externalProjectId: target.externalProjectId,
+            ref: {
+              providerKind: "crowdin",
+              resourceId: body.resourceId,
+              externalResourceId: body.externalResourceId,
+              externalSegmentId: body.externalSegmentId,
+            },
+            sourceText: body.sourceText,
+            records: body.records,
+          });
+          if (isErr(result)) {
+            return contentEditorExternalTmSegmentErrorResponse(c, result.error);
+          }
+          return c.json({ tmSegment: result.value }, 200);
+        } catch (error) {
+          return tmsProviderLiveErrorResponse(c, error);
+        }
+      },
+    )
+    .delete(
+      "/:projectId/files/detail/cat/tm-segments/records/:recordId",
+      validateProjectFileCatTmSegmentRecordParams,
+      validateProjectFileCatTmSegmentDeleteQuery,
+      async (c) => {
+        if (!isMemoryWriteAllowed(c.var.auth.membership.role)) {
+          return projectForbiddenResponse(c);
+        }
+
+        const params = c.req.valid("param");
+        const query = c.req.valid("query");
+        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind === "provider_unavailable") {
+          return providerProjectUnavailableResponse(c, target);
+        }
+        if (target.kind !== "provider" || target.providerKind !== "crowdin") {
+          return badRequestResponse(
+            c,
+            "tm_segment_unsupported",
+            "This translation memory cannot be edited here",
+          );
+        }
+
+        try {
+          const result = await deleteContentEditorExternalTmSegmentRecord({
+            organizationId: c.var.auth.organization.localOrganizationId,
+            actorUserId: c.var.auth.user.localUserId,
+            sourceLocale: query.sourceLocale,
+            externalProjectId: target.externalProjectId,
+            ref: {
+              providerKind: "crowdin",
+              resourceId: query.resourceId,
+              externalResourceId: query.externalResourceId,
+              externalSegmentId: query.externalSegmentId,
+            },
+            recordId: params.recordId,
+          });
+          if (isErr(result)) {
+            return contentEditorExternalTmSegmentErrorResponse(c, result.error);
+          }
+          return c.body(null, 204);
         } catch (error) {
           return tmsProviderLiveErrorResponse(c, error);
         }
@@ -1764,19 +2278,76 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
           return projectForbiddenResponse(c);
         }
 
+        const aiFeaturesDenied = await rejectIfTranslationUnavailable(c, {
+          organizationId: c.var.auth.organization.localOrganizationId,
+          projectId: c.req.valid("param").projectId,
+          targetLocales: [c.req.valid("json").targetLocale],
+        });
+        if (aiFeaturesDenied) {
+          return aiFeaturesDenied;
+        }
+
         const params = c.req.valid("param");
         const body = c.req.valid("json");
         const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        // A vendor's tasks are on native projects; nothing about providers is theirs to learn.
+        if (target.kind !== "native" && isInVendorTeam(c.var.auth)) {
+          return projectNotFoundResponse(c);
+        }
         if (target.kind === "provider_unavailable") {
           return providerProjectUnavailableResponse(c, target);
         }
 
         let recommendationProjectId = params.projectId;
+        let { glossaryTerms, translationMemoryMatches } = body;
 
         if (target.kind === "native") {
-          const project = await getOwnedProject(c.var.auth, params.projectId);
-          if (!project) {
+          // Open to the owner of an open task in the project, a vendor included
+          // (`vendor-access.ts`), in the task's languages: for a string of the task, or for a
+          // passage of its file, whose own words are never looked up.
+          const access = await resolveTaskRouteProjectAccess(c.var.auth, params.projectId);
+          const text =
+            access && taskRouteAccessCovers(access, { locale: body.targetLocale })
+              ? await resolveTaskRouteAiText(access, {
+                  organizationId: c.var.auth.organization.localOrganizationId,
+                  projectId: params.projectId,
+                  sourcePath: body.sourcePath,
+                  text: body.sourceText,
+                  locale: body.targetLocale,
+                })
+              : null;
+          if (!text) {
             return projectNotFoundResponse(c);
+          }
+          if (text.kind === "too_long") {
+            return badRequestResponse(
+              c,
+              "passage_too_long",
+              `Select a shorter passage: at most ${TASK_PASSAGE_MAX_LENGTH} characters.`,
+            );
+          }
+          if (text.kind === "passage") {
+            const hasOwnMatches =
+              body.glossaryTerms !== undefined || body.translationMemoryMatches !== undefined;
+            const found =
+              hasOwnMatches || text.sourceTexts.length === 0
+                ? { glossaryTerms: [], translationMemoryMatches: [] }
+                : mapCatConcordanceForAiRecommendation(
+                    await loadContentEditorSegmentConcordance({
+                      organizationId: c.var.auth.organization.localOrganizationId,
+                      projectId: params.projectId,
+                      providerKind: null,
+                      actorUserId: c.var.auth.user.localUserId,
+                      sourceLocale: body.sourceLocale,
+                      targetLocale: body.targetLocale,
+                      sourceText: text.sourceTexts.join("\n"),
+                    }),
+                    body.targetLocale,
+                  );
+            // Set even when empty: without them the text itself would be looked up.
+            glossaryTerms = body.glossaryTerms ?? found.glossaryTerms;
+            translationMemoryMatches =
+              body.translationMemoryMatches ?? found.translationMemoryMatches;
           }
         } else {
           const ensured = await ensureOrganizationProjectRecord({
@@ -1791,25 +2362,40 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
         }
 
         const filename = body.sourcePath.split("/").pop() ?? body.sourcePath;
-        const result = await generateContentEditorAiRecommendation({
-          projectId: recommendationProjectId,
-          organizationId: c.var.auth.organization.localOrganizationId,
-          sourcePath: body.sourcePath,
-          filename,
-          sourceLocale: body.sourceLocale,
-          targetLocale: body.targetLocale,
-          displayLocale: body.displayLocale,
-          key: body.key,
-          sourceText: body.sourceText,
-          targetText: body.targetText,
-          context: body.context ?? null,
-          agentContext: body.agentContext ?? null,
-          maxLength: body.maxLength,
-          glossaryTerms: body.glossaryTerms,
-          translationMemoryMatches: body.translationMemoryMatches,
-        });
+        const result = await generateContentEditorAiRecommendation(
+          {
+            projectId: recommendationProjectId,
+            organizationId: c.var.auth.organization.localOrganizationId,
+            sourcePath: body.sourcePath,
+            filename,
+            sourceLocale: body.sourceLocale,
+            targetLocale: body.targetLocale,
+            displayLocale: body.displayLocale,
+            key: body.key,
+            sourceText: body.sourceText,
+            targetText: body.targetText,
+            context: body.context ?? null,
+            agentContext: body.agentContext ?? null,
+            maxLength: body.maxLength,
+            acceptsMachineTranslation: body.acceptsMachineTranslation,
+            rewrite: body.rewrite,
+            actorUserId: c.var.auth.user.localUserId,
+            glossaryTerms,
+            translationMemoryMatches,
+          },
+          { deferBilling: options.deferAfterResponse },
+        );
 
         if (isErr(result)) {
+          if (result.error.code === "ai_features_check_failed") {
+            return serviceUnavailableResponse(c, result.error.code, result.error.message);
+          }
+          if (result.error.code === "ai_features_required") {
+            return sharedForbiddenResponse(c, result.error.code, result.error.message);
+          }
+          if (result.error.code === "ai_credit_exhausted") {
+            return apiErrorResponse(c, 402, result.error.code, result.error.message);
+          }
           return badRequestResponse(c, result.error.code, result.error.message);
         }
 
@@ -1821,68 +2407,6 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
         );
 
         return c.json({ recommendation: result.value }, 200);
-      },
-    )
-    .post(
-      "/:projectId/files/detail/cat/translations/status",
-      validateProjectParams,
-      validateProjectFileContentEditorStatusBody,
-      async (c) => {
-        if (!isWriteBackTranslationAllowed(c.var.auth.membership.role)) {
-          return projectForbiddenResponse(c);
-        }
-
-        const params = c.req.valid("param");
-        const body = c.req.valid("json");
-        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
-        if (target.kind === "provider_unavailable") {
-          return providerProjectUnavailableResponse(c, target);
-        }
-
-        if (target.kind === "provider") {
-          return badRequestResponse(
-            c,
-            "provider_cat_unsupported",
-            "Native translation status updates are only available for workspace files.",
-          );
-        }
-
-        const project = await getOwnedProject(c.var.auth, params.projectId);
-        if (!project) {
-          return projectNotFoundResponse(c);
-        }
-
-        const lockedStatusResponse = await contentEditorSegmentLockedResponse(c, {
-          organizationId: c.var.auth.organization.localOrganizationId,
-          projectId: params.projectId,
-          targetLocale: body.targetLocale,
-          externalStringId: body.externalStringId,
-        });
-        if (lockedStatusResponse) {
-          return lockedStatusResponse;
-        }
-
-        const translation = await updateNativeProjectTranslationStatus({
-          organizationId: c.var.auth.organization.localOrganizationId,
-          projectId: params.projectId,
-          translationKeyId: body.externalStringId,
-          targetLocale: body.targetLocale,
-          status: body.status,
-          actorUserId: c.var.auth.user.localUserId,
-        });
-
-        if (!translation) {
-          return badRequestResponse(c, "translation_not_found", "Translation not found");
-        }
-
-        if (body.status === "approved") {
-          serverAnalytics.track(PRODUCT_USAGE_ANALYTICS_EVENTS.contentEditorSegmentApproved, {
-            source: "native",
-            status: "approved",
-          });
-        }
-
-        return c.json({ translation }, 200);
       },
     )
     .post(
@@ -1910,27 +2434,38 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
             );
           }
 
-          try {
-            const result = await setTmsProviderLiveCatStringsHidden(
-              c.var.auth.organization.localOrganizationId,
-              target.externalProjectId,
-              {
-                externalStringIds: body.externalStringIds,
-                isHidden: body.isHidden,
-              },
-              { actorUserId: c.var.auth.user.localUserId },
-            );
-
-            return c.json(
-              {
-                updatedCount: result.updatedCount,
-                isHidden: result.isHidden,
-              },
-              200,
-            );
-          } catch (error) {
-            return tmsProviderLiveErrorResponse(c, error);
+          const hidden = await setTmsProviderLiveCatStringsHidden(
+            c.var.auth.organization.localOrganizationId,
+            target.externalProjectId,
+            {
+              externalStringIds: body.externalStringIds,
+              isHidden: body.isHidden,
+            },
+            { actorUserId: c.var.auth.user.localUserId },
+          );
+          if (isErr(hidden)) {
+            return tmsProviderLiveErrorResponse(c, hidden.error);
           }
+          const result = hidden.value;
+
+          await enqueueStringSegmentHiddenActivity({
+            ...sessionActivityActor(c.var.auth.user.localUserId),
+            isHidden: result.isHidden,
+            itemCount: result.updatedCount,
+            organizationId: c.var.auth.organization.localOrganizationId,
+            projectId: params.projectId,
+            segmentId: body.externalStringIds[0]!,
+            segmentIds: body.externalStringIds,
+            sourcePath: body.sourcePath,
+          });
+
+          return c.json(
+            {
+              updatedCount: result.updatedCount,
+              isHidden: result.isHidden,
+            },
+            200,
+          );
         }
 
         const project = await getOwnedProject(c.var.auth, params.projectId);
@@ -1943,6 +2478,18 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
           projectId: params.projectId,
           translationKeyIds: body.externalStringIds,
           isHidden: body.isHidden,
+          sourcePath: body.sourcePath,
+          actorUserId: c.var.auth.user.localUserId,
+        });
+
+        await enqueueStringSegmentHiddenActivity({
+          ...sessionActivityActor(c.var.auth.user.localUserId),
+          isHidden: body.isHidden,
+          itemCount: result.updatedCount,
+          organizationId: c.var.auth.organization.localOrganizationId,
+          projectId: params.projectId,
+          segmentId: body.externalStringIds[0]!,
+          segmentIds: body.externalStringIds,
           sourcePath: body.sourcePath,
         });
 
@@ -1987,7 +2534,30 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
           actorUserId: c.var.auth.user.localUserId,
         });
 
-        return c.json({ contentEditorSegmentLock: result }, 200);
+        const changedIds = result.externalStringIds;
+        if (changedIds.length > 0) {
+          await enqueueStringSegmentLockedActivity({
+            ...sessionActivityActor(c.var.auth.user.localUserId),
+            isLocked: body.isLocked,
+            itemCount: result.updatedCount,
+            organizationId: c.var.auth.organization.localOrganizationId,
+            projectId: params.projectId,
+            segmentId: changedIds[0]!,
+            segmentIds: changedIds,
+            sourcePath: body.sourcePath,
+            targetLocale: body.targetLocale,
+          });
+        }
+
+        return c.json(
+          {
+            contentEditorSegmentLock: {
+              updatedCount: result.updatedCount,
+              isLocked: result.isLocked,
+            },
+          },
+          200,
+        );
       },
     )
     .post(
@@ -2030,6 +2600,7 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
           translationKeyId: body.externalStringId,
           maxLength: body.maxLength,
           sourcePath: body.sourcePath,
+          actorUserId: c.var.auth.user.localUserId,
         });
 
         if (!result.updated) {
@@ -2052,14 +2623,25 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
     .post(
       "/:projectId/files/detail/cat/images/regenerate",
       validateProjectParams,
+      validateProjectFileContentEditorBranchQuery,
       validateProjectFileContentEditorImageRegenerateBody,
       async (c) => {
         if (!isAiActionAllowed(c.var.auth.membership.role)) {
           return projectForbiddenResponse(c);
         }
 
+        const aiFeaturesDenied = await rejectIfAiFeaturesUnavailable(
+          c,
+          c.var.auth.organization.localOrganizationId,
+          c.req.valid("param").projectId,
+        );
+        if (aiFeaturesDenied) {
+          return aiFeaturesDenied;
+        }
+
         const params = c.req.valid("param");
         const body = c.req.valid("json");
+        const branchName = c.req.valid("query").branch;
         const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
         if (target.kind === "provider_unavailable") {
           return providerProjectUnavailableResponse(c, target);
@@ -2072,10 +2654,17 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
           );
         }
 
-        const project = await getOwnedProjectRecord(c.var.auth, params.projectId);
+        const project = await getOwnedProjectRecord(c.var.auth, params.projectId, {
+          includeGrants: true,
+        });
         if (!project) {
           return projectNotFoundResponse(c);
         }
+        if (!(await canEditProjectLocale(c.var.auth, project.id, body.targetLocale))) {
+          return projectForbiddenResponse(c);
+        }
+        const force =
+          body.force && (await canApproveProjectLocale(c.var.auth, project.id, body.targetLocale));
 
         const organizationSlug =
           c.var.auth.organization.slug ?? c.var.auth.organization.localOrganizationId;
@@ -2089,6 +2678,7 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
               organizationId,
               projectId: params.projectId,
               sourcePath: body.sourcePath,
+              branchName,
             })
           : null;
         const isFileBackedAsset = Boolean(
@@ -2126,6 +2716,7 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
             organizationId,
             projectId: params.projectId,
             sourcePath: body.sourcePath,
+            branchName,
           });
           if (!latestVersion?.storedFileId) {
             return badRequestResponse(c, "source_bytes_missing", "Source video bytes are missing");
@@ -2142,15 +2733,99 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
             instructions: body.instructions,
             provenance: "agent",
             createdByUserId: c.var.auth.user.localUserId,
-            force: body.force,
+            force,
           });
 
           if (!result.ok) {
-            return badRequestResponse(c, result.error.code, "Video regeneration failed");
+            if (result.error.code === "ai_credit_insufficient") {
+              return apiErrorResponse(
+                c,
+                402,
+                result.error.code,
+                "Insufficient AI credit for video regeneration",
+                {
+                  requiredAmountUsd: result.error.requiredAmountUsd,
+                  remainingAmountUsd: result.error.remainingAmountUsd,
+                  billingSection: "available-plans",
+                },
+              );
+            }
+            if (result.error.code === "ai_credit_unavailable") {
+              return apiErrorResponse(c, 503, result.error.code, result.error.message);
+            }
+            return mediaVariantMutationErrorResponse(
+              c,
+              result.error.code,
+              "Video regeneration failed",
+            );
           }
 
           const targetAssetUrl = result.value.storedFileId
             ? projectVideoAssetPath({
+                organizationSlug,
+                projectId: params.projectId,
+                fileId: result.value.storedFileId,
+              })
+            : null;
+
+          return c.json(
+            {
+              imageVariant: {
+                id: result.value.id,
+                status: result.value.status,
+                targetAssetUrl,
+                storedFileId: result.value.storedFileId,
+              },
+            },
+            200,
+          );
+        }
+
+        if (inferSupportedDocumentTranslationFileFormat(body.sourcePath)) {
+          const sourceFile = fileBackedSourceFile;
+          if (!sourceFile) {
+            return badRequestResponse(
+              c,
+              "source_file_not_found",
+              "Source file not found for the given path",
+            );
+          }
+
+          const latestVersion = await getLatestRepositorySourceFileVersion({
+            organizationId,
+            projectId: params.projectId,
+            sourcePath: body.sourcePath,
+            branchName,
+          });
+          if (!latestVersion?.storedFileId) {
+            return badRequestResponse(
+              c,
+              "source_bytes_missing",
+              "Source document bytes are missing",
+            );
+          }
+
+          const result = await localizeAndStoreDocumentVariant({
+            organizationId,
+            projectId: params.projectId,
+            sourcePath: body.sourcePath,
+            targetLocale: body.targetLocale,
+            sourceLocale: project.sourceLocale,
+            sourceStoredFileId: latestVersion.storedFileId,
+            repositorySourceFileId: sourceFile.id,
+            instructions: body.instructions,
+            provenance: "agent",
+            createdByUserId: c.var.auth.user.localUserId,
+            force,
+            deferBilling: options.deferAfterResponse,
+          });
+
+          if (!result.ok) {
+            return badRequestResponse(c, result.error.code, "Document regeneration failed");
+          }
+
+          const targetAssetUrl = result.value.storedFileId
+            ? projectImageAssetPath({
                 organizationSlug,
                 projectId: params.projectId,
                 fileId: result.value.storedFileId,
@@ -2184,11 +2859,28 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
             organizationId,
             projectId: params.projectId,
             sourcePath: body.sourcePath,
+            branchName,
           });
           if (!latestVersion?.storedFileId) {
             return badRequestResponse(c, "source_bytes_missing", "Source image bytes are missing");
           }
 
+          const sourceStoredFileId = latestVersion.storedFileId;
+          const contextLines = await loadProjectImageTranslationContextLines({
+            organizationId,
+            projectId: params.projectId,
+            targetLocale: body.targetLocale,
+            sourceLocale: project.sourceLocale,
+            readSourceText: async () => {
+              const text = await readStoredImageText({
+                organizationId,
+                projectId: params.projectId,
+                storedFileId: sourceStoredFileId,
+                signal: c.req.raw.signal,
+              });
+              return text.ok ? text.value : "";
+            },
+          });
           const result = await localizeAndStoreImageVariant({
             organizationId,
             projectId: params.projectId,
@@ -2198,13 +2890,35 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
             sourceStoredFileId: latestVersion.storedFileId,
             repositorySourceFileId: sourceFile.id,
             instructions: body.instructions,
+            contextLines,
             provenance: "agent",
             createdByUserId: c.var.auth.user.localUserId,
-            force: body.force,
+            force,
+            signal: c.req.raw.signal,
           });
 
           if (!result.ok) {
-            return badRequestResponse(c, result.error.code, "Image regeneration failed");
+            if (result.error.code === "ai_credit_insufficient") {
+              return apiErrorResponse(
+                c,
+                402,
+                result.error.code,
+                "Insufficient AI credit for image regeneration",
+                {
+                  requiredAmountUsd: result.error.requiredAmountUsd,
+                  remainingAmountUsd: result.error.remainingAmountUsd,
+                  billingSection: "available-plans",
+                },
+              );
+            }
+            if (result.error.code === "ai_credit_unavailable") {
+              return apiErrorResponse(c, 503, result.error.code, result.error.message);
+            }
+            return mediaVariantMutationErrorResponse(
+              c,
+              result.error.code,
+              "Image regeneration failed",
+            );
           }
 
           const targetAssetUrl = result.value.storedFileId
@@ -2236,6 +2950,15 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
           );
         }
 
+        const outsideTask = await outsideAssignedTaskResponse(c, {
+          projectId: params.projectId,
+          translationKeyId: body.externalStringId,
+          targetLocale: body.targetLocale,
+        });
+        if (outsideTask) {
+          return outsideTask;
+        }
+
         const translationKey = await getNativeContentEditorTranslationKey({
           organizationId,
           projectId: params.projectId,
@@ -2250,10 +2973,26 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
             sourceLocale: project.sourceLocale,
             instructions: body.instructions,
             actorUserId: c.var.auth.user.localUserId,
-            force: body.force,
+            force,
           });
 
           if (!videoResult.ok) {
+            if (videoResult.error.code === "ai_credit_insufficient") {
+              return apiErrorResponse(
+                c,
+                402,
+                videoResult.error.code,
+                "Insufficient AI credit for video regeneration",
+                {
+                  requiredAmountUsd: videoResult.error.requiredAmountUsd,
+                  remainingAmountUsd: videoResult.error.remainingAmountUsd,
+                  billingSection: "available-plans",
+                },
+              );
+            }
+            if (videoResult.error.code === "ai_credit_unavailable") {
+              return apiErrorResponse(c, 503, videoResult.error.code, videoResult.error.message);
+            }
             return badRequestResponse(c, videoResult.error.code, "Video URL regeneration failed");
           }
 
@@ -2280,10 +3019,27 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
           sourceLocale: project.sourceLocale,
           instructions: body.instructions,
           actorUserId: c.var.auth.user.localUserId,
-          force: body.force,
+          force,
+          signal: c.req.raw.signal,
         });
 
         if (!result.ok) {
+          if (result.error.code === "ai_credit_insufficient") {
+            return apiErrorResponse(
+              c,
+              402,
+              result.error.code,
+              "Insufficient AI credit for image regeneration",
+              {
+                requiredAmountUsd: result.error.requiredAmountUsd,
+                remainingAmountUsd: result.error.remainingAmountUsd,
+                billingSection: "available-plans",
+              },
+            );
+          }
+          if (result.error.code === "ai_credit_unavailable") {
+            return apiErrorResponse(c, 503, result.error.code, result.error.message);
+          }
           return badRequestResponse(c, result.error.code, "Image URL regeneration failed");
         }
 
@@ -2303,8 +3059,208 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
       },
     )
     .post(
+      "/:projectId/files/detail/cat/images/edit",
+      validateProjectParams,
+      validateProjectFileContentEditorBranchQuery,
+      bodyLimit({
+        maxSize: maxProjectFileUploadBytes,
+        onError: (c) => badRequestResponse(c, "file_upload_too_large", "File upload is too large"),
+      }),
+      async (c) => {
+        if (!isAiActionAllowed(c.var.auth.membership.role)) {
+          return projectForbiddenResponse(c);
+        }
+
+        const aiFeaturesDenied = await rejectIfAiFeaturesUnavailable(
+          c,
+          c.var.auth.organization.localOrganizationId,
+          c.req.valid("param").projectId,
+        );
+        if (aiFeaturesDenied) {
+          return aiFeaturesDenied;
+        }
+
+        const params = c.req.valid("param");
+        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind === "provider_unavailable") {
+          return providerProjectUnavailableResponse(c, target);
+        }
+        if (target.kind === "provider") {
+          return badRequestResponse(
+            c,
+            "provider_cat_unsupported",
+            "Image editing is only available for workspace files.",
+          );
+        }
+
+        const form = await c.req.parseBody({ all: true });
+        const sourcePath = asString(form.sourcePath);
+        const targetLocale = asString(form.targetLocale);
+        const externalStringId = asString(form.externalStringId);
+        const forceRaw = asString(form.force);
+        const force =
+          (forceRaw === "true" || forceRaw === "1") &&
+          targetLocale !== undefined &&
+          (await canApproveProjectLocale(c.var.auth, params.projectId, targetLocale));
+        const baseStoredFileId = baseStoredFileIdFromForm(form.baseFileId);
+        const image = asFile(form.image);
+        const mask = asFile(form.mask);
+        const rawNotes = form.notes;
+        const notes = (
+          Array.isArray(rawNotes) ? rawNotes : rawNotes === undefined ? [] : [rawNotes]
+        )
+          .map((note) => asString(note))
+          .filter((note): note is string => typeof note === "string");
+        const noteReferences = asStrings(form.noteReferences).map(Number);
+        const references = asFiles(form.references);
+        const request = imageEditRequestSchema.safeParse({
+          kind: asString(form.kind),
+          instruction: asString(form.instruction) || undefined,
+          notes: notes.length ? notes : undefined,
+          noteReferences: noteReferences.length ? noteReferences : undefined,
+        });
+
+        if (
+          !sourcePath ||
+          !targetLocale ||
+          !image ||
+          !request.success ||
+          imageEditReferenceCount(request.data) !== references.length
+        ) {
+          return invalidProjectPayloadResponse(c);
+        }
+        if (
+          ![image, ...(mask ? [mask] : []), ...references].every((file) =>
+            file.type.startsWith("image/"),
+          )
+        ) {
+          return badRequestResponse(c, "unsupported_image_response", "Edits must be images");
+        }
+        if (imageEditUsesMask(request.data.kind) && !mask) {
+          return badRequestResponse(c, "image_edit_mask_required", "This edit needs a mask");
+        }
+        if (!inferSupportedImageTranslationFileFormat(sourcePath)) {
+          return badRequestResponse(
+            c,
+            "image_edit_unsupported",
+            "Image editing is only available for image files.",
+          );
+        }
+
+        const project = await getOwnedProjectRecord(c.var.auth, params.projectId, {
+          includeGrants: true,
+        });
+        if (!project) {
+          return projectNotFoundResponse(c);
+        }
+        if (!(await canEditProjectLocale(c.var.auth, project.id, targetLocale))) {
+          return projectForbiddenResponse(c);
+        }
+
+        const organizationSlug =
+          c.var.auth.organization.slug ?? c.var.auth.organization.localOrganizationId;
+        const organizationId = c.var.auth.organization.localOrganizationId;
+        const sourceFile = await getRepositorySourceFileByPath({
+          organizationId,
+          projectId: params.projectId,
+          sourcePath,
+          branchName: c.req.valid("query").branch,
+        });
+        if (!sourceFile) {
+          return badRequestResponse(
+            c,
+            "source_file_not_found",
+            "Source file not found for the given path",
+          );
+        }
+
+        const lockedResponse = await contentEditorSegmentLockedResponse(c, {
+          organizationId,
+          projectId: params.projectId,
+          targetLocale,
+          externalStringId,
+          externalStringIds: fileBackedCatSegmentIds(sourceFile.id, sourcePath),
+        });
+        if (lockedResponse) {
+          return lockedResponse;
+        }
+
+        const result = await editAndStoreImageVariant({
+          organizationId,
+          projectId: params.projectId,
+          sourcePath,
+          targetLocale,
+          request: request.data,
+          image: Buffer.from(await image.arrayBuffer()),
+          mask: mask ? Buffer.from(await mask.arrayBuffer()) : null,
+          references: await Promise.all(
+            references.map(async (reference) => Buffer.from(await reference.arrayBuffer())),
+          ),
+          repositorySourceFileId: sourceFile.id,
+          createdByUserId: c.var.auth.user.localUserId,
+          force,
+          baseStoredFileId,
+          signal: c.req.raw.signal,
+        });
+
+        if (!result.ok) {
+          if (result.error.code === "stale_base") {
+            const { currentStoredFileId } = result.error;
+            return staleFileVariantResponse(
+              c,
+              currentStoredFileId
+                ? projectImageAssetPath({
+                    organizationSlug,
+                    projectId: params.projectId,
+                    fileId: currentStoredFileId,
+                  })
+                : null,
+            );
+          }
+          if (result.error.code === "ai_credit_insufficient") {
+            return apiErrorResponse(
+              c,
+              402,
+              result.error.code,
+              "Insufficient AI credit for image editing",
+              {
+                requiredAmountUsd: result.error.requiredAmountUsd,
+                remainingAmountUsd: result.error.remainingAmountUsd,
+                billingSection: "available-plans",
+              },
+            );
+          }
+          if (result.error.code === "ai_credit_unavailable") {
+            return apiErrorResponse(c, 503, result.error.code, result.error.message);
+          }
+          return mediaVariantMutationErrorResponse(c, result.error.code, "Image edit failed");
+        }
+
+        const targetAssetUrl = result.value.storedFileId
+          ? projectImageAssetPath({
+              organizationSlug,
+              projectId: params.projectId,
+              fileId: result.value.storedFileId,
+            })
+          : null;
+
+        return c.json(
+          {
+            imageVariant: {
+              id: result.value.id,
+              status: result.value.status,
+              targetAssetUrl,
+              storedFileId: result.value.storedFileId,
+            },
+          },
+          200,
+        );
+      },
+    )
+    .post(
       "/:projectId/files/detail/cat/images/upload",
       validateProjectParams,
+      validateProjectFileContentEditorBranchQuery,
       bodyLimit({
         maxSize: maxProjectFileUploadBytes,
         onError: (c) => badRequestResponse(c, "file_upload_too_large", "File upload is too large"),
@@ -2326,11 +3282,28 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
         const externalStringId = asString(form.externalStringId);
         const externalResourceId = asString(form.externalResourceId);
         const forceRaw = asString(form.force);
-        const force = forceRaw === "true" || forceRaw === "1";
+        const force =
+          (forceRaw === "true" || forceRaw === "1") &&
+          targetLocale !== undefined &&
+          (await canApproveProjectLocale(c.var.auth, params.projectId, targetLocale));
         const file = asFile(form.file);
+        const baseStoredFileId = baseStoredFileIdFromForm(form.baseFileId);
 
         if (!sourcePath || !targetLocale || !file) {
           return invalidProjectPayloadResponse(c);
+        }
+
+        // A provider checks its own project below, with the caller's credentials.
+        if (target.kind === "native") {
+          const project = await getOwnedProject(c.var.auth, params.projectId, {
+            includeGrants: true,
+          });
+          if (!project) {
+            return projectNotFoundResponse(c);
+          }
+          if (!(await canEditProjectLocale(c.var.auth, project.id, targetLocale))) {
+            return projectForbiddenResponse(c);
+          }
         }
 
         const organizationSlug =
@@ -2344,6 +3317,7 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
               organizationId,
               projectId: params.projectId,
               sourcePath,
+              branchName: c.req.valid("query").branch,
             })
           : null;
         const lockedUploadResponse = await contentEditorSegmentLockedResponse(c, {
@@ -2424,7 +3398,7 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
 
           let translation;
           try {
-            translation = await saveTmsProviderLiveCatTranslation(
+            const saved = await saveTmsProviderLiveCatTranslation(
               organizationId,
               target.externalProjectId,
               sourcePath,
@@ -2436,6 +3410,10 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
               },
               { actorUserId: c.var.auth.user.localUserId },
             );
+            if (isErr(saved)) {
+              throw saved.error;
+            }
+            translation = saved.value;
           } catch (error) {
             await cleanupFailedExternalContentEditorImageUpload({
               organizationId,
@@ -2484,11 +3462,6 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
           );
         }
 
-        const project = await getOwnedProject(c.var.auth, params.projectId);
-        if (!project) {
-          return projectNotFoundResponse(c);
-        }
-
         if (inferSupportedVideoTranslationFileFormat(sourcePath)) {
           const sourceFile = fileBackedUploadSourceFile;
           if (!sourceFile) {
@@ -2510,10 +3483,24 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
             repositorySourceFileId: sourceFile.id,
             createdByUserId: c.var.auth.user.localUserId,
             force,
+            baseStoredFileId,
           });
 
           if (!result.ok) {
-            return badRequestResponse(c, result.error.code, "File upload failed");
+            if (result.error.code === "stale_base") {
+              const { currentStoredFileId } = result.error;
+              return staleFileVariantResponse(
+                c,
+                currentStoredFileId
+                  ? projectVideoAssetPath({
+                      organizationSlug,
+                      projectId: params.projectId,
+                      fileId: currentStoredFileId,
+                    })
+                  : null,
+              );
+            }
+            return mediaVariantMutationErrorResponse(c, result.error.code, "File upload failed");
           }
 
           const targetAssetUrl = result.value.storedFileId
@@ -2546,6 +3533,16 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
               "Source file not found for the given path",
             );
           }
+          if (
+            inferSupportedImageTranslationFileFormat(sourcePath) &&
+            !contentType.startsWith("image/")
+          ) {
+            return badRequestResponse(
+              c,
+              "unsupported_image_response",
+              "The translation of an image must be an image",
+            );
+          }
 
           const result = await replaceImageVariantBytes({
             organizationId,
@@ -2558,10 +3555,24 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
             repositorySourceFileId: sourceFile.id,
             createdByUserId: c.var.auth.user.localUserId,
             force,
+            baseStoredFileId,
           });
 
           if (!result.ok) {
-            return badRequestResponse(c, result.error.code, "File upload failed");
+            if (result.error.code === "stale_base") {
+              const { currentStoredFileId } = result.error;
+              return staleFileVariantResponse(
+                c,
+                currentStoredFileId
+                  ? projectImageAssetPath({
+                      organizationSlug,
+                      projectId: params.projectId,
+                      fileId: currentStoredFileId,
+                    })
+                  : null,
+              );
+            }
+            return mediaVariantMutationErrorResponse(c, result.error.code, "File upload failed");
           }
 
           const targetAssetUrl = result.value.storedFileId
@@ -2591,6 +3602,15 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
             "external_string_id_required",
             "externalStringId is required for URL-backed image upload",
           );
+        }
+
+        const outsideTask = await outsideAssignedTaskResponse(c, {
+          projectId: params.projectId,
+          translationKeyId: externalStringId,
+          targetLocale,
+        });
+        if (outsideTask) {
+          return outsideTask;
         }
 
         const translationKey = await getNativeContentEditorTranslationKey({
@@ -2664,6 +3684,7 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
     .patch(
       "/:projectId/files/detail/cat/images/status",
       validateProjectParams,
+      validateProjectFileContentEditorBranchQuery,
       validateProjectFileContentEditorImageStatusBody,
       async (c) => {
         if (!isWriteBackTranslationAllowed(c.var.auth.membership.role)) {
@@ -2672,6 +3693,7 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
 
         const params = c.req.valid("param");
         const body = c.req.valid("json");
+        const branchName = c.req.valid("query").branch;
         const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
         if (target.kind === "provider_unavailable") {
           return providerProjectUnavailableResponse(c, target);
@@ -2689,6 +3711,11 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
           return projectNotFoundResponse(c);
         }
 
+        const canApprove = await canApproveProjectLocale(c.var.auth, project.id, body.targetLocale);
+        if ((body.status === "approved" || body.status === "rejected") && !canApprove) {
+          return projectForbiddenResponse(c);
+        }
+
         const organizationId = c.var.auth.organization.localOrganizationId;
         const organizationSlug =
           c.var.auth.organization.slug ?? c.var.auth.organization.localOrganizationId;
@@ -2697,6 +3724,7 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
           organizationId,
           projectId: params.projectId,
           sourcePath: body.sourcePath,
+          branchName,
         });
         const lockedImageStatusResponse = await contentEditorSegmentLockedResponse(c, {
           organizationId,
@@ -2716,10 +3744,19 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
             targetLocale: body.targetLocale,
             status: body.status,
             actorUserId: c.var.auth.user.localUserId,
+            repositorySourceFileId: sourceFile?.id,
+            keepApproved: !canApprove,
           });
 
           if (!result.ok) {
-            return badRequestResponse(c, result.error.code, "File variant not found");
+            if (result.error.code === "approved_locked") {
+              return approvedTranslationResponse(c);
+            }
+            return mediaVariantMutationErrorResponse(
+              c,
+              result.error.code,
+              "File variant not found",
+            );
           }
 
           const targetAssetUrl = result.value.storedFileId
@@ -2751,10 +3788,19 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
             targetLocale: body.targetLocale,
             status: body.status,
             actorUserId: c.var.auth.user.localUserId,
+            repositorySourceFileId: sourceFile?.id,
+            keepApproved: !canApprove,
           });
 
           if (!result.ok) {
-            return badRequestResponse(c, result.error.code, "File variant not found");
+            if (result.error.code === "approved_locked") {
+              return approvedTranslationResponse(c);
+            }
+            return mediaVariantMutationErrorResponse(
+              c,
+              result.error.code,
+              "File variant not found",
+            );
           }
 
           const targetAssetUrl = result.value.storedFileId
@@ -2854,6 +3900,7 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
           projectId: params.projectId,
           translationKeyId: body.externalStringId,
           treatAsImage: body.treatAsImage,
+          actorUserId: c.var.auth.user.localUserId,
         });
 
         if (!result.ok) {
@@ -2917,6 +3964,7 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
           projectId: params.projectId,
           translationKeyId: body.externalStringId,
           treatAsVideo: body.treatAsVideo,
+          actorUserId: c.var.auth.user.localUserId,
         });
 
         if (!result.ok) {
@@ -2955,24 +4003,23 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
         }
 
         if (target.kind === "provider") {
-          try {
-            const file = await getTmsProviderLiveFileDetail(
-              c.var.auth.organization.localOrganizationId,
-              target.externalProjectId,
-              query.sourcePath,
-              {
-                actorUserId: c.var.auth.user.localUserId,
-                externalResourceId: query.externalResourceId,
-              },
-            );
-            if (!file) {
-              return projectNotFoundResponse(c);
-            }
-
-            return c.json({ file }, 200);
-          } catch (error) {
-            return tmsProviderLiveErrorResponse(c, error);
+          const file = await getTmsProviderLiveFileDetail(
+            c.var.auth.organization.localOrganizationId,
+            target.externalProjectId,
+            query.sourcePath,
+            {
+              actorUserId: c.var.auth.user.localUserId,
+              externalResourceId: query.externalResourceId,
+            },
+          );
+          if (isErr(file)) {
+            return tmsProviderLiveErrorResponse(c, file.error);
           }
+          if (!file.value) {
+            return projectNotFoundResponse(c);
+          }
+
+          return c.json({ file: file.value }, 200);
         }
 
         const project = await getOwnedProject(c.var.auth, params.projectId);
@@ -2985,7 +4032,7 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
           return projectNotFoundResponse(c);
         }
 
-        const adapter = options.fileStorageAdapter ?? getFileStorageAdapter();
+        const adapter = options.fileStorageAdapter;
         const organizationSlug =
           c.var.auth.organization.slug ?? c.var.auth.organization.localOrganizationId;
         const file = await getProjectFileDetail({
@@ -3003,6 +4050,347 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
         return c.json({ file }, 200);
       },
     )
+    .get(
+      "/:projectId/files/segmentation",
+      validateProjectParams,
+      validateProjectFileSegmentationQuery,
+      async (c) => {
+        const params = c.req.valid("param");
+        const query = c.req.valid("query");
+        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind !== "native") {
+          return badRequestResponse(
+            c,
+            "segmentation_not_supported",
+            "Segmentation settings apply to native workspace files only.",
+          );
+        }
+
+        const project = await getOwnedProject(c.var.auth, params.projectId);
+        if (!project) {
+          return projectNotFoundResponse(c);
+        }
+
+        const record = await getRepositorySourceFileSegmentation({
+          organizationId: c.var.auth.organization.localOrganizationId,
+          projectId: params.projectId,
+          sourcePath: query.sourcePath,
+          branchName: query.branch,
+        });
+        if (!record) {
+          return notFoundResponse(c, "source_file_not_found");
+        }
+
+        return c.json(
+          {
+            segmentation: {
+              enabled: record.segmentation.enabled,
+              template: record.segmentation.template,
+              customSrxXml: record.segmentation.customSrxXml ?? null,
+              supportsSegmentation: record.supportsSegmentation,
+            },
+          },
+          200,
+        );
+      },
+    )
+    .patch(
+      "/:projectId/files/segmentation",
+      validateProjectParams,
+      validateUpdateProjectFileSegmentationBody,
+      async (c) => {
+        if (!isProjectMutationAllowed(c.var.auth.membership.role)) {
+          return projectForbiddenResponse(c);
+        }
+
+        const params = c.req.valid("param");
+        const body = c.req.valid("json");
+        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind !== "native") {
+          return badRequestResponse(
+            c,
+            "segmentation_not_supported",
+            "Segmentation settings apply to native workspace files only.",
+          );
+        }
+
+        const project = await getOwnedProject(c.var.auth, params.projectId);
+        if (!project) {
+          return projectNotFoundResponse(c);
+        }
+
+        const writableBranch = await writableProjectFileBranch(c, params.projectId, body.branch);
+        if (!writableBranch.ok) {
+          return writableBranch.response;
+        }
+
+        const result = await updateRepositorySourceFileSegmentation({
+          organizationId: c.var.auth.organization.localOrganizationId,
+          projectId: params.projectId,
+          sourcePath: body.sourcePath,
+          branchName: writableBranch.branchName,
+          settings: body.segmentation,
+        });
+
+        if (!result.ok) {
+          if (result.error === "unsupported_format") {
+            return badRequestResponse(
+              c,
+              "segmentation_unsupported_format",
+              "This file format cannot use SRX segmentation.",
+            );
+          }
+          return notFoundResponse(c, result.error);
+        }
+
+        return c.json(
+          {
+            segmentation: {
+              enabled: result.segmentation.enabled,
+              template: result.segmentation.template,
+              customSrxXml: result.segmentation.customSrxXml ?? null,
+              supportsSegmentation: result.supportsSegmentation,
+            },
+            reingest: result.reingest,
+          },
+          200,
+        );
+      },
+    )
+    .get(
+      "/:projectId/files/message-format",
+      validateProjectParams,
+      validateProjectFileMessageFormatQuery,
+      async (c) => {
+        const params = c.req.valid("param");
+        const query = c.req.valid("query");
+        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind !== "native") {
+          return badRequestResponse(
+            c,
+            "message_format_not_supported",
+            "Message format settings apply to native workspace files only.",
+          );
+        }
+
+        const project = await getOwnedProject(c.var.auth, params.projectId);
+        if (!project) {
+          return projectNotFoundResponse(c);
+        }
+
+        const settings = await getRepositorySourceFilePlaceholderSettings({
+          organizationId: c.var.auth.organization.localOrganizationId,
+          projectId: params.projectId,
+          sourcePath: query.sourcePath,
+          branchName: query.branch,
+        });
+        if (!settings) {
+          return notFoundResponse(c, "source_file_not_found");
+        }
+
+        return c.json(placeholderSettingsResponse(settings), 200);
+      },
+    )
+    .patch(
+      "/:projectId/files/message-format",
+      validateProjectParams,
+      validateUpdateProjectFileMessageFormatBody,
+      async (c) => {
+        if (!isProjectMutationAllowed(c.var.auth.membership.role)) {
+          return projectForbiddenResponse(c);
+        }
+
+        const params = c.req.valid("param");
+        const body = c.req.valid("json");
+        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind !== "native") {
+          return badRequestResponse(
+            c,
+            "message_format_not_supported",
+            "Message format settings apply to native workspace files only.",
+          );
+        }
+
+        const project = await getOwnedProject(c.var.auth, params.projectId);
+        if (!project) {
+          return projectNotFoundResponse(c);
+        }
+
+        const writableBranch = await writableProjectFileBranch(c, params.projectId, body.branch);
+        if (!writableBranch.ok) {
+          return writableBranch.response;
+        }
+
+        const settings = await updateRepositorySourceFilePlaceholderSettings({
+          organizationId: c.var.auth.organization.localOrganizationId,
+          projectId: params.projectId,
+          sourcePath: body.sourcePath,
+          branchName: writableBranch.branchName,
+          messageFormat: body.messageFormat,
+          placeholderPatterns: body.placeholderPatterns,
+        });
+        if (!settings) {
+          return notFoundResponse(c, "source_file_not_found");
+        }
+
+        return c.json(placeholderSettingsResponse(settings), 200);
+      },
+    )
+    .get("/:projectId/placeholder-patterns", validateProjectParams, async (c) => {
+      const params = c.req.valid("param");
+      const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+      if (target.kind !== "native") {
+        return badRequestResponse(
+          c,
+          "message_format_not_supported",
+          "Placeholder patterns apply to native workspace projects only.",
+        );
+      }
+
+      const project = await getOwnedProject(c.var.auth, params.projectId);
+      if (!project) {
+        return projectNotFoundResponse(c);
+      }
+
+      const placeholderPatterns = await getProjectPlaceholderPatterns({
+        organizationId: c.var.auth.organization.localOrganizationId,
+        projectId: params.projectId,
+      });
+      if (!placeholderPatterns) {
+        return projectNotFoundResponse(c);
+      }
+
+      return c.json({ placeholderPatterns }, 200);
+    })
+    .put(
+      "/:projectId/placeholder-patterns",
+      validateProjectParams,
+      validateUpdateProjectPlaceholderPatternsBody,
+      async (c) => {
+        // A project-wide setting, like the Content Editor behavior: admins and managers only.
+        if (!isProjectContentEditorBehaviorMutationAllowed(c.var.auth.membership.role)) {
+          return projectForbiddenResponse(c);
+        }
+
+        const params = c.req.valid("param");
+        const body = c.req.valid("json");
+        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind !== "native") {
+          return badRequestResponse(
+            c,
+            "message_format_not_supported",
+            "Placeholder patterns apply to native workspace projects only.",
+          );
+        }
+
+        const project = await getOwnedProject(c.var.auth, params.projectId);
+        if (!project) {
+          return projectNotFoundResponse(c);
+        }
+
+        const placeholderPatterns = await updateProjectPlaceholderPatterns({
+          organizationId: c.var.auth.organization.localOrganizationId,
+          projectId: params.projectId,
+          placeholderPatterns: body.placeholderPatterns,
+        });
+        if (!placeholderPatterns) {
+          return projectNotFoundResponse(c);
+        }
+
+        return c.json({ placeholderPatterns }, 200);
+      },
+    )
+    .get(
+      "/:projectId/files/import-settings",
+      validateProjectParams,
+      validateProjectFileImportSettingsQuery,
+      async (c) => {
+        const params = c.req.valid("param");
+        const query = c.req.valid("query");
+        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind !== "native") {
+          return badRequestResponse(
+            c,
+            "import_settings_not_supported",
+            "Import settings apply to native workspace files only.",
+          );
+        }
+
+        const project = await getOwnedProject(c.var.auth, params.projectId);
+        if (!project) {
+          return projectNotFoundResponse(c);
+        }
+
+        const record = await getRepositorySourceFileImportSettings({
+          organizationId: c.var.auth.organization.localOrganizationId,
+          projectId: params.projectId,
+          sourcePath: query.sourcePath,
+          branchName: query.branch,
+        });
+        if (!record) {
+          return notFoundResponse(c, "source_file_not_found");
+        }
+
+        return c.json(
+          {
+            importSettings: record.importSettings,
+            kind: record.kind,
+          },
+          200,
+        );
+      },
+    )
+    .patch(
+      "/:projectId/files/import-settings",
+      validateProjectParams,
+      validateUpdateProjectFileImportSettingsBody,
+      async (c) => {
+        if (!isProjectMutationAllowed(c.var.auth.membership.role)) {
+          return projectForbiddenResponse(c);
+        }
+
+        const params = c.req.valid("param");
+        const body = c.req.valid("json");
+        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind !== "native") {
+          return badRequestResponse(
+            c,
+            "import_settings_not_supported",
+            "Import settings apply to native workspace files only.",
+          );
+        }
+
+        const project = await getOwnedProject(c.var.auth, params.projectId);
+        if (!project) {
+          return projectNotFoundResponse(c);
+        }
+
+        const writableBranch = await writableProjectFileBranch(c, params.projectId, body.branch);
+        if (!writableBranch.ok) {
+          return writableBranch.response;
+        }
+
+        const result = await updateRepositorySourceFileImportSettings({
+          organizationId: c.var.auth.organization.localOrganizationId,
+          projectId: params.projectId,
+          sourcePath: body.sourcePath,
+          branchName: writableBranch.branchName,
+          settings: body.importSettings,
+        });
+        if (!result.ok) {
+          return notFoundResponse(c, result.error);
+        }
+
+        return c.json(
+          {
+            importSettings: result.importSettings,
+            kind: result.kind,
+            reingest: result.reingest,
+          },
+          200,
+        );
+      },
+    )
     .post(
       "/:projectId/files/string-context",
       validateProjectParams,
@@ -3015,9 +4403,24 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
           return projectForbiddenResponse(c);
         }
 
+        if (!body.cachedOnly) {
+          const aiFeaturesDenied = await rejectIfAiFeaturesUnavailable(
+            c,
+            c.var.auth.organization.localOrganizationId,
+            c.req.valid("param").projectId,
+          );
+          if (aiFeaturesDenied) {
+            return aiFeaturesDenied;
+          }
+        }
+
         const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
         if (target.kind === "provider_unavailable") {
           return providerProjectUnavailableResponse(c, target);
+        }
+
+        if (!(await getOwnedProject(c.var.auth, params.projectId))) {
+          return projectNotFoundResponse(c);
         }
 
         if (body.cachedOnly) {
@@ -3025,6 +4428,8 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
             organizationId: c.var.auth.organization.localOrganizationId,
             projectId: params.projectId,
             repositoryFullName: body.repositoryFullName ?? null,
+            repositories: body.repositories ?? null,
+            branchName: body.branchName ?? null,
             sourcePath: body.sourcePath,
             key: body.key,
             text: body.text,
@@ -3061,15 +4466,19 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
           organizationId: c.var.auth.organization.localOrganizationId,
           projectId: params.projectId,
           repositoryFullName: body.repositoryFullName ?? null,
+          repositories: body.repositories ?? null,
+          branchName: body.branchName ?? null,
           sourcePath: body.sourcePath,
           key: body.key,
           text: body.text,
           context: body.context ?? null,
           localUserId: c.var.auth.user.localUserId,
+          workosUserId: c.var.auth.user.workosUserId,
           membershipRole: c.var.auth.membership.role,
           displayName: null,
           email: c.var.auth.user.email,
           forceRefresh: body.forceRefresh ?? false,
+          projectRepositoriesOnly: true,
         });
 
         if (isErr(result)) {
@@ -3113,73 +4522,240 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
         const params = c.req.valid("param");
         const query = c.req.valid("query");
         const organizationId = c.var.auth.organization.localOrganizationId;
-        const project = await getOwnedProject(c.var.auth, params.projectId);
-
-        if (!project) {
-          return projectNotFoundResponse(c);
+        // Open to the owner of an open task in the project, a vendor included
+        // (`vendor-access.ts`): the task's file, in the task's languages.
+        if (query.pseudo) {
+          const access = await resolveTranslationBuildAccess(c.var.auth, params.projectId);
+          if (!access || !translationBuildAccessCoversSource(access, [query.sourcePath])) {
+            return projectNotFoundResponse(c);
+          }
+          if (isProjectLocale(access.project, query.locale)) {
+            return pseudoLocaleInProjectResponse(c);
+          }
+        } else {
+          const access = await resolveTaskRouteProjectAccess(c.var.auth, params.projectId);
+          if (
+            !access ||
+            !taskRouteAccessCovers(access, { sourcePath: query.sourcePath, locale: query.locale })
+          ) {
+            return projectNotFoundResponse(c);
+          }
         }
 
-        const sourceFile = await getRepositorySourceFileByPath({
+        const branchName = await resolveExportBranch(params.projectId, query.branch);
+        if (!branchName) {
+          return branchNotFoundResponse(c);
+        }
+
+        const download = await loadProjectTranslationFileDownload({
           organizationId,
           projectId: params.projectId,
           sourcePath: query.sourcePath,
+          locale: query.locale,
+          pseudo: query.pseudo,
+          fileStorageAdapter: options.fileStorageAdapter,
+          branchName,
+          preview: query.preview,
+          approvedOnly: query.approvedOnly,
+          skipUntranslatedStrings: query.skipUntranslatedStrings,
+          skipUntranslatedFiles: query.skipUntranslatedFiles,
         });
-        if (!sourceFile) {
-          return notFoundResponse(c, "source_file_not_found", "Source file not found");
+        if (isErr(download)) {
+          return translationFileDownloadErrorResponse(c, download.error);
         }
-
-        const result = await loadProjectTranslationsAsPrefilledEntries({
-          organizationId,
-          projectId: params.projectId,
-          sourcePath: query.sourcePath,
-          targetLocale: query.locale,
-          includeAllSourceKeys: true,
-        });
-
-        if (result.truncated) {
-          return badRequestResponse(
-            c,
-            "source_file_too_large",
-            `Translation export exceeds the ${result.maxKeyCount} key limit.`,
-          );
-        }
-
-        if (result.loadedKeyCount === 0) {
-          return translationsNotFoundResponse(c);
-        }
-
-        const extension = path.extname(query.sourcePath);
-        const baseName = path.basename(query.sourcePath, extension);
-        const suffix = baseName.endsWith(`-${query.locale}`)
-          ? baseName
-          : `${baseName}-${query.locale}`;
-        const filename = extension ? `${suffix}${extension}` : `${suffix}.json`;
-        const content = JSON.stringify(result.prefilled, null, 2) + "\n";
-
-        return c.body(content, 200, {
-          "Content-Type": "application/json; charset=utf-8",
-          "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
+        return c.body(download.value.content, 200, {
+          ...download.value.headers,
+          "Content-Type": download.value.contentType,
+          "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(download.value.filename)}`,
+          ...(download.value.sandbox
+            ? { "Content-Security-Policy": "default-src 'none'; sandbox;" }
+            : {}),
+          "X-Content-Type-Options": "nosniff",
+          "Cache-Control": "no-store",
         });
       },
     )
-    .get("/:projectId/files/branches", validateProjectParams, async (c) => {
+    .post(
+      "/:projectId/files/translations/builds",
+      validateProjectParams,
+      validator("json", (value, c) => {
+        const parsed = createPublicTranslationBuildBodySchema.safeParse(value);
+        if (!parsed.success) {
+          return invalidProjectPayloadResponse(c);
+        }
+        return parsed.data;
+      }),
+      async (c) => {
+        const params = c.req.valid("param");
+        const body = c.req.valid("json");
+        // Open to the same people as the single-file download: project grants and task owners
+        // too, held to the files and languages they may read.
+        const access = await resolveTranslationBuildAccess(c.var.auth, params.projectId);
+        if (!access) {
+          return projectNotFoundResponse(c);
+        }
+        const { project } = access;
+        let locales = body.locales;
+        if (body.pseudo) {
+          if (!translationBuildAccessCoversSource(access, body.sourcePaths)) {
+            return projectNotFoundResponse(c);
+          }
+        } else if (access.scoped) {
+          const scopedLocales = scopedTranslationBuildLocales(access.scoped, {
+            projectTargetLocales: project.targetLocales,
+            locales: body.locales,
+            sourcePaths: body.sourcePaths,
+          });
+          if (!scopedLocales) {
+            return projectNotFoundResponse(c);
+          }
+          locales = scopedLocales;
+        }
+        const branchName = await resolveExportBranch(project.id, body.branch);
+        if (!branchName) {
+          return branchNotFoundResponse(c);
+        }
+        const created = await createProjectTranslationBuild({
+          organizationId: project.organizationId,
+          projectId: project.id,
+          projectSourceLocale: project.sourceLocale,
+          projectTargetLocales: project.targetLocales,
+          createdByUserId: c.var.auth.user.localUserId,
+          locales,
+          sourcePaths: body.sourcePaths,
+          branchName,
+          approvedOnly: body.approvedOnly,
+          skipUntranslatedStrings: body.skipUntranslatedStrings,
+          skipUntranslatedFiles: body.skipUntranslatedFiles,
+          pseudo: body.pseudo,
+          pathTemplate: body.pathTemplate,
+        });
+        if (isErr(created)) {
+          return createTranslationBuildErrorResponse(c, created.error);
+        }
+        try {
+          await translationBuildQueue.enqueue({
+            organizationId: project.organizationId,
+            projectId: project.id,
+            buildId: created.value.id,
+          });
+        } catch (error) {
+          await failProjectTranslationBuild(created.value.id, "build_not_started");
+          throw error;
+        }
+        return c.json({ build: created.value }, 202);
+      },
+    )
+    .get(
+      "/:projectId/files/translations/builds/:buildId",
+      validator("param", (value, c) => {
+        const parsed = publicTranslationBuildParamsSchema.safeParse(value);
+        if (!parsed.success) {
+          return notFoundResponse(c, "build_not_found", "Build not found.");
+        }
+        return parsed.data;
+      }),
+      async (c) => {
+        const params = c.req.valid("param");
+        const access = await resolveTranslationBuildAccess(c.var.auth, params.projectId);
+        if (!access) {
+          return projectNotFoundResponse(c);
+        }
+        const build = await getProjectTranslationBuild({
+          organizationId: access.project.organizationId,
+          projectId: access.project.id,
+          buildId: params.buildId,
+          // People held to a scope see only their own builds.
+          ...(access.scoped ? { createdByUserId: c.var.auth.user.localUserId } : {}),
+        });
+        if (!build) {
+          return notFoundResponse(c, "build_not_found", "Build not found.");
+        }
+        return c.json({ build }, 200);
+      },
+    )
+    .get(
+      "/:projectId/files/translations/builds/:buildId/download",
+      validator("param", (value, c) => {
+        const parsed = publicTranslationBuildParamsSchema.safeParse(value);
+        if (!parsed.success) {
+          return notFoundResponse(c, "build_not_found", "Build not found.");
+        }
+        return parsed.data;
+      }),
+      async (c) => {
+        const params = c.req.valid("param");
+        const access = await resolveTranslationBuildAccess(c.var.auth, params.projectId);
+        if (!access) {
+          return projectNotFoundResponse(c);
+        }
+        const archive = await loadProjectTranslationBuildArchive({
+          organizationId: access.project.organizationId,
+          projectId: access.project.id,
+          buildId: params.buildId,
+          ...(access.scoped ? { createdByUserId: c.var.auth.user.localUserId } : {}),
+          fileStorageAdapter: options.fileStorageAdapter,
+        });
+        if (isErr(archive)) {
+          return translationBuildArchiveErrorResponse(c, archive.error);
+        }
+        return c.body(archive.value.content, 200, {
+          "Content-Type": "application/zip",
+          "Content-Length": String(archive.value.byteSize),
+          "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(archive.value.filename)}`,
+          "X-Content-Type-Options": "nosniff",
+          "Cache-Control": "no-store",
+        });
+      },
+    )
+    .get(
+      "/:projectId/file-progress",
+      validateProjectParams,
+      validateProjectFileProgressQuery,
+      async (c) => {
+        const params = c.req.valid("param");
+        const query = c.req.valid("query");
+        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind === "provider_unavailable") {
+          return providerProjectUnavailableResponse(c, target);
+        }
+
+        // Native file progress is served by go-svc.
+        if (target.kind !== "provider") {
+          return c.json({ files: [] }, 200);
+        }
+
+        try {
+          const files = await listTmsProviderLiveFileProgress(
+            c.var.auth.organization.localOrganizationId,
+            target.externalProjectId,
+            { locale: query.locale, actorUserId: c.var.auth.user.localUserId },
+          );
+          return c.json({ files }, 200);
+        } catch (error) {
+          return tmsProviderLiveErrorResponse(c, error);
+        }
+      },
+    )
+    .get("/:projectId/hidden-files", validateProjectParams, async (c) => {
       const params = c.req.valid("param");
       const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
       if (target.kind === "provider_unavailable") {
         return providerProjectUnavailableResponse(c, target);
       }
 
+      // Native files carry `isHidden` on the file list.
       if (target.kind !== "provider") {
-        return c.json({ branches: [] }, 200);
+        return c.json({ files: [] }, 200);
       }
 
       try {
-        const branches = await listTmsProviderLiveProjectBranches(
+        const files = await listTmsProviderLiveHiddenFiles(
           c.var.auth.organization.localOrganizationId,
           target.externalProjectId,
           { actorUserId: c.var.auth.user.localUserId },
         );
-        return c.json({ branches }, 200);
+        return c.json({ files }, 200);
       } catch (error) {
         return tmsProviderLiveErrorResponse(c, error);
       }
@@ -3237,245 +4813,142 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
 
       return c.json({ files }, 200);
     })
-    .post(
+    .delete(
       "/:projectId/files",
       validateProjectParams,
-      bodyLimit({
-        maxSize: maxProjectFileUploadBytes,
-        onError: (c) => badRequestResponse(c, "file_upload_too_large", "File upload is too large"),
-      }),
+      validateProjectFileDeleteQuery,
       async (c) => {
         if (!isProjectMutationAllowed(c.var.auth.membership.role)) {
           return projectForbiddenResponse(c);
         }
 
         const params = c.req.valid("param");
-        const project = await getOwnedProject(c.var.auth, params.projectId);
-
-        if (!project) {
-          scheduleProjectNotFoundDiagnostics({
-            auth: c.var.auth,
-            projectId: params.projectId,
-            route: "project.files.upload",
-          });
-          return projectNotFoundResponse(c);
-        }
-
-        const body = await c.req.parseBody({ all: true });
-        const parsed = projectFileUploadBodySchema.safeParse({
-          sourcePath: asString(body.sourcePath),
-          sourceHash: asString(body.sourceHash),
-          commitSha: asString(body.commitSha),
-          workflowRunId: asString(body.workflowRunId),
-        });
-
-        if (!parsed.success) {
-          return invalidProjectPayloadResponse(c);
-        }
-
-        const file = asFile(body.file);
-        if (!file) {
-          return invalidProjectPayloadResponse(c);
-        }
-
-        if (!inferSupportedSourceUploadFormat(parsed.data.sourcePath)) {
-          return unsupportedProjectFileResponse(c, parsed.data.sourcePath);
-        }
-
-        const adapter = options.fileStorageAdapter ?? getFileStorageAdapter();
-        let uploadedFile: typeof schema.storedFiles.$inferSelect | null = null;
-
-        const { storedFile, version } = await db
-          .transaction(async (tx) => {
-            uploadedFile = await createStoredFile({
-              organizationId: c.var.auth.organization.localOrganizationId,
-              projectId: params.projectId,
-              createdByUserId: c.var.auth.user.localUserId,
-              role: "source",
-              sourceKind: "repository_file",
-              filename: file.name,
-              contentType: file.type || sourceContentType(parsed.data.sourcePath),
-              content: await file.arrayBuffer(),
-              metadata: {
-                sourcePath: parsed.data.sourcePath,
-                sourceHash: parsed.data.sourceHash ?? null,
-                commitSha: parsed.data.commitSha ?? null,
-                workflowRunId: parsed.data.workflowRunId ?? null,
-                uploadSurface: "files_page",
-              },
-              adapter,
-              db: tx,
-            });
-
-            const version = await createRepositorySourceFileVersion({
-              storedFile: uploadedFile,
-              sourcePath: parsed.data.sourcePath,
-              sourceHash: parsed.data.sourceHash,
-              commitSha: parsed.data.commitSha,
-              workflowRunId: parsed.data.workflowRunId,
-              uploadedByUserId: c.var.auth.user.localUserId,
-              uploadSurface: "files_page",
-              db: tx,
-            });
-
-            return { storedFile: uploadedFile, version };
-          })
-          .catch(async (error) => {
-            if (uploadedFile) {
-              await adapter.delete({ keyOrUrl: uploadedFile.storageKey }).catch(() => undefined);
-            }
-            throw error;
-          });
-
-        void enqueueSourceFileIngestAfterUpload({
-          organizationId: c.var.auth.organization.localOrganizationId,
-          projectId: params.projectId,
-          storedFileId: storedFile.id,
-          sourceFileVersionId: version.id,
-          sourcePath: parsed.data.sourcePath,
-          sourceHash: parsed.data.sourceHash ?? storedFile.sha256,
-        }).catch((error) => {
-          projectFileRouteLogger.warn(
-            {
-              projectId: params.projectId,
-              sourceFileVersionId: version.id,
-              error: error instanceof Error ? error.message : "unknown",
-            },
-            "file-upload source ingest enqueue failed",
-          );
-        });
-
-        return c.json(
-          {
-            file: {
-              id: storedFile.id,
-              sourceFileVersionId: version.id,
-              filename: storedFile.filename,
-              contentType: storedFile.contentType,
-              byteSize: storedFile.byteSize,
-              sha256: storedFile.sha256,
-            },
-          },
-          201,
-        );
-      },
-    )
-    .post(
-      "/:projectId/files/translations/import",
-      validateProjectParams,
-      bodyLimit({
-        maxSize: maxProjectFileUploadBytes,
-        onError: (c) => badRequestResponse(c, "file_upload_too_large", "File upload is too large"),
-      }),
-      async (c) => {
-        if (!isWriteBackTranslationAllowed(c.var.auth.membership.role)) {
-          return projectForbiddenResponse(c);
-        }
-
-        const params = c.req.valid("param");
+        const query = c.req.valid("query");
         const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
         if (target.kind === "provider_unavailable") {
           return providerProjectUnavailableResponse(c, target);
         }
-
-        if (target.kind === "provider") {
+        if (target.kind !== "native") {
           return badRequestResponse(
             c,
-            "provider_import_unsupported",
-            "Translation imports are only available for workspace files.",
+            "file_delete_not_supported",
+            "Only files stored in this workspace can be deleted.",
           );
         }
 
-        const project = await getOwnedProjectRecord(c.var.auth, params.projectId);
+        const project = await getOwnedProject(c.var.auth, params.projectId);
         if (!project) {
           return projectNotFoundResponse(c);
         }
 
-        const body = await c.req.parseBody({ all: true });
-        const parsed = projectFileTranslationImportBodySchema.safeParse({
-          sourcePath: asString(body.sourcePath),
-          locale: asString(body.locale),
+        const writableBranch = await writableProjectFileBranch(c, params.projectId, query.branch);
+        if (!writableBranch.ok) {
+          return writableBranch.response;
+        }
+
+        const result = await deleteRepositorySourceFile({
+          organizationId: c.var.auth.organization.localOrganizationId,
+          projectId: params.projectId,
+          sourcePath: query.sourcePath,
+          branchName: writableBranch.branchName,
+          actorUserId: c.var.auth.user.localUserId,
         });
-
-        if (!parsed.success) {
-          return invalidProjectPayloadResponse(c);
+        if (isErr(result)) {
+          return notFoundResponse(c, result.error.code, "Source file not found");
         }
 
-        const file = asFile(body.file);
-        if (!file) {
-          return invalidProjectPayloadResponse(c);
+        projectFileRouteLogger.info(
+          {
+            projectId: params.projectId,
+            repositorySourceFileId: result.value.repositorySourceFileId,
+          },
+          "project file deleted",
+        );
+
+        return c.body(null, 204);
+      },
+    )
+    .post(
+      "/:projectId/files/move",
+      validateProjectParams,
+      validateMoveProjectFileBody,
+      async (c) => {
+        if (!isProjectMutationAllowed(c.var.auth.membership.role)) {
+          return projectForbiddenResponse(c);
         }
 
-        if (!inferSupportedFileTranslationFileFormat(parsed.data.sourcePath)) {
-          return unsupportedProjectFileResponse(c, parsed.data.sourcePath);
+        const params = c.req.valid("param");
+        const body = c.req.valid("json");
+        const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
+        if (target.kind === "provider_unavailable") {
+          return providerProjectUnavailableResponse(c, target);
         }
-
-        if (!project.targetLocales.includes(parsed.data.locale)) {
+        if (target.kind !== "native") {
           return badRequestResponse(
             c,
-            "invalid_target_locale",
-            "Locale is not a target locale of this project.",
+            "file_move_not_supported",
+            "Only files stored in this workspace can be renamed or moved.",
           );
         }
 
-        const sourceFile = await getRepositorySourceFileByPath({
-          organizationId: c.var.auth.organization.localOrganizationId,
-          projectId: params.projectId,
-          sourcePath: parsed.data.sourcePath,
-        });
-        if (!sourceFile) {
-          return notFoundResponse(c, "source_file_not_found", "Source file not found");
+        const project = await getOwnedProject(c.var.auth, params.projectId);
+        if (!project) {
+          return projectNotFoundResponse(c);
         }
 
-        const adapter = options.fileStorageAdapter ?? getFileStorageAdapter();
-        const storedFile = await createStoredFile({
-          organizationId: c.var.auth.organization.localOrganizationId,
-          projectId: params.projectId,
-          createdByUserId: c.var.auth.user.localUserId,
-          role: "reference",
-          sourceKind: "tms_file",
-          filename: file.name,
-          contentType: file.type || sourceContentType(parsed.data.sourcePath),
-          content: await file.arrayBuffer(),
-          metadata: {
-            sourcePath: parsed.data.sourcePath,
-            targetLocale: parsed.data.locale,
-            uploadSurface: "files_page_translation_import",
-          },
-          adapter,
-        });
-
-        try {
-          await translationFileImportQueue.enqueue({
-            organizationId: c.var.auth.organization.localOrganizationId,
-            projectId: params.projectId,
-            storedFileId: storedFile.id,
-            sourcePath: parsed.data.sourcePath,
-            targetLocale: parsed.data.locale,
-            actorUserId: c.var.auth.user.localUserId,
-          });
-        } catch (error) {
-          await db
-            .delete(schema.storedFiles)
-            .where(eq(schema.storedFiles.id, storedFile.id))
-            .catch(() => undefined);
-          await adapter.delete({ keyOrUrl: storedFile.storageKey }).catch(() => undefined);
-          throw error;
+        const writableBranch = await writableProjectFileBranch(c, params.projectId, body.branch);
+        if (!writableBranch.ok) {
+          return writableBranch.response;
         }
 
-        return c.json(
+        const result = await moveRepositorySourceFile({
+          organizationId: c.var.auth.organization.localOrganizationId,
+          projectId: params.projectId,
+          sourcePath: body.sourcePath,
+          newSourcePath: body.newSourcePath,
+          branchName: writableBranch.branchName,
+        });
+        if (isErr(result)) {
+          switch (result.error.code) {
+            case "source_file_not_found":
+              return notFoundResponse(c, result.error.code, "Source file not found");
+            case "source_path_taken":
+              return conflictResponse(
+                c,
+                result.error.code,
+                "Another file is already at that path.",
+              );
+            case "unsupported_file":
+              return badRequestResponse(c, result.error.code, "Unsupported source file format.");
+            case "source_path_format_mismatch":
+              return badRequestResponse(
+                c,
+                result.error.code,
+                "The new path must keep the file's format.",
+              );
+            case "source_file_connector_synced":
+              return conflictResponse(
+                c,
+                result.error.code,
+                "This file is kept in sync with a connected app, so it can't be renamed or moved here.",
+              );
+            default:
+              return assertNever(result.error);
+          }
+        }
+
+        projectFileRouteLogger.info(
           {
-            import: {
-              status: "queued" as const,
-              sourcePath: parsed.data.sourcePath,
-              locale: parsed.data.locale,
-            },
+            projectId: params.projectId,
+            repositorySourceFileId: result.value.repositorySourceFileId,
           },
-          200,
+          "project file moved",
         );
+
+        return c.json({ file: { sourcePath: result.value.sourcePath } }, 200);
       },
     )
-    .get("/:projectId/open-job-count", validateProjectParams, async (c) => {
+    .get("/:projectId/locale-progress", validateProjectParams, async (c) => {
       const params = c.req.valid("param");
       const organizationId = c.var.auth.organization.localOrganizationId;
       const target = await resolveProjectResourceTarget(c.var.auth, params.projectId);
@@ -3486,94 +4959,46 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
 
       if (target.kind === "provider") {
         try {
-          const openJobCount = await countTmsProviderLiveOpenJobsForProject(
-            organizationId,
-            target.externalProjectId,
-            { actorUserId: c.var.auth.user.localUserId },
+          const [liveProject, localeReadiness] = await Promise.all([
+            getTmsProviderLiveProject(organizationId, target.externalProjectId, {
+              actorUserId: c.var.auth.user.localUserId,
+            }),
+            getTmsProviderLiveProjectLocaleReadiness(organizationId, target.externalProjectId, {
+              actorUserId: c.var.auth.user.localUserId,
+            }),
+          ]);
+
+          const materializedProject = liveProject
+            ? null
+            : await getOwnedProjectRecord(c.var.auth, params.projectId);
+          const targetLocales =
+            liveProject?.targetLocales ?? materializedProject?.targetLocales ?? [];
+
+          if (!liveProject && materializedProject?.source !== "external_tms") {
+            scheduleProjectNotFoundDiagnostics({
+              auth: c.var.auth,
+              projectId: params.projectId,
+              route: "project.locale_progress.provider",
+            });
+            return projectNotFoundResponse(c);
+          }
+
+          return c.json(
+            {
+              locales: normalizeProviderLocaleProgress({
+                targetLocales,
+                readiness: localeReadiness,
+              }),
+            },
+            200,
           );
-          return c.json({ openJobCount }, 200);
         } catch (error) {
           return tmsProviderLiveErrorResponse(c, error);
         }
       }
 
-      const project = await getOwnedProject(c.var.auth, params.projectId);
-      if (!project) {
-        scheduleProjectNotFoundDiagnostics({
-          auth: c.var.auth,
-          projectId: params.projectId,
-          route: "project.open_job_count",
-        });
-        return projectNotFoundResponse(c);
-      }
-
-      const openJobCount = await countOpenJobs(c.var.auth, project.id);
-      return c.json({ openJobCount }, 200);
+      return projectNotFoundResponse(c);
     })
-    .get("/:projectId/content-editor-behavior", validateProjectParams, async (c) => {
-      const params = c.req.valid("param");
-      const project = await getOwnedProjectRecord(c.var.auth, params.projectId);
-      if (!project) return projectNotFoundResponse(c);
-
-      return c.json(
-        {
-          contentEditorBehavior: {
-            automaticallyGroupIdenticalStrings: project.automaticallyGroupIdenticalStrings,
-            groupingRevision: project.contentEditorGroupingRevision,
-            canManage: isProjectContentEditorBehaviorMutationAllowed(c.var.auth.membership.role),
-          },
-        },
-        200,
-      );
-    })
-    .get("/:projectId/content-editor-behavior/preview", validateProjectParams, async (c) => {
-      if (!isProjectContentEditorBehaviorMutationAllowed(c.var.auth.membership.role)) {
-        return projectForbiddenResponse(c);
-      }
-
-      const params = c.req.valid("param");
-      const project = await getOwnedProjectRecord(c.var.auth, params.projectId);
-      if (!project) return projectNotFoundResponse(c);
-
-      const preview = await previewIdenticalStringGrouping(
-        c.var.auth.organization.localOrganizationId,
-        project.id,
-      );
-      return c.json({ preview }, 200);
-    })
-    .patch(
-      "/:projectId/content-editor-behavior",
-      validateProjectParams,
-      validateUpdateProjectContentEditorBehaviorBody,
-      async (c) => {
-        if (!isProjectContentEditorBehaviorMutationAllowed(c.var.auth.membership.role)) {
-          return projectForbiddenResponse(c);
-        }
-
-        const params = c.req.valid("param");
-        const project = await getOwnedProjectRecord(c.var.auth, params.projectId);
-        if (!project) return projectNotFoundResponse(c);
-
-        const payload = c.req.valid("json");
-        const contentEditorBehavior = await updateProjectContentEditorGroupingPolicy({
-          organizationId: c.var.auth.organization.localOrganizationId,
-          projectId: project.id,
-          automaticallyGroupIdenticalStrings: payload.automaticallyGroupIdenticalStrings,
-          actorUserId: c.var.auth.user.localUserId,
-        });
-        if (!contentEditorBehavior) return projectNotFoundResponse(c);
-
-        return c.json(
-          {
-            contentEditorBehavior: {
-              ...contentEditorBehavior,
-              canManage: true,
-            },
-          },
-          200,
-        );
-      },
-    )
     .get("/:projectId", validateProjectParams, async (c) => {
       const rawPathProjectId = c.req.param("projectId");
       const params = c.req.valid("param");
@@ -3752,6 +5177,10 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
           return conflictResponse(c, "identifier_taken", updateResult.error.message);
         }
 
+        if (updateResult.error.code === "source_locale_locked") {
+          return conflictResponse(c, "source_locale_locked", updateResult.error.message);
+        }
+
         return badRequestResponse(c, updateResult.error.code, updateResult.error.message);
       }
 
@@ -3760,26 +5189,22 @@ export function createProjectRoutes(options: CreateProjectRoutesOptions = {}) {
         return projectNotFoundResponse(c);
       }
 
+      await enqueueActivityLogEvent({
+        actorCredentialId: null,
+        actorKind: "user",
+        actorUserId: c.var.auth.user.localUserId,
+        eventType: "project_settings_changed",
+        organizationId: c.var.auth.organization.localOrganizationId,
+        payload: {
+          changedFields: Object.keys(payload),
+          projectId: project.id,
+        },
+        targetId: project.id,
+        targetKind: "project",
+      });
+
       const openJobCount = await countOpenJobs(c.var.auth, project.id);
       return c.json({ project: { ...project, openJobCount } }, 200);
-    })
-    .delete("/:projectId", validateProjectParams, async (c) => {
-      if (!isProjectMutationAllowed(c.var.auth.membership.role)) {
-        return projectForbiddenResponse(c);
-      }
-
-      const params = c.req.valid("param");
-      const deleteResult = await deleteProjectWithTeamGlossaryGuard(c.var.auth, params.projectId);
-
-      if (deleteResult === "team_project_required") {
-        return glossaryTeamProjectRequiredResponse(c);
-      }
-
-      if (deleteResult === "not_found") {
-        return projectNotFoundResponse(c);
-      }
-
-      return c.body(null, 204);
     });
 }
 

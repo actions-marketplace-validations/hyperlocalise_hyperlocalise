@@ -11,7 +11,16 @@
  * Version 2.0 or later.
  */
 import { sql } from "drizzle-orm";
-import { index, jsonb, pgTable, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
+import {
+  boolean,
+  index,
+  jsonb,
+  pgTable,
+  text,
+  timestamp,
+  uniqueIndex,
+  uuid,
+} from "drizzle-orm/pg-core";
 
 import { projectTranslationProvenanceEnum, projectTranslationStatusEnum } from "./enums";
 import { externalTmsFiles, repositorySourceFiles, storedFiles } from "./files";
@@ -51,6 +60,11 @@ export const projectVideoVariants = pgTable(
       onDelete: "set null",
     }),
     reviewedAt: timestamp("reviewed_at", { withTimezone: true }),
+    /**
+     * The source file changed after this translation was made or approved. A database trigger clears
+     * it when the translated file changes or it is approved again.
+     */
+    sourceOutdated: boolean("source_outdated").notNull().default(false),
     metadata: jsonb("metadata")
       .$type<Record<string, unknown>>()
       .notNull()
@@ -71,5 +85,8 @@ export const projectVideoVariants = pgTable(
     index("idx_project_video_variants_repo_file").on(table.repositorySourceFileId),
     index("idx_project_video_variants_external_file").on(table.externalTmsFileId),
     index("idx_project_video_variants_status").on(table.projectId, table.status),
+    index("idx_project_video_variants_source_job")
+      .on(table.sourceJobId)
+      .where(sql`${table.sourceJobId} is not null`),
   ],
 );

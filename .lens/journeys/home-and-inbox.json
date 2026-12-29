@@ -1,0 +1,393 @@
+{
+  "title": "Home, inbox and preferences",
+  "order": 2,
+  "about": "What a person sees first, how they hear about work, and their own settings.",
+  "tests": "apps/hyperlocalise-web/src/e2e/flows",
+  "tickets": "https://linear.app/hyperlocalise/issue/",
+  "stages": [
+    {
+      "id": "overview",
+      "title": "Start the day",
+      "steps": [
+        {
+          "id": "home.overview",
+          "title": "Open the workspace overview",
+          "who": "Anyone",
+          "steps": [
+            {
+              "id": "home.overview.new",
+              "title": "A new workspace shows the next steps",
+              "who": "Admin"
+            },
+            {
+              "id": "home.overview.attention",
+              "title": "See late and failed work, and open it",
+              "who": "Manager",
+              "steps": [
+                {
+                  "id": "home.overview.attention.dismiss",
+                  "title": "Dismiss a failed job for everyone, or take that back",
+                  "who": "Manager"
+                },
+                {
+                  "id": "home.overview.attention.settled",
+                  "title": "A failure leaves the list once a later job has translated the file",
+                  "who": "System"
+                }
+              ]
+            },
+            {
+              "id": "home.overview.own",
+              "title": "A translator sees their own work first",
+              "who": "Translator"
+            },
+            {
+              "id": "home.overview.clear",
+              "title": "Everything is reviewed, or the numbers did not load",
+              "who": "Manager"
+            },
+            {
+              "id": "home.overview.deliveries",
+              "title": "A content sync or a release failed",
+              "who": "Manager"
+            },
+            {
+              "id": "home.overview.feeds",
+              "title": "Go on from the latest jobs, projects, queries and automation runs",
+              "who": "Manager"
+            },
+            {
+              "id": "home.overview.waiting",
+              "title": "See which of your questions wait for an answer",
+              "who": "Reviewer"
+            },
+            {
+              "id": "home.overview.done",
+              "title": "See the result of an action where you did it, not in a message that disappears",
+              "who": "Anyone"
+            },
+            {
+              "id": "home.overview.news",
+              "title": "See what is new for your role, without a pop-up",
+              "who": "Translator"
+            },
+            {
+              "id": "home.overview.first-delivery",
+              "title": "Follow the first steps up to the first delivery, and each one ticks itself",
+              "who": "Manager"
+            }
+          ]
+        },
+        {
+          "id": "home.jobs",
+          "title": "Work from the jobs list",
+          "who": "Anyone",
+          "steps": [
+            {
+              "id": "home.jobs.find",
+              "title": "Search and filter, also from a copied link",
+              "who": "Anyone"
+            },
+            {
+              "id": "home.jobs.filter",
+              "title": "Filter by language, person or due date, several at once",
+              "who": "Manager"
+            },
+            {
+              "id": "home.jobs.download",
+              "title": "Download the list as CSV or Excel, with its filters and columns",
+              "who": "Anyone"
+            },
+            {
+              "id": "home.jobs.progress",
+              "title": "Filter jobs by how far they are",
+              "who": "Manager"
+            },
+            {
+              "id": "home.jobs.numbers",
+              "title": "Turn on columns with the words, progress and open comments of each job",
+              "who": "Manager"
+            },
+            {
+              "id": "home.jobs.save",
+              "title": "Save the filters as a view, and open it in a project",
+              "who": "Anyone",
+              "steps": [
+                {
+                  "id": "home.jobs.save.columns",
+                  "title": "The view keeps its own columns too",
+                  "who": "Anyone"
+                }
+              ]
+            },
+            {
+              "id": "home.jobs.board",
+              "title": "See the jobs as a board, or for one project",
+              "who": "Manager"
+            },
+            {
+              "id": "home.jobs.scope",
+              "title": "See only what you can reach or claim",
+              "who": "Translator"
+            },
+            {
+              "id": "home.jobs.mine",
+              "title": "My jobs puts the next job first",
+              "who": "Translator"
+            },
+            {
+              "id": "home.jobs.panel",
+              "title": "Change a job from its side panel",
+              "who": "Manager"
+            },
+            {
+              "id": "home.jobs.same",
+              "title": "One Filter menu that works the same on every list, and any filter can be saved as a view",
+              "who": "Anyone"
+            },
+            {
+              "id": "home.jobs.sort",
+              "title": "Sort a list by pressing the heading of a column",
+              "who": "Manager"
+            },
+            {
+              "id": "home.jobs.columns",
+              "title": "Resize, move and hide the columns of a list, and find them the same on another computer",
+              "who": "Anyone"
+            },
+            {
+              "id": "home.jobs.menu",
+              "title": "Right-click a row, or several ticked ones, to change them",
+              "who": "Manager"
+            }
+          ]
+        },
+        {
+          "id": "home.command",
+          "title": "Find a page or a project with the command menu",
+          "who": "Anyone",
+          "steps": [
+            {
+              "id": "home.command.find",
+              "title": "Find a project, job, query, glossary, memory, dictionary or automation by name",
+              "who": "Anyone"
+            },
+            {
+              "id": "home.command.act",
+              "title": "Open a settings page, or start something new",
+              "who": "Anyone"
+            },
+            {
+              "id": "home.command.access",
+              "title": "Only what the person may open is listed",
+              "who": "Anyone"
+            },
+            {
+              "id": "home.command.type",
+              "title": "Type accents, Japanese or signs, quickly, or from another text box",
+              "who": "Anyone"
+            },
+            {
+              "id": "home.command.gone",
+              "title": "A result was deleted meanwhile",
+              "who": "Anyone"
+            }
+          ]
+        },
+        {
+          "id": "home.failed",
+          "title": "A page does not load, and is tried again",
+          "who": "Anyone"
+        },
+        {
+          "id": "home.back",
+          "title": "Go back to the page you came from, with its search, place and opened row as they were",
+          "who": "Anyone"
+        },
+        {
+          "id": "home.form",
+          "title": "A form shows every mistake at once, and asks before typed text is lost",
+          "who": "Anyone"
+        }
+      ]
+    },
+    {
+      "id": "inbox",
+      "title": "Hear about work",
+      "steps": [
+        {
+          "id": "home.inbox",
+          "title": "Read the Inbox",
+          "who": "Anyone",
+          "steps": [
+            {
+              "id": "home.inbox.gone",
+              "title": "The project or query of a notice is gone",
+              "who": "Anyone"
+            },
+            {
+              "id": "home.inbox.panel",
+              "title": "Work through notices with the item beside the list",
+              "who": "Anyone"
+            },
+            {
+              "id": "home.inbox.order",
+              "title": "Overdue work comes first, the rest by day",
+              "who": "Translator"
+            },
+            {
+              "id": "home.inbox.more",
+              "title": "Load older notices, also when a new one arrives",
+              "who": "Anyone"
+            },
+            {
+              "id": "home.inbox.keys",
+              "title": "Filter by priority and move with the keyboard",
+              "who": "Anyone"
+            },
+            {
+              "id": "home.inbox.save",
+              "title": "Save the filters as a view, and open it again",
+              "who": "Anyone"
+            },
+            {
+              "id": "home.inbox.chat",
+              "title": "Go on with a request to the assistant",
+              "who": "Anyone"
+            }
+          ]
+        },
+        {
+          "id": "home.vendor",
+          "title": "Follow job updates without an Inbox",
+          "who": "Translator",
+          "steps": [
+            {
+              "id": "home.vendor.closed",
+              "title": "A job was cancelled",
+              "who": "Translator"
+            },
+            {
+              "id": "home.vendor.email",
+              "title": "Open the job from an email, and stop the emails",
+              "who": "Translator"
+            }
+          ]
+        },
+        {
+          "id": "home.settings",
+          "title": "Choose what to be told about",
+          "who": "Anyone",
+          "steps": [
+            {
+              "id": "home.settings.digest",
+              "title": "One email a day with what is unread",
+              "who": "Anyone"
+            },
+            {
+              "id": "home.settings.now",
+              "title": "An email for each notice at once",
+              "who": "Anyone"
+            },
+            {
+              "id": "home.settings.off",
+              "title": "Come from an email and turn emails off",
+              "who": "Anyone"
+            },
+            {
+              "id": "home.settings.words",
+              "title": "Write your own notification emails",
+              "who": "Manager"
+            },
+            {
+              "id": "home.settings.unsaved",
+              "title": "The settings did not load or were not saved",
+              "who": "Anyone"
+            },
+            {
+              "id": "home.settings.kind",
+              "title": "Choose notifications by kind and by project",
+              "who": "Translator"
+            },
+            {
+              "id": "home.settings.slack",
+              "title": "Get your notifications as Slack direct messages",
+              "who": "Translator"
+            },
+            {
+              "id": "home.settings.language",
+              "title": "Get emails in your own language, and the daily one in your own morning",
+              "who": "Translator"
+            },
+            {
+              "id": "home.settings.health",
+              "title": "Be told when a connection stops working or AI credit runs low",
+              "who": "Manager"
+            },
+            {
+              "id": "home.settings.size",
+              "title": "A job email says how many words it is and when it is due",
+              "who": "Translator"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "own",
+      "title": "Your own settings",
+      "steps": [
+        {
+          "id": "home.language",
+          "title": "Use the app in another language",
+          "who": "Anyone",
+          "steps": [
+            {
+              "id": "home.language.scripts",
+              "title": "Text gets the room each script needs, such as Thai, Arabic or Japanese",
+              "who": "Translator"
+            }
+          ]
+        },
+        {
+          "id": "home.time",
+          "title": "Choose the time zone and the date format",
+          "who": "Anyone"
+        },
+        {
+          "id": "home.week",
+          "title": "Choose the day a week starts on",
+          "who": "Anyone"
+        },
+        { "id": "home.theme", "title": "Use the dark theme", "who": "Anyone" },
+        { "id": "home.rows", "title": "Choose the size of the editor's rows", "who": "Translator" },
+        { "id": "home.name", "title": "Change your name", "who": "Anyone" },
+        {
+          "id": "home.unsaved",
+          "title": "Preferences did not load or were not saved",
+          "who": "Anyone"
+        },
+        {
+          "id": "home.devices",
+          "title": "Work on a phone, with the keyboard or in the dark theme",
+          "who": "Anyone"
+        },
+        {
+          "id": "home.safari",
+          "title": "Work in Safari",
+          "who": "Anyone"
+        },
+        {
+          "id": "home.firefox",
+          "title": "Work in Firefox",
+          "who": "Anyone"
+        },
+        {
+          "id": "home.ime",
+          "title": "Type Japanese, Chinese or Korean with an input method",
+          "who": "Translator"
+        }
+      ]
+    }
+  ]
+}

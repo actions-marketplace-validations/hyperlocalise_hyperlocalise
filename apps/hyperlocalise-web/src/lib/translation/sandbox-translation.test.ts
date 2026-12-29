@@ -24,8 +24,6 @@ const { envMock, sandboxMocks } = vi.hoisted(() => {
       OPENAI_API_KEY: "test-openai-api-key" as string | undefined,
       AI_GATEWAY_API_KEY: undefined as string | undefined,
       AI_GATEWAY_BASE_URL: undefined as string | undefined,
-      FILE_STORAGE_PROVIDER: "vercel_blob",
-      FILE_STORAGE_ACCESS: "private",
     },
     sandboxMocks: { create, get, output, runCommand, update },
   };
@@ -63,7 +61,9 @@ import {
   getSandboxTranslationEnv,
   isSandboxDisconnectError,
   isSandboxStreamClosedError,
+  isSandboxTimeoutError,
   isSandboxTransientNetworkError,
+  SandboxCommandTimeoutError,
   readTranslatedFile,
   runSandboxCommand,
   sandboxFileBucketName,
@@ -94,8 +94,8 @@ describe("sandbox command runner", () => {
     expect(sandboxMocks.create).toHaveBeenCalledWith({
       image: "vercel/sandbox/node:26",
       timeout: 600_000,
-      snapshotExpiration: 3 * 24 * 60 * 60 * 1000,
-      keepLastSnapshots: { count: 3, deleteEvicted: true },
+      snapshotExpiration: 24 * 60 * 60 * 1000,
+      keepLastSnapshots: { count: 3, deleteEvicted: true, expiration: 24 * 60 * 60 * 1000 },
     });
     expect(sandboxMocks.runCommand).toHaveBeenCalledWith({
       cmd: "sh",
@@ -434,7 +434,8 @@ describe("sandbox command runner", () => {
           /^hl entries 'lang\/vi-VN\.json' > '\/tmp\/hl-entries-[0-9a-f-]+\.json'$/,
         ),
       ],
-      env: { OPENAI_API_KEY: "test-openai-api-key" },
+      // Parsing needs no model credentials, so ingest works without an LLM key.
+      env: undefined,
       detached: true,
     });
     expect(readFileToBuffer).toHaveBeenCalledWith({
@@ -446,6 +447,66 @@ describe("sandbox command runner", () => {
       env: undefined,
       detached: true,
     });
+  });
+
+  it("passes the workbook source locale to hl entries", async () => {
+    const wait = vi.fn().mockResolvedValue({ exitCode: 0, output: sandboxMocks.output });
+    const readFileToBuffer = vi.fn().mockResolvedValue(Buffer.from('{"home.title":"Accueil"}'));
+    sandboxMocks.output.mockResolvedValue("");
+    sandboxMocks.runCommand
+      .mockResolvedValueOnce({ cmdId: "cmd_entries", wait })
+      .mockResolvedValueOnce({ cmdId: "cmd_cleanup", wait });
+    sandboxMocks.get
+      .mockResolvedValueOnce({ runCommand: sandboxMocks.runCommand })
+      .mockResolvedValueOnce({ readFileToBuffer })
+      .mockResolvedValueOnce({ runCommand: sandboxMocks.runCommand });
+
+    await expect(
+      extractSandboxEntries("sandbox_123", "strings.xlsx", {
+        sourceLocale: "en-US",
+        locale: "fr-FR",
+      }),
+    ).resolves.toEqual({ ok: true, entries: { "home.title": "Accueil" } });
+
+    expect(sandboxMocks.runCommand).toHaveBeenCalledWith(
+      expect.objectContaining({
+        cmd: "bash",
+        args: [
+          "-lc",
+          expect.stringMatching(
+            /^hl entries 'strings\.xlsx' --source-locale 'en-US' --locale 'fr-FR' > '\/tmp\/hl-entries-[0-9a-f-]+\.json'$/,
+          ),
+        ],
+      }),
+    );
+  });
+
+  it("passes the file's import filters to hl entries", async () => {
+    const wait = vi.fn().mockResolvedValue({ exitCode: 0, output: sandboxMocks.output });
+    const readFileToBuffer = vi.fn().mockResolvedValue(Buffer.from('{"a.content":"Hi"}'));
+    sandboxMocks.output.mockResolvedValue("");
+    sandboxMocks.runCommand
+      .mockResolvedValueOnce({ cmdId: "cmd_entries", wait })
+      .mockResolvedValueOnce({ cmdId: "cmd_cleanup", wait });
+    sandboxMocks.get
+      .mockResolvedValueOnce({ runCommand: sandboxMocks.runCommand })
+      .mockResolvedValueOnce({ readFileToBuffer })
+      .mockResolvedValueOnce({ runCommand: sandboxMocks.runCommand });
+
+    await extractSandboxEntries("sandbox_123", "records.json", {
+      importSettingsPath: ".hl-import-settings.json",
+    });
+
+    expect(sandboxMocks.runCommand).toHaveBeenCalledWith(
+      expect.objectContaining({
+        args: [
+          "-lc",
+          expect.stringMatching(
+            /^hl entries 'records\.json' --import-settings '\.hl-import-settings\.json' > '\/tmp\/hl-entries-[0-9a-f-]+\.json'$/,
+          ),
+        ],
+      }),
+    );
   });
 
   it("returns exitCode and output when hl entries fails", async () => {
@@ -506,7 +567,7 @@ describe("sandbox translation temporary config", () => {
     expect(config).toContain("  file:");
     expect(config).not.toContain("  email:");
     expect(config).toContain("provider: openai");
-    expect(config).toContain("model: gpt-5.6-luna");
+    expect(config).toContain("model: gpt-6-luna");
     expect(config).toContain('from: "source.md"');
     expect(config).toContain('to: "source-de-DE.md"');
   });
@@ -538,7 +599,7 @@ describe("sandbox translation temporary config", () => {
     expect(config).toContain("Project: Marketing Site");
     expect(config).toContain("Project translation context: Use concise product-marketing copy.");
     expect(config).toContain(
-      "String description (guidance only; do not translate or use as the translation): Homepage launch banner.",
+      "Job context (guidance only; do not translate or use as the translation): Homepage launch banner.",
     );
     expect(config).toContain(
       "Never translate them, never repeat them, and never use them as the translation value.",
@@ -606,6 +667,29 @@ describe("sandbox translation temporary config", () => {
     expect(config).toContain('from: "work_b_labels.json"');
     expect(config).toContain('to: "work_b_labels-{{target}}.json"');
     expect(config).toContain('- "fr-FR"');
+    expect(config).not.toContain("import_settings");
+  });
+
+  it("names a file mapping's import filters", async () => {
+    const { buildMultiLocaleTempConfig } = await import("@/lib/translation/sandbox");
+    const config = buildMultiLocaleTempConfig(
+      "records.json",
+      "records-{{target}}.json",
+      "en-US",
+      ["fr-FR"],
+      null,
+      null,
+      null,
+      ".hl-import-settings.json",
+    );
+
+    expect(config).toContain(
+      [
+        '      - from: "records.json"',
+        '        to: "records-{{target}}.json"',
+        '        import_settings: ".hl-import-settings.json"',
+      ].join("\n"),
+    );
   });
 
   it("writes the organization BYOK profile when a credential is provided", () => {
@@ -640,7 +724,7 @@ describe("sandbox translation temporary config", () => {
       const config = buildTempConfig("source.json", "target.json", "en-US", "fr-FR", null);
 
       expect(config).toContain("provider: ai_gateway");
-      expect(config).toContain("model: openai/gpt-5.6-luna");
+      expect(config).toContain("model: openai/gpt-6-luna");
       expect(getSandboxTranslationEnv()).toEqual({
         OPENAI_API_KEY: "test-openai-api-key",
         AI_GATEWAY_API_KEY: "vck_test_key",
@@ -668,9 +752,19 @@ describe("crowdin sandbox file config", () => {
 
 describe("sandbox translation failure reasons", () => {
   it("maps command deadlines to a resumable timeout message", () => {
-    expect(userFacingFailureReason(new Error("sandbox_timeout: bash exceeded 270000ms"))).toBe(
+    expect(userFacingFailureReason(new SandboxCommandTimeoutError("bash", 270_000))).toBe(
       "the translation took too long to finish. Try the job again.",
     );
+  });
+
+  it("detects sandbox timeouts by class or code, not message text", () => {
+    expect(isSandboxTimeoutError(new SandboxCommandTimeoutError("bash", 270_000))).toBe(true);
+    expect(
+      isSandboxTimeoutError(
+        Object.assign(new Error("command exceeded deadline"), { code: "sandbox_timeout" }),
+      ),
+    ).toBe(true);
+    expect(isSandboxTimeoutError(new Error("sandbox_timeout: bash exceeded 270000ms"))).toBe(false);
   });
 
   it("preserves glossary validation diagnostics for persisted job failures", () => {
@@ -696,7 +790,7 @@ describe("sandbox translation failure reasons", () => {
       userFacingFailureReason(new Error("translation failed for fr-FR: exitCode=1 kind=unknown"), {
         fileFormat: "markdown",
       }),
-    ).toBe("translating the markdown file failed. This is usually temporary — try again.");
+    ).toBe("translating the markdown file failed. This is usually temporary. Try again.");
 
     expect(
       userFacingFailureReason(
@@ -713,7 +807,7 @@ describe("sandbox translation failure reasons", () => {
       userFacingFailureReason(new Error("translation failed for fr-FR: boom"), {
         sourceExtension: ".md",
       }),
-    ).toBe("translating the markdown file failed. This is usually temporary — try again.");
+    ).toBe("translating the markdown file failed. This is usually temporary. Try again.");
   });
 
   it("maps extract-entry parser failures to parse errors", () => {
@@ -746,11 +840,11 @@ describe("sandbox translation failure reasons", () => {
         ),
       ),
     ).toBe(
-      "the translation environment disconnected mid-run. This is usually temporary — try again.",
+      "the translation environment disconnected mid-run. This is usually temporary. Try again.",
     );
 
     expect(userFacingFailureReason(new TypeError("terminated"))).toBe(
-      "the translation environment disconnected mid-run. This is usually temporary — try again.",
+      "the translation environment disconnected mid-run. This is usually temporary. Try again.",
     );
   });
 });

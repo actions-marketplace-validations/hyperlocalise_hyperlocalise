@@ -13,8 +13,12 @@
 import type { ReactNode } from "react";
 
 import { AppShell } from "@/components/app-shell/app-shell";
+import { TableSettingsSync } from "@/components/user-preferences/table-settings-sync";
+import { UserPreferencesProvider } from "@/components/user-preferences/user-preferences-provider";
 import { AutumnBillingProvider } from "@/lib/billing/autumn-billing-provider";
 import { isAutumnConfigured } from "@/lib/billing/autumn-config";
+
+import { WorkspaceNavigationPreviews } from "./_components/navigation-previews/workspace-navigation-previews";
 
 type OrganizationLayoutProps = {
   children: ReactNode;
@@ -24,12 +28,38 @@ type OrganizationLayoutProps = {
 };
 
 export default async function OrganizationLayout({ children, params }: OrganizationLayoutProps) {
-  const { organizationSlug } = await params;
   const autumnConfigured = isAutumnConfigured();
-  const appShell = (
-    <AppShell autumnConfigured={autumnConfigured} organizationSlug={organizationSlug}>
+
+  return (
+    <OrganizationLayoutContent autumnConfigured={autumnConfigured} params={params}>
       {children}
-    </AppShell>
+    </OrganizationLayoutContent>
+  );
+}
+
+type OrganizationLayoutContentProps = {
+  autumnConfigured: boolean;
+  children: ReactNode;
+  params: Promise<{
+    organizationSlug: string;
+  }>;
+};
+
+async function OrganizationLayoutContent({
+  autumnConfigured,
+  children,
+  params,
+}: OrganizationLayoutContentProps) {
+  const { organizationSlug } = await params;
+  const appShell = (
+    <UserPreferencesProvider>
+      <TableSettingsSync />
+      <WorkspaceNavigationPreviews organizationSlug={organizationSlug}>
+        <AppShell autumnConfigured={autumnConfigured} organizationSlug={organizationSlug}>
+          {children}
+        </AppShell>
+      </WorkspaceNavigationPreviews>
+    </UserPreferencesProvider>
   );
 
   if (!autumnConfigured) {

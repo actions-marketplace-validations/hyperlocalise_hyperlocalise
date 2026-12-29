@@ -100,6 +100,11 @@ export const marketingPageMessages = defineMessages({
     id: "A28XuP7g0c",
     description: "Marketing footer resource link label",
   },
+  footerSupport: {
+    defaultMessage: "Support",
+    id: "jiS+2iZGdv",
+    description: "Marketing footer link label for the support page",
+  },
   footerPricing: {
     defaultMessage: "Pricing",
     id: "e18M4A0kqC",
@@ -115,6 +120,11 @@ export const marketingPageMessages = defineMessages({
     id: "qgNLOHiYyJ",
     description: "Marketing footer resource link label for the company page",
   },
+  footerCompare: {
+    defaultMessage: "Compare",
+    id: "ooiw35Ukww",
+    description: "Marketing footer resource link label for the compare pages",
+  },
   footerLocalisationAudit: {
     defaultMessage: "Localisation audit",
     id: "dsSZ7Ag4+b",
@@ -124,6 +134,91 @@ export const marketingPageMessages = defineMessages({
     defaultMessage: "Status",
     id: "az1dhUOnH0",
     description: "Marketing footer resource link label for the status page",
+  },
+  footerIntegrationsTitle: {
+    defaultMessage: "Integrations",
+    id: "LW6/N7rNKb",
+    description: "Marketing footer column title for integration pages",
+  },
+  footerCompareTitle: {
+    defaultMessage: "Compare",
+    id: "t75v9QD/uK",
+    description: "Marketing footer column title for comparison pages",
+  },
+  footerDevelopersTitle: {
+    defaultMessage: "Developers",
+    id: "eWXD9jxDw0",
+    description: "Marketing footer column title for developer links",
+  },
+  footerCompanyTitle: {
+    defaultMessage: "Company",
+    id: "uwhIKz+Nh1",
+    description: "Marketing footer column title for company links",
+  },
+  footerLegalTitle: {
+    defaultMessage: "Legal & Trust",
+    id: "9IMokqLA/d",
+    description: "Marketing footer column title for legal and trust links",
+  },
+  footerSocialTitle: {
+    defaultMessage: "Social",
+    id: "2NR+C5rNYS",
+    description: "Marketing footer column title for social profiles",
+  },
+  footerAllIntegrations: {
+    defaultMessage: "All integrations",
+    id: "nweSONSTtN",
+    description: "Marketing footer link to the integrations index",
+  },
+  footerAllComparisons: {
+    defaultMessage: "All comparisons",
+    id: "pw5TO/agrT",
+    description: "Marketing footer link to the compare index",
+  },
+  footerAlternativesTitle: {
+    defaultMessage: "Alternatives",
+    id: "ZuFoW4xAoY",
+    description: "Marketing footer column title for '{competitor} alternative' pages",
+  },
+  footerAllAlternatives: {
+    defaultMessage: "All alternatives",
+    id: "acZTgN7KiE",
+    description: "Marketing footer link to the alternatives index",
+  },
+  footerChangelog: {
+    defaultMessage: "Changelog",
+    id: "bxPAXIQvpT",
+    description: "Marketing footer link to release notes",
+  },
+  footerBookDemo: {
+    defaultMessage: "Book a demo",
+    id: "Woyx8CCgvO",
+    description: "Marketing footer link to book a demo",
+  },
+  footerBlog: {
+    defaultMessage: "Blog",
+    id: "sQ6QtKu8bt",
+    description: "Marketing footer link to the blog",
+  },
+  footerTerms: {
+    defaultMessage: "Terms of Service",
+    id: "VIXGdg8KCt",
+    description: "Marketing footer link to the terms of service",
+  },
+  footerPrivacy: {
+    defaultMessage: "Privacy Policy",
+    id: "iI6/LawvHS",
+    description: "Marketing footer link to the privacy policy",
+  },
+  footerTrustCenter: {
+    defaultMessage: "Trust Center",
+    id: "RDjaEKH+1G",
+    description: "Marketing footer link to the trust center",
+  },
+  footerNewBadge: {
+    defaultMessage: "New",
+    id: "BOCey/zu13",
+    description: "Badge next to a marketing footer link for a recently launched page",
   },
 });
 

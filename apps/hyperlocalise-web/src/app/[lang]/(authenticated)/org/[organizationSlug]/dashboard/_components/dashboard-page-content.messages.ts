@@ -20,14 +20,15 @@ export const dashboardPageContentMessages = defineMessages({
     id: "0GW7ilY3Dj",
     description: "Toast when a user is redirected because a workspace feature is unavailable",
   },
-  liveTmsJobsWarning: {
-    defaultMessage: "Live TMS jobs could not be loaded.",
-    id: "UOrQi3aNyW",
-    description: "Warning when live TMS assigned jobs fail but native jobs loaded",
+  tryAgain: {
+    defaultMessage: "Try again in a moment.",
+    id: "Cx1KeWS6mg",
+    description: "Reason under an error on a failed job's row when the service gave no reason",
   },
-  nativeJobsWarning: {
-    defaultMessage: "Workspace jobs could not be loaded.",
-    id: "YAgd2vmpnm",
-    description: "Warning when workspace assigned jobs fail but live TMS jobs loaded",
+  failureChanged: {
+    defaultMessage: "This job changed in the meantime. Reload the page to see how it is now.",
+    id: "Kq+AGAqtW9",
+    description:
+      "Reason under an error when a failed job can't be dismissed because it was retried or deleted, or the person may no longer change it",
   },
 });

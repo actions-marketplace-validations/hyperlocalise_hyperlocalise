@@ -1,0 +1,69 @@
+---
+title: "AI Engine: choose the AI models your workspace uses"
+sidebarTitle: "AI Engine"
+description: "See which AI models power translation, chat, and coding in Hyperlocalise, and connect your own OpenAI, Anthropic, Gemini, DeepL or Google Translate API key."
+---
+
+**AI Engine** shows which AI models Hyperlocalise uses for each kind of work in your workspace, and lets you bring your own model provider. Open **Settings** → **AI Engine**.
+
+## Capabilities
+
+The Hyperlocalise Agent groups its work into capabilities:
+
+| Capability | What it covers |
+| --- | --- |
+| **Ask** | Chat, Slack, and general workspace questions, with project and glossary context. |
+| **Translation** | Translating strings in chat, and file and batch translation jobs. |
+| **Coding** | The repository agent, GitHub automations, patches, and code changes for localization fixes. |
+| **Text to speech** | Spoken audio for localized voice-overs, previews, and agent replies. |
+| **Transcribe** | Speech to text for uploaded audio, meetings, and voice notes. |
+| **Image generation** | Localized images and regenerated campaign assets. |
+| **Video generation** | Localized video, including on-screen text and spoken audio. |
+
+**Ask**, **Translation**, and **Coding** use the workspace default model. **Text to speech**, **Transcribe**, **Image generation**, and **Video generation** use models included with Hyperlocalise. Workspace automations use the same models as **Translation** and **Coding**.
+
+## Included models
+
+Every workspace starts on **Included models**, managed by Hyperlocalise. You do not need an API key, and usage counts toward your plan's AI credit. See [Billing and usage](/platform/workspace/billing).
+
+## Use your own provider
+
+Connect your own OpenAI, Anthropic, or Google Gemini account to run **Ask**, **Translation**, and **Coding** on your provider key, for example to use a model your company has approved or to keep usage on your own contract.
+
+You need the **Admin** or **Localization manager** role.
+
+1. In **AI Engine**, find the provider and select **Configure**.
+2. Choose the **Default model**.
+3. Paste an **API key** for that provider and select **Save provider**.
+
+Hyperlocalise validates the key before saving it and encrypts it at rest. **Last validated** shows when the key last worked. The key is shared by everyone in the workspace.
+
+## Use DeepL or Google Translate
+
+You can translate with DeepL or Google Translate instead of an AI model, on your own account with them. They bill you directly, and this usage does not count toward your AI credit.
+
+1. In **AI Engine**, find **DeepL** or **Google Translate** and select **Connect**.
+2. Paste the **API key** and select **Validate and connect**. DeepL needs the key of a DeepL API plan, Free or Pro. Google Translate needs a Google Cloud API key from a project where the Cloud Translation API is enabled.
+3. Under **Model preferences**, choose it for **Translation**, or choose it for one job in the job's dialog or for one **AI translate** step in an automation.
+
+They translate each string on its own. They do not use guidelines, custom instructions, glossary terms or screenshots. Exact matches from translation memory are still filled first, placeholders and formatting are still checked, and glossary checks still flag wrong terms. Suggestions in the editor come from the same engine, without an explanation.
+
+If an engine does not support a language, that language is left out and the job says so.
+
+If you email a file without naming its language, DeepL or Google Translate finds it out from a short sample of up to 500 characters, which the provider bills to you.
+
+## Go back to included models
+
+To go back to included models, first choose an included model under **Model preferences**. Then open the provider and select **Disconnect**.
+
+## Troubleshooting
+
+- **The key does not save.** The provider rejected it. Check that the key is active and has access to the model you chose.
+- **Translations stop working after a while.** The key may have been revoked or run out of quota. When the provider refuses the key, the job says so and is not tried again. Open the provider in **AI Engine** to check **Last validated**, then save a new key.
+- **You cannot change providers.** Your role does not allow it. Ask an admin or localization manager.
+
+## Related
+
+- [Billing and usage](/platform/workspace/billing)
+- [Roles and permissions](/platform/workspace/roles)
+- [Hyperlocalise CLI providers](/cli/providers/overview) — models for translating on your own machine

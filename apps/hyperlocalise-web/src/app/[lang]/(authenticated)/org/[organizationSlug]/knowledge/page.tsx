@@ -10,33 +10,37 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { hasCapability } from "@/api/auth/policy";
-import { FeatureTeaserPage } from "@/components/feature-teaser/feature-teaser-page";
-import {
-  getWorkspaceFeatureFlagEnabled,
-  workspaceKnowledgeFlag,
-} from "@/lib/flags/workspace-flags";
-import { requireAppAuthContext } from "@/lib/workos/app-auth";
+import { PlanFeaturePage } from "@/components/plan-feature-page/plan-feature-page";
+import { autumnFeatureIds } from "@/lib/billing/autumn-ids";
+import { getAutumnWorkspaceBooleanFeatureEnabled } from "@/lib/flags/workspace-flags";
+import { requireAppCapability } from "@/lib/workos/app-auth";
+import { generateAuthenticatedPageMetadata } from "@/lib/seo/authenticated-page-metadata";
 
 import { KnowledgePageContent } from "./_components/knowledge-page-content";
 
-export default async function KnowledgePage({
+export async function generateMetadata({ params }: { params: Promise<{ lang: string }> }) {
+  return generateAuthenticatedPageMetadata(params, "guideline");
+}
+
+export default function KnowledgePage({
   params,
 }: {
   params: Promise<{ organizationSlug: string }>;
 }) {
+  return <KnowledgePageLoader params={params} />;
+}
+
+async function KnowledgePageLoader({ params }: { params: Promise<{ organizationSlug: string }> }) {
   const { organizationSlug } = await params;
-  const auth = await requireAppAuthContext({ organizationSlug });
-  const knowledgeEnabled = await getWorkspaceFeatureFlagEnabled(workspaceKnowledgeFlag, auth);
+  const auth = await requireAppCapability("workspace:update", { organizationSlug });
+  const knowledgeEnabled = await getAutumnWorkspaceBooleanFeatureEnabled(
+    autumnFeatureIds.guidelines,
+    auth,
+  );
 
   if (!knowledgeEnabled) {
-    return <FeatureTeaserPage feature="guideline" scope="workspace" />;
+    return <PlanFeaturePage feature="guidelines" organizationSlug={organizationSlug} />;
   }
 
-  return (
-    <KnowledgePageContent
-      organizationSlug={organizationSlug}
-      canUpdateKnowledgeMemory={hasCapability(auth.membership.role, "workspace:update")}
-    />
-  );
+  return <KnowledgePageContent organizationSlug={organizationSlug} canUpdateKnowledgeMemory />;
 }

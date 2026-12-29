@@ -11,7 +11,7 @@
  * Version 2.0 or later.
  */
 import { sql } from "drizzle-orm";
-import { index, pgTable, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
+import { boolean, index, pgTable, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 
 import {
   organizationLifecycleStatusEnum,
@@ -39,6 +39,11 @@ export const organizations = pgTable(
       .default("active"),
     // Timestamp for soft-deleted workspaces. Hard delete remains unsupported.
     archivedAt: timestamp("archived_at", { withTimezone: true }),
+    /**
+     * AI is off for the whole workspace: none of its content goes to a model. The same switch is on
+     * `teams` and `projects`, and off wins. Read it with `lib/ai/ai-policy.ts`, never alone.
+     */
+    aiDisabled: boolean("ai_disabled").notNull().default(false),
     // When the organization record was first created.
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     // When organization metadata was last changed.
@@ -72,6 +77,10 @@ export const users = pgTable(
     avatarUrl: text("avatar_url"),
     // Last successful WorkOS organization-membership reconciliation for this user.
     workosMembershipsReconciledAt: timestamp("workos_memberships_reconciled_at", {
+      withTimezone: true,
+    }),
+    // When the first-registration welcome email was delivered. Null until Resend succeeds.
+    onboardingEmailSentAt: timestamp("onboarding_email_sent_at", {
       withTimezone: true,
     }),
     // When the user record was first created.
@@ -136,6 +145,14 @@ export const teams = pgTable(
       .references(() => organizations.id, { onDelete: "cascade" }),
     slug: text("slug").notNull(),
     name: text("name").notNull(),
+    /**
+     * An outside vendor's team (an agency, or a freelancer alone). Its people reach only the open
+     * tasks they own, whatever their role, and are in no other team; it owns no projects. Set when
+     * the team is made and never changed. See `api/auth/vendor-access.ts`.
+     */
+    isVendor: boolean("is_vendor").notNull().default(false),
+    /** AI is off for every project this team owns. See `organizations.aiDisabled`. */
+    aiDisabled: boolean("ai_disabled").notNull().default(false),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true })
       .notNull()

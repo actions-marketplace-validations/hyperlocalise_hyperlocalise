@@ -31,7 +31,9 @@ const MEMBER_READ_CAPABILITIES: OrganizationCapability[] = [
   "teams:read",
   "glossaries:read",
   "memories:read",
+  "dictionaries:read",
   "jobs:read",
+  "experiments:read",
 ];
 
 const CONTRIBUTOR_CAPABILITIES: OrganizationCapability[] = [
@@ -42,12 +44,16 @@ const CONTRIBUTOR_CAPABILITIES: OrganizationCapability[] = [
 
 const WRITE_BACK_TRANSLATION_CAPABILITIES: OrganizationCapability[] = ["write_back:translation"];
 
+const TRANSLATION_IMPORT_CAPABILITIES: OrganizationCapability[] = ["translations:import"];
+
 const REVIEW_CAPABILITIES: OrganizationCapability[] = [
   "reviews:read",
   "reviews:approve",
   "write_back:approve",
   "agent_write:approve",
 ];
+
+const MEMORY_REVIEW_CAPABILITIES: OrganizationCapability[] = ["memories:review"];
 
 const OPERATOR_CAPABILITIES: OrganizationCapability[] = [
   "workspace:update",
@@ -57,18 +63,22 @@ const OPERATOR_CAPABILITIES: OrganizationCapability[] = [
   "projects:write",
   "glossaries:write",
   "memories:write",
+  "dictionaries:write",
   "provider_credentials:read",
   "provider_credentials:write",
   "api_keys:read",
   "api_keys:write",
   "integrations:read",
   "integrations:write",
+  "experiments:write",
   "billing:read",
+  "activity_logs:read",
 ];
 
-const ADMIN_ONLY_CAPABILITIES: OrganizationCapability[] = ["billing:write"];
+const ADMIN_ONLY_CAPABILITIES: OrganizationCapability[] = ["billing:write", "workspace:manage"];
 
 const SENSITIVE_ADMIN_CAPABILITIES: OrganizationCapability[] = [
+  "workspace:manage",
   "billing:write",
   "billing:read",
   "members:invite",
@@ -82,6 +92,7 @@ const DEVELOPER_CAPABILITIES: OrganizationCapability[] = [
   "projects:create",
   "projects:write",
   "integrations:read",
+  "experiments:write",
 ];
 
 const ALL_ROLES = [
@@ -100,11 +111,19 @@ describe("organization capability policy", () => {
         ...MEMBER_READ_CAPABILITIES,
         ...CONTRIBUTOR_CAPABILITIES,
         ...WRITE_BACK_TRANSLATION_CAPABILITIES,
+        ...TRANSLATION_IMPORT_CAPABILITIES,
         ...REVIEW_CAPABILITIES,
+        ...MEMORY_REVIEW_CAPABILITIES,
         ...OPERATOR_CAPABILITIES,
         ...ADMIN_ONLY_CAPABILITIES,
       ].sort(),
     );
+  });
+
+  it("lets every role that writes translations import files, except translators", () => {
+    const importers = ALL_ROLES.filter((role) => hasCapability(role, "translations:import"));
+    expect(importers).toEqual(["admin", "localization_manager", "developer", "reviewer"]);
+    expect(hasCapability("translator", "write_back:translation")).toBe(true);
   });
 
   describe("admin role", () => {
@@ -133,6 +152,7 @@ describe("organization capability policy", () => {
         ...MEMBER_READ_CAPABILITIES,
         ...CONTRIBUTOR_CAPABILITIES,
         ...REVIEW_CAPABILITIES,
+        ...MEMORY_REVIEW_CAPABILITIES,
         ...OPERATOR_CAPABILITIES,
       ]) {
         expect(hasCapability("localization_manager", capability)).toBe(true);
@@ -161,6 +181,9 @@ describe("organization capability policy", () => {
       for (const capability of REVIEW_CAPABILITIES) {
         expect(hasCapability("developer", capability)).toBe(false);
       }
+      for (const capability of MEMORY_REVIEW_CAPABILITIES) {
+        expect(hasCapability("developer", capability)).toBe(false);
+      }
 
       for (const capability of SENSITIVE_ADMIN_CAPABILITIES) {
         expect(hasCapability("developer", capability)).toBe(false);
@@ -178,6 +201,9 @@ describe("organization capability policy", () => {
   describe("reviewer role", () => {
     it("grants review and write-back approval but not org administration", () => {
       for (const capability of REVIEW_CAPABILITIES) {
+        expect(hasCapability("reviewer", capability)).toBe(true);
+      }
+      for (const capability of MEMORY_REVIEW_CAPABILITIES) {
         expect(hasCapability("reviewer", capability)).toBe(true);
       }
 
@@ -201,6 +227,9 @@ describe("organization capability policy", () => {
       }
 
       for (const capability of REVIEW_CAPABILITIES) {
+        expect(hasCapability("translator", capability)).toBe(false);
+      }
+      for (const capability of MEMORY_REVIEW_CAPABILITIES) {
         expect(hasCapability("translator", capability)).toBe(false);
       }
 

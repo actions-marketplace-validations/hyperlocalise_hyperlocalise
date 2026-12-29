@@ -13,27 +13,57 @@
  * Version 2.0 or later.
  */
 import Link from "next/link";
-import { useRouter } from "next/navigation";
-import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft01Icon } from "@hugeicons/core-free-icons";
-import { HugeiconsIcon } from "@hugeicons/react";
+import { useRouter, useSearchParams } from "next/navigation";
+import { useEffect, useMemo, useRef, type ComponentProps } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { FormattedMessage, useIntl } from "react-intl";
 
+import { BackIcon } from "@/components/ui/app-icons";
+import { useFailureNotice } from "@/components/ui/failure-notice";
 import { Button } from "@/components/ui/button";
-import { Spinner } from "@/components/ui/spinner";
+import { Box } from "@/components/ui/layout/box";
 import { TypographyP } from "@/components/ui/typography";
+import { ContentEditorBrazeIngestButton } from "@/components/content-editor/page/content-editor-braze-ingest-button";
+import { ContentEditorBrazePushButton } from "@/components/content-editor/page/content-editor-braze-push-button";
+import { ContentEditorCustomerIoIngestButton } from "@/components/content-editor/page/content-editor-customer-io-ingest-button";
+import { ContentEditorCustomerIoPushButton } from "@/components/content-editor/page/content-editor-customer-io-push-button";
+import { ContentEditorIterableIngestButton } from "@/components/content-editor/page/content-editor-iterable-ingest-button";
+import { ContentEditorIterablePushButton } from "@/components/content-editor/page/content-editor-iterable-push-button";
+import { ContentEditorGoogleDriveIngestButton } from "@/components/content-editor/page/content-editor-google-drive-ingest-button";
+import { ContentEditorGoogleDrivePushButton } from "@/components/content-editor/page/content-editor-google-drive-push-button";
+import { ContentEditorIntercomIngestButton } from "@/components/content-editor/page/content-editor-intercom-ingest-button";
+import { ContentEditorIntercomPushButton } from "@/components/content-editor/page/content-editor-intercom-push-button";
+import { ContentEditorHubspotIngestButton } from "@/components/content-editor/page/content-editor-hubspot-ingest-button";
+import { ContentEditorHubspotPushButton } from "@/components/content-editor/page/content-editor-hubspot-push-button";
+import { ContentEditorMailchimpIngestButton } from "@/components/content-editor/page/content-editor-mailchimp-ingest-button";
+import { ContentEditorMailchimpPushButton } from "@/components/content-editor/page/content-editor-mailchimp-push-button";
+import { ContentEditorLoopsIngestButton } from "@/components/content-editor/page/content-editor-loops-ingest-button";
+import { ContentEditorLoopsPushButton } from "@/components/content-editor/page/content-editor-loops-push-button";
+import { ContentEditorSanityIngestButton } from "@/components/content-editor/page/content-editor-sanity-ingest-button";
+import { ContentEditorSanityPushButton } from "@/components/content-editor/page/content-editor-sanity-push-button";
+import { ContentEditorWebflowIngestButton } from "@/components/content-editor/page/content-editor-webflow-ingest-button";
+import { ContentEditorWebflowPushButton } from "@/components/content-editor/page/content-editor-webflow-push-button";
+import { ContentEditorStoryblokIngestButton } from "@/components/content-editor/page/content-editor-storyblok-ingest-button";
+import { ContentEditorStoryblokPushButton } from "@/components/content-editor/page/content-editor-storyblok-push-button";
+import { ContentEditorZendeskIngestButton } from "@/components/content-editor/page/content-editor-zendesk-ingest-button";
+import { ContentEditorZendeskPushButton } from "@/components/content-editor/page/content-editor-zendesk-push-button";
+import { ContentEditorNotionIngestButton } from "@/components/content-editor/page/content-editor-notion-ingest-button";
+import { ContentEditorNotionPushButton } from "@/components/content-editor/page/content-editor-notion-push-button";
+import { ContentEditorPageRoot } from "@/components/content-editor/page/content-editor-page-root";
+import { createContentEditorLoadingWorkspaceState } from "@/components/content-editor/project-file/project-file-content-editor-mapper";
 import { ProjectFileContentEditorWorkspace } from "@/components/content-editor/project-file/project-file-content-editor-workspace";
-import { ContentEditorQueueToolbarHost } from "@/components/content-editor/queue/content-editor-queue-toolbar-host";
 import {
   attemptCatPageNavigation,
   type ContentEditorPageNavigationGuardRef,
 } from "@/components/content-editor/workspace/content-editor-page-navigation-guard";
-import { useAppShellSidebar } from "@/components/app-shell/store/use-app-shell-sidebar";
-import { apiClient } from "@/lib/api-client-instance";
+import { useGoSvcClient } from "@/lib/go-svc/use-go-svc-client";
+import { useHarmoniaReads } from "@/lib/harmonia/harmonia-provider";
+import { useIsUnconfirmed } from "@/lib/harmonia/use-is-unconfirmed";
+import { parseProviderProjectId } from "@/lib/providers/jobs/tms-provider-resource-id";
 import { supportsProviderContentEditorFile } from "@/lib/providers/capabilities/provider-content-editor-capabilities";
 import { CONTENT_EDITOR_ALL_FILES_SOURCE_PATH } from "@/lib/projects/content-editor-all-files";
 import {
+  parseProjectFileContentEditorSearchParams,
   buildProjectFileContentEditorAllFilesHref,
   buildProjectFileContentEditorHref,
   canOpenProjectFileContentEditor,
@@ -43,46 +73,72 @@ import {
   resolveProjectFileContentEditorTargetLocaleResolution,
   resolveProjectFileContentEditorTargetLocales,
 } from "@/lib/projects/project-file-content-editor-routing";
-import { buildCatNavigationSearchParams } from "@/lib/projects/content-editor/content-editor-workspace-query-params";
+import {
+  parseCatWorkspaceQueueAdvancedParam,
+  parseCatWorkspaceQueueFilterParam,
+  parseCatWorkspaceQueueFilterQualifierParam,
+  parseCatWorkspaceQueueSortParam,
+  parseCatWorkspaceSearchParam,
+  buildCatNavigationSearchParams,
+} from "@/lib/projects/content-editor/content-editor-workspace-query-params";
+import type { ContentEditorAdvancedQueueFilter } from "@/lib/projects/content-editor/content-editor-advanced-queue-filter";
+import { ContentEditorPageLoading } from "@/packages/content-editor/arranging-panels/page-loading";
 import type {
   ContentEditorQueueFilter,
   ContentEditorQueueSort,
-} from "@/components/content-editor/queue/content-editor-queue-filter";
+} from "@/packages/content-editor/filtering-strings/queue-filter";
 
-import { ProjectPageShell, useProjectPageQuery } from "../../_components/project-page-shell";
 import {
-  contentEditorFileRepositoryPreferenceKey,
-  readCatFileRepositoryPreference,
-  writeCatFileRepositoryPreference,
-} from "../../jobs/[jobId]/strings/_components/job-content-editor-repository-preference";
-import {
-  canLookupFreshCatRepositoryContext,
-  selectJobContentEditorRepository,
-} from "../../jobs/[jobId]/strings/_components/select-job-content-editor-repository";
+  ProjectPageShell,
+  translationProjectQueryKey,
+  useProjectPageQuery,
+} from "../../_components/project-page-shell";
+import { useContentEditorRepositoryScope } from "../../jobs/[jobId]/strings/_components/use-content-editor-repository-scope";
 import {
   fetchProjectFiles,
+  fetchProjectHiddenFileIds,
   findCachedProjectFiles,
+  markHiddenProjectFiles,
   PROJECT_FILES_MAX_LIMIT,
   projectFilesQueryKey,
+  projectHiddenFilesQueryKey,
   sortFilesByPath,
 } from "./project-files-tree-panel";
-import { projectFileCatPageContentMessages as messages } from "./project-file-content-editor-page-content.messages";
+import { ContentEditorFileProgressSync } from "./content-editor-file-progress-sync";
+import { ContentEditorLocaleProgressSync } from "./content-editor-locale-progress-sync";
 import {
-  ContentEditorFileTreePicker,
-  ContentEditorLocaleSelect,
-} from "../../_components/content-editor-header-pickers";
+  buildFilesPageHref,
+  ProjectFileContentEditorLoading,
+} from "./project-file-content-editor-loading";
+import { projectFileCatPageContentMessages as messages } from "./project-file-content-editor-page-content.messages";
 
-type ProjectFileContentEditorGithubRepository = {
-  fullName: string;
-  enabled: boolean;
-  archived: boolean;
-};
-
-function githubInstallationRepositoriesQueryKey(organizationSlug: string) {
-  return ["github-installation-repositories", organizationSlug] as const;
+export function ProjectFileContentEditorPageContent(
+  props: ComponentProps<typeof ProjectFileContentEditorPageContentInner>,
+) {
+  const searchParams = useSearchParams();
+  // File/locale changes within the editor are client navigation. Keep the page
+  // and file tree mounted; native history also updates Back/Forward through Next.
+  const live = searchParams?.has("sourcePath") ? Object.fromEntries(searchParams.entries()) : null;
+  return (
+    <ProjectFileContentEditorPageContentInner
+      {...props}
+      {...(live
+        ? {
+            ...parseProjectFileContentEditorSearchParams(live),
+            initialQueueFilter: parseCatWorkspaceQueueFilterParam(live.queueFilter) ?? "all",
+            initialQueueSort: parseCatWorkspaceQueueSortParam(live.queueSort) ?? "file_order",
+            initialSearch: parseCatWorkspaceSearchParam(live.search),
+            initialQueueFilterQualifier: parseCatWorkspaceQueueFilterQualifierParam(
+              live.queueFilterQualifier,
+            ),
+            initialQueueAdvanced: parseCatWorkspaceQueueAdvancedParam(live.queueAdvanced),
+          }
+        : {})}
+    />
+  );
 }
 
-export function ProjectFileContentEditorPageContent({
+function ProjectFileContentEditorPageContentInner({
   organizationSlug,
   projectId,
   sourcePath,
@@ -93,10 +149,17 @@ export function ProjectFileContentEditorPageContent({
   initialQueueFilter = "all",
   initialQueueSort = "file_order",
   initialSearch = "",
+  initialQueueFilterQualifier,
+  initialQueueAdvanced,
   externalResourceId = null,
   resourceType = null,
   branch = null,
   sourcePaths = null,
+  canWriteDictionaries = false,
+  canReviewQaFindings = false,
+  canImportTranslations = false,
+  canManageAutomations = false,
+  canHideFiles = false,
 }: {
   organizationSlug: string;
   projectId: string;
@@ -108,45 +171,55 @@ export function ProjectFileContentEditorPageContent({
   initialQueueFilter?: ContentEditorQueueFilter;
   initialQueueSort?: ContentEditorQueueSort;
   initialSearch?: string;
+  initialQueueFilterQualifier?: string;
+  initialQueueAdvanced?: ContentEditorAdvancedQueueFilter;
   externalResourceId?: string | null;
   resourceType?: "file" | "key" | null;
   branch?: string | null;
   sourcePaths?: string | null;
+  canWriteDictionaries?: boolean;
+  /** Whether the role may review QA findings and mark MQM errors. */
+  canReviewQaFindings?: boolean;
+  /** Whether the role may import a bilingual file. */
+  canImportTranslations?: boolean;
+  canManageAutomations?: boolean;
+  /** Managers and above hide native files from the files panel for everyone on the project. */
+  canHideFiles?: boolean;
 }) {
   const intl = useIntl();
+  const hideFailure = useFailureNotice();
   const router = useRouter();
   const pageNavigationGuardRef = useRef<ContentEditorPageNavigationGuardRef["current"]>(null);
   const queryClient = useQueryClient();
+  const { client: goSvcClient } = useGoSvcClient();
   const hasFileReference = Boolean(sourcePath) || allFiles;
   const projectQuery = useProjectPageQuery(organizationSlug, projectId, {
     enabled: hasFileReference,
   });
-  const filesHref = useMemo(() => {
-    const params = new URLSearchParams();
-    if (sourcePath) {
-      params.set("sourcePath", sourcePath);
-    }
-    if (highlightLocale) {
-      params.set("locale", highlightLocale);
-    }
-    if (branch) {
-      params.set("branch", branch);
-    }
-    const query = params.toString();
-    return `/org/${organizationSlug}/projects/${encodeURIComponent(projectId)}/files${
-      query ? `?${query}` : ""
-    }`;
-  }, [branch, highlightLocale, organizationSlug, projectId, sourcePath]);
+  const filesHref = buildFilesPageHref({
+    organizationSlug,
+    projectId,
+    sourcePath,
+    locale: highlightLocale,
+    branch,
+  });
   const canOpenFromUrlIdentity = hasProjectFileContentEditorIdentityFromUrl({
     sourcePath,
     externalResourceId,
     highlightLocale,
   });
 
+  const filesQueryKey = projectFilesQueryKey(
+    organizationSlug,
+    projectId,
+    PROJECT_FILES_MAX_LIMIT,
+    branch,
+  );
   const filesQuery = useQuery({
-    queryKey: projectFilesQueryKey(organizationSlug, projectId, PROJECT_FILES_MAX_LIMIT, branch),
+    queryKey: filesQueryKey,
     queryFn: () =>
       fetchProjectFiles(
+        goSvcClient,
         organizationSlug,
         projectId,
         PROJECT_FILES_MAX_LIMIT,
@@ -156,41 +229,41 @@ export function ProjectFileContentEditorPageContent({
     enabled: hasFileReference,
     placeholderData: () => findCachedProjectFiles(queryClient, organizationSlug, projectId, branch),
   });
-
-  const repositoriesQuery = useQuery({
-    queryKey: githubInstallationRepositoriesQueryKey(organizationSlug),
-    enabled: hasFileReference,
-    queryFn: async () => {
-      const response = await apiClient.api.orgs[":organizationSlug"]["github-installation"][
-        "repositories"
-      ].$get({
-        param: { organizationSlug },
-        query: {},
-      });
-
-      if (!response.ok) {
-        throw new Error(intl.formatMessage(messages.loadRepositoriesFailed));
-      }
-
-      const body = (await response.json()) as {
-        repositories: ProjectFileContentEditorGithubRepository[];
-      };
-      return body.repositories;
-    },
+  const hiddenFilesQuery = useQuery({
+    queryKey: projectHiddenFilesQueryKey(organizationSlug, projectId),
+    queryFn: () => fetchProjectHiddenFileIds(organizationSlug, projectId),
+    enabled: hasFileReference && Boolean(parseProviderProjectId(projectId)),
   });
 
   const contentEditorFiles = useMemo(
     () =>
-      sortFilesByPath(filesQuery.data ?? []).filter((entry) =>
-        canOpenProjectFileContentEditor(entry),
+      markHiddenProjectFiles(
+        sortFilesByPath(filesQuery.data ?? []).filter((entry) =>
+          canOpenProjectFileContentEditor(entry),
+        ),
+        hiddenFilesQuery.data,
       ),
-    [filesQuery.data],
+    [filesQuery.data, hiddenFilesQuery.data],
   );
 
   const canUseAllFiles = contentEditorAllFilesEnabled;
+  // With Harmonia, a page starts with what an earlier visit loaded. That is good to look at, but not
+  // to choose a file or a language by, or to say that a file is missing. The same goes for what
+  // another page loaded, and for the files of another list that stand in for these.
+  const keepsAnswers = useHarmoniaReads() !== null;
+  const isProjectSaved = useIsUnconfirmed(translationProjectQueryKey(organizationSlug, projectId));
+  const areFilesSaved = useIsUnconfirmed(filesQueryKey);
+  const isProjectUnconfirmed =
+    isProjectSaved ||
+    (keepsAnswers && projectQuery.isFetching && !projectQuery.isFetchedAfterMount);
+  const areFilesUnconfirmed =
+    areFilesSaved || (keepsAnswers && filesQuery.isFetching && !filesQuery.isFetchedAfterMount);
 
   useEffect(() => {
     if (!allFiles || canUseAllFiles || !projectQuery.data) {
+      return;
+    }
+    if (isProjectUnconfirmed || areFilesUnconfirmed) {
       return;
     }
 
@@ -213,59 +286,29 @@ export function ProjectFileContentEditorPageContent({
     }
   }, [
     allFiles,
+    areFilesUnconfirmed,
     branch,
     canUseAllFiles,
     contentEditorFiles,
     filesHref,
     highlightLocale,
+    isProjectUnconfirmed,
     organizationSlug,
     projectId,
     projectQuery.data,
     router,
   ]);
 
-  const enabledRepositoryFullNames = useMemo(
-    () =>
-      (repositoriesQuery.data ?? [])
-        .filter((repository) => repository.enabled && !repository.archived)
-        .map((repository) => repository.fullName),
-    [repositoriesQuery.data],
-  );
-
   const repositoryPreferencePath = allFiles ? CONTENT_EDITOR_ALL_FILES_SOURCE_PATH : sourcePath;
-  const repositoryPreferenceKey = repositoryPreferencePath
-    ? contentEditorFileRepositoryPreferenceKey(
-        organizationSlug,
-        projectId,
-        repositoryPreferencePath,
-      )
-    : null;
-
-  const [repositoryOverride, setRepositoryOverride] = useState<string | null>(null);
-
-  useEffect(() => {
-    setRepositoryOverride(null);
-  }, [repositoryPreferenceKey]);
-
-  const autoSelectedRepositoryFullName = useMemo(() => {
-    if (!repositoryPreferenceKey) {
-      return null;
-    }
-
-    return selectJobContentEditorRepository({
-      enabledRepositoryFullNames,
-      savedRepositoryFullName: readCatFileRepositoryPreference(repositoryPreferenceKey),
-    });
-  }, [enabledRepositoryFullNames, repositoryPreferenceKey]);
-
-  const selectedRepositoryFullName = repositoryOverride ?? autoSelectedRepositoryFullName;
-  useAppShellSidebar({
-    forceCollapsed: hasFileReference,
-    preferredOpen: hasFileReference ? false : null,
+  const repositoryScope = useContentEditorRepositoryScope({
+    organizationSlug,
+    projectId,
+    enabled: hasFileReference,
+    preferencePath: repositoryPreferencePath ?? null,
   });
 
   useEffect(() => {
-    if (!allFiles || highlightLocale || !projectQuery.data) {
+    if (!allFiles || highlightLocale || !projectQuery.data || isProjectUnconfirmed) {
       return;
     }
 
@@ -285,6 +328,7 @@ export function ProjectFileContentEditorPageContent({
     allFiles,
     branch,
     highlightLocale,
+    isProjectUnconfirmed,
     organizationSlug,
     projectId,
     projectQuery.data,
@@ -295,48 +339,63 @@ export function ProjectFileContentEditorPageContent({
   if (!sourcePath && !allFiles) {
     return (
       <ProjectPageShell>
-        <div className="rounded-lg border border-border bg-card p-5">
-          <TypographyP className="text-sm text-muted-foreground">
+        <Box borderRadius="medium" border="standard" background="surface" padding="2u">
+          <TypographyP size="small" tone="subtle">
             <FormattedMessage {...messages.chooseSourceFile} />
           </TypographyP>
-          <Button className="mt-4" variant="outline" size="sm" render={<Link href={filesHref} />}>
-            <HugeiconsIcon icon={ArrowLeft01Icon} />
-            <FormattedMessage {...messages.files} />
-          </Button>
-        </div>
+          <Box paddingTop="2u">
+            <Button variant="outline" size="sm" render={<Link href={filesHref} />}>
+              <BackIcon />
+              <FormattedMessage {...messages.files} />
+            </Button>
+          </Box>
+        </Box>
       </ProjectPageShell>
     );
   }
 
-  if (projectQuery.isLoading || (!canOpenFromUrlIdentity && filesQuery.isLoading)) {
+  const mayBeNewFile =
+    areFilesUnconfirmed &&
+    !allFiles &&
+    !filesQuery.data?.some((entry) => entry.sourcePath === sourcePath);
+  if (
+    projectQuery.isLoading ||
+    (!canOpenFromUrlIdentity && (filesQuery.isLoading || mayBeNewFile))
+  ) {
     return (
-      <ProjectPageShell>
-        <div className="flex min-h-48 items-center justify-center gap-2 rounded-lg border border-border bg-card p-5">
-          <Spinner />
-          <TypographyP className="text-sm text-muted-foreground">
-            <FormattedMessage {...messages.loadingFile} />
-          </TypographyP>
-        </div>
-      </ProjectPageShell>
+      <ProjectFileContentEditorLoading
+        organizationSlug={organizationSlug}
+        projectId={projectId}
+        sourcePath={sourcePath}
+        allFiles={allFiles}
+        canUseAllFiles={canUseAllFiles}
+        targetLocale={highlightLocale}
+        files={contentEditorFiles}
+        filesHref={filesHref}
+        branch={branch}
+      />
     );
   }
 
-  if (projectQuery.isError || (!canOpenFromUrlIdentity && filesQuery.isError)) {
+  // Not when a read in the background fails: that must not close the editor on someone who types.
+  if (projectQuery.isLoadingError || (!canOpenFromUrlIdentity && filesQuery.isLoadingError)) {
     return (
       <ProjectPageShell>
-        <div className="rounded-lg border border-border bg-card p-5">
-          <TypographyP className="text-sm text-flame-100">
-            {projectQuery.error instanceof Error
+        <Box borderRadius="medium" border="standard" background="surface" padding="2u">
+          <TypographyP tone="critical" size="small">
+            {projectQuery.isLoadingError && projectQuery.error instanceof Error
               ? projectQuery.error.message
               : filesQuery.error instanceof Error
                 ? filesQuery.error.message
                 : intl.formatMessage(messages.unableToLoad)}
           </TypographyP>
-          <Button className="mt-4" variant="outline" size="sm" render={<Link href={filesHref} />}>
-            <HugeiconsIcon icon={ArrowLeft01Icon} />
-            <FormattedMessage {...messages.files} />
-          </Button>
-        </div>
+          <Box paddingTop="2u">
+            <Button variant="outline" size="sm" render={<Link href={filesHref} />}>
+              <BackIcon />
+              <FormattedMessage {...messages.files} />
+            </Button>
+          </Box>
+        </Box>
       </ProjectPageShell>
     );
   }
@@ -356,16 +415,22 @@ export function ProjectFileContentEditorPageContent({
   if (!allFiles && !canOpenFromUrlIdentity && !file) {
     return (
       <ProjectPageShell>
-        <div className="rounded-lg border border-border bg-card p-5">
-          <TypographyP className="font-mono text-sm text-foreground">{sourcePath}</TypographyP>
-          <TypographyP className="mt-2 text-sm text-muted-foreground">
-            <FormattedMessage {...messages.sourceFileMissing} />
+        <Box borderRadius="medium" border="standard" background="surface" padding="2u">
+          <TypographyP font="mono" size="small" tone="content">
+            {sourcePath}
           </TypographyP>
-          <Button className="mt-4" variant="outline" size="sm" render={<Link href={filesHref} />}>
-            <HugeiconsIcon icon={ArrowLeft01Icon} />
-            <FormattedMessage {...messages.files} />
-          </Button>
-        </div>
+          <Box paddingTop="1u">
+            <TypographyP size="small" tone="subtle">
+              <FormattedMessage {...messages.sourceFileMissing} />
+            </TypographyP>
+          </Box>
+          <Box paddingTop="2u">
+            <Button variant="outline" size="sm" render={<Link href={filesHref} />}>
+              <BackIcon />
+              <FormattedMessage {...messages.files} />
+            </Button>
+          </Box>
+        </Box>
       </ProjectPageShell>
     );
   }
@@ -373,15 +438,17 @@ export function ProjectFileContentEditorPageContent({
   if (!allFiles && file?.provider && !supportsProviderContentEditorFile(file)) {
     return (
       <ProjectPageShell>
-        <div className="rounded-lg border border-border bg-card p-5">
-          <TypographyP className="text-sm text-muted-foreground">
+        <Box borderRadius="medium" border="standard" background="surface" padding="2u">
+          <TypographyP size="small" tone="subtle">
             <FormattedMessage {...messages.providerTypeUnsupported} />
           </TypographyP>
-          <Button className="mt-4" variant="outline" size="sm" render={<Link href={filesHref} />}>
-            <HugeiconsIcon icon={ArrowLeft01Icon} />
-            <FormattedMessage {...messages.files} />
-          </Button>
-        </div>
+          <Box paddingTop="2u">
+            <Button variant="outline" size="sm" render={<Link href={filesHref} />}>
+              <BackIcon />
+              <FormattedMessage {...messages.files} />
+            </Button>
+          </Box>
+        </Box>
       </ProjectPageShell>
     );
   }
@@ -432,15 +499,17 @@ export function ProjectFileContentEditorPageContent({
   if (!targetLocale) {
     return (
       <ProjectPageShell>
-        <div className="rounded-lg border border-border bg-card p-5">
-          <TypographyP className="text-sm text-muted-foreground">
+        <Box borderRadius="medium" border="standard" background="surface" padding="2u">
+          <TypographyP size="small" tone="subtle">
             <FormattedMessage {...messages.chooseTargetLocale} />
           </TypographyP>
-          <Button className="mt-4" variant="outline" size="sm" render={<Link href={filesHref} />}>
-            <HugeiconsIcon icon={ArrowLeft01Icon} />
-            <FormattedMessage {...messages.files} />
-          </Button>
-        </div>
+          <Box paddingTop="2u">
+            <Button variant="outline" size="sm" render={<Link href={filesHref} />}>
+              <BackIcon />
+              <FormattedMessage {...messages.files} />
+            </Button>
+          </Box>
+        </Box>
       </ProjectPageShell>
     );
   }
@@ -449,30 +518,21 @@ export function ProjectFileContentEditorPageContent({
   if (projectQuery.isSuccess && !sourceLocale) {
     return (
       <ProjectPageShell>
-        <div className="rounded-lg border border-border bg-card p-5">
-          <TypographyP className="text-sm text-flame-100">
+        <Box borderRadius="medium" border="standard" background="surface" padding="2u">
+          <TypographyP tone="critical" size="small">
             <FormattedMessage {...messages.missingSourceLocale} />
           </TypographyP>
-        </div>
+        </Box>
       </ProjectPageShell>
     );
   }
 
   if (!sourceLocale) {
-    return (
-      <ProjectPageShell>
-        <div className="flex min-h-48 items-center justify-center gap-2 rounded-lg border border-border bg-card p-5">
-          <Spinner />
-          <TypographyP className="text-sm text-muted-foreground">
-            <FormattedMessage {...messages.loadingFile} />
-          </TypographyP>
-        </div>
-      </ProjectPageShell>
-    );
+    return <ContentEditorPageLoading label={<FormattedMessage {...messages.loadingFile} />} />;
   }
 
   const handleFileChange = (nextSourcePath: string | null) => {
-    if (!nextSourcePath) {
+    if (!nextSourcePath || (!allFiles && nextSourcePath === sourcePath)) {
       return;
     }
 
@@ -481,59 +541,54 @@ export function ProjectFileContentEditorPageContent({
       return;
     }
 
-    const nextLocale = resolveProjectFileContentEditorTargetLocale(
-      nextFile,
-      targetLocale ?? highlightLocale,
-      projectTargetLocales,
-    );
-    const params = buildCatNavigationSearchParams(window.location.search, {
-      sourcePath: nextFile.sourcePath,
-      locale: nextLocale,
-      externalResourceId: nextFile.provider?.externalResourceId ?? null,
-      resourceType:
-        nextFile.provider?.resourceType && nextFile.provider.resourceType !== "file"
-          ? nextFile.provider.resourceType
-          : null,
-      branch,
-      segment: null,
+    attemptCatPageNavigation(pageNavigationGuardRef, () => {
+      const nextLocale = resolveProjectFileContentEditorTargetLocale(
+        nextFile,
+        targetLocale ?? highlightLocale,
+        projectTargetLocales,
+      );
+      const params = buildCatNavigationSearchParams(window.location.search, {
+        sourcePath: nextFile.sourcePath,
+        locale: nextLocale,
+        externalResourceId: nextFile.provider?.externalResourceId ?? null,
+        resourceType:
+          nextFile.provider?.resourceType && nextFile.provider.resourceType !== "file"
+            ? nextFile.provider.resourceType
+            : null,
+        branch,
+        segment: null,
+      });
+      if (allFiles) {
+        router.push(
+          `/org/${organizationSlug}/projects/${encodeURIComponent(projectId)}/files/content-editor?${params.toString()}`,
+        );
+      } else {
+        window.history.pushState(null, "", `?${params.toString()}`);
+      }
     });
-    router.push(
-      `/org/${organizationSlug}/projects/${encodeURIComponent(projectId)}/files/content-editor?${params.toString()}`,
-    );
   };
 
   const handleSelectAllFiles = () => {
-    const params = buildCatNavigationSearchParams(window.location.search, {
-      sourcePath: CONTENT_EDITOR_ALL_FILES_SOURCE_PATH,
-      locale: targetLocale ?? highlightLocale,
-      externalResourceId: null,
-      resourceType: null,
-      branch,
-      segment: null,
+    attemptCatPageNavigation(pageNavigationGuardRef, () => {
+      const params = buildCatNavigationSearchParams(window.location.search, {
+        sourcePath: CONTENT_EDITOR_ALL_FILES_SOURCE_PATH,
+        locale: targetLocale ?? highlightLocale,
+        externalResourceId: null,
+        resourceType: null,
+        branch,
+        segment: null,
+      });
+      router.push(
+        `/org/${organizationSlug}/projects/${encodeURIComponent(projectId)}/strings?${params.toString()}`,
+      );
     });
-    router.push(
-      `/org/${organizationSlug}/projects/${encodeURIComponent(projectId)}/strings?${params.toString()}`,
-    );
   };
 
-  const handleRepositoryChange = (
-    nextRepositoryFullName: string,
-    destinationSourcePath?: string,
-  ) => {
-    const preferencePath =
-      destinationSourcePath ?? (allFiles ? CONTENT_EDITOR_ALL_FILES_SOURCE_PATH : sourcePath);
-    if (!preferencePath) {
-      return;
-    }
-
-    writeCatFileRepositoryPreference(
-      contentEditorFileRepositoryPreferenceKey(organizationSlug, projectId, preferencePath),
-      nextRepositoryFullName,
-    );
-    setRepositoryOverride(nextRepositoryFullName);
+  const handleRepositoryChange = (nextValue: string, destinationSourcePath?: string) => {
+    repositoryScope.chooseRepository(nextValue, destinationSourcePath);
   };
 
-  const handleLocaleChange = (nextLocale: string) => {
+  const handleLocaleChange = (nextLocale: string, segmentKey?: string) => {
     if (nextLocale === targetLocale) {
       return;
     }
@@ -544,6 +599,11 @@ export function ProjectFileContentEditorPageContent({
           locale: nextLocale,
           sourcePath: CONTENT_EDITOR_ALL_FILES_SOURCE_PATH,
         });
+        if (segmentKey) {
+          params.set("segment", segmentKey);
+          params.set("search", segmentKey);
+          params.set("queueFilter", "all");
+        }
         const section = "strings";
         router.push(
           `/org/${organizationSlug}/projects/${encodeURIComponent(projectId)}/${section}?${params.toString()}`,
@@ -564,106 +624,342 @@ export function ProjectFileContentEditorPageContent({
         branch,
       });
 
-      router.push(
-        `/org/${organizationSlug}/projects/${encodeURIComponent(projectId)}/files/content-editor?${params.toString()}`,
-      );
+      if (segmentKey) {
+        params.set("segment", segmentKey);
+        params.set("search", segmentKey);
+        params.set("queueFilter", "all");
+      }
+      window.history.pushState(null, "", `?${params.toString()}`);
     };
 
-    attemptCatPageNavigation(pageNavigationGuardRef, navigate);
+    if (segmentKey) navigate();
+    else attemptCatPageNavigation(pageNavigationGuardRef, navigate);
   };
 
+  const resolvedSourcePath = allFiles
+    ? CONTENT_EDITOR_ALL_FILES_SOURCE_PATH
+    : (sourcePath as string);
+  const handleSetFileHidden = async (fileSourcePath: string, hidden: boolean) => {
+    hideFailure.clear();
+    try {
+      await goSvcClient.project.setFileHidden(organizationSlug, projectId, {
+        sourcePath: fileSourcePath,
+        isHidden: hidden,
+        branch,
+      });
+    } catch (error) {
+      hideFailure.show(intl.formatMessage(messages.setFileHiddenFailed), error);
+      return false;
+    }
+    await queryClient.invalidateQueries({
+      queryKey: projectFilesQueryKey(organizationSlug, projectId),
+    });
+    return true;
+  };
+  // Provider files are hidden in their TMS, not here.
+  const canHideNativeFiles = canHideFiles && !parseProviderProjectId(projectId);
+  const pageActions = {
+    filesHref,
+    onSelectFile: handleFileChange,
+    onSelectAllFiles: canUseAllFiles ? handleSelectAllFiles : undefined,
+    onLocaleChange: handleLocaleChange,
+    onRepositoryChange: handleRepositoryChange,
+    onSetFileHidden: canHideNativeFiles ? handleSetFileHidden : undefined,
+  };
+  const repositoryBanner = repositoryScope.isError ? (
+    <Box
+      flexSize="fixed"
+      border="bottom"
+      paddingX={{ base: "1.5u", small: "2u", large: "3u" }}
+      paddingY="0.5u"
+    >
+      <TypographyP size="xsmall" tone="subtle">
+        <FormattedMessage {...messages.repositoriesLoadFailed} />
+      </TypographyP>
+    </Box>
+  ) : null;
+
   return (
-    <main className="-mx-4 -my-5 flex h-[var(--app-shell-content-height)] min-h-0 flex-col overflow-hidden bg-background sm:-mx-6 lg:-mx-8">
-      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border px-3 py-2 sm:px-4 lg:px-6">
-        <div className="flex min-w-0 shrink-0 items-center gap-2">
-          <Button
-            variant="outline"
-            size="icon-sm"
-            className="size-8 shrink-0"
-            render={<Link href={filesHref} />}
-          >
-            <HugeiconsIcon icon={ArrowLeft01Icon} className="size-4" />
-          </Button>
-
-          {contentEditorFiles.length > 0 || allFiles ? (
-            <ContentEditorFileTreePicker
-              files={contentEditorFiles}
-              selectedSourcePath={sourcePath ?? ""}
-              onSelectFile={handleFileChange}
-              allFilesSelected={allFiles}
-              onSelectAllFiles={canUseAllFiles ? handleSelectAllFiles : undefined}
-              repositoryFullNames={enabledRepositoryFullNames}
-              selectedRepositoryFullName={selectedRepositoryFullName}
-              onRepositoryChange={handleRepositoryChange}
+    <ContentEditorPageRoot
+      initialState={createContentEditorLoadingWorkspaceState({
+        sourcePath: resolvedSourcePath,
+        sourceLocale,
+        targetLocale,
+      })}
+      initialQueueFilter={initialQueueFilter}
+      initialQueueSort={initialQueueSort}
+      initialSearch={initialSearch}
+      chrome={{
+        files: contentEditorFiles,
+        selectedSourcePath: sourcePath,
+        allFiles,
+        canUseAllFiles,
+        targetLocale,
+        targetLocales: workspaceTargetLocales,
+        repositoryFullNames: repositoryScope.selectValues,
+        selectedRepositoryFullName: repositoryScope.selectedValue,
+        activitySourcePath: resolvedSourcePath,
+        organizationSlug,
+        projectId,
+        showFileSidebar: contentEditorFiles.length > 0 || allFiles,
+      }}
+      back={{ to: "files", href: filesHref }}
+      actions={pageActions}
+      headerTrailing={
+        canManageAutomations ? (
+          <>
+            <ContentEditorIntercomIngestButton
+              organizationSlug={organizationSlug}
+              projectId={projectId}
+              canManageAutomations={canManageAutomations}
+              sourcePath={sourcePath}
+              pageNavigationGuardRef={pageNavigationGuardRef}
             />
-          ) : (
-            <TypographyP className="max-w-44 truncate font-mono text-xs text-muted-foreground">
-              {sourcePath}
-            </TypographyP>
-          )}
-
-          {workspaceTargetLocales.length > 0 ? (
-            <ContentEditorLocaleSelect
-              targetLocales={workspaceTargetLocales}
-              selectedTargetLocale={targetLocale}
-              onTargetLocaleChange={handleLocaleChange}
+            <ContentEditorIntercomPushButton
+              organizationSlug={organizationSlug}
+              projectId={projectId}
+              canManageAutomations={canManageAutomations}
+              sourcePath={sourcePath}
+              pageNavigationGuardRef={pageNavigationGuardRef}
             />
+            <ContentEditorSanityIngestButton
+              organizationSlug={organizationSlug}
+              projectId={projectId}
+              canManageAutomations={canManageAutomations}
+              sourcePath={sourcePath}
+              pageNavigationGuardRef={pageNavigationGuardRef}
+            />
+            <ContentEditorSanityPushButton
+              organizationSlug={organizationSlug}
+              projectId={projectId}
+              canManageAutomations={canManageAutomations}
+              sourcePath={sourcePath}
+              pageNavigationGuardRef={pageNavigationGuardRef}
+            />
+            <ContentEditorWebflowIngestButton
+              organizationSlug={organizationSlug}
+              projectId={projectId}
+              canManageAutomations={canManageAutomations}
+              sourcePath={sourcePath}
+              pageNavigationGuardRef={pageNavigationGuardRef}
+            />
+            <ContentEditorWebflowPushButton
+              organizationSlug={organizationSlug}
+              projectId={projectId}
+              canManageAutomations={canManageAutomations}
+              sourcePath={sourcePath}
+              pageNavigationGuardRef={pageNavigationGuardRef}
+            />
+            <ContentEditorStoryblokIngestButton
+              organizationSlug={organizationSlug}
+              projectId={projectId}
+              canManageAutomations={canManageAutomations}
+              sourcePath={sourcePath}
+              pageNavigationGuardRef={pageNavigationGuardRef}
+            />
+            <ContentEditorStoryblokPushButton
+              organizationSlug={organizationSlug}
+              projectId={projectId}
+              canManageAutomations={canManageAutomations}
+              sourcePath={sourcePath}
+              pageNavigationGuardRef={pageNavigationGuardRef}
+            />
+            <ContentEditorZendeskIngestButton
+              organizationSlug={organizationSlug}
+              projectId={projectId}
+              canManageAutomations={canManageAutomations}
+              sourcePath={sourcePath}
+              pageNavigationGuardRef={pageNavigationGuardRef}
+            />
+            <ContentEditorZendeskPushButton
+              organizationSlug={organizationSlug}
+              projectId={projectId}
+              canManageAutomations={canManageAutomations}
+              sourcePath={sourcePath}
+              pageNavigationGuardRef={pageNavigationGuardRef}
+            />
+            <ContentEditorNotionIngestButton
+              organizationSlug={organizationSlug}
+              projectId={projectId}
+              canManageAutomations={canManageAutomations}
+              sourcePath={sourcePath}
+              pageNavigationGuardRef={pageNavigationGuardRef}
+            />
+            <ContentEditorNotionPushButton
+              organizationSlug={organizationSlug}
+              projectId={projectId}
+              canManageAutomations={canManageAutomations}
+              sourcePath={sourcePath}
+              pageNavigationGuardRef={pageNavigationGuardRef}
+            />
+            <ContentEditorBrazeIngestButton
+              organizationSlug={organizationSlug}
+              projectId={projectId}
+              canManageAutomations={canManageAutomations}
+              sourcePath={sourcePath}
+              pageNavigationGuardRef={pageNavigationGuardRef}
+            />
+            <ContentEditorBrazePushButton
+              organizationSlug={organizationSlug}
+              projectId={projectId}
+              canManageAutomations={canManageAutomations}
+              sourcePath={sourcePath}
+              pageNavigationGuardRef={pageNavigationGuardRef}
+            />
+            <ContentEditorCustomerIoIngestButton
+              organizationSlug={organizationSlug}
+              projectId={projectId}
+              canManageAutomations={canManageAutomations}
+              sourcePath={sourcePath}
+              pageNavigationGuardRef={pageNavigationGuardRef}
+            />
+            <ContentEditorCustomerIoPushButton
+              organizationSlug={organizationSlug}
+              projectId={projectId}
+              canManageAutomations={canManageAutomations}
+              sourcePath={sourcePath}
+              pageNavigationGuardRef={pageNavigationGuardRef}
+            />
+            <ContentEditorIterableIngestButton
+              organizationSlug={organizationSlug}
+              projectId={projectId}
+              canManageAutomations={canManageAutomations}
+              sourcePath={sourcePath}
+              pageNavigationGuardRef={pageNavigationGuardRef}
+            />
+            <ContentEditorLoopsIngestButton
+              organizationSlug={organizationSlug}
+              projectId={projectId}
+              canManageAutomations={canManageAutomations}
+              sourcePath={sourcePath}
+              pageNavigationGuardRef={pageNavigationGuardRef}
+            />
+            <ContentEditorIterablePushButton
+              organizationSlug={organizationSlug}
+              projectId={projectId}
+              canManageAutomations={canManageAutomations}
+              sourcePath={sourcePath}
+              pageNavigationGuardRef={pageNavigationGuardRef}
+            />
+            <ContentEditorLoopsPushButton
+              organizationSlug={organizationSlug}
+              projectId={projectId}
+              canManageAutomations={canManageAutomations}
+              sourcePath={sourcePath}
+              pageNavigationGuardRef={pageNavigationGuardRef}
+            />
+            <ContentEditorHubspotIngestButton
+              organizationSlug={organizationSlug}
+              projectId={projectId}
+              canManageAutomations={canManageAutomations}
+              sourcePath={sourcePath}
+              pageNavigationGuardRef={pageNavigationGuardRef}
+            />
+            <ContentEditorHubspotPushButton
+              organizationSlug={organizationSlug}
+              projectId={projectId}
+              canManageAutomations={canManageAutomations}
+              sourcePath={sourcePath}
+              pageNavigationGuardRef={pageNavigationGuardRef}
+            />
+            <ContentEditorMailchimpIngestButton
+              organizationSlug={organizationSlug}
+              projectId={projectId}
+              canManageAutomations={canManageAutomations}
+              sourcePath={sourcePath}
+              pageNavigationGuardRef={pageNavigationGuardRef}
+            />
+            <ContentEditorMailchimpPushButton
+              organizationSlug={organizationSlug}
+              projectId={projectId}
+              canManageAutomations={canManageAutomations}
+              sourcePath={sourcePath}
+              pageNavigationGuardRef={pageNavigationGuardRef}
+            />
+            <ContentEditorGoogleDriveIngestButton
+              organizationSlug={organizationSlug}
+              projectId={projectId}
+              canManageAutomations={canManageAutomations}
+              sourcePath={sourcePath}
+              pageNavigationGuardRef={pageNavigationGuardRef}
+            />
+            <ContentEditorGoogleDrivePushButton
+              organizationSlug={organizationSlug}
+              projectId={projectId}
+              canManageAutomations={canManageAutomations}
+              sourcePath={sourcePath}
+              pageNavigationGuardRef={pageNavigationGuardRef}
+            />
+          </>
+        ) : null
+      }
+      banners={
+        <>
+          {hideFailure.notice ? (
+            <Box
+              flexSize="fixed"
+              paddingX={{ base: "1.5u", small: "2u", large: "3u" }}
+              paddingY="1u"
+            >
+              {hideFailure.notice}
+            </Box>
           ) : null}
-        </div>
-
-        <ContentEditorQueueToolbarHost />
-      </div>
-
-      {(repositoriesQuery.isError ||
-        (enabledRepositoryFullNames.length > 1 && !selectedRepositoryFullName)) && (
-        <div className="shrink-0 border-b border-border px-3 py-1.5 sm:px-4 lg:px-6">
-          {repositoriesQuery.isError ? (
-            <TypographyP className="text-xs text-muted-foreground">
-              <FormattedMessage {...messages.repositoriesLoadFailed} />
-            </TypographyP>
-          ) : (
-            <TypographyP className="text-xs text-muted-foreground">
-              <FormattedMessage {...messages.selectRepositoryForContext} />
-            </TypographyP>
-          )}
-        </div>
-      )}
-
-      {localeFallbackMessage ? (
-        <div className="shrink-0 border-b border-border px-3 py-1.5 sm:px-4 lg:px-6">
-          <TypographyP className="text-xs text-muted-foreground">
-            {localeFallbackMessage}
-          </TypographyP>
-        </div>
-      ) : null}
-
-      <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-3 py-2 sm:px-4 lg:px-6">
-        <ProjectFileContentEditorWorkspace
-          key={`${allFiles ? CONTENT_EDITOR_ALL_FILES_SOURCE_PATH : sourcePath}:${resolvedExternalResourceId ?? "source-path"}:${targetLocale}`}
-          organizationSlug={organizationSlug}
-          projectId={projectId}
-          sourceLocale={sourceLocale}
-          sourcePath={allFiles ? CONTENT_EDITOR_ALL_FILES_SOURCE_PATH : (sourcePath as string)}
-          externalResourceId={allFiles ? null : resolvedExternalResourceId}
-          resourceType={allFiles ? undefined : resolvedResourceType}
-          targetLocale={targetLocale}
-          targetLocales={workspaceTargetLocales}
-          highlightLocale={highlightLocale}
-          repositoryFullName={selectedRepositoryFullName}
-          canLookupFreshContext={canLookupFreshCatRepositoryContext(
-            enabledRepositoryFullNames,
-            selectedRepositoryFullName,
-          )}
-          initialSegmentKey={initialSegmentKey}
-          initialQueueFilter={initialQueueFilter}
-          initialQueueSort={initialQueueSort}
-          initialSearch={initialSearch}
-          sourcePathsFilter={sourcePaths}
-          layout="fullscreen"
-          className="min-h-0 flex-1"
-          pageNavigationGuardRef={pageNavigationGuardRef}
-        />
-      </div>
-    </main>
+          {repositoryBanner}
+          {localeFallbackMessage ? (
+            <Box
+              flexSize="fixed"
+              border="bottom"
+              paddingX={{ base: "1.5u", small: "2u", large: "3u" }}
+              paddingY="0.5u"
+            >
+              <TypographyP size="xsmall" tone="subtle">
+                {localeFallbackMessage}
+              </TypographyP>
+            </Box>
+          ) : null}
+        </>
+      }
+    >
+      <ContentEditorFileProgressSync
+        organizationSlug={organizationSlug}
+        projectId={projectId}
+        branch={branch}
+      />
+      <ContentEditorLocaleProgressSync
+        organizationSlug={organizationSlug}
+        projectId={projectId}
+        branch={branch}
+      />
+      <ProjectFileContentEditorWorkspace
+        organizationSlug={organizationSlug}
+        projectId={projectId}
+        projectSource={projectQuery.data?.source}
+        sourceLocale={sourceLocale}
+        sourcePath={resolvedSourcePath}
+        externalResourceId={allFiles ? null : resolvedExternalResourceId}
+        resourceType={allFiles ? undefined : resolvedResourceType}
+        targetLocale={targetLocale}
+        targetLocales={workspaceTargetLocales}
+        onOpenTranslationLocale={handleLocaleChange}
+        highlightLocale={highlightLocale}
+        repositoryScope={repositoryScope.lookupScope}
+        canLookupFreshContext={repositoryScope.canLookupFreshContext}
+        isRepositoryMissing={repositoryScope.isRepositoryMissing}
+        initialSegmentKey={initialSegmentKey}
+        initialQueueFilter={initialQueueFilter}
+        initialQueueSort={initialQueueSort}
+        initialSearch={initialSearch}
+        initialQueueFilterQualifier={initialQueueFilterQualifier}
+        initialQueueAdvanced={initialQueueAdvanced}
+        sourcePathsFilter={sourcePaths}
+        branch={branch}
+        layout="fullscreen"
+        className="min-h-0 flex-1"
+        pageNavigationGuardRef={pageNavigationGuardRef}
+        canWriteDictionaries={canWriteDictionaries}
+        canReviewQaFindings={canReviewQaFindings}
+        canImportTranslations={canImportTranslations}
+      />
+    </ContentEditorPageRoot>
   );
 }

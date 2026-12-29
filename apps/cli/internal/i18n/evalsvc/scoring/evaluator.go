@@ -3,15 +3,23 @@ package scoring
 import (
 	"math"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/hyperlocalise/hyperlocalise/internal/i18n/icuparser"
 	"golang.org/x/text/language"
 )
+
+type parsedLocaleCacheEntry struct {
+	script string
+	valid  bool
+}
+
+var parsedLocaleCache sync.Map
 
 const (
 	HardFailEmptyOutput      = "empty_output"
@@ -72,11 +80,28 @@ func (e *Evaluator) Evaluate(source, translated, reference, targetLocale string,
 	srcTrimmed := strings.TrimSpace(source)
 	translatedTrimmed := strings.TrimSpace(translated)
 	referenceTrimmed := strings.TrimSpace(reference)
+
 	sourceAnalysis := analyzeScoringText(srcTrimmed)
-	translatedAnalysis := analyzeScoringText(translatedTrimmed)
+
+	var translatedAnalysis scoringTextAnalysis
+	if translatedTrimmed == srcTrimmed {
+		// BOLT OPTIMIZATION: Reuse source analysis when translated text is identical to source.
+		translatedAnalysis = sourceAnalysis
+	} else {
+		translatedAnalysis = analyzeScoringText(translatedTrimmed)
+	}
+
 	referenceNormalized := ""
 	if referenceTrimmed != "" {
-		referenceNormalized = normalizeText(referenceTrimmed)
+		// BOLT OPTIMIZATION: Reuse precomputed normalized strings if reference matches source or translated.
+		switch referenceTrimmed {
+		case translatedTrimmed:
+			referenceNormalized = translatedAnalysis.normalized
+		case srcTrimmed:
+			referenceNormalized = sourceAnalysis.normalized
+		default:
+			referenceNormalized = normalizeText(referenceTrimmed)
+		}
 	}
 	tagFlags := analyzeTags(tags)
 
@@ -166,7 +191,7 @@ func (e *Evaluator) Evaluate(source, translated, reference, targetLocale string,
 	}
 
 	if len(hardFails) > 0 {
-		sort.Strings(hardFails)
+		slices.Sort(hardFails)
 		result.HardFails = hardFails
 		result.WeightedAggregate = 0
 	}
@@ -208,20 +233,21 @@ func analyzeScoringText(text string) scoringTextAnalysis {
 }
 
 func analyzeTags(tags []string) tagAnalysis {
+	// BOLT OPTIMIZATION: Avoid strings.ToLower allocation when checking "ui" and "forbidden:".
 	out := tagAnalysis{}
 	for _, tag := range tags {
-		normalizedTag := strings.ToLower(strings.TrimSpace(tag))
-		if normalizedTag == "" {
+		trimmed := strings.TrimSpace(tag)
+		if trimmed == "" {
 			continue
 		}
-		if normalizedTag == "ui" {
+		if strings.EqualFold(trimmed, "ui") {
 			out.hasUI = true
 			continue
 		}
-		if strings.HasPrefix(normalizedTag, "forbidden:") {
-			term := strings.TrimSpace(strings.TrimPrefix(normalizedTag, "forbidden:"))
+		if len(trimmed) > 10 && strings.EqualFold(trimmed[:10], "forbidden:") {
+			term := strings.TrimSpace(trimmed[10:])
 			if term != "" {
-				out.forbiddenTerms = append(out.forbiddenTerms, term)
+				out.forbiddenTerms = append(out.forbiddenTerms, strings.ToLower(term))
 			}
 		}
 	}
@@ -286,13 +312,30 @@ func localeValidityScore(targetLocale, translated string) float64 {
 	if trimmedLocale == "" {
 		return 1
 	}
-	tag, err := language.Parse(trimmedLocale)
-	if err != nil {
+
+	var entry parsedLocaleCacheEntry
+	if cached, ok := parsedLocaleCache.Load(trimmedLocale); ok {
+		entry = cached.(parsedLocaleCacheEntry)
+	} else {
+		tag, err := language.Parse(trimmedLocale)
+		if err != nil {
+			entry = parsedLocaleCacheEntry{valid: false}
+		} else {
+			script, _ := tag.Script()
+			if !script.IsPrivateUse() && script.String() != "Zzzz" {
+				entry = parsedLocaleCacheEntry{script: script.String(), valid: true}
+			} else {
+				entry = parsedLocaleCacheEntry{valid: true}
+			}
+		}
+		parsedLocaleCache.Store(trimmedLocale, entry)
+	}
+
+	if !entry.valid {
 		return 0
 	}
-	script, _ := tag.Script()
-	if !script.IsPrivateUse() && script.String() != "Zzzz" {
-		if !containsScriptRune(translated, script.String()) {
+	if entry.script != "" {
+		if !containsScriptRune(translated, entry.script) {
 			if hasLetter(translated) {
 				return 0
 			}
@@ -338,6 +381,8 @@ func tagTokenCounts(s string) (map[string]int, int) {
 	hasHTML := strings.Contains(s, "<")
 	hasMD := strings.ContainsAny(s, "*_~`[#")
 
+	// BOLT OPTIMIZATION: Pre-allocate tokens map capacity based on signal character counts
+	// to eliminate dynamic map rehashing/resizing allocations.
 	capEstimate := 0
 	if hasHTML {
 		capEstimate += strings.Count(s, "<")
@@ -349,46 +394,201 @@ func tagTokenCounts(s string) (map[string]int, int) {
 	tokens := make(map[string]int, capEstimate)
 	total := 0
 
+	// BOLT OPTIMIZATION: Scan tokens iteratively inline to eliminate closure heap allocations.
 	if hasHTML {
-		matches := htmlTagPattern.FindAllStringIndex(s, -1)
-		for _, loc := range matches {
-			sub := strings.TrimSpace(s[loc[0]:loc[1]])
-			tokens[formatHTMLToken(sub)]++
+		for pos := 0; pos < len(s); {
+			idx := strings.IndexByte(s[pos:], '<')
+			if idx == -1 {
+				break
+			}
+			pos += idx
+			loc := htmlTagPattern.FindStringIndex(s[pos:])
+			if loc == nil {
+				break
+			}
+			start := pos + loc[0]
+			end := pos + loc[1]
+			if end <= start {
+				break
+			}
+			raw := s[start:end]
+			tokens[formatHTMLToken(strings.TrimSpace(raw))]++
 			total++
+			pos = end
 		}
 	}
 
 	if hasMD {
-		matches := markdownTokenPattern.FindAllStringIndex(s, -1)
-		for _, loc := range matches {
-			sub := strings.TrimSpace(s[loc[0]:loc[1]])
-			tokens["md:"+sub]++
+		for pos := 0; pos < len(s); {
+			idx := strings.IndexAny(s[pos:], "*_~`[#")
+			if idx == -1 {
+				break
+			}
+			pos += idx
+			loc := markdownTokenPattern.FindStringIndex(s[pos:])
+			if loc == nil {
+				break
+			}
+			start := pos + loc[0]
+			end := pos + loc[1]
+			if end <= start {
+				break
+			}
+			raw := s[start:end]
+			tokens["md:"+strings.TrimSpace(raw)]++
 			total++
+			pos = end
 		}
 	}
 
 	return tokens, total
 }
 
+const TOKEN_STACK_BUF_SIZE = 128
+
+func formatICUBlockToken(block icuparser.BlockSignature) string {
+	offsetStr := ""
+	if block.Offset != 0 {
+		offsetStr = strconv.Itoa(block.Offset)
+	}
+	neededLen := len("icu-block:") + len(block.Arg) + 1 + len(block.Type) + 1
+	if offsetStr != "" {
+		neededLen += len("(offset:") + len(offsetStr) + 1
+	}
+	for i, opt := range block.Options {
+		if i > 0 {
+			neededLen++
+		}
+		neededLen += len(opt)
+	}
+
+	if neededLen <= TOKEN_STACK_BUF_SIZE {
+		var buf [TOKEN_STACK_BUF_SIZE]byte
+		n := copy(buf[0:], "icu-block:")
+		n += copy(buf[n:], block.Arg)
+		if offsetStr != "" {
+			n += copy(buf[n:], "(offset:")
+			n += copy(buf[n:], offsetStr)
+			n += copy(buf[n:], ")")
+		}
+		buf[n] = ':'
+		n++
+		n += copy(buf[n:], block.Type)
+		buf[n] = ':'
+		n++
+		for i, opt := range block.Options {
+			if i > 0 {
+				buf[n] = ','
+				n++
+			}
+			n += copy(buf[n:], opt)
+		}
+		return string(buf[:n])
+	}
+
+	var b strings.Builder
+	b.Grow(neededLen)
+	b.WriteString("icu-block:")
+	b.WriteString(block.Arg)
+	if offsetStr != "" {
+		b.WriteString("(offset:")
+		b.WriteString(offsetStr)
+		b.WriteString(")")
+	}
+	b.WriteString(":")
+	b.WriteString(block.Type)
+	b.WriteString(":")
+	for i, opt := range block.Options {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(opt)
+	}
+	return b.String()
+}
+
 func formatHTMLToken(raw string) string {
-	hasUpperOrNonASCII := false
+	// BOLT OPTIMIZATION: Fast-path static return strings for common HTML tags
+	// to avoid string allocations for standard markup.
+	switch raw {
+	case "<strong>", "<STRONG>":
+		return "html:<strong>"
+	case "</strong>", "</STRONG>":
+		return "html:</strong>"
+	case "<b>", "<B>":
+		return "html:<b>"
+	case "</b>", "</B>":
+		return "html:</b>"
+	case "<em>", "<EM>":
+		return "html:<em>"
+	case "</em>", "</EM>":
+		return "html:</em>"
+	case "<i>", "<I>":
+		return "html:<i>"
+	case "</i>", "</I>":
+		return "html:</i>"
+	case "<span>", "<SPAN>":
+		return "html:<span>"
+	case "</span>", "</SPAN>":
+		return "html:</span>"
+	case "<a>", "<A>":
+		return "html:<a>"
+	case "</a>", "</A>":
+		return "html:</a>"
+	case "<code>", "<CODE>":
+		return "html:<code>"
+	case "</code>", "</CODE>":
+		return "html:</code>"
+	case "<br>", "<BR>":
+		return "html:<br>"
+	case "</br>", "</BR>":
+		return "html:</br>"
+	case "<br/>", "<BR/>":
+		return "html:<br/>"
+	case "<br />", "<BR />":
+		return "html:<br />"
+	case "<p>", "<P>":
+		return "html:<p>"
+	case "</p>", "</P>":
+		return "html:</p>"
+	}
+
+	// Fast-path formatting for ASCII HTML tokens using a stack buffer
+	// [128]byte to eliminate strings.Builder heap slice allocations for common HTML tokens.
+	hasUpper := false
+	hasNonASCII := false
 	for i := 0; i < len(raw); i++ {
 		c := raw[i]
-		if c >= 0x80 || (c >= 'A' && c <= 'Z') {
-			hasUpperOrNonASCII = true
+		if c >= 0x80 {
+			hasNonASCII = true
 			break
 		}
-	}
-	if !hasUpperOrNonASCII {
-		return "html:" + raw
-	}
-	for i := 0; i < len(raw); i++ {
-		if raw[i] >= 0x80 {
-			return "html:" + strings.ToLower(raw)
+		if c >= 'A' && c <= 'Z' {
+			hasUpper = true
 		}
 	}
+	if hasNonASCII {
+		return "html:" + strings.ToLower(raw)
+	}
+	if !hasUpper {
+		return "html:" + raw
+	}
+	n := 5 + len(raw)
+	if n <= TOKEN_STACK_BUF_SIZE {
+		var buf [TOKEN_STACK_BUF_SIZE]byte
+		copy(buf[0:], "html:")
+		for i := 0; i < len(raw); i++ {
+			c := raw[i]
+			if c >= 'A' && c <= 'Z' {
+				buf[5+i] = c + 32
+			} else {
+				buf[5+i] = c
+			}
+		}
+		return string(buf[:n])
+	}
 	var b strings.Builder
-	b.Grow(5 + len(raw))
+	b.Grow(n)
 	b.WriteString("html:")
 	for i := 0; i < len(raw); i++ {
 		c := raw[i]
@@ -480,7 +680,7 @@ func placeholderTokens(s string) []string {
 			tokens = append(tokens, token)
 		}
 	}
-	sort.Strings(tokens)
+	slices.Sort(tokens)
 	return dedupAdjacent(tokens)
 }
 
@@ -507,42 +707,40 @@ func placeholderTokenCounts(s string, inv icuparser.Invariant, err error) (map[s
 			total++
 		}
 		for _, block := range inv.ICUBlocks {
-			// BOLT OPTIMIZATION: Replaced dynamic concatenation and Join with a single pre-allocated strings.Builder.
-			var b strings.Builder
-			b.Grow(32 + len(block.Arg) + len(block.Type))
-			b.WriteString("icu-block:")
-			b.WriteString(block.Arg)
-			if block.Offset != 0 {
-				b.WriteString("(offset:")
-				b.WriteString(strconv.Itoa(block.Offset))
-				b.WriteString(")")
-			}
-			b.WriteString(":")
-			b.WriteString(block.Type)
-			b.WriteString(":")
-			for i, opt := range block.Options {
-				if i > 0 {
-					b.WriteByte(',')
-				}
-				b.WriteString(opt)
-			}
-			tokens[b.String()]++
+			// BOLT OPTIMIZATION: Use stack-allocated buffer for block tokens up to 128 bytes
+			// to avoid strings.Builder heap allocations.
+			tokens[formatICUBlockToken(block)]++
 			total++
 		}
 	}
-	// BOLT OPTIMIZATION: Avoid running regex if the signal characters are not present.
+	// BOLT OPTIMIZATION: Avoid running regex or brace scanning if signal characters are not present.
 	if strings.Contains(s, "{") {
-		// BOLT OPTIMIZATION: Replace regex FindAllStringSubmatch with a zero-allocation byte scanner
-		// to extract brace placeholders without intermediate slice/match allocations.
+		// Inline brace scanning loop to avoid closure allocation.
 		scanBracePlaceholders(s, func(name string) {
 			tokens["brace:"+name]++
 			total++
 		})
 	}
 	if strings.Contains(s, "%") {
-		for _, match := range printfPlaceholderPattern.FindAllString(s, -1) {
+		for pos := 0; pos < len(s); {
+			idx := strings.IndexByte(s[pos:], '%')
+			if idx == -1 {
+				break
+			}
+			pos += idx
+			loc := printfPlaceholderPattern.FindStringIndex(s[pos:])
+			if loc == nil {
+				break
+			}
+			start := pos + loc[0]
+			end := pos + loc[1]
+			if end <= start {
+				break
+			}
+			match := s[start:end]
 			tokens["printf:"+match]++
 			total++
+			pos = end
 		}
 	}
 	return tokens, total
@@ -615,7 +813,8 @@ func tokenF1Normalized(reference, candidate string) float64 {
 		return 1
 	}
 
-	rCount := make(map[string]int)
+	// BOLT OPTIMIZATION: Pre-allocate rCount map capacity using space count hint.
+	rCount := make(map[string]int, strings.Count(reference, " ")+1)
 	rLen := 0
 	start := -1
 	for i := 0; i < len(reference); {
@@ -792,11 +991,4 @@ func dedupAdjacent(items []string) []string {
 
 func round3(v float64) float64 {
 	return math.Round(v*1000) / 1000
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }

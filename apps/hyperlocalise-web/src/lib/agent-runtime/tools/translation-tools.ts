@@ -12,7 +12,7 @@
  */
 import { randomUUID } from "node:crypto";
 
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, isNull } from "drizzle-orm";
 import { tool } from "ai";
 import { z } from "zod";
 
@@ -24,12 +24,19 @@ import {
 } from "@/lib/file-storage/records";
 import {
   maxTranslationMetadataEntries,
-  maxTranslationTargetLocales,
+  targetLocalesSchema,
 } from "@/api/routes/project/job.schema";
+import { PROJECT_ARCHIVED_ERROR, projectIsArchived } from "@/lib/projects/archived-project";
+import {
+  isFileAwaitingSourceReview,
+  SOURCE_REVIEW_PENDING_CODE,
+  SOURCE_REVIEW_PENDING_FILE_MESSAGE,
+} from "@/lib/projects/source-review/source-review";
 import {
   inferSupportedFileTranslationFileFormat,
   supportedFileTranslationFileFormats,
 } from "@/lib/translation/file-formats";
+import { withoutTranslationModelMetadata } from "@/lib/translation/translation-model-choice";
 import { createReviewJobEventQueue, createTranslationJobEventQueue } from "@/lib/workflow/queues";
 import {
   formatUsageControlError,
@@ -37,12 +44,17 @@ import {
   usageFeatureIds,
 } from "@/lib/billing/usage-control";
 import { err, isErr, ok, type Result } from "@/lib/primitives/result/results";
+import {
+  enqueueJobCreatedActivity,
+  enqueueJobFailedActivity,
+} from "@/lib/activity-log/job-automation-events";
 import { assertOrganizationCanEnqueueTranslationJobInTransaction } from "@/lib/security/organization-operation-budget";
 import type { DatabaseTransaction } from "@/lib/database/client";
+import { insertJobs, updateJobs } from "@/lib/job-change-events/job-writes";
 
 import {
   toolAccessibleJobsWhere,
-  toolCanAccessStoredFileProject,
+  toolCanAccessStoredFile,
   toolCanAccessProject,
 } from "@/lib/agent-runtime/tools/tool-access";
 import type { ToolContext } from "@/lib/agent-contracts/tool-context";
@@ -87,20 +99,26 @@ const reviewJobQueue = createReviewJobEventQueue();
 type JobCreationError =
   | { code: "job_permission_denied"; message: string }
   | { code: "job_insert_failed"; message: string }
+  | { code: "job_idempotency_conflict"; message: string }
   | { code: "organization_job_budget_exceeded"; message: string }
-  | { code: "usage_event_reservation_failed"; message: string };
+  | { code: "usage_event_reservation_failed"; message: string }
+  | { code: typeof SOURCE_REVIEW_PENDING_CODE; message: string };
 
-type CreateTranslationJobToolError =
+export type TranslationJobError =
   | { code: "translation_job_permission_denied"; message: string }
   | { code: "translation_job_project_missing"; message: string }
   | { code: "translation_job_project_inaccessible"; message: string }
+  | { code: "translation_job_project_archived"; message: string }
   | { code: "translation_job_invalid_input"; message: string }
   | { code: "translation_job_source_file_missing"; message: string }
   | { code: "translation_job_source_file_format_unsupported"; message: string }
   | { code: "translation_job_queue_unavailable"; message: string }
-  | { code: "review_job_project_missing"; message: string }
-  | { code: "review_job_queue_unavailable"; message: string }
   | JobCreationError;
+
+export type CreateTranslationJobToolError =
+  | TranslationJobError
+  | { code: "review_job_project_missing"; message: string }
+  | { code: "review_job_queue_unavailable"; message: string };
 
 class JobCreationRollbackError extends Error {
   constructor(readonly jobError: JobCreationError) {
@@ -159,6 +177,7 @@ async function reserveQueuedJobUsage(input: {
   ctx: ToolContext;
   job: Pick<JobRecord, "id">;
   kind: JobKind;
+  interactionId?: string | null;
 }): Promise<Result<void, JobCreationError>> {
   const billing = queuedJobUsageBilling(input.kind);
   const usageEventResult = await reserveUsageEvent({
@@ -168,7 +187,10 @@ async function reserveQueuedJobUsage(input: {
     operationKey: `job:${input.job.id}:${billing.operationKeySuffix}`,
     source: billing.source,
     jobId: input.job.id,
-    interactionId: input.ctx.conversationId ?? undefined,
+    interactionId:
+      input.interactionId === undefined
+        ? input.ctx.conversationId
+        : (input.interactionId ?? undefined),
     quantity: 1,
   });
 
@@ -292,19 +314,21 @@ async function getJobDetails(ctx: ToolContext, jobId: string) {
 function queuedJobValues(
   ctx: ToolContext,
   input: {
+    jobId?: string;
     kind: JobKind;
     projectId?: string | null;
     inputPayload: unknown;
+    interactionId?: string | null;
   },
 ) {
   return {
-    id: createJobId(),
+    id: input.jobId ?? createJobId(),
     organizationId: ctx.organizationId,
     projectId: getJobProjectId(ctx, input.projectId),
     kind: input.kind,
     status: "queued" as const,
     inputPayload: input.inputPayload,
-    interactionId: ctx.conversationId,
+    interactionId: input.interactionId === undefined ? ctx.conversationId : input.interactionId,
     createdByUserId: ctx.localUserId,
   };
 }
@@ -325,10 +349,10 @@ async function createQueuedJob(
         rollbackJobCreation(budgetResult.error);
       }
 
-      const [createdJob] = await tx
-        .insert(schema.jobs)
-        .values(queuedJobValues(ctx, input))
-        .returning();
+      const [createdJob] = await insertJobs(tx, {
+        values: queuedJobValues(ctx, input),
+        returning: "all",
+      });
 
       if (!createdJob) {
         rollbackJobCreation(jobInsertFailedError());
@@ -345,6 +369,17 @@ async function createQueuedJob(
       }
 
       return createdJob;
+    });
+
+    await enqueueJobCreatedActivity({
+      actorCredentialId: null,
+      actorKind: "agent",
+      actorUserId: ctx.localUserId ?? null,
+      jobId: job.id,
+      kind: job.kind,
+      organizationId: job.organizationId,
+      projectId: job.projectId,
+      status: job.status,
     });
 
     return ok(job);
@@ -367,11 +402,7 @@ const createTranslationJobInputSchema = z.object({
   sourceLocale: z
     .string()
     .describe('BCP-47 source locale tag, or "auto" when the source locale is unknown.'),
-  targetLocales: z
-    .array(z.string().trim().min(1).max(32))
-    .min(1)
-    .max(maxTranslationTargetLocales)
-    .describe("List of BCP-47 target locale tags."),
+  targetLocales: targetLocalesSchema.describe("List of BCP-47 target locale tags."),
   context: z.string().optional().describe("Optional job-level translation context."),
   metadata: z
     .record(z.string().max(100), z.string().max(1000))
@@ -387,21 +418,58 @@ const createTranslationJobInputSchema = z.object({
     .describe("Optional maximum string length for string jobs."),
 });
 
-type CreateTranslationJobInput = z.infer<typeof createTranslationJobInputSchema>;
+export type CreateTranslationJobInput = z.infer<typeof createTranslationJobInputSchema>;
+
+export type CreateTranslationJobError = TranslationJobError;
+
+export type CreateTranslationJobResult = {
+  jobId: string;
+  type: CreateTranslationJobInput["type"];
+  status: "queued" | "enqueued";
+  workflowRunIds: string[];
+};
+
+type CreateTranslationJobOptions = {
+  jobId?: string;
+  interactionId?: string | null;
+};
+
+type TranslationJobRecordResult = {
+  job: JobRecord;
+  created: boolean;
+};
 
 type PreparedTranslationJobInput = {
   sourceFileId?: string;
   inputPayload: unknown;
 };
 
-function translationJobInputError(message: string): CreateTranslationJobToolError {
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map(canonicalJson).join(",")}]`;
+  }
+
+  if (value && typeof value === "object") {
+    const entries = Object.entries(value)
+      .filter(([, entryValue]) => entryValue !== undefined)
+      .sort(([left], [right]) => left.localeCompare(right));
+
+    return `{${entries
+      .map(([key, entryValue]) => `${JSON.stringify(key)}:${canonicalJson(entryValue)}`)
+      .join(",")}}`;
+  }
+
+  return JSON.stringify(value) ?? "undefined";
+}
+
+function translationJobInputError(message: string): TranslationJobError {
   return { code: "translation_job_invalid_input", message };
 }
 
 async function prepareTranslationJobInput(
   ctx: ToolContext,
   input: CreateTranslationJobInput,
-): Promise<Result<PreparedTranslationJobInput, CreateTranslationJobToolError>> {
+): Promise<Result<PreparedTranslationJobInput, TranslationJobError>> {
   if (!isJobCreateAllowed(ctx.membershipRole)) {
     return err({
       code: "translation_job_permission_denied",
@@ -421,6 +489,13 @@ async function prepareTranslationJobInput(
     return err({
       code: "translation_job_project_inaccessible",
       message: "The attached project is not accessible in this workspace.",
+    });
+  }
+
+  if (await projectIsArchived(ctx.projectId)) {
+    return err({
+      code: "translation_job_project_archived",
+      message: PROJECT_ARCHIVED_ERROR.message,
     });
   }
 
@@ -452,9 +527,7 @@ async function prepareTranslationJobInput(
       });
     }
 
-    if (
-      !(await toolCanAccessStoredFileProject(ctx, sourceFile.projectId, sourceFile.createdByUserId))
-    ) {
+    if (!(await toolCanAccessStoredFile(ctx, sourceFile))) {
       return err({
         code: "translation_job_source_file_missing",
         message: "Source file was not found for this organization or project.",
@@ -484,7 +557,7 @@ async function prepareTranslationJobInput(
           sourceText: input.sourceText,
           sourceLocale: input.sourceLocale,
           targetLocales: input.targetLocales,
-          metadata: input.metadata,
+          metadata: withoutTranslationModelMetadata(input.metadata),
           context: input.context,
           maxLength: input.maxLength,
         }
@@ -493,7 +566,7 @@ async function prepareTranslationJobInput(
           fileFormat: input.fileFormat,
           sourceLocale: input.sourceLocale,
           targetLocales: input.targetLocales,
-          metadata: input.metadata,
+          metadata: withoutTranslationModelMetadata(input.metadata),
         };
 
   return ok(sourceFileId ? { sourceFileId, inputPayload } : { inputPayload });
@@ -503,12 +576,69 @@ async function createTranslationJobRecord(
   ctx: ToolContext,
   input: CreateTranslationJobInput,
   preparedInput: PreparedTranslationJobInput,
-): Promise<Result<JobRecord, JobCreationError>> {
+  options?: CreateTranslationJobOptions,
+): Promise<Result<TranslationJobRecordResult, JobCreationError>> {
   try {
-    const job = await ctx.db.transaction(async (tx) => {
+    const recordResult = await ctx.db.transaction(async (tx) => {
+      const [createdJob] = await insertJobs(tx, {
+        values: queuedJobValues(ctx, {
+          jobId: options?.jobId,
+          kind: "translation",
+          inputPayload: preparedInput.inputPayload,
+          interactionId: options?.interactionId,
+        }),
+        onConflict: { action: "doNothing" },
+        returning: "all",
+      });
+
+      if (!createdJob) {
+        if (!options?.jobId) {
+          rollbackJobCreation(jobInsertFailedError());
+        }
+
+        const [existingJob] = await tx
+          .select()
+          .from(schema.jobs)
+          .where(
+            and(
+              eq(schema.jobs.id, options.jobId),
+              eq(schema.jobs.organizationId, ctx.organizationId),
+              eq(schema.jobs.kind, "translation"),
+            ),
+          )
+          .limit(1);
+
+        if (!existingJob) {
+          rollbackJobCreation(jobInsertFailedError());
+        }
+
+        if (canonicalJson(existingJob.inputPayload) !== canonicalJson(preparedInput.inputPayload)) {
+          rollbackJobCreation({
+            code: "job_idempotency_conflict",
+            message: "The idempotency key is already associated with a different job payload.",
+          });
+        }
+
+        return { job: existingJob, created: false };
+      }
+
       const budgetResult = await assertAgentOrganizationJobBudget(tx, ctx.organizationId);
       if (isErr(budgetResult)) {
         rollbackJobCreation(budgetResult.error);
+      }
+
+      if (
+        preparedInput.sourceFileId &&
+        ctx.projectId &&
+        (await isFileAwaitingSourceReview(
+          { projectId: ctx.projectId, storedFileId: preparedInput.sourceFileId },
+          tx,
+        ))
+      ) {
+        rollbackJobCreation({
+          code: SOURCE_REVIEW_PENDING_CODE,
+          message: SOURCE_REVIEW_PENDING_FILE_MESSAGE,
+        });
       }
 
       const sourceFileVersion = preparedInput.sourceFileId
@@ -519,20 +649,6 @@ async function createTranslationJobRecord(
             fileId: preparedInput.sourceFileId,
           })
         : null;
-
-      const [createdJob] = await tx
-        .insert(schema.jobs)
-        .values(
-          queuedJobValues(ctx, {
-            kind: "translation",
-            inputPayload: preparedInput.inputPayload,
-          }),
-        )
-        .returning();
-
-      if (!createdJob) {
-        rollbackJobCreation(jobInsertFailedError());
-      }
 
       await tx.insert(schema.translationJobDetails).values({
         jobId: createdJob.id,
@@ -545,15 +661,29 @@ async function createTranslationJobRecord(
         ctx,
         job: createdJob,
         kind: "translation",
+        interactionId: options?.interactionId,
       });
       if (isErr(usageResult)) {
         rollbackJobCreation(usageResult.error);
       }
 
-      return createdJob;
+      return { job: createdJob, created: true };
     });
 
-    return ok(job);
+    if (recordResult.created) {
+      await enqueueJobCreatedActivity({
+        actorCredentialId: null,
+        actorKind: "agent",
+        actorUserId: ctx.localUserId ?? null,
+        jobId: recordResult.job.id,
+        kind: recordResult.job.kind,
+        organizationId: recordResult.job.organizationId,
+        projectId: recordResult.job.projectId,
+        status: recordResult.job.status,
+      });
+    }
+
+    return ok(recordResult);
   } catch (error) {
     if (error instanceof JobCreationRollbackError) {
       return err(error.jobError);
@@ -566,7 +696,7 @@ async function enqueueTranslationJob(input: {
   ctx: ToolContext;
   job: JobRecord;
   type: CreateTranslationJobInput["type"];
-}): Promise<Result<{ workflowRunIds: string[] }, CreateTranslationJobToolError>> {
+}): Promise<Result<{ workflowRunIds: string[] }, TranslationJobError>> {
   const projectId = input.job.projectId ?? input.ctx.projectId;
   if (!projectId) {
     return err({
@@ -576,38 +706,110 @@ async function enqueueTranslationJob(input: {
     });
   }
 
+  if (input.job.workflowRunId) {
+    return ok({ workflowRunIds: [input.job.workflowRunId] });
+  }
+
   try {
-    const result = await jobQueue.enqueue({
-      kind: "translation",
-      jobId: input.job.id,
-      projectId,
-      type: input.type,
+    const claimed = await input.ctx.db.transaction(async (tx) => {
+      const [lockedJob] = await tx
+        .select({ workflowRunId: schema.jobs.workflowRunId })
+        .from(schema.jobs)
+        .where(
+          and(
+            eq(schema.jobs.id, input.job.id),
+            eq(schema.jobs.organizationId, input.ctx.organizationId),
+          ),
+        )
+        .limit(1)
+        .for("update");
+
+      if (lockedJob?.workflowRunId) {
+        return { workflowRunIds: [lockedJob.workflowRunId] };
+      }
+
+      const result = await jobQueue.enqueue({
+        kind: "translation",
+        jobId: input.job.id,
+        projectId,
+        type: input.type,
+      });
+
+      const [claimedJob] = await updateJobs(tx, {
+        set: { workflowRunId: result.ids[0] ?? null },
+        where: and(
+          eq(schema.jobs.id, input.job.id),
+          eq(schema.jobs.organizationId, input.ctx.organizationId),
+          eq(schema.jobs.status, "queued"),
+          isNull(schema.jobs.workflowRunId),
+        ),
+        returning: { workflowRunId: schema.jobs.workflowRunId },
+      });
+
+      if (!claimedJob) {
+        const [ownedJob] = await tx
+          .select({ workflowRunId: schema.jobs.workflowRunId })
+          .from(schema.jobs)
+          .where(
+            and(
+              eq(schema.jobs.id, input.job.id),
+              eq(schema.jobs.organizationId, input.ctx.organizationId),
+            ),
+          )
+          .limit(1);
+
+        return { workflowRunIds: ownedJob?.workflowRunId ? [ownedJob.workflowRunId] : [] };
+      }
+
+      return {
+        workflowRunIds: claimedJob.workflowRunId ? [claimedJob.workflowRunId] : [],
+      };
     });
 
-    await input.ctx.db
-      .update(schema.jobs)
-      .set({ workflowRunId: result.ids[0] ?? null })
-      .where(
-        and(
-          eq(schema.jobs.id, input.job.id),
-          eq(schema.jobs.organizationId, input.ctx.organizationId),
-        ),
-      );
-
-    return ok({ workflowRunIds: result.ids });
+    return ok(claimed);
   } catch (error) {
-    await input.ctx.db
-      .update(schema.jobs)
-      .set({
+    const [failedJob] = await updateJobs(input.ctx.db, {
+      set: {
         status: "failed",
         lastError: error instanceof Error ? error.message : "translation job queue unavailable",
-      })
-      .where(
-        and(
-          eq(schema.jobs.id, input.job.id),
-          eq(schema.jobs.organizationId, input.ctx.organizationId),
-        ),
-      );
+      },
+      where: and(
+        eq(schema.jobs.id, input.job.id),
+        eq(schema.jobs.organizationId, input.ctx.organizationId),
+        eq(schema.jobs.status, "queued"),
+        isNull(schema.jobs.workflowRunId),
+      ),
+      returning: { id: schema.jobs.id },
+    });
+
+    if (!failedJob) {
+      const [ownedJob] = await input.ctx.db
+        .select({ workflowRunId: schema.jobs.workflowRunId })
+        .from(schema.jobs)
+        .where(
+          and(
+            eq(schema.jobs.id, input.job.id),
+            eq(schema.jobs.organizationId, input.ctx.organizationId),
+          ),
+        )
+        .limit(1);
+
+      if (ownedJob?.workflowRunId) {
+        return ok({ workflowRunIds: [ownedJob.workflowRunId] });
+      }
+    }
+
+    await enqueueJobFailedActivity({
+      actorCredentialId: null,
+      actorKind: "agent",
+      actorUserId: input.ctx.localUserId ?? null,
+      errorCode: "translation_job_queue_unavailable",
+      jobId: input.job.id,
+      kind: input.job.kind,
+      organizationId: input.ctx.organizationId,
+      projectId: input.job.projectId,
+      status: "failed",
+    });
 
     return err({
       code: "translation_job_queue_unavailable",
@@ -635,12 +837,73 @@ async function enqueueTranslationJob(input: {
  *
  * Example usage: user says "Please translate these release notes into Japanese and Vietnamese."
  */
+export async function createTranslationJob(
+  ctx: ToolContext,
+  input: CreateTranslationJobInput,
+  options?: CreateTranslationJobOptions,
+): Promise<Result<CreateTranslationJobResult, CreateTranslationJobError>> {
+  const preparedInputResult = await prepareTranslationJobInput(ctx, input);
+
+  if (isErr(preparedInputResult)) {
+    return err(preparedInputResult.error);
+  }
+
+  const jobResult = await createTranslationJobRecord(
+    ctx,
+    input,
+    preparedInputResult.value,
+    options,
+  );
+
+  if (isErr(jobResult)) {
+    return err(jobResult.error);
+  }
+
+  const { job, created } = jobResult.value;
+
+  if (!created) {
+    if (job.status === "failed") {
+      return err({
+        code: "translation_job_queue_unavailable",
+        message: job.lastError ?? "Translation job queue unavailable.",
+      });
+    }
+
+    if (job.workflowRunId) {
+      return ok({
+        jobId: job.id,
+        type: input.type,
+        status: "enqueued",
+        workflowRunIds: [job.workflowRunId],
+      });
+    }
+  }
+
+  const enqueueResult = await enqueueTranslationJob({
+    ctx,
+    job,
+    type: input.type,
+  });
+
+  if (isErr(enqueueResult)) {
+    return err(enqueueResult.error);
+  }
+
+  return ok({
+    jobId: job.id,
+    type: input.type,
+    status: "enqueued",
+    workflowRunIds: enqueueResult.value.workflowRunIds,
+  });
+}
+
 export function createTranslationJobTool(ctx: ToolContext) {
   return tool({
     description: "Create a durable translation job (string or file) and enqueue it for execution.",
     inputSchema: createTranslationJobInputSchema,
     execute: async (input) => {
       const preparedInputResult = await prepareTranslationJobInput(ctx, input);
+
       if (isErr(preparedInputResult)) {
         return {
           success: false,
@@ -649,6 +912,7 @@ export function createTranslationJobTool(ctx: ToolContext) {
       }
 
       const jobResult = await createTranslationJobRecord(ctx, input, preparedInputResult.value);
+
       if (isErr(jobResult)) {
         return {
           success: false,
@@ -656,8 +920,14 @@ export function createTranslationJobTool(ctx: ToolContext) {
         };
       }
 
-      const job = jobResult.value;
-      const enqueueResult = await enqueueTranslationJob({ ctx, job, type: input.type });
+      const job = jobResult.value.job;
+
+      const enqueueResult = await enqueueTranslationJob({
+        ctx,
+        job,
+        type: input.type,
+      });
+
       if (isErr(enqueueResult)) {
         return {
           success: false,
@@ -707,15 +977,13 @@ async function createReviewJobRecord(
         rollbackJobCreation(budgetResult.error);
       }
 
-      const [createdJob] = await tx
-        .insert(schema.jobs)
-        .values(
-          queuedJobValues(ctx, {
-            kind: "review",
-            inputPayload: input,
-          }),
-        )
-        .returning();
+      const [createdJob] = await insertJobs(tx, {
+        values: queuedJobValues(ctx, {
+          kind: "review",
+          inputPayload: input,
+        }),
+        returning: "all",
+      });
 
       if (!createdJob) {
         rollbackJobCreation(jobInsertFailedError());
@@ -731,6 +999,17 @@ async function createReviewJobRecord(
       });
 
       return createdJob;
+    });
+
+    await enqueueJobCreatedActivity({
+      actorCredentialId: null,
+      actorKind: "agent",
+      actorUserId: ctx.localUserId ?? null,
+      jobId: job.id,
+      kind: job.kind,
+      organizationId: job.organizationId,
+      projectId: job.projectId,
+      status: job.status,
     });
 
     return ok(job);
@@ -755,30 +1034,38 @@ async function enqueueReviewJob(input: {
       projectId: input.projectId,
     });
 
-    await input.ctx.db
-      .update(schema.jobs)
-      .set({ workflowRunId: result.ids[0] ?? null })
-      .where(
-        and(
-          eq(schema.jobs.id, input.job.id),
-          eq(schema.jobs.organizationId, input.ctx.organizationId),
-        ),
-      );
+    await updateJobs(input.ctx.db, {
+      set: { workflowRunId: result.ids[0] ?? null },
+      where: and(
+        eq(schema.jobs.id, input.job.id),
+        eq(schema.jobs.organizationId, input.ctx.organizationId),
+      ),
+    });
 
     return ok(undefined);
   } catch (error) {
-    await input.ctx.db
-      .update(schema.jobs)
-      .set({
+    await updateJobs(input.ctx.db, {
+      set: {
         status: "failed",
         lastError: error instanceof Error ? error.message : "review job queue unavailable",
-      })
-      .where(
-        and(
-          eq(schema.jobs.id, input.job.id),
-          eq(schema.jobs.organizationId, input.ctx.organizationId),
-        ),
-      );
+      },
+      where: and(
+        eq(schema.jobs.id, input.job.id),
+        eq(schema.jobs.organizationId, input.ctx.organizationId),
+      ),
+    });
+
+    await enqueueJobFailedActivity({
+      actorCredentialId: null,
+      actorKind: "agent",
+      actorUserId: input.ctx.localUserId ?? null,
+      errorCode: "review_job_queue_unavailable",
+      jobId: input.job.id,
+      kind: input.job.kind,
+      organizationId: input.ctx.organizationId,
+      projectId: input.job.projectId,
+      status: "failed",
+    });
 
     return err({
       code: "review_job_queue_unavailable",
@@ -920,15 +1207,13 @@ async function createSyncJobRecord(
         rollbackJobCreation(budgetResult.error);
       }
 
-      const [createdJob] = await tx
-        .insert(schema.jobs)
-        .values(
-          queuedJobValues(ctx, {
-            kind: "sync",
-            inputPayload: input,
-          }),
-        )
-        .returning();
+      const [createdJob] = await insertJobs(tx, {
+        values: queuedJobValues(ctx, {
+          kind: "sync",
+          inputPayload: input,
+        }),
+        returning: "all",
+      });
 
       if (!createdJob) {
         rollbackJobCreation(jobInsertFailedError());
@@ -942,6 +1227,17 @@ async function createSyncJobRecord(
       });
 
       return createdJob;
+    });
+
+    await enqueueJobCreatedActivity({
+      actorCredentialId: null,
+      actorKind: "agent",
+      actorUserId: ctx.localUserId ?? null,
+      jobId: job.id,
+      kind: job.kind,
+      organizationId: job.organizationId,
+      projectId: job.projectId,
+      status: job.status,
     });
 
     return ok(job);
@@ -1016,15 +1312,13 @@ async function createAssetManagementJobRecord(
         rollbackJobCreation(budgetResult.error);
       }
 
-      const [createdJob] = await tx
-        .insert(schema.jobs)
-        .values(
-          queuedJobValues(ctx, {
-            kind: "asset_management",
-            inputPayload: input,
-          }),
-        )
-        .returning();
+      const [createdJob] = await insertJobs(tx, {
+        values: queuedJobValues(ctx, {
+          kind: "asset_management",
+          inputPayload: input,
+        }),
+        returning: "all",
+      });
 
       if (!createdJob) {
         rollbackJobCreation(jobInsertFailedError());
@@ -1038,6 +1332,17 @@ async function createAssetManagementJobRecord(
       });
 
       return createdJob;
+    });
+
+    await enqueueJobCreatedActivity({
+      actorCredentialId: null,
+      actorKind: "agent",
+      actorUserId: ctx.localUserId ?? null,
+      jobId: job.id,
+      kind: job.kind,
+      organizationId: job.organizationId,
+      projectId: job.projectId,
+      status: job.status,
     });
 
     return ok(job);

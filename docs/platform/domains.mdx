@@ -1,0 +1,141 @@
+---
+title: "Localization SEO and market research with Domains"
+sidebarTitle: "About Domains"
+description: "Verify your website, then research search demand, rankings, and localisation health for each target market."
+---
+
+**Domains** connects a website you own to your Hyperlocalise workspace. Once the hostname is verified, you can see how each market searches for your topic, where you rank, and how healthy your localisation is. Then you can feed what you learn back into translation.
+
+New to Domains? Follow the [tutorial: from audit to verified domain](/platform/research/audit-to-domain-tutorial).
+
+The overview, keyword research, rank tracking, and suggested markets use search data that is turned on per workspace. If yours doesn't have it, [contact support](/platform/help/contact-support). Everything else in Domains works without it.
+
+## How Domains fits together
+
+| Concept | What it is |
+| --- | --- |
+| Domain | A hostname, such as `example.com`. Verification proves you control it. |
+| Market | A language and location pair used for research, such as German in Germany. Select up to 16 per domain. Markets are separate from a translation project's target locales. |
+| Project | The workspace project the domain is attached to, so research sits next to the content you translate. Optional. |
+| Localisation audit | The free audit of the hostname. A claimed domain keeps its audit, and the score shows in the domain list. |
+
+## Add a domain
+
+There are two ways to start:
+
+- **From a localisation audit.** Select **Claim this domain** on the audit report, then sign in.
+- **From the app.** Open **Domains** and select **Add a domain**.
+
+Setup has four steps:
+
+1. **Domain details.** Enter the root hostname without a path, such as `example.com`.
+2. **Connect.** Verify ownership with a DNS TXT record, an HTML file, or a meta tag. See [verify a website domain](/platform/research/verify-domain).
+3. **Research markets.** Hyperlocalise recommends markets where the domain already has search signals. Each recommendation shows its strength, ranking keywords, estimated visits, and top-10 rankings. Select at least one. Without search data, you choose from the full list of markets.
+4. **Project.** Create a project named after the domain, attach an existing project, or leave it unassigned and decide later.
+
+A hostname can be verified by only one organization at a time. The first organization to verify it owns it.
+
+## The domain list
+
+**Domains** lists every domain you can access, with:
+
+- **Locales:** the research markets selected for the domain.
+- **Keywords:** ranking keywords in the captured data.
+- **Traffic:** estimated organic traffic.
+- **Score:** the localisation audit score, when an audit is attached.
+
+Select **Edit locales** to change a domain's markets.
+
+## Choose a market
+
+Open a domain and use the locale selector in the header. The selected market applies to every research view as you move between them.
+
+An empty view means no data is saved for that market. Hyperlocalise does not fill it with another market's data. Research results do not guarantee future rankings.
+
+## Domain views
+
+### Overview
+
+A snapshot of the domain's organic search presence in the selected market:
+
+- Ranking keywords with position, search volume, and estimated traffic.
+- Top-10 rankings.
+- Pages that rank, and how many keywords each one ranks for.
+
+Snapshots are captured on demand. Select **Refresh data** to capture the market again. The capture date is shown next to the data. Estimated traffic is a DataForSEO estimate, not measured visits. Use Search Console for real clicks.
+
+### Keyword research
+
+Find the words people in a market use for your topic. Enter a seed keyword, expand ideas, inspect search-result snapshots, and save the terms worth keeping. Saved keywords belong to the domain and market.
+
+See [research keywords and track rankings](/platform/research/keywords-and-ranks).
+
+### Rank tracking
+
+Track positions for saved keywords over time. Compare snapshots within one market.
+
+### Search Console
+
+Import the clicks, impressions, and queries Google already recorded for the domain.
+
+1. Select **Connect Search Console**, and authorize the Google account that owns the property. The connection is managed in **Integrations**.
+2. Pick a date range, from the last 7 days to the last 12 months.
+3. Review clicks, impressions, CTR, and average position, then switch between **Queries** and **Pages**.
+
+The country filter follows the selected market. To see how Google last crawled a page, enter its URL under **Inspect URL**. The result shows the verdict, coverage, indexing state, last crawl time, and the canonical Google chose.
+
+If the view says the domain is not in Search Console, add and verify the property in Google Search Console, or reconnect with a different Google account. If it asks you to reconnect, the authorization expired.
+
+### Localisation audit
+
+Run the [localisation audit checks](/platform/research/localisation-audit-checks) across the whole verified domain, not just the 15-page public sample. The deep audit is private to your organization and never appears on the public leaderboard.
+
+```mermaid
+flowchart TD
+    A["Select Run deep audit"] --> B{"Domain verified?"}
+    B -- "No" --> B1["Verify the domain first"]
+    B -- "Yes" --> C["Render the homepage"]
+    C --> D{"Crawler blocked?"}
+    D -- "Yes" --> F["Run fails: allow ordinary browser traffic and retry"]
+    D -- "No" --> E["Pick up to 100 pages from sitemaps and links:<br/>every template, with its locale versions"]
+    E --> G["Render pages in batches of 20"]
+    G --> H{"Half a batch blocked?"}
+    H -- "Yes" --> S["Stop crawling, keep pages already rendered"]
+    H -- "No" --> I["Follow hreflang links to locale versions<br/>not yet rendered, up to the page limit"]
+    I --> J["Score every check on every page"]
+    S --> J
+    J --> K["Compare with the previous run"]
+    K --> L["Show score, checks, and findings<br/>marked New, Unchanged, or Fixed"]
+```
+
+1. Select **Run deep audit**. Hyperlocalise reads your sitemaps and homepage links, then renders up to 100 pages. It covers every page template, such as `/pricing` or `/blog/*`, and keeps each page's locale versions together.
+2. Wait for the run to finish. Progress shows how many pages have rendered. You can cancel a run while it is in progress.
+3. Review the score, the dimension scores, and each check. A check shows how many pages and templates it failed on. Select **View issues** to filter the findings to that check.
+4. Filter findings by severity, template, or locale. From the second run on, switch between **New**, **Unchanged**, and **Fixed** to see what changed since the previous audit.
+
+Only one deep audit runs per domain at a time. If the site blocks the crawler, allow ordinary browser traffic through your firewall, CDN, or bot protection and run the audit again. Running an audit requires permission to edit projects. Anyone who can see the domain can view results.
+
+## Use research in localisation
+
+Research is most useful when it changes what you translate and how:
+
+- **Fix the right pages first.** Combine audit findings with Search Console traffic. A failing German pricing page that gets clicks matters more than an untranslated footer link.
+- **Use the market's own words.** When keyword research shows people search for a different term than your translation uses, add the approved term to the project's glossary and [language resources](/platform/knowledge).
+- **Brief translators.** Add market context from keyword research and Search Console queries to your [guidelines](/platform/knowledge/guidelines).
+
+Domains does not rewrite or publish your website. Review and deliver content through your normal translation and publishing workflow.
+
+## Who can see a domain
+
+- Organization admins and localization managers can see every domain.
+- A member who added an unassigned domain can see it.
+- Members of the team that owns the attached project can see it.
+
+Pending claims can be cancelled from the domain list. To move an already verified domain to another organization, [contact support](/platform/help/contact-support).
+
+## Related
+
+- [About the localisation audit](/platform/research/localisation-audit)
+- [Localisation audit checks](/platform/research/localisation-audit-checks)
+- [Verify a website domain](/platform/research/verify-domain)
+- [Research keywords and track rankings](/platform/research/keywords-and-ranks)

@@ -17,6 +17,15 @@ import { hasCapability } from "@/api/auth/policy";
 import { workosAuthMiddleware, type AuthVariables } from "@/api/auth/workos";
 import { badRequestResponse, forbiddenResponse, notFoundResponse } from "@/api/response.schema";
 import {
+  enqueueIntegrationConnectedActivity,
+  enqueueIntegrationCredentialRotatedActivity,
+  enqueueIntegrationDisconnectedActivity,
+} from "@/lib/activity-log/integration-events";
+import { sessionActivityActor } from "@/lib/activity-log/file-segment-events";
+import { PRODUCT_USAGE_ANALYTICS_EVENTS } from "@/lib/analytics/events";
+import { serverAnalytics } from "@/lib/analytics/server";
+import { completeCanvaConnectionClaim } from "@/lib/canva/connection-claims";
+import {
   createCanvaConnection,
   deleteCanvaConnection,
   getCanvaConnection,
@@ -27,6 +36,7 @@ import {
 
 import {
   canvaConnectionIdParamSchema,
+  completeCanvaClaimBodySchema,
   createCanvaConnectionBodySchema,
   updateCanvaConnectionBodySchema,
 } from "./canva-connection.schema";
@@ -46,6 +56,19 @@ const validateCreateBody = validator("json", (value, c) => {
       c,
       "invalid_canva_connection_payload",
       "Canva connection payload is invalid.",
+      parsed.error.flatten(),
+    );
+  }
+  return parsed.data;
+});
+
+const validateCompleteClaimBody = validator("json", (value, c) => {
+  const parsed = completeCanvaClaimBodySchema.safeParse(value);
+  if (!parsed.success) {
+    return badRequestResponse(
+      c,
+      "invalid_canva_claim_payload",
+      "Canva claim payload is invalid.",
       parsed.error.flatten(),
     );
   }
@@ -89,6 +112,12 @@ function mapCreateError(c: Parameters<typeof badRequestResponse>[0], error: unkn
       );
     case "canva_project_not_found":
       return notFoundResponse(c, error.message, "Project was not found for this workspace.");
+    case "canva_project_source_locale_missing":
+      return badRequestResponse(
+        c,
+        error.message,
+        "The selected project must have a source locale.",
+      );
     default:
       return badRequestResponse(c, "canva_connection_create_failed");
   }
@@ -122,9 +151,18 @@ export function createCanvaConnectionRoutes() {
           displayName: payload.displayName,
           apiKeyId: payload.apiKeyId,
           projectId: payload.projectId,
-          sourceLocale: payload.sourceLocale,
-          targetLocales: payload.targetLocales,
           enabled: payload.enabled,
+        });
+
+        serverAnalytics.track(PRODUCT_USAGE_ANALYTICS_EVENTS.integrationConnected, {
+          status: "created",
+          source: "canva",
+        });
+        await enqueueIntegrationConnectedActivity({
+          ...sessionActivityActor(c.var.auth.user.localUserId),
+          connectionId: result.connection.id,
+          integrationKind: "canva",
+          organizationId: c.var.auth.organization.localOrganizationId,
         });
 
         return c.json(
@@ -195,6 +233,13 @@ export function createCanvaConnectionRoutes() {
         return notFoundResponse(c, "canva_connection_not_found");
       }
 
+      await enqueueIntegrationDisconnectedActivity({
+        ...sessionActivityActor(c.var.auth.user.localUserId),
+        connectionId: params.connectionId,
+        integrationKind: "canva",
+        organizationId: c.var.auth.organization.localOrganizationId,
+      });
+
       return c.body(null, 204);
     })
     .post("/:connectionId/regenerate-token", validateConnectionIdParams, async (c) => {
@@ -213,6 +258,13 @@ export function createCanvaConnectionRoutes() {
         return notFoundResponse(c, "canva_connection_not_found");
       }
 
+      await enqueueIntegrationCredentialRotatedActivity({
+        ...sessionActivityActor(c.var.auth.user.localUserId),
+        connectionId: params.connectionId,
+        integrationKind: "canva",
+        organizationId: c.var.auth.organization.localOrganizationId,
+      });
+
       return c.json(
         {
           canvaConnection: result.connection,
@@ -220,5 +272,47 @@ export function createCanvaConnectionRoutes() {
         },
         200,
       );
-    });
+    })
+    .post(
+      "/:connectionId/complete-claim",
+      validateConnectionIdParams,
+      validateCompleteClaimBody,
+      async (c) => {
+        if (!canWriteCanva(c.var.auth.membership.role)) {
+          return forbiddenResponse(c);
+        }
+
+        const params = c.req.valid("param");
+        const payload = c.req.valid("json");
+
+        try {
+          const result = await completeCanvaConnectionClaim({
+            organizationId: c.var.auth.organization.localOrganizationId,
+            userId: c.var.auth.user.localUserId,
+            connectionId: params.connectionId,
+            claimId: payload.claimId,
+          });
+
+          return c.json(
+            {
+              claimId: result.claimId,
+              canvaConnection: result.connection,
+            },
+            200,
+          );
+        } catch (error) {
+          const message = error instanceof Error ? error.message : "canva_claim_complete_failed";
+          if (message === "canva_connection_not_found") {
+            return notFoundResponse(c, message);
+          }
+          if (message === "canva_claim_not_found") {
+            return notFoundResponse(c, message, "This Canva connect request was not found.");
+          }
+          if (message === "canva_claim_expired" || message === "canva_claim_already_completed") {
+            return badRequestResponse(c, message);
+          }
+          return badRequestResponse(c, "canva_claim_complete_failed");
+        }
+      },
+    );
 }

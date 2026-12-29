@@ -34,41 +34,72 @@ type stringsDocument struct {
 }
 
 func (p AppleStringsParser) Parse(content []byte) (map[string]string, error) {
-	entries, err := p.ParseIngestEntries(content)
-	if err != nil {
-		return nil, err
-	}
-	out := map[string]string{}
-	for key, entry := range entries {
-		out[key] = entry.Text
-	}
-	return out, nil
+	values, _, err := p.ParseWithContext(content)
+	return values, err
 }
 
-// ParseIngestEntries parses Apple .strings files and extracts optional max-length metadata
-// from leading entry comments.
+func (p AppleStringsParser) ParseWithContext(content []byte) (map[string]string, map[string]string, error) {
+	entries, err := p.ParseIngestEntries(content)
+	if err != nil {
+		return nil, nil, err
+	}
+	out := make(map[string]string, len(entries))
+	var contextByKey map[string]string
+	for key, entry := range entries {
+		out[key] = entry.Text
+		if entry.Context != "" {
+			if contextByKey == nil {
+				contextByKey = make(map[string]string, len(entries))
+			}
+			contextByKey[key] = entry.Context
+		}
+	}
+	return out, contextByKey, nil
+}
+
+// ParseIngestEntries parses Apple .strings files and extracts optional max-length
+// metadata and translator comments from leading entry comments.
 func (p AppleStringsParser) ParseIngestEntries(content []byte) (map[string]IngestEntry, error) {
+	content, _, err := decodeText(content)
+	if err != nil {
+		return nil, fmt.Errorf("strings decode: %w", err)
+	}
 	doc, err := parseStringsDocument(content)
 	if err != nil {
 		return nil, err
 	}
 	out := make(map[string]IngestEntry, len(doc.entries))
+	keys := make([]string, 0, len(doc.entries))
 	for _, entry := range doc.entries {
+		keys = append(keys, entry.key)
 		ingestEntry := IngestEntry{Text: entry.sourceValue}
 		if maxLength, ok := ParseMaxLengthFromComment(entry.leadingComments); ok {
 			ingestEntry.MaxLength = maxLength
 		}
+		if context := strings.TrimSpace(entry.leadingComments); context != "" {
+			ingestEntry.Context = context
+		}
 		out[entry.key] = ingestEntry
 	}
-	return out, nil
+	return applyPositionsByKeyOrder(out, keys), nil
 }
 
+// MarshalAppleStrings writes values into template, storing the result in the
+// template's own encoding (UTF-8, or UTF-16 as Xcode often writes .strings).
 func MarshalAppleStrings(template []byte, values map[string]string) ([]byte, error) {
-	doc, err := parseStringsDocument(template)
+	text, encoding, err := decodeText(template)
+	if err != nil {
+		return nil, fmt.Errorf("strings decode: %w", err)
+	}
+	doc, err := parseStringsDocument(text)
 	if err != nil {
 		return nil, err
 	}
-	return doc.render(values)
+	out, err := doc.render(values)
+	if err != nil {
+		return nil, err
+	}
+	return encoding.encode(out), nil
 }
 
 func (d stringsDocument) render(values map[string]string) ([]byte, error) {

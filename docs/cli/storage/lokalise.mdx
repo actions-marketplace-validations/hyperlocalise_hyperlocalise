@@ -1,6 +1,6 @@
 ---
 title: "Lokalise adapter"
-description: "Configure Lokalise API v2 for pull/push synchronization."
+description: "Configure the Lokalise storage adapter in Hyperlocalise CLI to sync keys and translations with Lokalise API v2 using sync push and pull."
 ---
 
 ## Required config
@@ -27,8 +27,33 @@ description: "Configure Lokalise API v2 for pull/push synchronization."
 - default env var: `LOKALISE_API_TOKEN`
 - override with `apiTokenEnv`
 
+## Locale codes
+
+Hyperlocalise `i18n.yml` locales may use hyphens (`en-US`) while Lokalise `lang_iso` values often use underscores (`en_US`). Entry sync maps between these forms on pull and push.
+
+- Pull with explicit `locales`, `EntryIDs`, or `targetLanguages` returns only those languages.
+- Pull with none of the above set returns every language present on remote keys.
+- Push sends at most 500 keys per create or bulk-update request.
+
+- A push changes only the translations of a key that exists. Its name, description, tags and platforms stay as they are in Lokalise. New keys get the platform `web`.
+- A push fails and names the keys if Lokalise refuses some of them. The other keys are saved.
+
+## Plurals
+
+A pull stores the forms of a plural as one JSON text, such as `{"one":"%d item","other":"%d items"}`. A push sends such a text back as plural forms.
+
+## Keys with the same name
+
+The local JSON files hold one text for each key name. A Lokalise description matters only when several keys share a name: the sync then uses the description to tell them apart, and those keys can't be written to flat JSON files.
+
+## Large projects and rate limits
+
+- When a project is too large for a direct file export, `lokalise download` asks Lokalise for a background export and waits for it, up to 10 minutes.
+- When Lokalise answers that there were too many requests, Hyperlocalise waits and tries again.
+
 ## Common issues
 
 - unauthorized errors: token missing or insufficient scope
-- locale mismatch: align Lokalise language codes with target locales
+- locale mismatch: align Lokalise language codes with target locales in `i18n.yml` or `targetLanguages`
 - timeout errors: increase `timeoutSeconds` for large projects
+- `sync pull` fails on keys that share a name: flat JSON locale files hold one text for each name; rename the keys or avoid pulling them

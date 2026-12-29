@@ -12,36 +12,51 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { useCallback, useEffect, useRef } from "react";
+import { XIcon } from "@phosphor-icons/react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import Link from "next/link";
 import { observer } from "mobx-react-lite";
-import { ArrowUpRight01Icon, Cancel01Icon } from "@hugeicons/core-free-icons";
-import { HugeiconsIcon } from "@hugeicons/react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { FormattedMessage, useIntl } from "react-intl";
 import { toast } from "sonner";
 
-import { ConversationMessageList } from "@/app/[lang]/(authenticated)/org/[organizationSlug]/inbox/_components/conversation-message-list";
+import { ForwardIcon } from "@/components/ui/app-icons";
+import { FailureNotice } from "@/components/ui/failure-notice";
+import { WorkspaceConversationMessageList } from "@/app/[lang]/(authenticated)/org/[organizationSlug]/inbox/_components/workspace-conversation-message-list";
 import { createInboxApi } from "@/app/[lang]/(authenticated)/org/[organizationSlug]/inbox/_components/inbox-api";
 import type {
   Conversation,
   ConversationMessage,
   InboxCurrentUser,
   StreamedAssistantMessage,
-} from "@/app/[lang]/(authenticated)/org/[organizationSlug]/inbox/_components/inbox-types";
-import { ReplyComposer } from "@/app/[lang]/(authenticated)/org/[organizationSlug]/inbox/_components/reply-composer";
+} from "@/packages/inbox/following-conversations/conversation";
+import { WorkspaceReplyComposer } from "@/app/[lang]/(authenticated)/org/[organizationSlug]/inbox/_components/workspace-reply-composer";
+import { AiSwitchedOffNotice } from "@/components/ai-switch/ai-switched-off-notice";
+import { UnicornIcon } from "@/components/unicorn-icon/unicorn-icon";
+import { MissingPlanFeature } from "@/components/billing/plan-button";
 import { Button } from "@/components/ui/button";
-import { TypographyMuted } from "@/components/ui/typography";
+import { Box } from "@/components/ui/layout/box";
+import { Row } from "@/components/ui/layout/row";
+import { Text } from "@/components/ui/typography";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { apiClient } from "@/lib/api-client-instance";
+import { useAiFeaturesAccess } from "@/lib/billing/use-ai-features-access";
+import { useGoSvcClient } from "@/lib/go-svc/use-go-svc-client";
+import { cn } from "@/lib/primitives/cn";
 
 import { ChatDockEmptyState } from "./chat-dock-empty-state";
+import { buildChatTurnControls } from "./chat-dock-turn-controls";
 import { chatDockMessages } from "./chat-dock.messages";
-import { CHAT_DOCK_MAX_CONCURRENT_STREAMS } from "./chat-dock-persistence";
-import { resolveChatDockMessageProjectId, type ChatDockStore } from "./chat-dock-store";
-import { getChatStreamManager } from "./chat-stream-manager";
+import { CHAT_DOCK_MAX_CONCURRENT_STREAMS } from "./store/chat-dock-persistence";
+import {
+  CHAT_REPLY_FAILED,
+  type ChatDockSendOptions,
+  type ChatDockStore,
+  resolveChatDockMessageProjectId,
+} from "./store/chat-dock-store";
+import { getChatStreamController } from "./chat-stream-controllers";
 
 const COLLAPSE_GLYPH = "−";
-const inboxApi = createInboxApi(apiClient);
 
 function messagesQueryKey(conversationId: string) {
   return ["conversation-messages", conversationId] as const;
@@ -80,9 +95,15 @@ export const ChatDockPanel = observer(function ChatDockPanel({
   store: ChatDockStore;
 }) {
   const intl = useIntl();
+  const { client: goSvcClient } = useGoSvcClient();
+  const inboxApi = useMemo(
+    () => createInboxApi(apiClient, goSvcClient.conversation, goSvcClient.devTools),
+    [goSvcClient],
+  );
+  const aiFeaturesAccess = useAiFeaturesAccess();
   const tab = store.activeTab;
   const queryClient = useQueryClient();
-  const streamManager = getChatStreamManager(organizationSlug, store);
+  const streamController = getChatStreamController(organizationSlug, store);
   const panelRef = useRef<HTMLElement>(null);
 
   const conversationId = tab && !tab.isPending ? tab.id : "";
@@ -129,16 +150,17 @@ export const ChatDockPanel = observer(function ChatDockPanel({
 
   const startStreamForMessage = useCallback(
     async (input: { conversationId: string; responseToMessageId: string; text: string }) => {
-      const result = await streamManager.start(input);
+      const result = await streamController.start(input);
       if (!result.started && result.reason === "max_streams") {
-        toast.error(
+        store.setLastError(
+          input.conversationId,
           intl.formatMessage(chatDockMessages.maxStreams, {
             count: CHAT_DOCK_MAX_CONCURRENT_STREAMS,
           }),
         );
       }
     },
-    [intl, streamManager],
+    [intl, store, streamController],
   );
 
   const messages = messagesQuery.data ?? [];
@@ -149,7 +171,7 @@ export const ChatDockPanel = observer(function ChatDockPanel({
       !conversationId ||
       !messagesQuery.isSuccess ||
       lastMessage?.senderType !== "user" ||
-      !streamManager.shouldAutoTriggerResponse(conversationId, lastMessage.id)
+      !streamController.shouldAutoTriggerResponse(conversationId, lastMessage.id)
     ) {
       return;
     }
@@ -166,40 +188,38 @@ export const ChatDockPanel = observer(function ChatDockPanel({
     lastMessage?.text,
     messagesQuery.isSuccess,
     startStreamForMessage,
-    streamManager,
+    streamController,
   ]);
 
   const createConversationMutation = useMutation({
-    mutationFn: (input: {
-      text: string;
-      files: File[];
-      projectId?: string;
-      repositoryFullName?: string;
-    }) => inboxApi.createConversation(organizationSlug, input),
+    mutationFn: (input: { text: string; files: File[] } & ChatDockSendOptions) =>
+      inboxApi.createConversation(organizationSlug, input),
   });
 
   const sendMessageMutation = useMutation({
-    mutationFn: (input: {
-      text: string;
-      files: File[];
-      projectId?: string;
-      repositoryFullName?: string;
-    }) => inboxApi.sendMessage(organizationSlug, conversationId, input),
+    mutationFn: (input: { text: string; files: File[] } & ChatDockSendOptions) =>
+      inboxApi.sendMessage(organizationSlug, conversationId, input),
   });
 
   const onSendMessage = useCallback(
-    async (
-      text: string,
-      files: File[],
-      options?: { projectId?: string; repositoryFullName?: string },
-    ) => {
+    async (text: string, files: File[], options?: ChatDockSendOptions) => {
       if (!tab) {
+        return;
+      }
+
+      // Read now: the person may move to another row before the message is saved.
+      const pageContext = store.messageContext;
+
+      // The agent is still answering: hold the message and send it when the turn ends.
+      if (!tab.isPending && streamController.isStreaming(tab.id)) {
+        store.enqueueMessage(tab.id, { text, files, options, pageContext });
+        store.setDraft(tab.id, "");
         return;
       }
 
       const projectId = resolveChatDockMessageProjectId({
         explicitProjectId: options?.projectId,
-        pageContext: store.pageContext,
+        pageContext,
         isPending: tab.isPending,
         conversationProjectId: persistedConversation?.projectId,
       });
@@ -211,9 +231,10 @@ export const ChatDockPanel = observer(function ChatDockPanel({
           const result = await createConversationMutation.mutateAsync({
             text,
             files,
+            ...options,
             projectId,
-            repositoryFullName: options?.repositoryFullName,
           });
+          streamController.rememberPageContext(result.message?.id, pageContext);
           store.setDraft(pendingId, "");
           const title = text.trim().slice(0, 48) || result.conversation.title || "Chat";
           store.promotePendingTab(pendingId, result.conversation.id, title);
@@ -226,7 +247,6 @@ export const ChatDockPanel = observer(function ChatDockPanel({
         } catch (error) {
           console.error(error);
           store.setLastError(pendingId, intl.formatMessage(chatDockMessages.createFailed));
-          toast.error(intl.formatMessage(chatDockMessages.createFailed));
           throw error;
         }
         return;
@@ -234,12 +254,13 @@ export const ChatDockPanel = observer(function ChatDockPanel({
 
       try {
         store.setLastError(tab.id, null);
-        await sendMessageMutation.mutateAsync({
+        const sent = await sendMessageMutation.mutateAsync({
           text,
           files,
+          ...options,
           projectId,
-          repositoryFullName: options?.repositoryFullName,
         });
+        streamController.rememberPageContext(sent?.id, pageContext);
         store.setDraft(tab.id, "");
         await queryClient.invalidateQueries({ queryKey: messagesQueryKey(tab.id) });
         await queryClient.invalidateQueries({
@@ -248,7 +269,6 @@ export const ChatDockPanel = observer(function ChatDockPanel({
       } catch (error) {
         console.error(error);
         store.setLastError(tab.id, intl.formatMessage(chatDockMessages.sendFailed));
-        toast.error(intl.formatMessage(chatDockMessages.sendFailed));
         throw error;
       }
     },
@@ -259,6 +279,7 @@ export const ChatDockPanel = observer(function ChatDockPanel({
       queryClient,
       sendMessageMutation,
       store,
+      streamController,
       tab,
       persistedConversation?.projectId,
     ],
@@ -270,7 +291,8 @@ export const ChatDockPanel = observer(function ChatDockPanel({
 
   const streamedAssistant: StreamedAssistantMessage | null = (() => {
     const snapshot = store.getStreamSnapshot(tab.id);
-    if (!snapshot) {
+    // The banner above the messages already says that a reply failed.
+    if (!snapshot || (snapshot.status === "error" && !snapshot.aiCreditExhausted)) {
       return null;
     }
 
@@ -279,66 +301,96 @@ export const ChatDockPanel = observer(function ChatDockPanel({
       responseToMessageId: snapshot.responseToMessageId,
       message: snapshot.message,
       status: snapshot.status,
+      aiCreditExhausted: snapshot.aiCreditExhausted,
     };
   })();
 
   const isTabStreaming =
-    streamManager.isStreaming(tab.id) || store.getStreamSnapshot(tab.id)?.status === "streaming";
+    streamController.isStreaming(tab.id) || store.getStreamSnapshot(tab.id)?.status === "streaming";
+  // A pending tab has no conversation to queue into yet, so it still waits for the reply.
   const isBusy =
-    createConversationMutation.isPending || sendMessageMutation.isPending || isTabStreaming;
+    createConversationMutation.isPending ||
+    sendMessageMutation.isPending ||
+    (tab.isPending && isTabStreaming);
+  const turnControls = tab.isPending
+    ? undefined
+    : buildChatTurnControls({
+        conversationId: tab.id,
+        store,
+        streamController,
+        onEditText: (text) => store.setDraft(tab.id, text),
+        onStopFailed: () =>
+          store.setLastError(tab.id, intl.formatMessage(chatDockMessages.stopFailed)),
+      });
 
   return (
     <section
       ref={panelRef}
-      className="fixed inset-x-2 bottom-[calc(var(--app-shell-plan-footer-height)+0.5rem)] z-50 flex h-[min(44rem,calc(100svh-var(--app-shell-plan-footer-height)-1rem))] flex-col overflow-hidden rounded-xl border border-border bg-background shadow-2xl shadow-black/15 sm:inset-x-auto sm:right-3 sm:w-[30rem]"
+      className={cn(
+        "above-view-transitions fixed inset-x-2 bottom-[calc(var(--app-shell-plan-footer-height)+0.5rem)] z-panel flex h-[min(44rem,calc(100svh-var(--app-shell-plan-footer-height)-1rem))] flex-col overflow-hidden rounded-xl border border-border bg-background shadow-floating [&>div>section]:max-h-full [&>div>section]:overflow-y-auto [&>div>section]:overscroll-contain sm:inset-x-auto sm:end-3 sm:w-[30rem]",
+        // Grows up out of the footer tab that opened it. Enter only; closing is instant.
+        "origin-bottom transition-[opacity,translate,scale] duration-enter ease-out-quint motion-safe:starting:translate-y-1 motion-safe:starting:scale-98 starting:opacity-0 motion-reduce:transition-opacity sm:origin-bottom-right",
+      )}
       aria-label={tab.title}
     >
-      <header className="flex h-12 shrink-0 items-center gap-2 border-b border-border px-3">
-        <div className="min-w-0 flex-1">
-          <p className="truncate text-sm font-medium text-foreground">{tab.title}</p>
-        </div>
-        {!tab.isPending ? (
-          <Button
-            variant="ghost"
-            size="sm"
-            className="h-7 gap-1 px-2 text-xs"
-            render={<Link href={`/org/${organizationSlug}/inbox/${tab.id}`} />}
-          >
-            <FormattedMessage {...chatDockMessages.openInInbox} />
-            <HugeiconsIcon icon={ArrowUpRight01Icon} strokeWidth={2} className="size-3.5" />
-          </Button>
-        ) : null}
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-xs"
-          aria-label={intl.formatMessage(chatDockMessages.collapsePanel)}
-          onClick={() => store.setPanelOpen(false)}
-        >
-          <span aria-hidden className="text-base leading-none">
-            {COLLAPSE_GLYPH}
-          </span>
-        </Button>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-xs"
-          aria-label={intl.formatMessage(chatDockMessages.closeTab)}
-          onClick={() => {
-            store.closeTab(tab.id);
-          }}
-        >
-          <HugeiconsIcon icon={Cancel01Icon} strokeWidth={2} className="size-3.5" />
-        </Button>
+      <header className="h-12 shrink-0 border-b border-border">
+        <Box paddingX="1.5u" display="flex" alignItems="center" height="full">
+          <Row spacing="1u" alignY="center">
+            <Tooltip whenTruncated>
+              <TooltipTrigger
+                render={
+                  <Text
+                    minWidth="0"
+                    flexSize="grow"
+                    lineClamp={1}
+                    size="small"
+                    weight="medium"
+                    tone="content"
+                  />
+                }
+              >
+                {tab.title}
+              </TooltipTrigger>
+              <TooltipContent>{tab.title}</TooltipContent>
+            </Tooltip>
+            {!tab.isPending ? (
+              <Button
+                variant="ghost"
+                size="compact"
+
+                render={<Link href={`/org/${organizationSlug}/inbox/${tab.id}`} />}
+              >
+                <FormattedMessage {...chatDockMessages.openInInbox} />
+                <ForwardIcon />
+              </Button>
+            ) : null}
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              aria-label={intl.formatMessage(chatDockMessages.collapsePanel)}
+              onClick={() => store.setPanelOpen(false)}
+            >
+              <span aria-hidden className="text-base leading-none">
+                {COLLAPSE_GLYPH}
+              </span>
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              aria-label={intl.formatMessage(chatDockMessages.closeTab)}
+              onClick={() => {
+                store.closeTab(tab.id);
+              }}
+            >
+              <XIcon />
+            </Button>
+          </Row>
+        </Box>
       </header>
 
-      {tab.lastError ? (
-        <div className="border-b border-border bg-destructive/5 px-3 py-2">
-          <TypographyMuted className="text-xs text-destructive">{tab.lastError}</TypographyMuted>
-        </div>
-      ) : null}
-
-      <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <Box display="flex" minHeight="0" flexSize="grow" flexDirection="column" overflow="hidden">
         {tab.isPending ? (
           <ChatDockEmptyState
             pageContext={store.pageContext}
@@ -356,30 +408,71 @@ export const ChatDockPanel = observer(function ChatDockPanel({
             }}
           />
         ) : (
-          <ConversationMessageList
+          <WorkspaceConversationMessageList
             conversationId={tab.id}
             currentUser={currentUser}
             isLoading={messagesQuery.isLoading}
             isStreaming={isTabStreaming}
             messages={messages as ConversationMessage[]}
+            onSelectClarificationOption={
+              isBusy ? undefined : (option) => void onSendMessage(option, [])
+            }
+            organizationSlug={organizationSlug}
             streamedAssistant={streamedAssistant}
           />
         )}
 
-        <ReplyComposer
-          key={tab.id}
-          disabled={isBusy}
-          draft={tab.draft}
-          initialProjectId={tab.isPending ? (store.pageContext?.projectId ?? null) : null}
-          isStreaming={isTabStreaming}
-          lockedProjectId={!tab.isPending ? (persistedConversation?.projectId ?? null) : null}
-          lockedProjectName={tab.isPending ? (store.pageContext?.projectName ?? null) : null}
-          onDraftChange={(nextDraft) => store.setDraft(tab.id, nextDraft)}
-          onSend={onSendMessage}
-          organizationSlug={organizationSlug}
-          placeholder={intl.formatMessage(chatDockMessages.emptyComposer)}
-        />
-      </div>
+        {tab.lastError ? (
+          <Box flexSize="fixed" paddingX="1.5u" paddingBottom="1.5u">
+            <FailureNotice
+              title={
+                tab.lastError === CHAT_REPLY_FAILED
+                  ? intl.formatMessage(chatDockMessages.replyFailed)
+                  : tab.lastError
+              }
+              onDismiss={() => store.setLastError(tab.id, null)}
+            />
+          </Box>
+        ) : null}
+
+        {aiFeaturesAccess.disabledBy ? (
+          <Box border="top">
+            <Box paddingX="1.5u" paddingY="1u">
+              <AiSwitchedOffNotice disabledBy={aiFeaturesAccess.disabledBy} />
+            </Box>
+          </Box>
+        ) : aiFeaturesAccess.status === "denied" ? (
+          <Box border="top">
+            <Box paddingX="1.5u" paddingY="1u">
+              <MissingPlanFeature
+                organizationSlug={organizationSlug}
+                feature="ai_features"
+                icon={<UnicornIcon />}
+              />
+            </Box>
+          </Box>
+        ) : aiFeaturesAccess.status === "allowed" ? (
+          <WorkspaceReplyComposer
+            key={tab.id}
+            disabled={isBusy}
+            draft={tab.draft}
+            initialProjectId={tab.isPending ? (store.pageContext?.projectId ?? null) : null}
+            isStreaming={isTabStreaming}
+            lockedProjectId={!tab.isPending ? (persistedConversation?.projectId ?? null) : null}
+            lockedProjectName={tab.isPending ? (store.pageContext?.projectName ?? null) : null}
+            onDraftChange={(nextDraft) => store.setDraft(tab.id, nextDraft)}
+            onSend={onSendMessage}
+            organizationSlug={organizationSlug}
+            placeholder={intl.formatMessage(chatDockMessages.emptyComposer)}
+            turnControls={turnControls}
+          />
+        ) : (
+          // Match the empty composer (textarea, tools, padding and borders) while access resolves.
+          <Box aria-hidden flexSize="fixed" border="top" padding="1.5u">
+            <div className="h-[calc(5.5rem+2px)] rounded-xl border border-border bg-muted-faint" />
+          </Box>
+        )}
+      </Box>
     </section>
   );
 });

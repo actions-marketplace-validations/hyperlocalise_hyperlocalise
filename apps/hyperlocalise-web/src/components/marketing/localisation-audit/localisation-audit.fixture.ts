@@ -24,6 +24,7 @@ import type {
   LocalisationAuditCreditResult,
   LocalisationAuditFinding,
   LocalisationAuditFindingSeverity,
+  LocalisationAuditProgressSnapshot,
   LocalisationAuditProgressStage,
   LocalisationAuditReport,
   LocalisationAuditTeaser,
@@ -43,6 +44,7 @@ export type LocalisationAuditStoryAudit = {
   status: string;
   attemptNumber?: number;
   progressStage?: LocalisationAuditProgressStage | null;
+  progressSnapshot?: LocalisationAuditProgressSnapshot | null;
   score: number | null;
   teaser: LocalisationAuditTeaser | null;
   report: LocalisationAuditReport | null;
@@ -274,6 +276,18 @@ const sampledPages: LocalisationAuditReport["pages"] = [
     htmlLang: "de",
     title: "Preise — Acme",
   },
+  {
+    url: "https://acme.example/de/pricing",
+    status: 200,
+    htmlLang: "de",
+    title: "Preise — Acme",
+  },
+  {
+    url: "https://acme.example/ja-JP",
+    status: 403,
+    htmlLang: null,
+    title: null,
+  },
 ];
 
 const detectedLocales: LocalisationAuditTeaser["detectedLocales"] = [
@@ -368,14 +382,22 @@ export function localisationAuditStanding(score: number): LocalisationAuditStand
     rank: 12,
     total: 84,
     score,
-    percentile: 14,
+    ahead: 72,
     averageScore: 61,
   };
 }
 
-export function localisationAuditLeaderboardEntries(): LocalisationAuditLeaderboardEntry[] {
+export function localisationAuditRelatedScores() {
+  return localisationAuditLeaderboardEntries()
+    .filter((entry) => entry.domainSlug !== localisationAuditDomainSlug)
+    .slice(0, 3);
+}
+
+export function localisationAuditLeaderboardEntries(
+  count = 5,
+): LocalisationAuditLeaderboardEntry[] {
   const completedAt = new Date(localisationAuditCompletedAt);
-  return [
+  const entries: LocalisationAuditLeaderboardEntry[] = [
     {
       rank: 1,
       domainKey: "northstar.example",
@@ -383,7 +405,8 @@ export function localisationAuditLeaderboardEntries(): LocalisationAuditLeaderbo
       score: 91,
       completedAt,
       companyName: "Northstar",
-      logoUrl: "/images/logo.png",
+      logoUrl: "/images/logo/logomark-dark-mode.png",
+      methodologyVersion: 2,
     },
     {
       rank: 2,
@@ -392,7 +415,8 @@ export function localisationAuditLeaderboardEntries(): LocalisationAuditLeaderbo
       score: 86,
       completedAt,
       companyName: "Acme",
-      logoUrl: "/images/logo.png",
+      logoUrl: "/images/logo/logomark-dark-mode.png",
+      methodologyVersion: 2,
     },
     {
       rank: 3,
@@ -401,7 +425,8 @@ export function localisationAuditLeaderboardEntries(): LocalisationAuditLeaderbo
       score: 72,
       completedAt,
       companyName: "Atlas",
-      logoUrl: "/images/logo.png",
+      logoUrl: "/images/logo/logomark-dark-mode.png",
+      methodologyVersion: 2,
     },
     {
       rank: 4,
@@ -411,6 +436,7 @@ export function localisationAuditLeaderboardEntries(): LocalisationAuditLeaderbo
       completedAt,
       companyName: "Harbor",
       logoUrl: null,
+      methodologyVersion: 2,
     },
     {
       rank: 5,
@@ -420,8 +446,28 @@ export function localisationAuditLeaderboardEntries(): LocalisationAuditLeaderbo
       completedAt,
       companyName: null,
       logoUrl: null,
+      methodologyVersion: 2,
     },
   ];
+
+  if (count <= entries.length) {
+    return entries.slice(0, count);
+  }
+
+  for (let rank = entries.length + 1; rank <= count; rank += 1) {
+    entries.push({
+      rank,
+      domainKey: `site-${rank}.example`,
+      domainSlug: `site-${rank}-example`,
+      score: Math.max(1, 50 - rank),
+      completedAt,
+      companyName: `Site ${rank}`,
+      logoUrl: null,
+      methodologyVersion: 2,
+    });
+  }
+
+  return entries;
 }
 
 export function createSucceededAudit({
@@ -468,6 +514,14 @@ export function createRunningAudit({
     status: "running",
     attemptNumber: 1,
     progressStage,
+    progressSnapshot:
+      progressStage === "analyzing" || progressStage === "scoring"
+        ? {
+            pagesCrawled: 6,
+            locales: ["en", "fr-FR", "de-DE"],
+            pagePaths: ["/", "/pricing", "/fr", "/fr/pricing", "/de", "/blog/launch"],
+          }
+        : null,
     score: null,
     teaser: null,
     report: null,
@@ -519,7 +573,7 @@ export function createBlockedAudit(): LocalisationAuditStoryAudit {
     retryable: false,
     rerunnable: false,
     errorCode: "crawl_blocked",
-    errorMessage: "This domain blocked HyperlocaliseAuditBot/1.0.",
+    errorMessage: "This domain blocked the audit browser.",
     completedAt: null,
   };
 }

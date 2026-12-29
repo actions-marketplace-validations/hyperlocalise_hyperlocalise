@@ -10,16 +10,38 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { requireAppCapability } from "@/lib/workos/app-auth";
+import { hasCapability } from "@/api/auth/policy";
+import { requireAppAuthContext } from "@/lib/workos/app-auth";
+import { generateAuthenticatedPageMetadata } from "@/lib/seo/authenticated-page-metadata";
 import { ApiKeySettingsPageContent } from "../_components/api-keys-page-content";
 
-export default async function ApiKeySettingsPage({
+export async function generateMetadata({ params }: { params: Promise<{ lang: string }> }) {
+  return generateAuthenticatedPageMetadata(params, "settingsApiKeys");
+}
+
+export default function ApiKeySettingsPage({
+  params,
+}: {
+  params: Promise<{ organizationSlug: string }>;
+}) {
+  return <ApiKeySettingsPageLoader params={params} />;
+}
+
+async function ApiKeySettingsPageLoader({
   params,
 }: {
   params: Promise<{ organizationSlug: string }>;
 }) {
   const { organizationSlug } = await params;
-  await requireAppCapability("api_keys:read", { organizationSlug });
+  // Every member manages their own keys. go-svc lists other people's only with `api_keys:read`.
+  const auth = await requireAppAuthContext({ organizationSlug });
+  const role = auth.membership.role;
+  const hasHyperlab = hasCapability(role, "experiments:read");
 
-  return <ApiKeySettingsPageContent organizationSlug={organizationSlug} />;
+  return (
+    <ApiKeySettingsPageContent
+      organizationSlug={organizationSlug}
+      hyperlab={hasHyperlab ? { canWrite: hasCapability(role, "experiments:write") } : null}
+    />
+  );
 }

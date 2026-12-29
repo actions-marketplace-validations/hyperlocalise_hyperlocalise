@@ -15,9 +15,14 @@ import { createMiddleware } from "hono/factory";
 import { env } from "@/lib/env";
 import { DEFAULT_FIGMA_PLUGIN_ORIGINS } from "@/lib/figma/origins";
 
+import { reflectCorsAllowOrigin, splitConfiguredCorsOrigins } from "./integration-cors";
+
+const { origins: configuredOrigins, allowAnyInDevelopment } = splitConfiguredCorsOrigins(
+  env.FIGMA_CORS_ORIGINS,
+);
+
 function parseAllowedOrigins(): Set<string> {
-  const configured = env.FIGMA_CORS_ORIGINS?.split(",").map((origin) => origin.trim()) ?? [];
-  const origins = new Set([...DEFAULT_FIGMA_PLUGIN_ORIGINS, ...configured].filter(Boolean));
+  const origins = new Set([...DEFAULT_FIGMA_PLUGIN_ORIGINS, ...configuredOrigins].filter(Boolean));
 
   if (env.NODE_ENV === "development") {
     origins.add("http://localhost:3000");
@@ -30,19 +35,24 @@ function parseAllowedOrigins(): Set<string> {
 
 const allowedOrigins = parseAllowedOrigins();
 
-export const FIGMA_API_KEY_HEADER = "x-api-key";
+export const FIGMA_INTEGRATION_ALLOWED_HEADERS =
+  "Content-Type, X-Hyperlocalise-Access-Token, X-Hyperlocalise-Connection-Token";
 
 export const figmaCorsMiddleware = createMiddleware(async (c, next) => {
   const origin = c.req.header("origin");
-  const allowOrigin =
-    !origin || origin === "null" || allowedOrigins.has(origin) ? (origin ?? "*") : null;
+  const allowOrigin = reflectCorsAllowOrigin(
+    origin,
+    allowAnyInDevelopment,
+    (candidate) => allowedOrigins.has(candidate),
+    { reflectAbsentOriginAsWildcard: true },
+  );
 
   if (allowOrigin) {
     c.header("Access-Control-Allow-Origin", allowOrigin === "null" ? "*" : allowOrigin);
     c.header("Vary", "Origin");
   }
 
-  c.header("Access-Control-Allow-Headers", `Content-Type, ${FIGMA_API_KEY_HEADER}`);
+  c.header("Access-Control-Allow-Headers", FIGMA_INTEGRATION_ALLOWED_HEADERS);
   c.header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
 
   if (c.req.method === "OPTIONS") {

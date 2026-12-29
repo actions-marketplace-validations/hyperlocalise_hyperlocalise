@@ -12,46 +12,73 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
+import { useKeptFilters } from "@/components/app-shell/store/use-kept-filters";
+import { useOpenCreateFromUrl } from "@/hooks/use-open-create-from-url";
 import { useEffect, useMemo, useState } from "react";
-import { useRouter, useSearchParams } from "next/navigation";
+import { observer } from "mobx-react-lite";
+import { useSearchParams } from "next/navigation";
+import { useOrgRouter } from "@/lib/navigation/use-org-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useDoneMark } from "@/components/ui/done-mark";
+import { doneMarkMessages } from "@/components/ui/done-mark.messages";
+import { useFileProgress } from "@/hooks/use-file-progress";
+import { useRemovedRow } from "@/hooks/use-removed-row";
+import { useFailureNotice } from "@/components/ui/failure-notice";
 import { useIntl } from "react-intl";
 import { toast } from "sonner";
 
-import { readApiError, readApiResponseError } from "@/lib/api-error";
 import { apiClient } from "@/lib/api-client-instance";
+import { fetchReportingSent, type SentBytes } from "@/lib/file-storage/fetch-reporting-sent";
+import { goSvcErrorMessage } from "@/lib/go-svc/go-svc-error";
+import { useGoSvcClient } from "@/lib/go-svc/use-go-svc-client";
+import {
+  memoryImportFormatFromFilename,
+  normalizeMemoryImportUploadBytes,
+  suggestedMemoryNameFromFilename,
+} from "@/lib/memory/decode-import-file";
+import {
+  MEMORY_IMPORT_MAX_BYTES,
+  MEMORY_IMPORT_MAX_MEGABYTES,
+} from "@/lib/memory/interchange-formats";
+
+import { OrgNavLink } from "@/components/app-shell/org-nav-link";
+import { isLiveProviderMemoryId } from "@/lib/providers/jobs/tms-provider-resource-id";
+import { TmsProviderGroupIcon } from "@/lib/providers/shared/tms-provider-group-icon";
+import {
+  providerLabel,
+  type MemoryCreateForm,
+  type MemoryListLinks,
+} from "@/packages/memories/browsing-memories/memory-list";
+import { TranslationMemoriesPageView } from "@/packages/memories/browsing-memories/translation-memories-page-view";
 
 import { useActiveTmsProvider } from "../../_hooks/use-active-tms-provider";
+import { useTmsLiveProjects } from "../../_hooks/use-tms-live-projects";
 
+import { buildMemoryDialogHref } from "./memory-page-dialog-url";
+import { WorkspaceCreateMemoryDialog } from "./workspace-create-memory-dialog";
+import { WorkspaceDeleteMemoryDialog } from "./workspace-delete-memory-dialog";
+import { WorkspaceMemoryDetailsDialog } from "./workspace-memory-details-dialog";
+import { readMemoryAddressFilters } from "./memory-list-url-state";
 import {
-  effectiveWorkspaceSyncFilter,
-  GLOSSARY_SYNC_FILTERS,
-  PROJECT_SOURCE_FILTERS,
-  readWorkspaceFilterParam,
-  TMS_PROVIDER_KINDS,
-} from "../../_components/workspace-filter-params";
-import {
-  buildProjectIdByExternalKey,
-  filterMemoryListRows,
-  mapLiveTmsProviderMemoryToListRow,
-  mapMemoryToListRow,
-  providerLabel,
-  type ApiMemory,
-  type MemoryListRow,
-} from "./memory-list";
-import type { TmsProviderLiveTranslationMemory } from "@/lib/providers/jobs/tms-provider-live";
-import {
-  TranslationMemoriesPageView,
-  MEMORIES_PAGE_SIZE,
-  type MemoryCreateForm,
-} from "./translation-memories-page-view";
+  TranslationMemoriesPageStoreProvider,
+  useTranslationMemoriesPageStore,
+} from "../store/translation-memories-store-context";
 import { translationMemoriesPageContentMessages } from "./translation-memories-page-content.messages";
+import { useMemoryLibrary } from "./use-memory-library";
 
-const memoriesQueryKey = (organizationSlug: string, page: number) => [
-  "translation-memories",
-  organizationSlug,
-  page,
-];
+/** The same list on every render while the projects load. */
+const NO_PROJECTS: never[] = [];
+
+class CreateMemoryImportError extends Error {
+  memoryId: string;
+
+  constructor(memoryId: string, message: string) {
+    super(message);
+    this.name = "CreateMemoryImportError";
+    this.memoryId = memoryId;
+  }
+}
+
 const projectsQueryKey = (organizationSlug: string) => [
   "translation-memory-projects",
   organizationSlug,
@@ -61,66 +88,7 @@ const credentialsQueryKey = (organizationSlug: string) => [
   organizationSlug,
 ];
 
-function createEmptyMemoryForm(): MemoryCreateForm {
-  return { name: "", description: "" };
-}
-
-function useMemoryFilters(
-  memories: MemoryListRow[],
-  searchParams: URLSearchParams,
-  options?: { ignoreSyncFilter?: boolean },
-) {
-  const [searchQuery, setSearchQuery] = useState("");
-  const [sourceFilter, setSourceFilter] = useState(() =>
-    readWorkspaceFilterParam(searchParams, "source", PROJECT_SOURCE_FILTERS),
-  );
-  const [providerFilter, setProviderFilter] = useState(() =>
-    readWorkspaceFilterParam(searchParams, "provider", TMS_PROVIDER_KINDS),
-  );
-  const [syncFilter, setSyncFilter] = useState(() =>
-    readWorkspaceFilterParam(searchParams, "sync", GLOSSARY_SYNC_FILTERS),
-  );
-  const effectiveSyncFilter = effectiveWorkspaceSyncFilter(
-    syncFilter,
-    Boolean(options?.ignoreSyncFilter),
-  );
-
-  const filteredMemories = useMemo(
-    () =>
-      filterMemoryListRows(memories, {
-        searchQuery,
-        sourceFilter,
-        providerFilter,
-        syncFilter: effectiveSyncFilter,
-      }),
-    [memories, searchQuery, sourceFilter, providerFilter, effectiveSyncFilter],
-  );
-
-  const activeFilterCount = [sourceFilter, providerFilter, effectiveSyncFilter].filter(
-    (f) => f !== "all",
-  ).length;
-
-  function clearFilters() {
-    setSearchQuery("");
-    setSourceFilter("all");
-    setProviderFilter("all");
-    setSyncFilter("all");
-  }
-
-  return {
-    searchQuery,
-    setSearchQuery,
-    sourceFilter,
-    setSourceFilter,
-    providerFilter,
-    setProviderFilter,
-    syncFilter: effectiveSyncFilter,
-    setSyncFilter,
-    filteredMemories,
-    activeFilterCount,
-    clearFilters,
-  };
-}
+const memoryKey = (memory: { id: string }) => memory.id;
 
 export function TranslationMemoriesPageContent({
   organizationSlug,
@@ -129,37 +97,61 @@ export function TranslationMemoriesPageContent({
   organizationSlug: string;
   canCreateMemories: boolean;
 }) {
-  const intl = useIntl();
-  const router = useRouter();
   const searchParams = useSearchParams();
+  // A link with other filters starts over. Other changes to the address, such as taking out
+  // `create=1` once the dialog is open, must not.
+  const filters = readMemoryAddressFilters(searchParams);
+  return (
+    <TranslationMemoriesPageStoreProvider
+      key={JSON.stringify([organizationSlug, filters])}
+      filters={filters}
+    >
+      <TranslationMemoriesPageContentView
+        organizationSlug={organizationSlug}
+        canCreateMemories={canCreateMemories}
+      />
+    </TranslationMemoriesPageStoreProvider>
+  );
+}
+
+const TranslationMemoriesPageContentView = observer(function TranslationMemoriesPageContentView({
+  organizationSlug,
+  canCreateMemories,
+}: {
+  organizationSlug: string;
+  canCreateMemories: boolean;
+}) {
+  const intl = useIntl();
+  const router = useOrgRouter();
   const queryClient = useQueryClient();
-  const [page, setPage] = useState(1);
-  const [createDialogOpen, setCreateDialogOpen] = useState(false);
-  const [createForm, setCreateForm] = useState<MemoryCreateForm>(() => createEmptyMemoryForm());
-  const [createErrors, setCreateErrors] = useState<{ name?: string }>({});
-  const [selectedExternalProjectId, setSelectedExternalProjectId] = useState("");
-  const [projectFilter, setProjectFilter] = useState("all");
-  const { data: activeTmsProvider } = useActiveTmsProvider(organizationSlug);
-  const useLiveProviderMemories = Boolean(activeTmsProvider);
-  const allowCreateMemories = canCreateMemories && !useLiveProviderMemories;
+  const { client: goSvcClient } = useGoSvcClient();
+  const pageStore = useTranslationMemoriesPageStore();
+  // A link with other filters is another list: it must not bring back what this one showed.
+  const [listName] = useState(() => `memories ${JSON.stringify(pageStore.filters)}`);
+  useKeptFilters(listName, pageStore.filters, (kept) => pageStore.changeFilters(kept));
+  const activeTmsProviderQuery = useActiveTmsProvider(organizationSlug);
+  const liveProviderKind = activeTmsProviderQuery.data?.providerKind ?? null;
+  const useLiveProviderMemories = liveProviderKind !== null;
+  const allowCreateMemories = canCreateMemories;
+  useOpenCreateFromUrl(() => pageStore.openCreateDialog(), { ready: allowCreateMemories });
+  const createForm = pageStore.createForm;
+  const createErrors = pageStore.createErrors;
 
   const projectsQuery = useQuery({
     queryKey: projectsQueryKey(organizationSlug),
-    enabled: !useLiveProviderMemories,
     queryFn: async () => {
-      const response = await apiClient.api.orgs[":organizationSlug"].projects.$get({
-        param: { organizationSlug },
-      });
-
-      if (!response.ok) {
-        throw await readApiResponseError(
-          response,
-          intl.formatMessage(translationMemoriesPageContentMessages.loadProjectsFailed),
+      try {
+        const body = await goSvcClient.project.list(organizationSlug);
+        return body.projects;
+      } catch (error) {
+        throw new Error(
+          goSvcErrorMessage(
+            error,
+            intl.formatMessage(translationMemoriesPageContentMessages.loadProjectsFailed),
+          ),
+          { cause: error },
         );
       }
-
-      const body = await response.json();
-      return body.projects;
     },
   });
 
@@ -186,130 +178,189 @@ export function TranslationMemoriesPageContent({
     },
   });
 
-  const memoriesQuery = useQuery({
-    queryKey: [
-      ...memoriesQueryKey(organizationSlug, page),
-      useLiveProviderMemories ? "live" : "native",
-      selectedExternalProjectId,
-      projectFilter,
-    ],
-    enabled: !useLiveProviderMemories || Boolean(selectedExternalProjectId),
-    queryFn: async () => {
-      if (useLiveProviderMemories && activeTmsProvider) {
-        const response = await apiClient.api.orgs[":organizationSlug"]["tms-provider"][
-          "translation-memories"
-        ].$get({
-          param: { organizationSlug },
-          query: {
-            externalProjectId: selectedExternalProjectId,
-          },
-        });
-
-        if (!response.ok) {
-          throw new Error(
-            intl.formatMessage(translationMemoriesPageContentMessages.loadProviderMemoriesFailed, {
-              status: response.status,
-            }),
-          );
-        }
-
-        const body = (await response.json()) as {
-          translationMemories: TmsProviderLiveTranslationMemory[];
-        };
-        const liveRows = body.translationMemories.map((memory) =>
-          mapLiveTmsProviderMemoryToListRow(memory, activeTmsProvider.providerKind, intl),
-        );
-
-        return {
-          memories: [] as ApiMemory[],
-          liveRows,
-          total: liveRows.length,
-        };
-      }
-
-      const response = await apiClient.api.orgs[":organizationSlug"]["translation-memories"].$get({
-        param: { organizationSlug },
-        query: {
-          limit: String(MEMORIES_PAGE_SIZE),
-          offset: String((page - 1) * MEMORIES_PAGE_SIZE),
-          ...(projectFilter !== "all" ? { projectId: projectFilter } : {}),
-        },
-      });
-
-      if (!response.ok) {
-        throw new Error(
-          intl.formatMessage(translationMemoriesPageContentMessages.loadMemoriesFailed, {
-            status: response.status,
-          }),
-        );
-      }
-
-      const body = await response.json();
-      return {
-        memories: body.memories as ApiMemory[],
-        total: body.total as number,
-      };
-    },
+  const library = useMemoryLibrary({
+    organizationSlug,
+    filters: pageStore.filters,
+    projects: projectsQuery.data ?? NO_PROJECTS,
+    liveProvider: liveProviderKind,
+    ready: !activeTmsProviderQuery.isLoading,
   });
 
-  const createMemory = useMutation({
-    mutationFn: async (values: MemoryCreateForm) => {
-      const response = await apiClient.api.orgs[":organizationSlug"]["translation-memories"].$post({
-        param: { organizationSlug },
-        json: {
-          name: values.name.trim(),
-          description: values.description.trim(),
-        },
-      });
-
-      if (!response.ok) {
-        throw new Error(
-          await readApiError(
-            response,
-            intl.formatMessage(translationMemoriesPageContentMessages.createMemoryFailed),
-          ),
-        );
-      }
-
-      return response.json();
-    },
-    onSuccess: async (body) => {
-      await queryClient.invalidateQueries({ queryKey: ["translation-memories", organizationSlug] });
-      setCreateDialogOpen(false);
-      setCreateForm(createEmptyMemoryForm());
-      toast.success(intl.formatMessage(translationMemoriesPageContentMessages.memoryCreated));
-      router.push(`/org/${organizationSlug}/translation-memories/${body.memory.id}`);
-    },
-    onError: (error) => {
-      toast.error(error.message);
-    },
-  });
-
-  const projectIdByExternalKey = useMemo(
-    () => buildProjectIdByExternalKey(projectsQuery.data ?? []),
-    [projectsQuery.data],
-  );
-
-  const memories = useMemo(() => {
-    if (useLiveProviderMemories) {
-      return memoriesQuery.data?.liveRows ?? [];
+  const createFailure = useFailureNotice();
+  const savedMark = useDoneMark();
+  const deletedRow = useRemovedRow(library.memories, memoryKey);
+  const importProgress = useFileProgress<File | null>();
+  const createMemoryFromFile = async (values: MemoryCreateForm, onSent: SentBytes) => {
+    const file = values.importFile;
+    if (!file) {
+      throw new Error(
+        intl.formatMessage(translationMemoriesPageContentMessages.importFileRequired),
+      );
+    }
+    const name = values.name.trim() || suggestedMemoryNameFromFilename(file.name);
+    const format = memoryImportFormatFromFilename(file.name);
+    if (!format) {
+      throw new Error(intl.formatMessage(translationMemoriesPageContentMessages.importFileInvalid));
+    }
+    if (file.size <= 0 || file.size > MEMORY_IMPORT_MAX_BYTES) {
+      throw new Error(
+        intl.formatMessage(translationMemoriesPageContentMessages.importFileTooLarge, {
+          maxMegabytes: MEMORY_IMPORT_MAX_MEGABYTES,
+        }),
+      );
     }
 
-    return (memoriesQuery.data?.memories ?? []).map((memory) =>
-      mapMemoryToListRow(memory, projectIdByExternalKey, intl),
-    );
-  }, [
-    intl,
-    memoriesQuery.data?.liveRows,
-    memoriesQuery.data?.memories,
-    projectIdByExternalKey,
-    useLiveProviderMemories,
-  ]);
+    let memoryId: string;
+    try {
+      const body = await goSvcClient.memory.create(organizationSlug, {
+        name,
+        description: values.description.trim(),
+      });
+      memoryId = body.memory.id;
+    } catch (error) {
+      throw new Error(
+        goSvcErrorMessage(
+          error,
+          intl.formatMessage(translationMemoriesPageContentMessages.createMemoryFailed),
+        ),
+        { cause: error },
+      );
+    }
 
-  const memoryTotal = memoriesQuery.data?.total ?? 0;
-  const totalPages = Math.max(1, Math.ceil(memoryTotal / MEMORIES_PAGE_SIZE));
-  const pageStart = memoryTotal === 0 ? 0 : (page - 1) * MEMORIES_PAGE_SIZE + 1;
-  const pageEnd = Math.min(page * MEMORIES_PAGE_SIZE, memoryTotal);
+    // Lambda-backed import, same as the translation memory import flow:
+    // upload the file to object storage, queue apply, then navigate to the
+    // report page while the import runs in the background.
+    // Lambda-backed import: normalize to UTF-8 before upload (see the
+    // translation memory import flow). Re-encoded text can grow, so
+    // re-check the limit against the bytes actually uploaded.
+    let importUploadBytes: Uint8Array;
+    try {
+      importUploadBytes = normalizeMemoryImportUploadBytes(
+        new Uint8Array(await file.arrayBuffer()),
+        format,
+      );
+    } catch (error) {
+      throw new CreateMemoryImportError(
+        memoryId,
+        goSvcErrorMessage(
+          error,
+          intl.formatMessage(translationMemoriesPageContentMessages.importAfterCreateFailed),
+        ),
+      );
+    }
+    if (
+      importUploadBytes.byteLength <= 0 ||
+      importUploadBytes.byteLength > MEMORY_IMPORT_MAX_BYTES
+    ) {
+      throw new CreateMemoryImportError(
+        memoryId,
+        intl.formatMessage(translationMemoriesPageContentMessages.importFileTooLarge, {
+          maxMegabytes: MEMORY_IMPORT_MAX_MEGABYTES,
+        }),
+      );
+    }
+    let upload;
+    try {
+      upload = await goSvcClient.memory.entries.createImportUpload(organizationSlug, memoryId, {
+        format,
+        sourceFilename: file.name,
+        contentType: file.type || "application/octet-stream",
+        byteSize: importUploadBytes.byteLength,
+        newMemory: true,
+      });
+    } catch (error) {
+      throw new CreateMemoryImportError(
+        memoryId,
+        goSvcErrorMessage(
+          error,
+          intl.formatMessage(translationMemoriesPageContentMessages.importAfterCreateFailed),
+        ),
+      );
+    }
+    const headers = new Headers();
+    for (const [headerName, headerValues] of Object.entries(upload.upload.headers)) {
+      headers.set(headerName, headerValues.join(","));
+    }
+    // Cancel the import if the PUT or the queue request fails. The server then deletes the new
+    // memory too, so a failed upload does not leave an empty one behind.
+    const cancelNewMemory = async () => {
+      const cancelled = await goSvcClient.memory.entries
+        .cancelImport(organizationSlug, memoryId, { attemptId: upload.attemptId })
+        .catch(() => undefined);
+      if (cancelled?.memoryDeleted) {
+        throw new Error(
+          intl.formatMessage(translationMemoriesPageContentMessages.importUploadFailed),
+        );
+      }
+    };
+    let uploaded;
+    try {
+      uploaded = await fetchReportingSent(onSent)(upload.upload.url, {
+        method: upload.upload.method,
+        headers,
+        // BodyInit takes ArrayBuffer but not Uint8Array under this TS DOM lib.
+        body: importUploadBytes.slice().buffer,
+      });
+    } catch (error) {
+      await cancelNewMemory();
+      throw new CreateMemoryImportError(
+        memoryId,
+        goSvcErrorMessage(
+          error,
+          intl.formatMessage(translationMemoriesPageContentMessages.importAfterCreateFailed),
+        ),
+      );
+    }
+    if (!uploaded.ok) {
+      await cancelNewMemory();
+      throw new CreateMemoryImportError(
+        memoryId,
+        intl.formatMessage(translationMemoriesPageContentMessages.importAfterCreateFailed),
+      );
+    }
+    try {
+      const queued = await goSvcClient.memory.entries.queueImport(organizationSlug, memoryId, {
+        attemptId: upload.attemptId,
+        mode: "preview",
+      });
+      return { memoryId, importAttemptId: queued.attemptId };
+    } catch (error) {
+      await cancelNewMemory();
+      throw new CreateMemoryImportError(
+        memoryId,
+        goSvcErrorMessage(
+          error,
+          intl.formatMessage(translationMemoriesPageContentMessages.importAfterCreateFailed),
+        ),
+      );
+    }
+  };
+  const createMemory = useMutation({
+    onMutate: createFailure.clear,
+    mutationFn: (values: MemoryCreateForm) =>
+      importProgress.track(values.importFile, (onSent) => createMemoryFromFile(values, onSent)),
+    onSuccess: async ({ memoryId, importAttemptId }) => {
+      await queryClient.invalidateQueries({ queryKey: ["translation-memories", organizationSlug] });
+      pageStore.resetImportDialog();
+      router.push(
+        `/org/${organizationSlug}/translation-memories/${memoryId}/imports/${importAttemptId}`,
+      );
+    },
+    onError: (error) => {
+      if (error instanceof CreateMemoryImportError) {
+        toast.error(
+          intl.formatMessage(translationMemoriesPageContentMessages.importAfterCreateFailed),
+        );
+        void queryClient.invalidateQueries({
+          queryKey: ["translation-memories", organizationSlug],
+        });
+        pageStore.resetImportDialog();
+        router.push(`/org/${organizationSlug}/translation-memories/${error.memoryId}`);
+        return;
+      }
+      createFailure.show(error.message);
+    },
+  });
 
   const filterProjects = useMemo(
     () =>
@@ -319,125 +370,174 @@ export function TranslationMemoriesPageContent({
     [projectsQuery.data],
   );
 
-  const providerKinds = useMemo(() => {
-    const kinds = new Set<string>();
-    for (const memory of memories) {
-      if (memory.externalProviderKind) {
-        kinds.add(memory.externalProviderKind);
-      }
-    }
-    return [...kinds].sort((a, b) => providerLabel(a).localeCompare(providerLabel(b)));
-  }, [memories]);
-
-  const {
-    searchQuery,
-    setSearchQuery,
-    sourceFilter,
-    setSourceFilter,
-    providerFilter,
-    setProviderFilter,
-    syncFilter,
-    setSyncFilter,
-    filteredMemories,
-    activeFilterCount,
-    clearFilters,
-  } = useMemoryFilters(memories, searchParams, {
-    ignoreSyncFilter: useLiveProviderMemories,
+  const tmsProjectsQuery = useTmsLiveProjects(organizationSlug, {
+    enabled: useLiveProviderMemories,
   });
+  const tmsProjects = useLiveProviderMemories
+    ? {
+        options: (tmsProjectsQuery.data ?? []).flatMap(({ isActive, externalProjectId, name }) =>
+          isActive !== false && externalProjectId ? [{ id: externalProjectId, name }] : [],
+        ),
+        loading: tmsProjectsQuery.isLoading,
+      }
+    : null;
 
   useEffect(() => {
-    setPage(1);
-  }, [
-    organizationSlug,
-    searchQuery,
-    sourceFilter,
-    providerFilter,
-    syncFilter,
-    selectedExternalProjectId,
-    projectFilter,
-  ]);
+    pageStore.resetProjectSelection();
+  }, [organizationSlug, useLiveProviderMemories, pageStore]);
 
-  useEffect(() => {
-    setSelectedExternalProjectId("");
-    setProjectFilter("all");
-  }, [organizationSlug, useLiveProviderMemories]);
-
-  useEffect(() => {
-    if (memoriesQuery.isSuccess && page > totalPages) {
-      setPage(totalPages);
-    }
-  }, [memoriesQuery.isSuccess, page, totalPages]);
-
-  const hasExternalMemories = memories.some((memory) => memory.source === "external_tms");
   const connectedCredentials = (credentialsQuery.data ?? []).filter(
     (credential) => credential.validationStatus === "connected",
   );
-  const hasConnectedProvider = useLiveProviderMemories
-    ? Boolean(activeTmsProvider)
-    : credentialsQuery.isSuccess && connectedCredentials.length > 0;
+  const hasConnectedProvider =
+    useLiveProviderMemories || (credentialsQuery.isSuccess && connectedCredentials.length > 0);
+
+  // A provider stays on offer while the filters hide its memories, or when it is the filter itself.
+  const { providerFilter } = pageStore.filters;
+  const providerKinds = liveProviderKind
+    ? [liveProviderKind]
+    : [
+        ...new Set([
+          ...connectedCredentials.map((credential) => credential.providerKind),
+          ...library.memories.flatMap((memory) => memory.externalProviderKind ?? []),
+          ...(providerFilter === "all" ? [] : [providerFilter]),
+        ]),
+      ].toSorted((left, right) => providerLabel(left).localeCompare(providerLabel(right)));
 
   function submitCreateMemory() {
-    const errors: { name?: string } = {};
-    if (!createForm.name.trim()) {
+    const errors: { name?: string; importFile?: string } = {};
+    const suggestedName = createForm.importFile
+      ? suggestedMemoryNameFromFilename(createForm.importFile.name)
+      : "";
+    if (!createForm.name.trim() && !suggestedName) {
       errors.name = intl.formatMessage(translationMemoriesPageContentMessages.nameRequired);
     }
-    setCreateErrors(errors);
+    if (!createForm.importFile) {
+      errors.importFile = intl.formatMessage(
+        translationMemoriesPageContentMessages.importFileRequired,
+      );
+    } else if (!memoryImportFormatFromFilename(createForm.importFile.name)) {
+      errors.importFile = intl.formatMessage(
+        translationMemoriesPageContentMessages.importFileInvalid,
+      );
+    }
+    pageStore.setCreateErrors(errors);
     if (Object.keys(errors).length > 0) {
       return;
     }
     createMemory.mutate(createForm);
   }
 
+  const memoryHref = (memoryId: string) =>
+    `/org/${organizationSlug}/translation-memories/${memoryId}`;
+  const links: MemoryListLinks = {
+    memory: ({ memoryId, children }) =>
+      children ? (
+        // Opening a live memory asks its TMS, so only stored ones load ahead.
+        <OrgNavLink href={memoryHref(memoryId)} prefetch={!isLiveProviderMemoryId(memoryId)}>
+          {children}
+        </OrgNavLink>
+      ) : (
+        <OrgNavLink href={memoryHref(memoryId)} />
+      ),
+    exportMemory: (memoryId) => (
+      <OrgNavLink href={buildMemoryDialogHref(organizationSlug, memoryId, "export")} />
+    ),
+    importHistory: (memoryId) => (
+      <OrgNavLink href={buildMemoryDialogHref(organizationSlug, memoryId, "import-history")} />
+    ),
+    project: ({ projectId, className }) => (
+      <OrgNavLink
+        href={`/org/${organizationSlug}/projects/${projectId}`}
+        prefetch
+        className={className}
+      />
+    ),
+    integrations: <OrgNavLink href={`/org/${organizationSlug}/integrations`} />,
+  };
+
   return (
-    <TranslationMemoriesPageView
-      organizationSlug={organizationSlug}
-      memories={filteredMemories}
-      memoryTotal={memoryTotal}
-      isLoading={memoriesQuery.isLoading}
-      isError={memoriesQuery.isError}
-      isSuccess={memoriesQuery.isSuccess}
-      error={memoriesQuery.error}
-      allowCreateMemories={allowCreateMemories}
-      hasConnectedProvider={hasConnectedProvider}
-      useLiveProviderMemories={useLiveProviderMemories}
-      selectedExternalProjectId={selectedExternalProjectId}
-      onSelectedExternalProjectIdChange={setSelectedExternalProjectId}
-      searchQuery={searchQuery}
-      onSearchQueryChange={setSearchQuery}
-      sourceFilter={sourceFilter}
-      onSourceFilterChange={setSourceFilter}
-      projectFilter={projectFilter}
-      onProjectFilterChange={setProjectFilter}
-      projects={filterProjects}
-      providerFilter={providerFilter}
-      onProviderFilterChange={setProviderFilter}
-      syncFilter={syncFilter}
-      onSyncFilterChange={setSyncFilter}
-      providerKinds={providerKinds}
-      hasExternalMemories={hasExternalMemories}
-      hasMemories={memories.length > 0 || (projectFilter !== "all" && memoryTotal === 0)}
-      activeFilterCount={activeFilterCount + (projectFilter === "all" ? 0 : 1)}
-      showNoFilterMatches={
-        memoriesQuery.isSuccess &&
-        ((memories.length > 0 && filteredMemories.length === 0) ||
-          (projectFilter !== "all" && memoryTotal === 0))
-      }
-      onClearFilters={() => {
-        clearFilters();
-        setProjectFilter("all");
-      }}
-      page={page}
-      totalPages={totalPages}
-      pageStart={pageStart}
-      pageEnd={pageEnd}
-      onPageChange={setPage}
-      createDialogOpen={createDialogOpen}
-      onCreateDialogOpenChange={setCreateDialogOpen}
-      createForm={createForm}
-      onCreateFormChange={setCreateForm}
-      createErrors={createErrors}
-      isCreating={createMemory.isPending}
-      onSubmitCreateMemory={submitCreateMemory}
-    />
+    <>
+      <TranslationMemoriesPageView
+        links={links}
+        renderProviderIcon={(providerKind) => <TmsProviderGroupIcon providerKind={providerKind} />}
+        memories={deletedRow.rows}
+        markAt={(memoryId) => deletedRow.markAt(memoryId) ?? savedMark.markAt(memoryId)}
+        isDeleted={(memoryId) => deletedRow.markAt(memoryId) !== null}
+        query={library.query}
+        hasMore={library.hasMore}
+        isLoadingMore={library.isLoadingMore}
+        onLoadMore={library.loadMore}
+        sourceCounts={library.sourceCounts}
+        totals={library.totals}
+        filters={pageStore.filters}
+        onFiltersChange={(changes) => pageStore.changeFilters(changes)}
+        onClearFilters={(options) => pageStore.clearFilters(options)}
+        hasOtherFilters={pageStore.hasOtherFilters(useLiveProviderMemories)}
+        projects={filterProjects}
+        tmsProjects={tmsProjects}
+        providerKinds={providerKinds}
+        allowCreateMemories={allowCreateMemories}
+        hasConnectedProvider={hasConnectedProvider}
+        liveProviderKind={liveProviderKind}
+        needsTmsProject={library.needsTmsProject}
+        importDialogOpen={pageStore.importDialogOpen}
+        onImportDialogOpenChange={(open) => {
+          createFailure.clear();
+          if (open) pageStore.openImportDialog();
+          else pageStore.closeDialog("import");
+        }}
+        createForm={createForm}
+        onCreateFormChange={(form) => pageStore.setCreateForm(form)}
+        createErrors={createErrors}
+        createFailure={createFailure.notice}
+        isCreating={createMemory.isPending}
+        importProgress={importProgress.progress.get(createForm.importFile)}
+        onSubmitCreateMemory={submitCreateMemory}
+        onCreateMemory={() => pageStore.openCreateDialog()}
+        onImportMemory={() => pageStore.openImportDialog()}
+        onRenameMemory={(memory) =>
+          pageStore.openEditDialog({
+            id: memory.id,
+            name: memory.name,
+            description: memory.descriptionValue,
+            sourceLocales: memory.sourceLocales,
+            sourceLocale: memory.sourceLocale,
+            targetLocales: memory.targetLocales,
+          })
+        }
+        onDeleteMemory={(memory) =>
+          pageStore.openDeleteDialog({
+            id: memory.id,
+            name: memory.name,
+            entryCount: memory.segmentCount ?? 0,
+          })
+        }
+      />
+      <WorkspaceCreateMemoryDialog
+        organizationSlug={organizationSlug}
+        open={pageStore.createDialogOpen}
+        onClose={() => pageStore.closeDialog("create")}
+        onCreated={(memoryId) =>
+          router.push(`/org/${organizationSlug}/translation-memories/${memoryId}`)
+        }
+        onImportFile={() => pageStore.openImportDialog()}
+      />
+      <WorkspaceMemoryDetailsDialog
+        organizationSlug={organizationSlug}
+        memory={pageStore.editingMemory}
+        onSaved={(memoryId) => savedMark.show(intl.formatMessage(doneMarkMessages.saved), memoryId)}
+        onClose={() => pageStore.closeDialog("edit")}
+      />
+      <WorkspaceDeleteMemoryDialog
+        organizationSlug={organizationSlug}
+        memory={pageStore.deletingMemory}
+        onDeleted={(memoryId) => {
+          const memory = library.memories.find(({ id }) => id === memoryId);
+          if (memory) deletedRow.remove(memory, intl.formatMessage(doneMarkMessages.deleted));
+        }}
+        onClose={() => pageStore.closeDialog("delete")}
+      />
+    </>
   );
-}
+});

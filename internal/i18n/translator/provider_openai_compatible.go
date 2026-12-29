@@ -5,12 +5,13 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
 
-	"github.com/openai/openai-go/v3"
-	"github.com/openai/openai-go/v3/option"
+	"github.com/openai/openai-go/v4"
+	"github.com/openai/openai-go/v4/option"
 )
 
 func translateWithOpenAICompatibleClient(ctx context.Context, providerName string, req Request, opts ...option.RequestOption) (string, error) {
@@ -24,16 +25,23 @@ func translateWithOpenAICompatibleClient(ctx context.Context, providerName strin
 		Model: openai.ChatModel(strings.TrimSpace(req.Model)),
 	})
 	if err != nil {
-		return "", fmt.Errorf("%s generate text: %w", providerName, err)
+		return "", fmt.Errorf("%s generate text: %w", providerName, withUpstreamAPIMessage(err))
 	}
 
+	if resp != nil {
+		info := ResponseInfo{Model: resp.Model}
+		if len(resp.Choices) > 0 {
+			info.StopReason = resp.Choices[0].FinishReason
+		}
+		setResponseInfo(ctx, info)
+	}
+	// An empty answer costs tokens too, so they are counted before it is refused.
+	if usage, ok := usageFromGenerateTextResponse(resp); ok {
+		SetUsage(ctx, usage)
+	}
 	output, err := responseText(resp)
 	if err != nil {
 		return "", fmt.Errorf("%s response: %w", providerName, err)
-	}
-
-	if usage, ok := usageFromGenerateTextResponse(resp); ok {
-		SetUsage(ctx, usage)
 	}
 
 	return output, nil
@@ -52,7 +60,7 @@ func editImageWithOpenAICompatibleClient(ctx context.Context, providerName strin
 		OutputFormat: openai.ImageEditParamsOutputFormat(strings.ToLower(strings.TrimSpace(req.OutputFormat))),
 	})
 	if err != nil {
-		return nil, fmt.Errorf("%s edit image: %w", providerName, err)
+		return nil, fmt.Errorf("%s edit image: %w", providerName, withUpstreamAPIMessage(err))
 	}
 	if resp == nil || len(resp.Data) == 0 {
 		return nil, fmt.Errorf("%s image response: no image returned", providerName)
@@ -148,6 +156,21 @@ func usageFromImagesResponse(resp *openai.ImagesResponse) (Usage, bool) {
 		return Usage{}, false
 	}
 	return usage, true
+}
+
+// openai-go 3.71 keeps Error() to the HTTP status so logs do not include
+// request URLs. Callers still need the provider message (invalid key, unknown
+// model, rate limit) that the previous client included in the error string.
+func withUpstreamAPIMessage(err error) error {
+	var apiErr *openai.Error
+	if !errors.As(err, &apiErr) {
+		return err
+	}
+	message := strings.TrimSpace(apiErr.Message)
+	if message == "" {
+		return err
+	}
+	return fmt.Errorf("%w: %s", err, message)
 }
 
 func rawProviderUsage(raw string) json.RawMessage {

@@ -1,0 +1,49 @@
+package translationfileparser
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+)
+
+const jsonBenchmarkEntries = 1000
+
+func BenchmarkJSONParser(b *testing.B) {
+	content := generateLargeJSON(jsonBenchmarkEntries)
+	benchmarkFixtureValues(b, JSONParser{}.Parse, content, jsonBenchmarkEntries)
+	benchmarkParse(b, JSONParser{}.Parse, content)
+}
+
+func BenchmarkJSONParserParseWithContext(b *testing.B) {
+	content := generateLargeJSON(jsonBenchmarkEntries)
+	parse := func(content []byte) (map[string]string, error) {
+		values, _, err := JSONParser{}.ParseWithContext(content)
+		return values, err
+	}
+	benchmarkParse(b, parse, content)
+}
+
+// generateLargeJSON builds a nested locale file with ten keys per section.
+func generateLargeJSON(n int) []byte {
+	var sb strings.Builder
+	sb.WriteString("{\n")
+	sections := (n + 9) / 10
+	for s := range sections {
+		fmt.Fprintf(&sb, "  \"section%d\": {\n", s)
+		for k := range 10 {
+			i := s*10 + k
+			sep := ","
+			if k == 9 {
+				sep = ""
+			}
+			fmt.Fprintf(&sb, "    \"key%d\": \"Hello {name}, you have %d new messages\"%s\n", i, i, sep)
+		}
+		sep := ","
+		if s == sections-1 {
+			sep = ""
+		}
+		fmt.Fprintf(&sb, "  }%s\n", sep)
+	}
+	sb.WriteString("}\n")
+	return []byte(sb.String())
+}

@@ -15,55 +15,39 @@
 import type { MessageDescriptor } from "react-intl";
 import { defineMessages } from "react-intl";
 
-type JobStatus = "queued" | "running" | "succeeded" | "failed" | "waiting_for_review" | "cancelled";
-
-type JobsStatusFilter = "all" | JobStatus;
+import { taskStepOfJob } from "@/lib/projects/jobs/person-task";
+import type { JobStatus } from "@/packages/jobs/tracking-jobs/job-status";
+import {
+  getJobStatusMessage,
+  jobStatusMessages,
+} from "@/packages/jobs/tracking-jobs/job-status.messages";
 
 export const jobsPageViewMessages = defineMessages({
-  statusQueued: {
-    defaultMessage: "Queued",
-    id: "XuiVUmGIu9",
-    description: "Job status label for queued jobs",
+  jobsSheet: {
+    defaultMessage: "Jobs",
+    id: "gf9CaGYa/q",
+    description: "Name of the sheet in an Excel file with the list of jobs",
   },
-  statusRunning: {
-    defaultMessage: "Running",
-    id: "WzUqM2nTU8",
-    description: "Job status label for running jobs",
+  jobLinkHeading: {
+    defaultMessage: "Link",
+    id: "x1BRk3XMW9",
+    description: "Column heading over the web address of each job, in a file with the list of jobs",
   },
-  statusSucceeded: {
-    defaultMessage: "Succeeded",
-    id: "FcadZC4Ojx",
-    description: "Job status label for succeeded jobs",
+  downloadFailed: {
+    defaultMessage: "Couldn't download the jobs",
+    id: "v+AYoFk7la",
+    description: "Shown when the file with the list of jobs could not be made",
   },
-  statusFailed: {
-    defaultMessage: "Failed",
-    id: "6v642AIPEK",
-    description: "Job status label for failed jobs",
+  tooManyToDownload: {
+    defaultMessage:
+      "Couldn't download more than {count, plural, one {# job} other {# jobs}} at once",
+    id: "bBN7nwijhE",
+    description: "Shown when the list of jobs is too long for one file",
   },
-  statusWaitingForReview: {
-    defaultMessage: "Waiting for review",
-    id: "iGnaQ/kXrJ",
-    description: "Job status label for jobs waiting for review",
-  },
-  statusCancelled: {
-    defaultMessage: "Cancelled",
-    id: "7AiYKudhqp",
-    description: "Job status label for cancelled jobs",
-  },
-  statusFilterAll: {
-    defaultMessage: "All status",
-    id: "fdNYFpldO1",
-    description: "Jobs status filter option to show all statuses",
-  },
-  loadErrorTitle: {
-    defaultMessage: "Jobs failed to load.",
-    id: "FHqHBUJ88J",
-    description: "Error title when the jobs list request fails",
-  },
-  loadErrorFallback: {
-    defaultMessage: "Failed to load jobs.",
-    id: "qcbg+R1kQS",
-    description: "Fallback error description when no API message is available",
+  tooManyToDownloadHint: {
+    defaultMessage: "Filter the list, then download each part.",
+    id: "uXx/JRyuSH",
+    description: "What to do when the list of jobs is too long for one file",
   },
   loadingJobs: {
     defaultMessage: "Loading jobs…",
@@ -91,8 +75,8 @@ export const jobsPageViewMessages = defineMessages({
     description: "Jobs list column header for job status",
   },
   columnTaskDetails: {
-    defaultMessage: "Task details",
-    id: "1FrqZ8RCIU",
+    defaultMessage: "Job details",
+    id: "wz8hvTDyIb",
     description: "Jobs list column header for locales and assignees",
   },
   columnActions: {
@@ -100,65 +84,25 @@ export const jobsPageViewMessages = defineMessages({
     id: "k8AGhyD7g4",
     description: "Jobs list column header for row actions",
   },
-  workspaceFallback: {
-    defaultMessage: "Workspace",
-    id: "3n0F65flH2",
-    description: "Fallback label when a job has no project name",
-  },
   dueMeta: {
     defaultMessage: "Due {due}",
-    id: "GvcjcKm7Sc",
-    description: "Relative due date under job task details",
-  },
-  viewModeAriaLabel: {
-    defaultMessage: "Jobs view mode",
-    id: "9yljEAQK89",
-    description: "Accessible label for the row versus board view toggle",
-  },
-  viewModeRow: {
-    defaultMessage: "Row",
-    id: "dsAsLnB2MG",
-    description: "Button label to show jobs as a list",
-  },
-  viewModeBoard: {
-    defaultMessage: "Board",
-    id: "KG5OUSGbKU",
-    description: "Button label to show jobs as a kanban board",
+    id: "VpE6uCea0K",
+    description: "Relative due date under job job details",
   },
   filterSearch: {
     defaultMessage: "Search",
     id: "kC3PfwuLdP",
     description: "Label above the jobs search field",
   },
-  filterSearchPlaceholder: {
-    defaultMessage: "Jobs, providers, locales, assignees...",
-    id: "JnBi/qJh07",
-    description: "Placeholder text in the jobs search field",
-  },
   filterStatus: {
     defaultMessage: "Status",
     id: "HxcjgjcAgw",
     description: "Label above the jobs status filter",
   },
-  assigneeAgent: {
-    defaultMessage: "Agent",
-    id: "lwqBR9v/eP",
-    description: "Assignee label for a native job assigned to Agent",
-  },
   filterView: {
     defaultMessage: "View",
     id: "PATshCyE6V",
     description: "Label above the jobs view mode toggle",
-  },
-  sectionAssignedToMe: {
-    defaultMessage: "Assigned to me",
-    id: "qeeSJl75WM",
-    description: "Section heading for jobs assigned to the current user",
-  },
-  sectionCreatedByMe: {
-    defaultMessage: "Created by me",
-    id: "zirutH7PO0",
-    description: "Section heading for jobs created by the current user",
   },
   nativeJobsTitle: {
     defaultMessage: "Hyperlocalise jobs",
@@ -180,70 +124,10 @@ export const jobsPageViewMessages = defineMessages({
     id: "1e/ZaE2rH7",
     description: "Description under the TMS jobs section for workspace scope",
   },
-  tmsJobsAssignedDescription: {
-    defaultMessage: "Live jobs assigned to you in the connected provider.",
-    id: "TFnG73Az5B",
-    description: "Description under the TMS jobs section for personal assigned scope",
-  },
-  emptyAssignedNative: {
-    defaultMessage: "No assigned Hyperlocalise jobs found.",
-    id: "YTRbiRB1qL",
-    description: "Empty state when the user has no assigned native jobs",
-  },
-  emptyAssignedTms: {
-    defaultMessage: "No assigned TMS jobs found.",
-    id: "QkxwQQPimv",
-    description: "Empty state when the user has no assigned TMS jobs",
-  },
-  emptyCreatedNative: {
-    defaultMessage: "No Hyperlocalise jobs created by you found.",
-    id: "0JvtLHpNGT",
-    description: "Empty state when the user has created no native jobs",
-  },
-  emptyNativeProject: {
-    defaultMessage: "No Hyperlocalise jobs found for this project yet.",
-    id: "SusA/f3CfU",
-    description: "Empty state for native jobs in a project",
-  },
-  emptyNativePersonal: {
-    defaultMessage: "No Hyperlocalise work items found for your account.",
-    id: "TtcvnbdV7R",
-    description: "Empty state for native jobs in personal workspace scope",
-  },
-  emptyNativeWorkspace: {
-    defaultMessage: "No Hyperlocalise jobs found for this workspace.",
-    id: "V/nJMxzENN",
-    description: "Empty state for native jobs in workspace scope",
-  },
-  emptyTmsProject: {
-    defaultMessage: "No TMS jobs found for this project.",
-    id: "SKW9qV8rtN",
-    description: "Empty state for TMS jobs in a project",
-  },
-  emptyTmsPersonal: {
-    defaultMessage: "No TMS jobs assigned to you were returned from the live provider API.",
-    id: "t3RhAFC8NZ",
-    description: "Empty state for TMS jobs in personal workspace scope",
-  },
-  emptyTmsWorkspace: {
-    defaultMessage: "No TMS jobs were returned from the live provider API.",
-    id: "D6uFQeF0q1",
-    description: "Empty state for TMS jobs in workspace scope",
-  },
   projectSectionLabel: {
     defaultMessage: "Jobs",
     id: "q4g35VNiZ5",
     description: "Project page section label for the jobs view",
-  },
-  projectSectionDescription: {
-    defaultMessage: "Translation, review, and QA work from Hyperlocalise and your TMS.",
-    id: "zjUiRNln1O",
-    description: "Project page section description for the jobs view",
-  },
-  workspaceLabel: {
-    defaultMessage: "Workspace",
-    id: "xSmzy2H6ua",
-    description: "Workspace page header eyebrow label for jobs",
   },
   pageTitleJobs: {
     defaultMessage: "Jobs",
@@ -255,20 +139,10 @@ export const jobsPageViewMessages = defineMessages({
     id: "AeHzXlSphR",
     description: "Personal jobs page heading",
   },
-  pageDescriptionWorkspace: {
-    defaultMessage: "Hyperlocalise jobs and live TMS jobs tracked across the workspace.",
-    id: "OLljhH3V9D",
-    description: "Workspace jobs page description under the heading",
-  },
-  pageDescriptionPersonal: {
-    defaultMessage: "Hyperlocalise and live TMS work assigned to you or created by you.",
-    id: "/s8HFQ46mj",
-    description: "Personal jobs page description under the heading",
-  },
-  noLocalesOrAssignees: {
-    defaultMessage: "No locales or assignees",
-    id: "c4wtcYLzS0",
-    description: "Task details fallback when a job has neither locales nor assignees",
+  unfinishedLocales: {
+    defaultMessage: "Unfinished: {locales}",
+    id: "lj5gu7kJqA",
+    description: "Jobs list summary suffix for locales that did not finish translating",
   },
   kindTranslation: {
     defaultMessage: "translation",
@@ -335,29 +209,49 @@ export const jobsPageViewMessages = defineMessages({
     id: "MR3nUfsG07",
     description: "Fallback asset operation word in an asset job name",
   },
-  kindWithTaskId: {
-    defaultMessage: "{kind} · {taskId}",
-    id: "Ckw9uq26zb",
-    description: "Job kind and task identifier shown under the job name",
+  native: { defaultMessage: "Native", id: "2lCtRuTIMe", description: "Jobs list label for Native" },
+  tms: { defaultMessage: "TMS", id: "VooKSBH4cp", description: "Jobs list label for TMS" },
+  source: {
+    defaultMessage: "Job source",
+    id: "iW6B+CGUGY",
+    description: "Jobs list label for Job source",
   },
 });
 
-const jobStatusMessages = {
-  queued: jobsPageViewMessages.statusQueued,
-  running: jobsPageViewMessages.statusRunning,
-  succeeded: jobsPageViewMessages.statusSucceeded,
-  failed: jobsPageViewMessages.statusFailed,
-  waiting_for_review: jobsPageViewMessages.statusWaitingForReview,
-  cancelled: jobsPageViewMessages.statusCancelled,
+/** What a job's status label needs to know to tell a task for people from an AI job. */
+export type JobStatusDisplayInput = {
+  status: JobStatus;
+  kind: string;
+  assigneeType?: string | null;
+  inputPayload?: unknown;
+  ownerUserId?: string | null;
+  /** A job mirrored from a provider keeps the provider's job statuses. */
+  externalProviderKind?: string | null;
+};
+
+const personTaskStatusMessages = {
+  queued: jobStatusMessages.statusTaskWaiting,
+  running: jobStatusMessages.statusRunning,
+  succeeded: jobStatusMessages.statusTaskDone,
+  failed: jobStatusMessages.statusFailed,
+  waiting_for_review: jobStatusMessages.statusTaskOpen,
+  cancelled: jobStatusMessages.statusCancelled,
 } as const satisfies Record<JobStatus, MessageDescriptor>;
 
-export function getJobStatusMessage(status: JobStatus): MessageDescriptor {
-  return jobStatusMessages[status];
-}
-
-export function getJobsStatusFilterMessage(status: JobsStatusFilter): MessageDescriptor {
-  if (status === "all") {
-    return jobsPageViewMessages.statusFilterAll;
+/**
+ * The status label for one job. A translate, post-edit or proofread task for a person is stored
+ * with the AI job statuses, which read wrong for people's work, so it gets its own: Waiting (for
+ * the step before it), Open (ready, nobody holds it), To do (ready and given to someone), Done
+ * and Cancelled. Nothing records that a person started work, so there is no "In progress".
+ * Every other job keeps `getJobStatusMessage`. Display only: filters and groups still use the
+ * stored status.
+ */
+export function getJobDisplayStatusMessage(job: JobStatusDisplayInput): MessageDescriptor {
+  if (job.externalProviderKind || taskStepOfJob(job) === null) {
+    return getJobStatusMessage(job.status);
   }
-  return getJobStatusMessage(status);
+  if (job.status === "waiting_for_review" && job.ownerUserId) {
+    return jobStatusMessages.statusTaskToDo;
+  }
+  return personTaskStatusMessages[job.status];
 }

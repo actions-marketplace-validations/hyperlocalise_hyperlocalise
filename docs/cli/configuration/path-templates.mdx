@@ -1,6 +1,6 @@
 ---
 title: "Path templates"
-description: "Use source and target placeholders safely in bucket file mappings."
+description: "Use {{source}} and {{target}} placeholders in bucket file mappings to map source locale files to translated output paths."
 ---
 
 ## Supported placeholders
@@ -8,6 +8,30 @@ description: "Use source and target placeholders safely in bucket file mappings.
 - `{{source}}`: source locale
 - `{{target}}`: target locale
 - `{{localeDir}}`: empty for source locale output, otherwise target locale
+- `{{androidCode}}`, `{{iosCode}}`, `{{twoLetterCode}}`, `{{underscoreLocale}}`: platform-specific locale codes (see [Locale codes in paths](#locale-codes-in-paths))
+
+## Locale codes in paths
+
+`{{target}}` and `[locale]` use the locale's mapped code when `locales.mapping` in the config, or the Cloud project's locale code mapping, has one. The config's mapping wins. Otherwise they use the locale itself.
+
+```yaml
+locales:
+  source: en
+  targets: [pt-BR, zh-Hans]
+  mapping:
+    pt-BR: pt_BR
+```
+
+The other tokens are computed from the locale:
+
+| Token | `pt-BR` | `zh-Hans` | Rule |
+|---|---|---|---|
+| `{{androidCode}}` | `pt-rBR` | `b+zh+Hans` | Language alone stays as is; language plus a two-letter region becomes `lang-rREGION`; anything else becomes `b+` and the subtags joined by `+`. |
+| `{{iosCode}}` | `pt-BR` | `zh-Hans` | The locale, except `zh-CN` and `zh-SG` become `zh-Hans`, `zh-TW` becomes `zh-Hant`, and `zh-HK` and `zh-MO` become `zh-Hant-HK` and `zh-Hant-MO`. |
+| `{{twoLetterCode}}` | `pt` | `zh` | The language subtag, lower case. |
+| `{{underscoreLocale}}` | `pt_BR` | `zh_Hans` | `-` replaced by `_`. |
+
+For example, `res/values-{{androidCode}}/strings.xml` writes `res/values-pt-rBR/strings.xml`.
 
 ## Examples
 
@@ -69,3 +93,46 @@ Before running:
 1. confirm `from` resolves for source locale,
 2. confirm `to` can be created for each target locale,
 3. run `hyperlocalise run --dry-run` to inspect planned tasks.
+
+## Cloud path aliases
+
+Use `cloud_path` when a file's path in Hyperlocalise Cloud differs from its local
+path. For example, you can move files within your repository or share a config
+across several apps while keeping existing Cloud paths and translations.
+
+```yaml
+buckets:
+    web:
+        files:
+            - from: apps/web/locales/en.json
+              to: apps/web/locales/{{target}}.json
+              cloud_path: locales/en.json
+    guides:
+        files:
+            - from: content/guides/en/**/*.md
+              to: content/guides/{{target}}/**/*.md
+              cloud_path: guides/en/**/*.md
+```
+
+In the web mapping, `sync push` reads `apps/web/locales/en.json` and uploads it as
+`locales/en.json`. For a French target, `sync pull` retrieves the translation for
+that Cloud path and writes it to `apps/web/locales/fr.json`.
+
+Recursive aliases preserve nested folders. The guides mapping uploads
+`content/guides/en/setup/install.md` as `guides/en/setup/install.md`.
+
+To reuse existing translations, keep the same Cloud project and set `cloud_path`
+to the file's exact existing source path. Changed source content still follows
+your project's normal translation workflow. If you omit `cloud_path`, sync uses
+the local source path relative to the config directory.
+
+Cloud path aliases follow these rules:
+
+- Use a relative path with forward slashes and no empty, `.` or `..` segments.
+- Use `{{source}}` for the source locale; target locale placeholders are not supported.
+- Keep the source file extension and the same glob suffix as `from`.
+- Give distinct local files distinct Cloud paths. Sync rejects collisions before sending requests.
+
+The `from` and `to` paths remain relative to your config directory. `cloud_path`
+only affects Cloud sync; local `run`, `check`, `status`, and `pack` commands keep
+using the local paths.

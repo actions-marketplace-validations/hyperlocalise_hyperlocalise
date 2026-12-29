@@ -13,6 +13,8 @@
 import type { SimpleIcon } from "simple-icons";
 import { siCrowdin } from "simple-icons";
 
+import { brandLogomarkSrc } from "@/lib/brand/brand-assets";
+
 export type TmsProviderBranding = {
   logo: string;
   name: string;
@@ -26,24 +28,28 @@ const TMS_PROVIDER_BRANDING: Record<string, TmsProviderBranding> = {
     icon: siCrowdin,
   },
   lokalise: {
-    logo: "/images/tms/lokalise.webp",
+    logo: "/images/tms/lokalise-mark.svg",
     name: "Lokalise",
   },
   phrase: {
-    logo: "/images/tms/phrase.png",
+    logo: "/images/tms/phrase-mark.png",
     name: "Phrase",
   },
   smartling: {
-    logo: "/images/tms/smartling.png",
+    logo: "/images/tms/smartling-mark.svg",
     name: "Smartling",
   },
   native: {
-    logo: "/images/logo.png",
+    logo: brandLogomarkSrc,
     name: "Hyperlocalise",
   },
 };
 
 const NATIVE_BRANDING = TMS_PROVIDER_BRANDING.native;
+
+export function hasTmsProviderBranding(providerKind: string): boolean {
+  return Object.hasOwn(TMS_PROVIDER_BRANDING, providerKind);
+}
 
 export function getTmsProviderBranding(
   providerKind: string | null | undefined,

@@ -9,19 +9,19 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/yuin/goldmark"
-	"github.com/yuin/goldmark/ast"
-	"github.com/yuin/goldmark/extension"
-	extast "github.com/yuin/goldmark/extension/ast"
-	textm "github.com/yuin/goldmark/text"
+	"github.com/yuin/goldmark/v2/ast"
+	"github.com/yuin/goldmark/v2/extension"
+	extast "github.com/yuin/goldmark/v2/extension/ast"
+	"github.com/yuin/goldmark/v2/parser"
+	textm "github.com/yuin/goldmark/v2/text"
 )
 
-var standardMarkdownParser = goldmark.New(goldmark.WithExtensions(
-	extension.Table,
-	extension.Strikethrough,
-	extension.TaskList,
-	extension.DefinitionList,
-	extension.Footnote,
+var standardMarkdownParser = parser.New(parser.WithExtensions(
+	extension.NewTableParser(),
+	extension.NewStrikethroughParser(),
+	extension.NewTaskListItemParser(),
+	extension.NewDefinitionListParser(),
+	extension.NewFootnoteParser(),
 ))
 
 type markdownSpanCandidate struct {
@@ -66,6 +66,11 @@ func parseMarkdownASTDocument(content []byte) (markdownDocument, map[string]stri
 		}
 
 		raw := string(content[candidate.start:candidate.stop])
+		if isIntercomCalloutFence(raw) {
+			doc.parts = append(doc.parts, markdownPart{literal: raw})
+			cursor = candidate.stop
+			continue
+		}
 		placeholdered, placeholders, plainText := protectStandardMarkdownInlineSyntax(raw)
 		if !isTranslatableChunk(plainText) {
 			doc.parts = append(doc.parts, markdownPart{literal: raw})
@@ -202,10 +207,10 @@ func collectFrontmatterCandidates(content []byte) ([]markdownSpanCandidate, int)
 }
 
 func collectMarkdownBodyCandidates(content []byte, baseOffset int) []markdownSpanCandidate {
-	reader := textm.NewReader(content)
-	root := standardMarkdownParser.Parser().Parse(reader)
+	root := standardMarkdownParser.Parse(content)
 	candidates := []markdownSpanCandidate{}
 	seen := map[string]struct{}{}
+	paths := newMarkdownPaths()
 
 	_ = ast.Walk(root, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
 		if !entering {
@@ -214,19 +219,17 @@ func collectMarkdownBodyCandidates(content []byte, baseOffset int) []markdownSpa
 
 		switch typed := n.(type) {
 		case *extast.Table:
-			appendTableCandidates(&candidates, seen, typed, content, baseOffset)
+			appendTableCandidates(&candidates, seen, paths, typed, content, baseOffset)
 			return ast.WalkSkipChildren, nil
-		case *ast.Heading, *ast.Paragraph, *ast.TextBlock:
-			appendBlockLineCandidates(&candidates, seen, n, baseOffset)
-		case *ast.FencedCodeBlock, *ast.CodeBlock, *ast.HTMLBlock:
+		case *ast.Heading, *ast.Paragraph:
+			appendBlockLineCandidates(&candidates, seen, paths, n, baseOffset)
+		case *ast.CodeBlock, *ast.HTMLBlock:
 			return ast.WalkSkipChildren, nil
 		case *extast.Strikethrough:
 			// Wraps inline content; walk into children.
-		case *extast.TaskCheckBox:
-			// Within a ListItem; Paragraph children are already walked.
 		case *extast.DefinitionTerm, *extast.DefinitionDescription:
-			appendBlockLineCandidates(&candidates, seen, n, baseOffset)
-		case *extast.FootnoteList:
+			appendBlockLineCandidates(&candidates, seen, paths, n, baseOffset)
+		case *extast.FootnoteDefinition:
 			return ast.WalkSkipChildren, nil
 		}
 
@@ -236,33 +239,46 @@ func collectMarkdownBodyCandidates(content []byte, baseOffset int) []markdownSpa
 	return candidates
 }
 
-func appendBlockLineCandidates(out *[]markdownSpanCandidate, seen map[string]struct{}, node ast.Node, baseOffset int) {
-	lines := node.Lines()
-	if lines == nil || lines.Len() == 0 {
+func markdownBlockSource(node ast.Node) []textm.Segment {
+	block, ok := node.(ast.BlockNode)
+	if !ok {
+		return nil
+	}
+	return block.Source()
+}
+
+func appendBlockLineCandidates(out *[]markdownSpanCandidate, seen map[string]struct{}, paths markdownPaths, node ast.Node, baseOffset int) {
+	segments := markdownBlockSource(node)
+	if len(segments) == 0 {
 		return
 	}
 
-	for i := 0; i < lines.Len(); i++ {
-		segment := lines.At(i)
+	for i, segment := range segments {
 		start := baseOffset + segment.Start
 		stop := baseOffset + trimMarkdownSegmentStop(segment)
-		appendMarkdownCandidate(out, seen, start, stop, markdownNodePath(node, i))
+		appendMarkdownCandidate(out, seen, start, stop, paths.path(node, i))
 	}
 }
 
-func appendTableCandidates(out *[]markdownSpanCandidate, seen map[string]struct{}, table *extast.Table, content []byte, baseOffset int) {
+func appendTableCandidates(out *[]markdownSpanCandidate, seen map[string]struct{}, paths markdownPaths, table *extast.Table, content []byte, baseOffset int) {
 	rowIndex := 0
-	for row := table.FirstChild(); row != nil; row = row.NextSibling() {
-		switch typed := row.(type) {
+	for child := table.FirstChild(); child != nil; child = child.NextSibling() {
+		switch typed := child.(type) {
 		case *extast.TableHeader:
 			if start, stop, ok := markdownTableRowSpan(typed, content, baseOffset); ok {
-				appendMarkdownCandidate(out, seen, start, stop, markdownNodePath(typed, 0))
+				appendMarkdownCandidate(out, seen, start, stop, paths.path(typed, 0))
 			}
-		case *extast.TableRow:
-			if start, stop, ok := markdownTableRowSpan(typed, content, baseOffset); ok {
-				appendMarkdownCandidate(out, seen, start, stop, markdownNodePath(table, 0)+"/row["+strconv.Itoa(rowIndex)+"]") // BOLT OPTIMIZATION: Use string concatenation and strconv.Itoa instead of fmt.Sprintf
+		case *extast.TableBody:
+			for row := typed.FirstChild(); row != nil; row = row.NextSibling() {
+				tableRow, ok := row.(*extast.TableRow)
+				if !ok {
+					continue
+				}
+				if start, stop, ok := markdownTableRowSpan(tableRow, content, baseOffset); ok {
+					appendMarkdownCandidate(out, seen, start, stop, paths.path(table, 0)+"/row["+strconv.Itoa(rowIndex)+"]") // BOLT OPTIMIZATION: Use string concatenation and strconv.Itoa instead of fmt.Sprintf
+				}
+				rowIndex++
 			}
-			rowIndex++
 		}
 	}
 }
@@ -271,12 +287,11 @@ func markdownTableRowSpan(row ast.Node, content []byte, baseOffset int) (int, in
 	minStart := -1
 	maxStop := -1
 	for cell := row.FirstChild(); cell != nil; cell = cell.NextSibling() {
-		lines := cell.Lines()
-		if lines == nil || lines.Len() == 0 {
+		segments := markdownBlockSource(cell)
+		if len(segments) == 0 {
 			continue
 		}
-		for i := 0; i < lines.Len(); i++ {
-			segment := lines.At(i)
+		for _, segment := range segments {
 			if minStart < 0 || segment.Start < minStart {
 				minStart = segment.Start
 			}
@@ -331,7 +346,17 @@ func findMarkdownLineStop(content []byte, idx int) int {
 	return idx
 }
 
-func markdownNodePath(node ast.Node, lineIndex int) string {
+// markdownPaths builds the paths that key Markdown blocks. It numbers all children of a parent
+// at once, so a document with many blocks does not count each block's earlier siblings again.
+type markdownPaths struct {
+	ordinals map[ast.Node]int
+}
+
+func newMarkdownPaths() markdownPaths {
+	return markdownPaths{ordinals: map[ast.Node]int{}}
+}
+
+func (p markdownPaths) path(node ast.Node, lineIndex int) string {
 	// BOLT OPTIMIZATION: Append to slice and reverse to avoid O(N^2) prepending allocations.
 	var parts []string
 	for current := node; current != nil; current = current.Parent() {
@@ -339,7 +364,7 @@ func markdownNodePath(node ast.Node, lineIndex int) string {
 			break
 		}
 		// BOLT OPTIMIZATION: Use string concatenation and strconv.Itoa instead of fmt.Sprintf.
-		parts = append(parts, current.Kind().String()+"["+strconv.Itoa(markdownSiblingOrdinal(current))+"]")
+		parts = append(parts, current.Kind().String()+"["+strconv.Itoa(p.ordinal(current))+"]")
 	}
 	slices.Reverse(parts)
 	if lineIndex >= 0 {
@@ -348,14 +373,21 @@ func markdownNodePath(node ast.Node, lineIndex int) string {
 	return strings.Join(parts, "/")
 }
 
-func markdownSiblingOrdinal(node ast.Node) int {
-	ordinal := 0
-	for sibling := node.PreviousSibling(); sibling != nil; sibling = sibling.PreviousSibling() {
-		if sibling.Kind() == node.Kind() {
-			ordinal++
-		}
+// ordinal is how many earlier siblings have the node's kind.
+func (p markdownPaths) ordinal(node ast.Node) int {
+	if ordinal, ok := p.ordinals[node]; ok {
+		return ordinal
 	}
-	return ordinal
+	parent := node.Parent()
+	if parent == nil {
+		return 0
+	}
+	byKind := map[ast.NodeKind]int{}
+	for sibling := parent.FirstChild(); sibling != nil; sibling = sibling.NextSibling() {
+		p.ordinals[sibling] = byKind[sibling.Kind()]
+		byKind[sibling.Kind()]++
+	}
+	return p.ordinals[node]
 }
 
 func protectStandardMarkdownInlineSyntax(segment string) (string, map[string]string, string) {
@@ -431,6 +463,10 @@ func protectStandardMarkdownInlineSyntax(segment string) (string, map[string]str
 			end := idx + 2 + closeIdx + 1
 			appendPlaceholder(segment[idx:end])
 			idx = end
+		case intercomHeadingIDEnd(segment, idx) > idx:
+			end := intercomHeadingIDEnd(segment, idx)
+			appendPlaceholder(segment[idx:end])
+			idx = end
 		case strings.HasPrefix(segment[idx:], "<http://") || strings.HasPrefix(segment[idx:], "<https://") || strings.HasPrefix(segment[idx:], "<mailto:"):
 			end := strings.IndexByte(segment[idx:], '>')
 			if end < 0 {
@@ -499,7 +535,7 @@ func markdownPlaceholderToken(idx int, literal string) string {
 	var sb strings.Builder
 	sb.Grow(32)
 	sb.WriteString("\x1eHLMDPH_")
-	for i := 0; i < 6; i++ {
+	for i := range 6 {
 		b := sum[i]
 		sb.WriteByte(hexDigits[b>>4])
 		sb.WriteByte(hexDigits[b&0x0f])
@@ -508,6 +544,36 @@ func markdownPlaceholderToken(idx int, literal string) string {
 	sb.WriteString(strconv.Itoa(idx))
 	sb.WriteByte('\x1f')
 	return sb.String()
+}
+
+func isIntercomCalloutFence(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	return trimmed == ":::" || strings.HasPrefix(trimmed, ":::callout")
+}
+
+func intercomHeadingIDEnd(segment string, idx int) int {
+	if idx+3 >= len(segment) || !strings.HasPrefix(segment[idx:], "{#") {
+		return -1
+	}
+	if !isIntercomHeadingIDStart(segment[idx+2]) {
+		return -1
+	}
+	end := idx + 3
+	for end < len(segment) && isIntercomHeadingIDChar(segment[end]) {
+		end++
+	}
+	if end < len(segment) && segment[end] == '}' {
+		return end + 1
+	}
+	return -1
+}
+
+func isIntercomHeadingIDStart(ch byte) bool {
+	return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
+}
+
+func isIntercomHeadingIDChar(ch byte) bool {
+	return isIntercomHeadingIDStart(ch) || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == ':'
 }
 
 func markdownPlaceholderHash(idx int, literal string) [32]byte {

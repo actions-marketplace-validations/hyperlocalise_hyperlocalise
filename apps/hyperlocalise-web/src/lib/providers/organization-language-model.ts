@@ -10,8 +10,24 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
-import { desc, eq } from "drizzle-orm";
+import { storedPreferences } from "./model-preferences";
+import {
+  gatewayId,
+  defaultChoice,
+  isMachineTranslationChoice,
+  type MachineTranslationChoice,
+  type LlmCapability,
+  type LlmModelChoice,
+  type ModelCapability,
+  type ModelChoice,
+} from "./shared/model-preferences";
+import { and, desc, eq } from "drizzle-orm";
+import {
+  MACHINE_TRANSLATION_NOT_SUPPORTED,
+  MACHINE_TRANSLATION_NOT_SUPPORTED_MESSAGE,
+} from "@/lib/translation/translation-model-choice";
 
+import { assertAiSwitchedOn } from "@/lib/ai/ai-policy";
 import { db, schema } from "@/lib/database/client";
 import type { LlmProvider } from "@/lib/database/types";
 import {
@@ -20,6 +36,7 @@ import {
   resolveProviderLanguageModel,
   type ResolvedAgentLanguageModel,
 } from "@/lib/providers/language-model";
+import { toVercelAiGatewayModelId } from "@/lib/providers/shared/vercel-ai-gateway-model-id";
 import {
   decryptProviderCredential,
   unwrapProviderCredentialCrypto,
@@ -28,6 +45,7 @@ import {
 export type LoadedOrganizationProviderCredential =
   | {
       ok: true;
+      managed?: LlmModelChoice;
       credential: {
         provider: LlmProvider;
         apiKey: string;
@@ -38,11 +56,57 @@ export type LoadedOrganizationProviderCredential =
       ok: false;
       code: "provider_credential_invalid";
       message: string;
+    }
+  | {
+      /** Translation runs on a machine translation engine, so there is no LLM to load. */
+      ok: false;
+      code: typeof MACHINE_TRANSLATION_NOT_SUPPORTED;
+      message: string;
+      /** The engine translation is set to, for callers that can run it. */
+      engine: MachineTranslationChoice;
     };
 
+/** Whether this capability uses a workspace key, without decrypting it. */
+export async function organizationHasOwnModelKey(
+  organizationId: string,
+  capability: ModelCapability = "ask",
+): Promise<boolean> {
+  const prefs = await storedPreferences(organizationId);
+  if (prefs) return prefs[capability].source === "byok";
+  if (capability === "proofreading") return false;
+  const [credential] = await db
+    .select({ id: schema.organizationLlmProviderCredentials.id })
+    .from(schema.organizationLlmProviderCredentials)
+    .where(eq(schema.organizationLlmProviderCredentials.organizationId, organizationId))
+    .limit(1);
+
+  return credential !== undefined;
+}
+
+/**
+ * The workspace's most recently saved model key, or, with `provider`, its key for that provider.
+ * Null when there is none. Refused when translation is set to a machine translation engine: callers
+ * that can run one check the choice before asking for an LLM.
+ */
 export async function loadLatestOrganizationProviderCredential(
   organizationId: string,
+  options?: { provider?: LlmProvider; capability?: ModelCapability; choice?: ModelChoice },
 ): Promise<LoadedOrganizationProviderCredential> {
+  const capability = options?.capability ?? "translation";
+  const model =
+    options?.choice ??
+    (options?.provider ? undefined : (await storedPreferences(organizationId))?.[capability]);
+  if (model && isMachineTranslationChoice(model))
+    return {
+      ok: false,
+      code: MACHINE_TRANSLATION_NOT_SUPPORTED,
+      message: MACHINE_TRANSLATION_NOT_SUPPORTED_MESSAGE,
+      engine: model,
+    };
+  if (model?.source === "managed") return { ok: true, credential: null, managed: model };
+  if (!model && !options?.provider && capability === "proofreading")
+    return { ok: true, credential: null, managed: defaultChoice };
+  const provider = model?.provider ?? options?.provider;
   const [credential] = await db
     .select({
       provider: schema.organizationLlmProviderCredentials.provider,
@@ -54,11 +118,22 @@ export async function loadLatestOrganizationProviderCredential(
       keyVersion: schema.organizationLlmProviderCredentials.keyVersion,
     })
     .from(schema.organizationLlmProviderCredentials)
-    .where(eq(schema.organizationLlmProviderCredentials.organizationId, organizationId))
+    .where(
+      and(
+        eq(schema.organizationLlmProviderCredentials.organizationId, organizationId),
+        provider ? eq(schema.organizationLlmProviderCredentials.provider, provider) : undefined,
+      ),
+    )
     .orderBy(desc(schema.organizationLlmProviderCredentials.updatedAt))
     .limit(1);
 
   if (!credential) {
+    if (model)
+      return {
+        ok: false,
+        code: "provider_credential_invalid",
+        message: "translation_model_key_missing",
+      };
     return { ok: true, credential: null };
   }
 
@@ -92,20 +167,36 @@ export async function loadLatestOrganizationProviderCredential(
     credential: {
       provider: credential.provider,
       apiKey,
-      model: credential.defaultModel,
+      model: model?.id ?? credential.defaultModel,
     },
   };
 }
 
+/**
+ * The language model an agent runs on. Throws `AiDisabledError` when AI is switched off for the
+ * workspace, or for `projectId` (null for work on no project).
+ */
 export async function resolveHyperlocaliseAgentLanguageModel(input?: {
   organizationId?: string;
+  projectId: string | null;
+  capability?: LlmCapability;
 }): Promise<ResolvedAgentLanguageModel> {
   if (input?.organizationId) {
-    const loaded = await loadLatestOrganizationProviderCredential(input.organizationId);
+    await assertAiSwitchedOn({
+      organizationId: input.organizationId,
+      projectId: input.projectId,
+    });
+    const loaded = await loadLatestOrganizationProviderCredential(input.organizationId, {
+      capability: input.capability ?? "ask",
+    });
     if (!loaded.ok) {
       throw new Error(loaded.message);
     }
 
+    if (loaded.managed) {
+      const modelId = gatewayId(loaded.managed);
+      return { model: modelId, modelId, source: "gateway" };
+    }
     if (loaded.credential) {
       return {
         model: resolveProviderLanguageModel({
@@ -114,7 +205,10 @@ export async function resolveHyperlocaliseAgentLanguageModel(input?: {
           model: loaded.credential.model,
         }),
         source: loaded.credential.provider,
-        modelId: loaded.credential.model,
+        modelId: toVercelAiGatewayModelId({
+          provider: loaded.credential.provider,
+          model: loaded.credential.model,
+        }),
       };
     }
   }

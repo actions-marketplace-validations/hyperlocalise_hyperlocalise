@@ -23,7 +23,7 @@ import { createUseGithubRepositoryTool } from "./use_github_repository";
 const mocks = vi.hoisted(() => ({
   selectLimit: vi.fn(),
   createGithubRepositoryAutomationSandbox: vi.fn(),
-  stopGithubRepositoryAutomationSandbox: vi.fn(),
+  disposeGithubRepositoryAutomationSandbox: vi.fn(),
   toolLoopGenerate: vi.fn(),
   withAgentRuntimeUsageMetering: vi.fn(),
   composeGithubRepoInstructions: vi.fn((..._args: unknown[]) => "instructions"),
@@ -53,8 +53,8 @@ vi.mock("@/lib/database/client", () => ({
 vi.mock("@/lib/agents/github/github-repository-automation-sandbox", () => ({
   createGithubRepositoryAutomationSandbox: (...args: unknown[]) =>
     mocks.createGithubRepositoryAutomationSandbox(...args),
-  stopGithubRepositoryAutomationSandbox: (...args: unknown[]) =>
-    mocks.stopGithubRepositoryAutomationSandbox(...args),
+  disposeGithubRepositoryAutomationSandbox: (...args: unknown[]) =>
+    mocks.disposeGithubRepositoryAutomationSandbox(...args),
 }));
 
 vi.mock("ai", async (importOriginal) => {
@@ -101,6 +101,7 @@ function session(
     repository?: WorkspaceOrchestratorSession["repository"];
     triggerSource?: WorkspaceAutomationRunRecord["triggerSource"];
     inputSnapshot?: WorkspaceAutomationRunRecord["inputSnapshot"];
+    skillIds?: string[];
   } = {},
 ): WorkspaceOrchestratorSession {
   const automation = {
@@ -117,7 +118,8 @@ function session(
     },
     repositoryTarget: { kind: "github", githubInstallationRepositoryId: "repo-row-1" },
     toolConfig: {},
-    model: "openai/gpt-5.6-luna",
+    ...(overrides.skillIds ? { skillIds: overrides.skillIds } : {}),
+    model: "openai/gpt-6-luna",
     configVersion: 1,
     nextRunAt: null,
     createdAt: new Date().toISOString(),
@@ -174,7 +176,7 @@ describe("createUseGithubRepositoryTool", () => {
     vi.clearAllMocks();
     mocks.selectLimit.mockResolvedValue([repositoryRow]);
     mocks.createGithubRepositoryAutomationSandbox.mockResolvedValue("sbx-1");
-    mocks.stopGithubRepositoryAutomationSandbox.mockResolvedValue(undefined);
+    mocks.disposeGithubRepositoryAutomationSandbox.mockResolvedValue(undefined);
     mocks.toolLoopGenerate.mockResolvedValue({ text: "Digest ready" });
     mocks.withAgentRuntimeUsageMetering.mockImplementation(
       async (input: { run: () => Promise<unknown> }) => input.run(),
@@ -231,7 +233,20 @@ describe("createUseGithubRepositoryTool", () => {
     });
     expect(current.terminalStatus).toBe("succeeded");
     expect(current.stepResults.use_github_repository).toEqual(payload);
-    expect(mocks.stopGithubRepositoryAutomationSandbox).toHaveBeenCalledWith("sbx-1");
+    expect(mocks.disposeGithubRepositoryAutomationSandbox).toHaveBeenCalledWith("sbx-1");
+  });
+
+  it("takes skills from the automation, not from what the run recorded when it was queued", async () => {
+    const current = session({
+      skillIds: ["review-translation-changes"],
+      inputSnapshot: { skillIds: ["summarize-localisation-changes"] },
+    });
+
+    await createUseGithubRepositoryTool(current).execute!({}, toolOptions);
+
+    expect(mocks.composeGithubRepoInstructions).toHaveBeenCalledWith(
+      expect.objectContaining({ skillIds: ["review-translation-changes"] }),
+    );
   });
 
   it("uses the GitHub push commit range for sandbox revision and payload", async () => {
@@ -281,6 +296,6 @@ describe("createUseGithubRepositoryTool", () => {
 
     expect(current.terminalStatus).toBe("failed");
     expect(current.terminalError).toBe("agent_timeout");
-    expect(mocks.stopGithubRepositoryAutomationSandbox).toHaveBeenCalledWith("sbx-1");
+    expect(mocks.disposeGithubRepositoryAutomationSandbox).toHaveBeenCalledWith("sbx-1");
   });
 });

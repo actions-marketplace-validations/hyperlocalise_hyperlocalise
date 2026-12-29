@@ -10,16 +10,22 @@
  * of this software will be governed by the GNU General Public License
  * Version 2.0 or later.
  */
+import type { ProjectFileContentEditorQuery } from "@/api/routes/project/project.schema";
 import type {
-  ProjectFileContentEditorQuery,
   ProjectFileContentEditorQueueFilter,
   ProjectFileContentEditorQueueSort,
-} from "@/api/routes/project/project.schema";
+} from "@/lib/projects/content-editor/queue-filter-schema";
 import {
   defaultProjectFileContentEditorPageLimit,
   legacyProviderContentEditorSegmentLimit,
   maxProjectFileContentEditorPageLimit,
 } from "@/api/routes/project/project.schema";
+import {
+  parseAdvancedQueueFilter,
+  withFilterDays,
+  parseQueueFilterQualifier,
+  type ContentEditorAdvancedQueueFilter,
+} from "@/lib/projects/content-editor/content-editor-advanced-queue-filter";
 
 export type ProjectFileContentEditorPaginationInput = {
   offset: number;
@@ -27,6 +33,8 @@ export type ProjectFileContentEditorPaginationInput = {
   search?: string;
   queueFilter?: ProjectFileContentEditorQueueFilter;
   queueSort?: ProjectFileContentEditorQueueSort;
+  queueFilterQualifier?: string;
+  advancedFilter?: ContentEditorAdvancedQueueFilter;
   paginated: boolean;
   phraseScanPage?: number;
   phraseScanSkip?: number;
@@ -54,6 +62,8 @@ export function resolveProjectFileContentEditorPagination(
     | "limit"
     | "queueFilter"
     | "queueSort"
+    | "queueFilterQualifier"
+    | "queueAdvanced"
     | "phraseScanPage"
     | "phraseScanSkip"
     | "sortBucket"
@@ -62,12 +72,17 @@ export function resolveProjectFileContentEditorPagination(
 ): ProjectFileContentEditorPaginationInput {
   const queueFilter = normalizeQueueFilter(query.queueFilter);
   const queueSort = normalizeQueueSort(query.queueSort);
+  const queueFilterQualifier = parseQueueFilterQualifier(query.queueFilterQualifier);
+  const parsedFilter = parseAdvancedQueueFilter(query.queueAdvanced);
+  const advancedFilter = parsedFilter && withFilterDays(parsedFilter);
   const hasPaginationParams =
     query.offset !== undefined ||
     query.limit !== undefined ||
     Boolean(query.search?.trim()) ||
     queueFilter !== "all" ||
-    queueSort !== "file_order";
+    queueSort !== "file_order" ||
+    Boolean(queueFilterQualifier) ||
+    Boolean(advancedFilter);
 
   if (!hasPaginationParams) {
     return {
@@ -89,6 +104,8 @@ export function resolveProjectFileContentEditorPagination(
     search: query.search?.trim() || undefined,
     queueFilter,
     queueSort,
+    queueFilterQualifier,
+    advancedFilter,
     paginated: true,
     phraseScanPage: query.phraseScanPage,
     phraseScanSkip: query.phraseScanSkip,

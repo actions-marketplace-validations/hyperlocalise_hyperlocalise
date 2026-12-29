@@ -15,13 +15,14 @@
 import { useState } from "react";
 
 import { cn } from "@/lib/primitives/cn";
+import { Text } from "@/components/ui/typography";
 
 const MARK_TONES = [
-  "bg-grove-100 text-grove-900",
-  "bg-spruce-100 text-spruce-900",
-  "bg-clay-100 text-clay-900",
-  "bg-beam-100 text-beam-900",
-  "bg-dew-100 text-dew-900",
+  "bg-category-6-muted text-category-6",
+  "bg-category-4-muted text-category-4",
+  "bg-category-8-muted text-category-8",
+  "bg-category-5-muted text-category-5",
+  "bg-category-1-muted text-category-1",
 ] as const;
 
 type LocalisationAuditSiteMarkProps = {
@@ -52,6 +53,8 @@ export function LocalisationAuditSiteMark({
   const [logoFailed, setLogoFailed] = useState(false);
   const showLogo = Boolean(logoUrl) && !logoFailed;
   const imageSrc = showLogo ? logoUrl : null;
+  const siteLabel = (companyName ?? domainKey).trim() || domainKey;
+  const logoAlt = `${siteLabel} logo`;
 
   return (
     <span
@@ -64,7 +67,7 @@ export function LocalisationAuditSiteMark({
         // Arbitrary audited-site logos; next/image host allowlist cannot cover them.
         <img
           src={imageSrc}
-          alt=""
+          alt={logoAlt}
           width={32}
           height={32}
           loading="lazy"
@@ -73,7 +76,9 @@ export function LocalisationAuditSiteMark({
           onError={() => setLogoFailed(true)}
         />
       ) : (
-        <span className="text-sm font-semibold">{companyMonogram(companyName, domainKey)}</span>
+        <Text tagName="span" size="small" weight="semibold">
+          {companyMonogram(companyName, domainKey)}
+        </Text>
       )}
     </span>
   );

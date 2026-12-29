@@ -15,81 +15,71 @@
 import { defineMessages } from "react-intl";
 
 export const contentEditorFileViewMessages = defineMessages({
-  sourceHeading: {
-    defaultMessage: "Source ({locale})",
-    id: "LZCFkSSHP6",
-    description: "Heading for the source file pane in CAT File view",
+  compareOriginal: {
+    defaultMessage: "Compare original",
+    id: "PDhvQYumrb",
+    description: "Show original document alongside translation",
   },
-  targetHeading: {
-    defaultMessage: "Translated ({locale})",
-    id: "VkWvhhKis5",
-    description: "Heading for the translated file pane in CAT File view",
+  closeComparison: {
+    defaultMessage: "Close comparison",
+    id: "kF7pSDBwvM",
+    description: "Hide original document",
+  },
+  editCode: {
+    defaultMessage: "Edit code",
+    id: "AR/dTo8a7G",
+    description: "Open lossless MDX code editor",
+  },
+  previewDocument: {
+    defaultMessage: "Preview",
+    id: "NWFVWNQUvP",
+    description: "Show formatted MDX preview",
+  },
+  documentSaved: {
+    defaultMessage: "Saved",
+    id: "gUKW7EFmrx",
+    description: "Document save status",
+  },
+  documentUnsaved: {
+    defaultMessage: "Unsaved changes",
+    id: "rGLAOwkIrN",
+    description: "Document has unsaved edits",
+  },
+  documentSaving: {
+    defaultMessage: "Saving…",
+    id: "hPWS0NM0rZ",
+    description: "Document save in progress",
+  },
+  documentSaveFailed: {
+    defaultMessage: "Couldn't save. Your edits are still here. Try again.",
+    id: "4udhUfp71o",
+    description: "Document save failure",
+  },
+  documentActions: {
+    defaultMessage: "File actions",
+    id: "zJSyjlltSO",
+    description: "Supplementary document actions menu",
   },
   uploadFile: {
     defaultMessage: "Upload translated file",
     id: "NglzlEjVxr",
     description: "Button to upload a replacement translated file in CAT File view",
   },
-  regenerate: {
-    defaultMessage: "Regenerate",
-    id: "xVvlWpH5FH",
-    description: "Button to regenerate the translated file with the agent in CAT File view",
-  },
-  saveEdits: {
-    defaultMessage: "Save edits",
-    id: "gXL7Y0+DUP",
-    description: "Button to export Univer edits and upload the translated office file",
-  },
   approve: {
     defaultMessage: "Approve",
     id: "NXryL5pUgk",
     description: "Primary action to approve the translated file in CAT File view",
   },
-  previewUnsupported: {
-    defaultMessage: "Preview is not available for this file type yet.",
-    id: "x8Rt8oWLMk",
-    description: "Empty state when CAT File view has no registered preview adapter",
-  },
-  sourceEmpty: {
-    defaultMessage: "Source file unavailable",
-    id: "1c3qg2u74K",
-    description: "Empty state when the CAT File view source preview cannot be shown",
-  },
-  targetEmpty: {
-    defaultMessage: "No translated file yet",
-    id: "3wxYCVb3wu",
-    description: "Empty state when the CAT File view target preview has no file",
-  },
-  documentLoadFailed: {
-    defaultMessage: "Could not load the translated file",
-    id: "GYiDdOqYU0",
-    description: "Error when CAT document viewer fails to fetch an existing target file",
-  },
   documentFrontmatter: {
-    defaultMessage: "Frontmatter",
-    id: "8Y86+IM3Ps",
-    description: "Heading for YAML frontmatter fields in the CAT document editor",
+    defaultMessage: "Document properties",
+    id: "IBYpVWNrJA",
+    description:
+      "Heading for YAML metadata fields at the top of a Markdown/MDX document in CAT file view",
   },
   documentBody: {
     defaultMessage: "Body",
     id: "90JdQQe9zz",
     description: "Heading for the Markdown/MDX body editor in CAT document view",
-  },
-  documentEditorAria: {
-    defaultMessage: "Translated document",
-    id: "ooqPdhd9NW",
-    description:
-      "Accessible label for the raw Markdown/MDX document editor in Content Editor File view",
-  },
-  imageSourceAlt: {
-    defaultMessage: "Source image",
-    id: "86pJK6MuXF",
-    description: "Alt text for the source image in CAT File view",
-  },
-  imageTargetAlt: {
-    defaultMessage: "Translated image",
-    id: "GWzwxQbAhe",
-    description: "Alt text for the translated image in CAT File view",
   },
   previousFileAria: {
     defaultMessage: "Previous file",
@@ -100,5 +90,31 @@ export const contentEditorFileViewMessages = defineMessages({
     defaultMessage: "Next file",
     id: "ShnGyATeRG",
     description: "Accessible label for next-file navigation in CAT File view",
+  },
+  showSource: {
+    defaultMessage: "Show source",
+    id: "PugY2uNCND",
+    description: "Button to show the source file pane in CAT File view",
+  },
+  showTranslated: {
+    defaultMessage: "Show translation",
+    id: "k9P5nokKmH",
+    description:
+      "Button that switches the file pane from the source file back to the translated one",
+  },
+  hideSource: {
+    defaultMessage: "Hide source",
+    id: "hGlGhqryiM",
+    description: "Button to hide the source file pane in CAT File view",
+  },
+  showSourceAria: {
+    defaultMessage: "Show source file",
+    id: "VFeDyBNEpt",
+    description: "Accessible label for showing the source pane in CAT File view",
+  },
+  hideSourceAria: {
+    defaultMessage: "Hide source file",
+    id: "U2RIqLyDQ1",
+    description: "Accessible label for hiding the source pane in CAT File view",
   },
 });

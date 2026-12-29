@@ -16,6 +16,7 @@ import {
   assignableRolesForActor,
   canActorAssignRole,
   canActorManageTarget,
+  formatMemberDisplayName,
   getMembershipStatusLabel,
   getRoleBadgeClassName,
   getRoleBadgeVariant,
@@ -24,6 +25,23 @@ import {
 } from "./member-management";
 
 describe("member-management", () => {
+  it("formats a member display name from profile fields or email", () => {
+    expect(
+      formatMemberDisplayName({
+        firstName: "Ada",
+        lastName: "Lovelace",
+        email: "ada@example.com",
+      }),
+    ).toBe("Ada Lovelace");
+    expect(
+      formatMemberDisplayName({
+        firstName: null,
+        lastName: null,
+        email: "ada@example.com",
+      }),
+    ).toBe("ada@example.com");
+  });
+
   it("labels membership status for the members UI", () => {
     expect(getMembershipStatusLabel("invited")).toBe("Pending");
     expect(getMembershipStatusLabel("active")).toBe("Active");
@@ -37,7 +55,7 @@ describe("member-management", () => {
   it("maps roles to member table badge variants", () => {
     expect(getRoleBadgeVariant("admin")).toBe("outline");
     expect(getRoleBadgeVariant("member")).toBe("outline");
-    expect(getRoleBadgeClassName("admin")).toContain("grove");
+    expect(getRoleBadgeClassName("admin")).toContain("bg-success-muted");
     expect(getRoleBadgeClassName("localization_manager")).toContain("bg-muted");
     expect(getRoleBadgeClassName("reviewer")).toContain("bg-transparent");
   });

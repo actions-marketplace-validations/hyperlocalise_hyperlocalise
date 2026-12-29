@@ -11,41 +11,47 @@
  * Version 2.0 or later.
  */
 import type { Metadata } from "next";
-import type { WithContext } from "schema-dts";
-import { WebApplication } from "schema-dts";
-import {
-  buildHomepageFaqJsonLd,
-  getHomepageFaqItems,
-} from "@/components/marketing/homepage-faq-content";
+
+import { buildHomeJsonLd } from "./build-home-json-ld";
+import { getHomepageFaqItems } from "@/components/marketing/homepage-faq-content";
 import { HomepageFaqSection } from "@/components/marketing/homepage-faq-section";
 import { MarketingFooter } from "@/components/marketing/marketing-footer";
 import { footerColumns } from "@/components/marketing/marketing-page-content";
 import { JsonLd } from "@/components/seo/json-ld";
-import { FeatureMeshCardsSection } from "@/components/marketing/feature-mesh-cards-section";
-import { FinalCtaSection } from "@/components/marketing/final-cta-section";
-import { HeroSection } from "@/components/marketing/hero-section";
-import { PrinciplesSection } from "@/components/marketing/principles-section";
 import { RecentBlogPostsSection } from "@/components/marketing/recent-blog-posts-section";
 import { TourfinderTestimonialSection } from "@/components/marketing/tourfinder-testimonial-section";
+import {
+  PlatformHomepage,
+  HomepageFinalCta,
+} from "@/components/marketing/homepage/platform-homepage";
+import {
+  getPricingPageCopy,
+  getPricingPlans,
+} from "@/components/marketing/pricing/pricing-page-content";
+import { PricingPlansSection } from "@/components/marketing/pricing/pricing-plans-section";
 import { getIntlShape } from "@/lib/app-i18n/intl";
 import { DEFAULT_APP_LOCALE, normalizeAppLocale } from "@/lib/app-i18n/locales";
 import { getAllPosts } from "@/lib/blog/blog-post";
-import { getLocalizedAlternates } from "@/lib/seo/localized-alternates";
+import { getMarketingIntegrations } from "@/components/marketing/integrations/integrations-page-content";
+import { getLocalizedAlternates, localizedOpenGraph } from "@/lib/seo/localized-alternates";
+import { Box } from "@/components/ui/layout/box";
 
 const metadataKeywords = [
   "Hyperlocalise",
+  "agentic localisation platform",
+  "AI localisation platform",
+  "localization platform",
+  "international growth",
+  "global expansion",
   "localisation",
   "localization",
   "translation",
-  "translate",
-  "product",
-  "context",
-  "launch",
-  "review",
+  "website translation",
+  "app localisation",
+  "cultural adaptation",
+  "video localisation",
+  "compliance",
   "AI",
-  "agentic",
-  "TMS",
-  "GitHub",
 ] as const;
 
 type HomePageProps = {
@@ -58,19 +64,19 @@ export async function generateMetadata({ params }: HomePageProps): Promise<Metad
   const intl = getIntlShape(locale);
 
   const title = intl.formatMessage({
-    defaultMessage: "Hyperlocalise | Infrastructure for multilingual content operations",
-    id: "fYpd91LP4S",
+    defaultMessage: "Agentic Localisation Platform & TMS for International Growth | Hyperlocalise",
+    id: "KmIemL3Bty",
     description: "Page title for the marketing homepage",
   });
   const description = intl.formatMessage({
     defaultMessage:
-      "Hyperlocalise is an AI workforce that helps teams launch globally in days — with market nuance, translation, and first-class human review.",
-    id: "3K/+e2NRMM",
+      "The AI-native TMS for localisation and growth teams. Translate apps and websites, transcreate ads and campaigns, and launch in new markets faster.",
+    id: "s5WD/UpqV1",
     description: "Meta description for the marketing homepage",
   });
   const openGraphDescription = intl.formatMessage({
-    defaultMessage: "Infrastructure for multilingual content operations.",
-    id: "qJ16Joucwo",
+    defaultMessage: "The AI partner for international growth.",
+    id: "3LHetSCirA",
     description:
       "Open Graph meta description for the marketing homepage (shorter than the main description)",
   });
@@ -80,98 +86,86 @@ export async function generateMetadata({ params }: HomePageProps): Promise<Metad
     description,
     keywords: [...metadataKeywords],
     alternates: getLocalizedAlternates({ locale, path: "/" }),
-    openGraph: {
+    openGraph: localizedOpenGraph(locale, "/", {
       title,
       description: openGraphDescription,
       type: "website",
-    },
-  };
-}
-
-function buildJsonLd(locale: string): WithContext<WebApplication> & object {
-  const intl = getIntlShape(locale);
-
-  return {
-    "@context": "https://schema.org",
-    "@type": "WebApplication",
-    name: "Hyperlocalise",
-    applicationCategory: "DeveloperApplication",
-    operatingSystem: "Cloud",
-    offers: {
-      "@type": "Offer",
-      category: intl.formatMessage({
-        defaultMessage: "Free",
-        id: "8FzJDvElQ4",
-        description: "Schema.org offer category indicating a free tier on the marketing homepage",
-      }),
-      availability: "https://schema.org/PreOrder",
-    },
-    provider: {
-      "@type": "Organization",
-      name: "Hyperlocalise",
-      url: "https://hyperlocalise.com",
-    },
+    }),
   };
 }
 
 export default async function Home({ params }: HomePageProps) {
   const { lang } = await params;
-  const jsonLd = buildJsonLd(lang);
-  const faqItems = getHomepageFaqItems(lang);
-  const faqJsonLd = buildHomepageFaqJsonLd(faqItems);
+  const locale = normalizeAppLocale(lang) ?? DEFAULT_APP_LOCALE;
+  const jsonLd = buildHomeJsonLd(locale);
+  const faqItems = getHomepageFaqItems(locale);
+  const integrationCategoryOrder = [
+    "tms",
+    "source-control",
+    "cms",
+    "guidelines",
+    "collaboration",
+    "seo-tools",
+    "customer-engagement",
+  ];
+  const integrations = getMarketingIntegrations(locale)
+    .filter(
+      (item) => item.status === "available" && integrationCategoryOrder.includes(item.category),
+    )
+    .sort(
+      (a, b) =>
+        integrationCategoryOrder.indexOf(a.category) - integrationCategoryOrder.indexOf(b.category),
+    )
+    .map((item) => ({
+      slug: item.slug,
+      name: item.name,
+      logoSrc: "logoSrc" in item ? item.logoSrc : undefined,
+      iconKey: "iconKey" in item ? item.iconKey : undefined,
+    }));
   const recentPosts = getAllPosts(lang)
     .slice(0, 4)
     .map(({ content: _content, ...rest }) => rest);
 
   return (
-    <>
-      <JsonLd data={jsonLd} />
-      <JsonLd data={faqJsonLd} />
-      <div className="min-h-screen bg-background text-foreground">
-        <HeroSection />
+    <Box minHeight="screen" background="canvas" textColor="foreground">
+      <PlatformHomepage
+        integrations={integrations}
+        plans={
+          <PricingPlansSection
+            plans={getPricingPlans(lang)}
+            popularBadge={getPricingPageCopy(lang).popularBadge}
+          />
+        }
+      >
+        <div className="mx-auto max-w-7xl">
+          <TourfinderTestimonialSection />
+        </div>
+      </PlatformHomepage>
 
-        <main className="mx-auto max-w-7xl">
-          <section className="border-t border-border">
-            <div className="px-5 py-24 sm:px-8 sm:py-28 lg:px-10">
-              <PrinciplesSection />
-            </div>
-          </section>
-
-          <div className="border-t border-border">
-            <TourfinderTestimonialSection />
+      <Box centered maxWidth="page">
+        <JsonLd data={jsonLd} />
+        <section className="border-t border-border scroll-mt-24">
+          <div className="px-5 py-24 sm:px-8 sm:py-28 lg:px-10">
+            <HomepageFaqSection items={faqItems} />
           </div>
+        </section>
+      </Box>
 
-          <section className="border-t border-border scroll-mt-24">
-            <div className="px-5 py-24 sm:px-8 sm:py-28 lg:px-10">
-              <FeatureMeshCardsSection />
-            </div>
-          </section>
+      <HomepageFinalCta />
 
-          <section className="border-t border-border scroll-mt-24">
-            <div className="px-5 py-24 sm:px-8 sm:py-28 lg:px-10">
-              <HomepageFaqSection items={faqItems} />
-            </div>
-          </section>
+      <Box centered maxWidth="page">
+        <Box tagName="section" border="top">
+          <div className="px-5 py-24 sm:px-8 sm:py-28 lg:px-10">
+            <RecentBlogPostsSection lang={lang} posts={recentPosts} />
+          </div>
+        </Box>
 
-          <section className="border-t border-border">
-            <div className="px-5 py-28 sm:px-8 sm:py-32 lg:px-10">
-              <FinalCtaSection />
-            </div>
-          </section>
-
-          <section className="border-t border-border">
-            <div className="px-5 py-24 sm:px-8 sm:py-28 lg:px-10">
-              <RecentBlogPostsSection lang={lang} posts={recentPosts} />
-            </div>
-          </section>
-
-          <section className="border-t border-border">
-            <div className="px-5 pt-20 sm:px-8 sm:pt-24 lg:px-10">
-              <MarketingFooter columns={footerColumns} />
-            </div>
-          </section>
-        </main>
-      </div>
-    </>
+        <Box tagName="section" border="top">
+          <div className="px-5 pt-20 sm:px-8 sm:pt-24 lg:px-10">
+            <MarketingFooter columns={footerColumns} />
+          </div>
+        </Box>
+      </Box>
+    </Box>
   );
 }

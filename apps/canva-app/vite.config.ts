@@ -20,7 +20,14 @@ const rootDir = path.dirname(fileURLToPath(import.meta.url));
 
 loadDotenv({ path: path.join(rootDir, ".env") });
 
+const backendHost = process.env.VITEST
+  ? "https://app.example.test"
+  : (process.env.CANVA_BACKEND_HOST ?? "https://app.example.test");
+
 export default defineConfig({
+  define: {
+    BACKEND_HOST: JSON.stringify(backendHost),
+  },
   fmt: {
     ignorePatterns: ["dist/**", "pnpm-lock.yaml"],
   },
@@ -29,8 +36,18 @@ export default defineConfig({
     options: { typeAware: true, typeCheck: true },
   },
   test: {
+    // Vitest v4 compatibility: preserve mock call history.
+    // Remove after tests no longer rely on calls from setup or earlier tests.
+    // https://viteplus.dev/guide/vitest-v5#remove-unneeded-compatibility-settings
+    // https://vitest.dev/guide/migration/#clearmocks-is-enabled-by-default
+    clearMocks: false,
     environment: "jsdom",
-    include: ["src/**/*.test.ts", "src/**/*.test.tsx"],
+    include: [
+      "src/**/*.test.ts",
+      "src/**/*.test.tsx",
+      "scripts/ssl/**/*.test.ts",
+      "scripts/backend-host.test.ts",
+    ],
   },
   resolve: {
     alias: {

@@ -12,6 +12,7 @@
  */
 import { getWorkflowMetadata } from "workflow";
 
+import { buildLocalisationAuditProgressSnapshot } from "@/lib/localisation-audit/progress-snapshot";
 import type { LocalisationAuditEventData } from "@/lib/localisation-audit/types";
 
 import {
@@ -62,12 +63,15 @@ export async function localisationAuditWorkflow(event: LocalisationAuditEventDat
         origin: prepared.origin,
         sourceUrl: prepared.sourceUrl,
         focusLocales: prepared.focusLocales,
+        auditId: prepared.auditId,
+        attemptNumber: prepared.attemptNumber,
       });
 
       await setLocalisationAuditProgressStep({
         auditId: prepared.auditId,
         attemptNumber: prepared.attemptNumber,
         progressStage: "analyzing",
+        progressSnapshot: buildLocalisationAuditProgressSnapshot(crawl.pages),
       });
 
       analyzedResult = await analyzeLocalisationAuditStep({

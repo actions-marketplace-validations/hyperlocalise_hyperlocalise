@@ -11,25 +11,36 @@
  * Version 2.0 or later.
  */
 "use client";
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "next/navigation";
+import { useIntl } from "react-intl";
 
-import { readApiResponseError } from "@/lib/api-error";
-import { apiClient } from "@/lib/api-client-instance";
+import { useDoneMark } from "@/components/ui/done-mark";
+import { doneMarkMessages } from "@/components/ui/done-mark.messages";
+import type { OrganizationIssuesListQuery } from "@/lib/go-svc/go-svc-client.types";
+import { goSvcErrorMessage } from "@/lib/go-svc/go-svc-error";
+import { useGoSvcClient } from "@/lib/go-svc/use-go-svc-client";
 
 import { buildIssueDetailHref } from "../../_components/issue-detail/issue-detail-utils";
-import { IssueBulkActionBar } from "../../_components/issue-bulk-action-bar";
-import { IssueListToolbar } from "../../_components/issue-list-toolbar";
-import { issueListStateToApiQuery } from "../../_components/issue-list-url-state";
-import { useIssueBulkActions } from "../../_components/use-issue-bulk-actions";
+import { WorkspaceIssueActions } from "../../_components/workspace-issue-actions";
+import { IssueListToolbar } from "@/packages/queries/tracking-queries/issue-list-toolbar";
+import {
+  isIssueListFiltered,
+  issueListViewFormat,
+  issueListStateToApiQuery,
+} from "../../_components/issue-list-url-state";
+import { useWorkspaceSavedViews } from "@/components/saved-views/use-workspace-saved-views";
 import { useIssueListSelection } from "../../_components/use-issue-list-selection";
 import { useIssueListUrlState } from "../../_components/use-issue-list-url-state";
 import { IssuesActions } from "./issues-actions";
 import { ISSUES_PAGE_SIZE, IssuesPageView, type OrganizationIssue } from "./issues-page-view";
+import { issuesPageViewMessages } from "./issues-page-view.messages";
 
-const issuesQueryKey = (organizationSlug: string, query: Record<string, string>) =>
+const issuesQueryKey = (organizationSlug: string, query: OrganizationIssuesListQuery) =>
   ["organization-issues", organizationSlug, query] as const;
+
+const viewFormat = issueListViewFormat({ includeProject: true });
 
 export function IssuesPageContent({
   organizationSlug,
@@ -38,10 +49,20 @@ export function IssuesPageContent({
   organizationSlug: string;
   canEditIssues?: boolean;
 }) {
+  const intl = useIntl();
   const router = useRouter();
   const queryClient = useQueryClient();
-  const { state, searchDraft, setSearchDraft, updateState, clearFilters } = useIssueListUrlState({
-    includeProject: true,
+  const { client: goSvcClient } = useGoSvcClient();
+  const { state, searchDraft, setSearchDraft, updateState, replaceState, clearFilters } =
+    useIssueListUrlState({
+      includeProject: true,
+    });
+  const savedViews = useWorkspaceSavedViews({
+    organizationSlug,
+    list: "queries",
+    format: viewFormat,
+    state,
+    onOpen: replaceState,
   });
   const apiQuery = issueListStateToApiQuery(state, {
     includeProject: true,
@@ -52,18 +73,16 @@ export function IssuesPageContent({
   const projectsQuery = useQuery({
     queryKey: ["organization-issues-projects", organizationSlug],
     queryFn: async () => {
-      const response = await apiClient.api.orgs[":organizationSlug"].projects.$get({
-        param: { organizationSlug },
-      });
-      if (response.status !== 200) {
-        throw await readApiResponseError(response, "Failed to load projects");
+      try {
+        const body = await goSvcClient.project.list(organizationSlug);
+        return body.projects.map((project) => ({
+          id: project.id,
+          name: project.name,
+          targetLocales: project.targetLocales ?? [],
+        }));
+      } catch (error) {
+        throw new Error(goSvcErrorMessage(error, "Couldn't load projects"), { cause: error });
       }
-      const body = await response.json();
-      return body.projects.map((project) => ({
-        id: project.id,
-        name: project.name,
-        targetLocales: project.targetLocales ?? [],
-      }));
     },
   });
 
@@ -76,16 +95,11 @@ export function IssuesPageContent({
         limit: ISSUES_PAGE_SIZE,
         offset: pageParam,
       });
-      const response = await apiClient.api.orgs[":organizationSlug"].issues.$get({
-        param: { organizationSlug },
-        query,
-      } as never);
-
-      if (response.status !== 200) {
-        throw await readApiResponseError(response, "Failed to load issues");
+      try {
+        return await goSvcClient.issueSheet.listOrg(organizationSlug, query);
+      } catch (error) {
+        throw new Error(goSvcErrorMessage(error, "Couldn't load issues"), { cause: error });
       }
-
-      return response.json();
     },
     getNextPageParam: (lastPage, pages) => {
       const loaded = pages.reduce((sum, page) => sum + page.issues.length, 0);
@@ -126,30 +140,32 @@ export function IssuesPageContent({
         title: issue.title,
         status: issue.status,
         targetLocale: issue.targetLocale,
+        key: issue.key,
         assignee: issue.assignee,
         assigneeUserId: issue.assigneeUserId,
         updatedAt: issue.updatedAt,
         priority: issue.priority ?? null,
+        issueType: issue.issueType,
+        sourcePath: issue.sourcePath,
+        segmentId: issue.segmentId,
+        translationKeyId: issue.translationKeyId,
       })),
     [issues],
   );
 
   const selection = useIssueListSelection(listIssues);
+  const { resetSelectionForFilterChange } = selection;
   const filterKey = useMemo(() => JSON.stringify(apiQuery), [apiQuery]);
   const filterKeyRef = useRef(filterKey);
   useEffect(() => {
     if (filterKeyRef.current !== filterKey) {
       filterKeyRef.current = filterKey;
-      selection.resetSelectionForFilterChange();
+      resetSelectionForFilterChange();
     }
-  }, [filterKey, selection.resetSelectionForFilterChange]);
+  }, [filterKey, resetSelectionForFilterChange]);
 
-  const { runBulkAction, isPending: isBulkPending } = useIssueBulkActions({
-    organizationSlug,
-    onSettled: selection.applyBulkResult,
-  });
-
-  const bulkIssues = selection.selectedTargets;
+  const created = useDoneMark();
+  const [createdIssueId, setCreatedIssueId] = useState<string | null>(null);
 
   const refreshIssues = async () => {
     await queryClient.invalidateQueries({
@@ -161,74 +177,82 @@ export function IssuesPageContent({
     router.push(
       buildIssueDetailHref({
         organizationSlug,
-        projectId: issue.projectId,
         issueId: issue.identifier,
+        scope: "organization",
       }),
     );
   };
 
   return (
-    <IssuesPageView
+    <WorkspaceIssueActions
       organizationSlug={organizationSlug}
-      issues={issues}
-      summary={summary}
-      isLoading={issuesQuery.isLoading}
-      isError={issuesQuery.isError}
-      isFetchingMore={issuesQuery.isFetchingNextPage}
+      issues={listIssues}
+      selection={selection}
       hasMore={hasMore}
-      activeStatus={state.status}
-      canEditIssues={canEditIssues}
-      selectionEnabled={canEditIssues}
-      isIssueSelected={(issue) => selection.isIssueSelected(issue)}
-      selectionDisabled={isBulkPending}
-      disableInlineEdits={canEditIssues && (selection.someSelected || isBulkPending)}
-      onIssueSelectionChange={(issue, checked) => selection.toggleIssue(issue, checked)}
-      bulkActionBar={
-        canEditIssues ? (
-          <IssueBulkActionBar
-            organizationSlug={organizationSlug}
-            selectedCount={selection.selectedCount}
-            allLoadedSelected={selection.allLoadedSelected}
-            selectedProjectIds={selection.selectedProjectIds}
-            selectionLimitReached={selection.selectionLimitReached}
-            isPending={isBulkPending}
-            onSelectAllLoaded={selection.selectAllLoaded}
-            onClearSelection={selection.clearSelection}
-            onAssign={(assigneeUserId) =>
-              runBulkAction({ action: "assign", assigneeUserId, issues: bulkIssues })
-            }
-            onUnassign={() => runBulkAction({ action: "unassign", issues: bulkIssues })}
-            onSetStatus={(status) =>
-              runBulkAction({ action: "set_status", status, issues: bulkIssues })
-            }
-            onSetPriority={(priority) =>
-              runBulkAction({ action: "set_priority", priority, issues: bulkIssues })
-            }
-            onSetIssueType={(issueType) =>
-              runBulkAction({ action: "set_issue_type", issueType, issues: bulkIssues })
-            }
-          />
-        ) : null
-      }
-      onIssueRowClick={openIssueRow}
-      filterBar={
-        <IssueListToolbar
-          state={state}
-          searchDraft={searchDraft}
-          onSearchDraftChange={setSearchDraft}
-          onStateChange={updateState}
-          onClearFilters={clearFilters}
-          projects={projectsQuery.data ?? []}
+    >
+      {({ bulkActionBar, editing, isPending }) => (
+        <IssuesPageView
+          organizationSlug={organizationSlug}
+          issues={issues}
+          summary={summary}
+          isLoading={issuesQuery.isLoading}
+          isError={issuesQuery.isError}
+          isFetchingMore={issuesQuery.isFetchingNextPage}
+          hasMore={hasMore}
+          activeStatus={state.status}
+          nothingFound={
+            isIssueListFiltered(state)
+              ? {
+                  query: state.search,
+                  isFiltered: isIssueListFiltered({ ...state, search: "" }),
+                  onClearSearch: () => setSearchDraft(""),
+                  onClearFilters: () => clearFilters({ keepSearch: true }),
+                }
+              : null
+          }
           locales={localeOptions}
-          searchPlaceholder="Search title, description, project, or source path"
+          canEditIssues={canEditIssues}
+          selectionEnabled={canEditIssues}
+          isIssueSelected={(issue) => selection.isIssueSelected(issue)}
+          selectionDisabled={isPending}
+          disableInlineEdits={!canEditIssues || selection.someSelected || isPending}
+          onIssueSelectionChange={(issue, checked) => selection.toggleIssue(issue, checked)}
+          bulkActionBar={bulkActionBar}
+          editing={canEditIssues ? editing : undefined}
+          newIssueId={created.labelAt() ? createdIssueId : null}
+          onIssueRowClick={openIssueRow}
+          filterBar={
+            <IssueListToolbar
+              state={state}
+              searchDraft={searchDraft}
+              onSearchDraftChange={setSearchDraft}
+              onStateChange={updateState}
+              onClearFilters={() => clearFilters()}
+              savedViews={savedViews}
+              projects={projectsQuery.data ?? []}
+              locales={localeOptions}
+              searchPlaceholder={intl.formatMessage(issuesPageViewMessages.searchPlaceholder)}
+              actions={
+                canEditIssues ? (
+                  <IssuesActions
+                    organizationSlug={organizationSlug}
+                    onIssuesChanged={refreshIssues}
+                    createdLabel={created.labelAt()}
+                    onIssueCreated={async (issue) => {
+                      await refreshIssues();
+                      setCreatedIssueId(issue.id);
+                      created.show(intl.formatMessage(doneMarkMessages.created));
+                    }}
+                  />
+                ) : null
+              }
+            />
+          }
+          onLoadMore={() => {
+            void issuesQuery.fetchNextPage();
+          }}
         />
-      }
-      actions={
-        <IssuesActions organizationSlug={organizationSlug} onIssuesChanged={refreshIssues} />
-      }
-      onLoadMore={() => {
-        void issuesQuery.fetchNextPage();
-      }}
-    />
+      )}
+    </WorkspaceIssueActions>
   );
 }

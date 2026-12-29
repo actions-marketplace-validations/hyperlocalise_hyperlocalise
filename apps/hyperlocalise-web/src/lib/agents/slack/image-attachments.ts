@@ -19,7 +19,14 @@ import {
   localizeImageAttachment,
   type ImageLocalizationAttachment,
 } from "@/lib/agents/image-localization";
-import { getHyperlocaliseAgentModel } from "@/lib/agent-runtime/loops/model";
+import {
+  credentialSourceForLanguageModel,
+  extractAiSdkTokenUsage,
+  trackMeterOnlyAiCall,
+} from "@/lib/billing/agent-runtime-usage";
+import { serializeErrorForLog } from "@/lib/log";
+import type { ResolvedAgentLanguageModel } from "@/lib/providers/language-model";
+import { safeErrorLogFields } from "@/lib/safe-error-log-fields";
 
 import {
   createStoredSlackImageAttachment,
@@ -38,6 +45,7 @@ type SlackImageIntentMessage = {
 };
 
 const slackImageRequestIntentSchema = z.object({
+  request: z.enum(["localize", "question"]),
   targetLocale: z.string().trim().nullable(),
   instructions: z.string().trim().nullable(),
   confidence: z.number().min(0).max(1),
@@ -48,11 +56,27 @@ export type SlackImageRequestIntent = z.infer<typeof slackImageRequestIntentSche
 
 type CreateSlackImageRequestInterpreterOptions = {
   model: LanguageModel;
+  /** Called with the model's token usage once it has answered. */
+  onUsage?: (usage: unknown) => Promise<void>;
 };
 
 type InterpretSlackImageRequestInput = {
   text: string;
   messages?: SlackImageIntentMessage[];
+};
+
+type InterpretSlackImageRequestOptions = {
+  languageModel: ResolvedAgentLanguageModel;
+  /** Whose usage the call is. Without it the call is not metered. */
+  billing?: { organizationId: string; interactionId?: string };
+};
+
+const unreadSlackImageRequestIntent: SlackImageRequestIntent = {
+  request: "localize",
+  targetLocale: null,
+  instructions: null,
+  confidence: 0,
+  missingFields: ["targetLocale"],
 };
 
 type SlackImageStorageContext = {
@@ -61,10 +85,6 @@ type SlackImageStorageContext = {
   createdByUserId: string | null;
   interactionId: string;
 };
-
-function getSlackImageIntentModel() {
-  return getHyperlocaliseAgentModel();
-}
 
 function normalizeLocale(locale: string) {
   const value = locale.trim().replaceAll("_", "-");
@@ -93,6 +113,7 @@ function normalizeSlackImageRequestIntent(
   }
 
   return {
+    request: intent.request,
     targetLocale,
     instructions: normalizeInstructions(intent.instructions),
     confidence: intent.confidence,
@@ -108,6 +129,8 @@ function buildSlackImageRequestPrompt(input: InterpretSlackImageRequestInput) {
 
   return [
     "Extract the target locale and actionable localization instructions from this Slack image request.",
+    'Set request to "question" when the person asks something about the image or a text in it, such as what a text means, where a string comes from or why it is translated that way, or asks for something other than a localized image, such as raising a query. The image is then a screenshot that shows what they mean.',
+    'Set request to "localize" when they want a version of the image in another language, only name a language, or send the image with no request.',
     "Return the target locale as a BCP 47 locale tag when present.",
     "Infer common language names and regions, such as Japanese to ja, Vietnamese to vi, Brazilian Portuguese to pt-BR, French Canada to fr-CA, and Simplified Chinese to zh-CN.",
     "If the user mentions exactly one language in an image-localization request, treat it as the target locale unless they explicitly say it is the source.",
@@ -126,9 +149,10 @@ function buildSlackImageRequestPrompt(input: InterpretSlackImageRequestInput) {
 
 export function createSlackImageRequestInterpreter({
   model,
+  onUsage,
 }: CreateSlackImageRequestInterpreterOptions) {
   return async (input: InterpretSlackImageRequestInput) => {
-    const { output } = await generateText({
+    const { output, usage } = await generateText({
       model,
       output: Output.object({
         schema: slackImageRequestIntentSchema,
@@ -139,16 +163,46 @@ export function createSlackImageRequestInterpreter({
       temperature: 0,
     });
 
+    await onUsage?.(usage);
     return normalizeSlackImageRequestIntent(output);
   };
 }
 
-export async function interpretSlackImageRequest(input: InterpretSlackImageRequestInput) {
-  const interpret = createSlackImageRequestInterpreter({
-    model: getSlackImageIntentModel(),
-  });
-
-  return interpret(input);
+/**
+ * Reads the request. When the workspace's own model fails, returns an intent with no
+ * target locale; failures on Hyperlocalise's model still throw, as before.
+ */
+export async function interpretSlackImageRequest(
+  input: InterpretSlackImageRequestInput,
+  options: InterpretSlackImageRequestOptions,
+): Promise<SlackImageRequestIntent> {
+  const { billing, languageModel } = options;
+  try {
+    return await createSlackImageRequestInterpreter({
+      model: languageModel.model,
+      onUsage: async (usage) => {
+        if (!billing) return;
+        await trackMeterOnlyAiCall({
+          organizationId: billing.organizationId,
+          source: "slack_image_request_reading",
+          lineItemId: "ai.chat.tokens",
+          tokenUsage: extractAiSdkTokenUsage(usage),
+          modelId: languageModel.modelId,
+          credentialSource: credentialSourceForLanguageModel(languageModel),
+          interactionId: billing.interactionId,
+        });
+      },
+    })(input);
+  } catch (error) {
+    if (languageModel.source === "gateway") {
+      throw error;
+    }
+    console.warn("Workspace model could not read the Slack image request", {
+      err: serializeErrorForLog(error),
+      source: languageModel.source,
+    });
+    return unreadSlackImageRequestIntent;
+  }
 }
 
 export function getSlackImageAttachments(message: Message): ImageLocalizationAttachment[] {
@@ -177,11 +231,26 @@ function buildLocalizedImageReplyMessage(imageName: string | undefined, targetLo
 }
 
 export type HandleSlackImageAttachmentsOptions = {
+  languageModel: ResolvedAgentLanguageModel;
   imageAttachments?: ImageLocalizationAttachment[];
   conversationMessages?: SlackImageIntentMessage[];
   threadState?: SlackBotThreadState | null;
   storage?: SlackImageStorageContext;
+  /** Runs once the image is known to be one to localize, before anything is posted. */
+  beforeLocalize?: () => Promise<void> | void;
   beforePostGeneratedImage?: () => Promise<void> | void;
+};
+
+type SlackImageSource = { sourceFileId: string; filename: string; contentType: string };
+
+type SlackImageAttachmentsResult = {
+  /** False when the image was not localized: there is none, or it comes with a question. */
+  handled: boolean;
+  localizedCount: number;
+  missingTargetLocale?: boolean;
+  targetLocale?: string;
+  /** The screenshots a question is about. */
+  questionImages?: SlackImageSource[];
 };
 
 type LocalizeSlackImageSourceInput = {
@@ -211,6 +280,7 @@ async function localizeSlackImageSource(input: LocalizeSlackImageSourceInput) {
     contextLines: [input.message.text ? `Slack request: ${input.message.text}` : null],
     billing: {
       organizationId: input.storage.organizationId,
+      projectId: input.storage.projectId ?? null,
       operationKey: `image-localization:slack:${input.source.sourceFileId}:${input.targetLocale}`,
       source: "slack_image_localization",
       interactionId: input.storage.interactionId,
@@ -236,8 +306,8 @@ async function localizeSlackImageSource(input: LocalizeSlackImageSourceInput) {
       await input.beforePostGeneratedImage();
     } catch (error) {
       console.error("Failed to run Slack pre-image-post hook", {
-        error,
-        imageName: input.source.filename,
+        ...safeErrorLogFields(error),
+        sourceFileId: input.source.sourceFileId,
         targetLocale: input.targetLocale,
       });
     }
@@ -302,8 +372,8 @@ async function localizeSlackImageSources(input: {
       threadState = (await input.thread.state) as SlackBotThreadState | null;
     } catch (error) {
       console.error("Failed to localize Slack image attachment", {
-        error,
-        imageName: source.filename,
+        ...safeErrorLogFields(error),
+        sourceFileId: source.sourceFileId,
         targetLocale: input.targetLocale,
       });
       await input.thread.post(buildImageFailureMessage(source.filename));
@@ -316,18 +386,18 @@ async function localizeSlackImageSources(input: {
 export async function handleSlackImageAttachments(
   thread: SlackImageThread,
   message: Message,
-  options: HandleSlackImageAttachmentsOptions = {},
-) {
+  options: HandleSlackImageAttachmentsOptions,
+): Promise<SlackImageAttachmentsResult> {
   const imageAttachments = options.imageAttachments ?? getSlackImageAttachments(message);
   const conversationMessages = options.conversationMessages ?? [];
   if (imageAttachments.length === 0) {
     return { handled: false, localizedCount: 0 };
   }
 
-  const intent = await interpretSlackImageRequest({
-    text: message.text,
-    messages: conversationMessages,
-  });
+  const intent = await interpretSlackImageRequest(
+    { text: message.text, messages: conversationMessages },
+    { languageModel: options.languageModel, billing: options.storage },
+  );
   const targetLocale = intent.targetLocale;
   const threadState = options.threadState ?? null;
   const storage = options.storage;
@@ -350,6 +420,14 @@ export async function handleSlackImageAttachments(
         filename: imageAttachment.name ?? `slack-image-${index + 1}.png`,
         contentType: imageAttachment.mimeType ?? "image/png",
       }));
+
+  if (intent.request === "question" && storage) {
+    // Kept, so the person can still ask for a localized version later in the thread.
+    await updateSlackImageThreadState(thread, threadState, { newSources: storedSources });
+    return { handled: false, localizedCount: 0, questionImages: storedSources };
+  }
+
+  await options.beforeLocalize?.();
 
   if (!targetLocale) {
     if (storage) {
@@ -379,8 +457,7 @@ export async function handleSlackImageAttachments(
             await options.beforePostGeneratedImage();
           } catch (error) {
             console.error("Failed to run Slack pre-image-post hook", {
-              error,
-              imageName: imageAttachment.name,
+              ...safeErrorLogFields(error),
               targetLocale,
             });
           }
@@ -399,8 +476,7 @@ export async function handleSlackImageAttachments(
         localizedCount += 1;
       } catch (error) {
         console.error("Failed to localize Slack image attachment", {
-          error,
-          imageName: imageAttachment.name,
+          ...safeErrorLogFields(error),
           targetLocale,
         });
         await thread.post(buildImageFailureMessage(imageAttachment.name));
@@ -428,6 +504,7 @@ export async function handleSlackImageFollowUp(
   thread: SlackImageThread,
   message: Message,
   options: {
+    languageModel: ResolvedAgentLanguageModel;
     conversationMessages?: SlackImageIntentMessage[];
     threadState?: SlackBotThreadState | null;
     storage: SlackImageStorageContext;
@@ -440,12 +517,12 @@ export async function handleSlackImageFollowUp(
     return { handled: false, localizedCount: 0 };
   }
 
-  const intent = await interpretSlackImageRequest({
-    text: message.text,
-    messages: options.conversationMessages ?? [],
-  });
+  const intent = await interpretSlackImageRequest(
+    { text: message.text, messages: options.conversationMessages ?? [] },
+    { languageModel: options.languageModel, billing: options.storage },
+  );
 
-  if (!intent.targetLocale) {
+  if (intent.request === "question" || !intent.targetLocale) {
     return { handled: false, localizedCount: 0 };
   }
 
